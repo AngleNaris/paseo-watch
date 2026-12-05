@@ -1,0 +1,1480 @@
+import "./backend-loader.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+const { Store } = await import("../server/store.ts");
+const { Monitor, BOT_ROLE, BOT_TAG, readableAgentTitle } = await import("../server/monitor.ts");
+const { Actions } = await import("../server/actions.ts");
+const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
+const { DutyBot } = await import("../server/bot.ts");
+const { HostDiscovery, boundedSync } = await import("../server/discovery.ts");
+const { WatchSettingsSchema, WatchStreamEventSchema, watchEventsSubscription, replyAgentRpc, getWatchStateRpc, upsertMemoryRpc, deleteMemoryRpc } = await import("../shared/contracts.ts");
+const { WatchDispatchStatusTimelineDataSchema, WatchContextRestoredTimelineDataSchema, WatchMemoryNoticeTimelineDataSchema,
+  formatWatchForwardMessage, formatWatchReceiptMessage, parseWatchReceiptMessage, parseWatchForwardMessage, parseWatchPatrolMessage } = await import("../shared/timelineCards.ts");
+const { default: contribute } = await import("../index.server.ts");
+
+const agent = (id, extra = {}) => ({ id, title: id, workspaceId: "ws", provider: "codex", status: "idle",
+  labels: {}, metadata: {}, pendingPermissions: [], activeTurn: null, updatedAt: "2026-12-01T01:00:00Z",
+  lastUserMessageAt: "2026-12-01T00:00:00Z", requiresAttention: false, ...extra });
+const workspace = (id, extra = {}) => ({ id, name: id, workspaceDirectory: `C:/projects/${id}`, status: "done", ...extra });
+const directory = { self: { serverId: "self", label: "LocalBox" }, hosts: [] };
+const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function setup(t, overrides = {}) {
+  const tmp = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), ".backend-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const path = join(tmp, "state.json");
+  const store = new Store(path);
+  const settings = WatchSettingsSchema.parse({ ...overrides });
+  store.botStatus(settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  store.rememberSelf("self");
+  const monitor = new Monitor(store, () => settings);
+  const forwards = [];
+  const remote = new RemoteHostWatcher(store, () => settings, async (_, p) => { forwards.push(p); });
+  t.after(() => remote.dispose());
+  const actions = new Actions(store, monitor, remote);
+  const bot = new DutyBot(store, () => settings, monitor, actions, remote);
+  t.after(() => bot.dispose());
+  const hooks = new Map();
+  const server = { addHook(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); } };
+  const emit = async (name, payload, paseo) => { for (const hook of hooks.get(name) ?? []) await hook(payload, { paseo }); };
+  const botAgent = agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } });
+  const tools = async paseo => {
+    let opened;
+    for (const hook of hooks.get("agent.open.before") ?? []) opened = await hook({ request: {
+      agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [],
+    } }, { paseo });
+    return new Map(opened.tools.map(tool => [tool.name, tool]));
+  };
+  const ctx = paseo => ({ paseo, agent: botAgent, signal: new AbortController().signal });
+  const api = (records = [], recent = records, workspaces = [workspace("ws")], dir = directory) => ({
+    hosts: { list: async () => dir },
+    agents: { list: async options => ({ entries: (options.scope ? records : recent).map(agent => ({ agent })), pageInfo: { hasMore: false } }),
+      ref: id => ({ id, refresh: async () => ({ agent: id === "bot" ? botAgent : records.find(a => a.id === id) }),
+        send: async () => {}, timeline: { append: async () => {}, refetch: async () => ({ entries: [] }) } }) },
+    workspaces: { list: async () => ({ entries: workspaces }), ref: id => ({ refresh: async () => workspaces.find(w => w.id === id) }) },
+    dispose: async () => {},
+  });
+  return { store, path, settings, monitor, remote, actions, bot, server, emit, tools, ctx, api, forwards, hooks };
+}
+
+const execute = (tool, input, ctx) => tool.execute(tool.input.parse(input), ctx);
+
+test("patrol store persists, replaces, clears idempotently and defaults legacy state", t => {
+  const f = setup(t);
+  assert.equal(f.store.getNextPatrol(), null);
+  const patrol = { setAt: new Date().toISOString(), dueAt: new Date(Date.now() + 60_000).toISOString(), reason: "跟进测试" };
+  f.store.setNextPatrol(patrol);
+  assert.deepEqual(new Store(f.path).getNextPatrol(), patrol);
+  const replacement = { ...patrol, reason: "新预约" };
+  f.store.setNextPatrol(replacement);
+  assert.deepEqual(new Store(f.path).getNextPatrol(), replacement);
+  f.store.clearNextPatrol();
+  const seq = f.store.state.seq;
+  f.store.clearNextPatrol();
+  assert.equal(f.store.state.seq, seq);
+  assert.equal(new Store(f.path).getNextPatrol(), null);
+  const raw = JSON.parse(readFileSync(f.path, "utf8")); delete raw.nextPatrol;
+  writeFileSync(f.path, JSON.stringify(raw));
+  const legacy = new Store(f.path);
+  assert.equal(legacy.storageError, null); assert.equal(legacy.getNextPatrol(), null);
+});
+
+test("patrol tool schedules, replaces and cancels precise timers, validates bounds and bot access", async t => {
+  const f = setup(t), api = f.api(), notices = [], base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, options) => notices.push({ text, options }) });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: new Date("2026-12-05T00:00:00Z") });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api), schedule = tools.get("watch_schedule_patrol"), ctx = f.ctx(api);
+  const run = input => execute(schedule, input, ctx);
+  assert.match((await run({})).text, /delayMinutes.*delaySeconds.*cancel: true/);
+  for (const seconds of [0, 14, 86401]) assert.equal((await run({ delaySeconds: seconds })).isError, true);
+  for (const delaySeconds of [-1, Infinity, NaN]) assert.throws(() => schedule.input.parse({ delaySeconds }));
+  assert.equal((await run({ delaySeconds: 86400 })).isError, undefined);
+  assert.equal(Date.parse(f.store.getNextPatrol().dueAt) - Date.parse(f.store.getNextPatrol().setAt), 86_400_000);
+  const first = (await run({ delaySeconds: 15, reason: " 原预约 " })).structuredContent.nextPatrol;
+  assert.equal(first.reason, "原预约");
+  const next = (await run({ delayMinutes: 0.25, delaySeconds: 5, reason: "覆盖预约" })).structuredContent.nextPatrol;
+  assert.equal(Date.parse(next.dueAt) - Date.parse(next.setAt), 20_000);
+  assert.deepEqual(new Store(f.path).getNextPatrol(), next);
+  for (const extra of [{ agent: agent("other") }, { signal: AbortSignal.abort() }, { agent: agent("bot", { background: true, metadata: { [BOT_ROLE]: BOT_TAG } }) }]) {
+    assert.equal((await execute(schedule, { cancel: true }, { ...ctx, ...extra })).isError, true);
+    assert.deepEqual(f.store.getNextPatrol(), next);
+  }
+  const attention = await execute(tools.get("watch_list_attention"), {}, ctx);
+  assert.deepEqual(attention.structuredContent.nextPatrol, next);
+  t.mock.timers.tick(15_000); await tick();
+  assert.equal(notices.length, 0);
+  t.mock.timers.tick(4_999); await tick(); assert.equal(notices.length, 0);
+  t.mock.timers.tick(1); await tick();
+  assert.equal(notices.length, 1);
+  assert.equal(parseWatchPatrolMessage(notices[0].text).reason, "覆盖预约");
+  assert.deepEqual(notices[0].options, { activeTurnBehavior: "steer" });
+  assert.equal(f.store.getNextPatrol(), null);
+  await run({ delaySeconds: 15 });
+  assert.equal((await run({ cancel: true })).structuredContent.nextPatrol, null);
+  t.mock.timers.tick(20_000); await tick(); assert.equal(notices.length, 1);
+  await run({ delaySeconds: 15 }); f.bot.dispose();
+  t.mock.timers.tick(20_000); await tick(); assert.equal(notices.length, 1);
+  assert.equal((await run({ delaySeconds: 15 })).isError, true);
+});
+
+const overduePatrol = () => ({ setAt: new Date(Date.now() - 60_000).toISOString(),
+  dueAt: new Date(Date.now() - 1_000).toISOString(), reason: "跟进异步事项" });
+
+test("tickPatrol consumes before sending and wakes once across concurrent ticks, including a failed ack", async t => {
+  const f = setup(t), api = f.api(), read = deferred(), send = deferred(), base = api.agents.ref;
+  const patrol = f.store.setNextPatrol(overduePatrol());
+  let reads = 0, sends = 0;
+  api.agents.ref = id => ({ ...base(id), refresh: async () => { reads++; await read.promise; return base(id).refresh(); },
+    send: async (text, options) => {
+      sends++;
+      assert.equal(f.store.getNextPatrol(), null);
+      assert.equal(new Store(f.path).getNextPatrol(), null);
+      const parsed = parseWatchPatrolMessage(text);
+      assert.equal(parsed.reason, patrol.reason); assert.equal(parsed.setAt, patrol.setAt); assert.equal(parsed.dueAt, patrol.dueAt);
+      assert.deepEqual(options, { activeTurnBehavior: "steer" });
+      await send.promise;
+    } });
+  const first = f.bot.tickPatrol(api);
+  await f.bot.tickPatrol(api); await tick(); assert.equal(reads, 1);
+  read.resolve(); await tick();
+  await f.bot.tickPatrol(api); assert.equal(sends, 1);
+  send.resolve(); await first;
+  await f.bot.tickPatrol(api); assert.equal(sends, 1);
+  f.store.setNextPatrol(overduePatrol());
+  api.agents.ref = id => ({ ...base(id), send: async () => { sends++; throw Error("ack lost"); } });
+  await assert.rejects(f.bot.tickPatrol(api), /ack lost/);
+  await f.bot.tickPatrol(api); assert.equal(sends, 2); assert.equal(f.store.getNextPatrol(), null);
+});
+
+test("tickPatrol defers busy bots, skips missing/closed/archived bots and does not recreate sessions", async t => {
+  const f = setup(t), api = f.api(), botAgent = f.ctx(api).agent, base = api.agents.ref;
+  let sends = 0;
+  api.agents.ref = id => ({ ...base(id), send: async () => { sends++; } });
+  const patrol = f.store.setNextPatrol(overduePatrol());
+  for (const extra of [{ activeTurn: { turnId: "busy" } }, { status: "running" }, { archivedAt: "now" }, { status: "closed" }, { metadata: {} }, { background: true }]) {
+    const previous = { ...botAgent }; Object.assign(botAgent, extra);
+    await f.bot.tickPatrol(api);
+    assert.equal(sends, 0); assert.deepEqual(f.store.getNextPatrol(), patrol);
+    for (const key of Object.keys(botAgent)) delete botAgent[key]; Object.assign(botAgent, previous);
+  }
+  f.store.running = true; await f.bot.tickPatrol(api); f.store.running = false;
+  f.store.botStatus(f.settings, { botAgentId: null }); await f.bot.tickPatrol(api);
+  f.store.botStatus(f.settings, { botAgentId: "missing" }); await f.bot.tickPatrol(api);
+  assert.equal(sends, 0); assert.deepEqual(f.store.getNextPatrol(), patrol);
+  f.store.botStatus(f.settings, { botAgentId: "bot" });
+  await f.bot.tickPatrol(api); assert.equal(sends, 1); assert.equal(f.store.getNextPatrol(), null);
+});
+
+test("tickPatrol restores a future timer on reload and ignores replaced/cancelled schedules during refresh", async t => {
+  const f = setup(t), api = f.api(), base = api.agents.ref;
+  let sends = 0;
+  api.agents.ref = id => ({ ...base(id), send: async () => { sends++; } });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: new Date("2026-12-05T00:00:00Z") });
+  f.store.setNextPatrol({ setAt: new Date().toISOString(), dueAt: new Date(Date.now() + 16_000).toISOString() });
+  const store = new Store(f.path), bot = new DutyBot(store, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => bot.dispose());
+  await bot.tickPatrol(api); assert.equal(sends, 0);
+  t.mock.timers.tick(16_000); await tick(); assert.equal(sends, 1); assert.equal(store.getNextPatrol(), null);
+  for (const change of [() => store.clearNextPatrol(), () => store.setNextPatrol({ setAt: new Date().toISOString(), dueAt: new Date(Date.now() + 60_000).toISOString() }),
+    () => store.botStatus(f.settings, { botAgentId: null }), () => bot.dispose()]) {
+    store.botStatus(f.settings, { botAgentId: "bot" }); store.setNextPatrol(overduePatrol());
+    const gate = deferred();
+    api.agents.ref = id => ({ ...base(id), refresh: async () => { await gate.promise; return base(id).refresh(); }, send: async () => { sends++; } });
+    const pending = bot.tickPatrol(api); change(); gate.resolve(); await pending;
+    assert.equal(sends, 1);
+  }
+});
+
+test("an exact timer that expires during a turn waits for the next idle tick", async t => {
+  const f = setup(t), api = f.api(), botAgent = f.ctx(api).agent, base = api.agents.ref;
+  let sends = 0;
+  api.agents.ref = id => ({ ...base(id), send: async () => { sends++; } });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: new Date("2026-12-05T00:00:00Z") });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  await execute(tools.get("watch_schedule_patrol"), { delaySeconds: 15 }, f.ctx(api));
+  botAgent.activeTurn = { turnId: "busy" };
+  t.mock.timers.tick(15_000); await tick();
+  assert.equal(sends, 0); assert.ok(f.store.getNextPatrol());
+  t.mock.timers.tick(20_000); await tick(); assert.equal(sends, 0);
+  botAgent.activeTurn = null;
+  await f.bot.tickPatrol(api); assert.equal(sends, 1); assert.equal(f.store.getNextPatrol(), null);
+});
+
+test("server reconcile timer restores persisted patrols using the hook API without a UI subscription", async t => {
+  const f = setup(t), hooks = new Map(), oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "patrol-timer-test";
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: new Date("2026-12-05T00:00:00Z") });
+  const persisted = new Store(join(dirname(f.path), "plugin-data", "patrol-timer-test", "state.json"));
+  persisted.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  persisted.setNextPatrol({ setAt: new Date().toISOString(), dueAt: new Date(Date.now() + 16_000).toISOString() });
+  const dispose = contribute({ addHook(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); }, handle() {},
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }) });
+  t.after(() => {
+    dispose();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const api = f.api(), base = api.agents.ref, notices = [];
+  api.agents.ref = id => ({ ...base(id), send: async text => notices.push(text) });
+  for (const hook of hooks.get("agent.open.before")) {
+    const opened = await hook({ request: { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] } }, { paseo: api });
+    if (opened) assert.match(opened.appendSystemPrompt.join("\n"), /watch_schedule_patrol/);
+  }
+  await tick();
+  t.mock.timers.tick(5_000); await tick();
+  t.mock.timers.tick(10_000); await tick(); assert.equal(notices.length, 0);
+  t.mock.timers.tick(1_000); await tick(); assert.equal(notices.length, 1);
+  assert.ok(parseWatchPatrolMessage(notices[0]));
+  t.mock.timers.tick(10_000); await tick(); assert.equal(notices.length, 1);
+  assert.equal(new Store(join(dirname(f.path), "plugin-data", "patrol-timer-test", "state.json")).getNextPatrol(), null);
+});
+
+test("discovery merges recent and active, active wins; filters helpers/internal workspaces and refreshes on TTL/force", async t => {
+  const f = setup(t);
+  const d = new HostDiscovery(f.store);
+  const active = [agent("same", { status: "running", activeTurn: { turnId: "t" } })];
+  const recent = [agent("same"), agent("old", { status: "closed" }), agent("helper", { background: true }),
+    agent("duty", { metadata: { [BOT_ROLE]: BOT_TAG } }), agent("child", { labels: { "paseo.parent-agent-id": "same" } }),
+    agent("internal", { workspaceId: "internal" })];
+  const api = f.api(active, recent, [workspace("ws"), workspace("internal", { workspaceDirectory: "C:/x/paseo-watch-bot" }), workspace("bot-ws")]);
+  let wsCalls = 0, recentCalls = 0;
+  const wsList = api.workspaces.list, agentList = api.agents.list;
+  api.workspaces.list = async options => { wsCalls++; assert.deepEqual(options, { sort: [{ key: "activity_at", direction: "desc" }], page: { limit: 100 } }); return wsList(); };
+  api.agents.list = async options => { recentCalls++; assert.deepEqual(options, { sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 50 } }); return agentList(options); };
+  await d.refresh(api, null, "LocalBox", active);
+  assert.equal(d.cold, false);
+  assert.deepEqual(d.workspaces.map(w => w.id), ["ws"]);
+  const all = d.agents(null, "LocalBox", true, false);
+  assert.deepEqual(all.map(a => a.id).sort(), ["old", "same"]);
+  assert.equal(all.find(a => a.id === "same").isRunning, true);
+  assert.equal(all.find(a => a.id === "same").hasActiveTurn, true);
+  assert.equal(d.agents(null, "LocalBox", false, false).length, 1);
+  assert.equal(d.agents(null, "LocalBox", true, true).some(a => a.id === "child"), true);
+  await d.refresh(api, null, "LocalBox", active);
+  assert.equal(wsCalls, 1); assert.equal(recentCalls, 1);
+  await d.refresh(api, null, "LocalBox", active, true);
+  assert.equal(wsCalls, 2); assert.equal(recentCalls, 2);
+  d.workspaceAt = d.recentAt = Date.now() - 21_000;
+  await d.refresh(api, null, "LocalBox", active);
+  assert.equal(wsCalls, 3); assert.equal(recentCalls, 3);
+});
+
+test("watch_list_attention discovers local/remote directories, filters hosts/projects/summaries, paginates, keeps old {} input", async t => {
+  const f = setup(t);
+  const remoteApi = f.api([agent("remote-active")], [agent("remote-old", { status: "closed" })], [workspace("ws", { name: "Nebula", workspaceDirectory: "/srv/project" })]);
+  const dir = { self: directory.self, hosts: [
+    { serverId: "r1", label: "RemoteHost", enabled: true, status: "online", lastOnlineAt: "now" },
+    { serverId: "r2", label: "Sleeping", enabled: false, status: "disabled", lastOnlineAt: null },
+  ] };
+  const api = f.api([agent("local-active")], [agent("local-old", { status: "closed" })], [workspace("ws")], dir);
+  api.hosts.client = async id => { assert.equal(id, "r1"); return remoteApi; };
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api), tool = tools.get("watch_list_attention");
+  const list = input => execute(tool, input, f.ctx(api));
+  const first = await list({});
+  assert.equal(first.structuredContent.localServerId, "self");
+  assert.equal(first.structuredContent.localHostLabel, "LocalBox");
+  assert.equal(first.structuredContent.hosts.length, 3);
+  assert.equal(first.structuredContent.hosts.find(h => h.isLocal).status, "online");
+  assert.equal(first.structuredContent.workspaces.length, 2);
+  assert.equal(first.structuredContent.agents.length, 4);
+  assert.match(first.text, /r1 \/ RemoteHost \(online\)/);
+  assert.match(first.text, /待处理事件 0/);
+  assert.equal(first.structuredContent.remoteSnapshotFresh, true);
+  assert.deepEqual((await list({ serverId: "remotehost" })).structuredContent.agents.map(a => a.id).sort(), ["remote-active", "remote-old"]);
+  assert.equal((await list({ serverId: "local" })).structuredContent.agents.length, 2);
+  assert.equal((await list({ serverId: "self" })).structuredContent.agents.length, 2);
+  assert.equal((await list({ serverId: "r1", query: "/SRV/PROJECT" })).structuredContent.agents.length, 2);
+  assert.equal((await list({ query: "nebula" })).structuredContent.workspaces.length, 1);
+  assert.equal((await list({ includeRecent: false, includeWorkspaces: false })).structuredContent.agents.length, 2);
+  assert.equal((await list({ includeWorkspaces: false })).structuredContent.workspaces.length, 0);
+  const page = (await list({ limit: 1 })).structuredContent;
+  assert.equal(page.nextOffset, 1);
+  assert.equal((await list({ offset: 3, limit: 1 })).structuredContent.nextOffset, null);
+  f.store.add({ serverId: "r1", hostLabel: "RemoteHost", agentId: "remote-active", agentTitle: "Remote", workspaceId: "ws", category: "question", summary: "Unique summary needle" }, 100);
+  assert.equal((await list({ query: "SUMMARY NEEDLE" })).structuredContent.events.length, 1);
+  assert.throws(() => tool.input.parse({ limit: 101 }));
+  assert.equal((await execute(tool, {}, { ...f.ctx(api), agent: agent("stranger") })).isError, true);
+});
+
+test("cold discovery is capped at two seconds; warm and dispatch status reads never wait for an unavailable daemon", async t => {
+  const f = setup(t);
+  const hung = new Promise(() => {});
+  const api = f.api(); api.hosts.list = () => hung;
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const start = Date.now();
+  const result = await execute(tools.get("watch_list_attention"), {}, f.ctx(api));
+  assert.ok(Date.now() - start >= 1400 && Date.now() - start < 3000);
+  assert.equal(result.structuredContent.remoteSnapshotFresh, false);
+  const before = Date.now();
+  await execute(tools.get("watch_dispatch_status"), { refresh: true }, f.ctx(api));
+  assert.ok(Date.now() - before < 100);
+  await boundedSync(hung, 5);
+});
+
+test("reply preserves RPC event output and records permission/queue/steer/idle initial phases before send", async t => {
+  for (const [extra, behavior, expected] of [
+    [{ pendingPermissions: [{ id: "p", title: "Approve" }] }, undefined, "blocked_permission"],
+    [{ activeTurn: { turnId: "old" } }, "queue", "queued"],
+    [{ activeTurn: { turnId: "old" } }, "steer", "running"],
+    [{}, undefined, "accepted"],
+  ]) {
+    const f = setup(t), a = agent("a", extra), api = f.api([a]);
+    const base = api.agents.ref;
+    api.agents.ref = id => ({ ...base(id), send: async () => {
+      const target = f.store.getBotTarget(null, "a");
+      assert.equal(target.phase, expected);
+      assert.equal(target.actionKind, "reply");
+      assert.equal(target.queuedBehindTurn, behavior === "queue");
+    } });
+    const event = await f.actions.reply(api, { agentId: "a", message: "hello", activeTurnBehavior: behavior }, "bot", "dispatch-1");
+    assert.equal(event, undefined);
+    assert.equal(replyAgentRpc.output.safeParse({ ok: true, event }).success, true);
+    assert.equal(f.store.getBotTarget(null, "a").dispatchId, "dispatch-1");
+  }
+});
+
+test("failed send restores prior tracker, records failed dispatch, and leaves the RPC contract intact", async t => {
+  const f = setup(t), api = f.api([agent("a")]);
+  const old = f.store.trackBotTarget({ agentId: "a", agentTitle: "old" });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async () => { throw Error("ack failed"); } });
+  await assert.rejects(f.actions.reply(api, { agentId: "a", message: "hello" }, "bot", "failed-id"), /ack failed/);
+  assert.equal(f.store.getBotTarget(null, "a").dispatchId, old.dispatchId);
+  assert.equal(f.store.dispatches().find(d => d.dispatchId === "failed-id").phase, "failed");
+});
+
+test("queued turns, permissions, stalls and timeline milestones are observable and deduplicated without waking", async t => {
+  const f = setup(t), rows = [], api = f.api();
+  api.agents.ref = () => ({ timeline: { append: async row => rows.push(row) }, send() { assert.fail("milestones must not send"); } });
+  f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "queued", actionKind: "reply", queuedBehindTurn: true, activeTurnId: "old" });
+  f.store.updateTarget(null, "a", {}, api);
+  f.store.observeTarget(api, null, agent("a", { activeTurn: { turnId: "old" } }));
+  assert.equal(f.store.getBotTarget(null, "a").phase, "queued");
+  f.store.noteTargetTurnStarted(null, "a", "new", api);
+  const running = f.store.getBotTarget(null, "a");
+  assert.equal(running.phase, "running"); assert.ok(running.startedAt); assert.equal(running.activeTurnId, "new");
+  assert.equal(running.queuedBehindTurn, false);
+  f.store.observeTarget(api, null, agent("a", { activeTurn: { turnId: "new" }, pendingPermissions: [{ id: "p", title: "Need approval" }] }));
+  assert.equal(f.store.getBotTarget(null, "a").blockedReason, "Need approval");
+  f.store.observeTarget(api, null, agent("a", { activeTurn: { turnId: "new" } }));
+  f.store.observeTarget(api, null, agent("a", { activeTurn: { turnId: "new" }, pendingPermissions: [{ id: "p" }] }));
+  await tick();
+  assert.deepEqual(rows.map(r => r.data.phase), ["queued", "running", "blocked_permission"]);
+  rows.forEach(row => assert.equal(WatchDispatchStatusTimelineDataSchema.safeParse(row.data).success, true));
+  const age = seconds => new Date(Date.now() - seconds * 1000).toISOString();
+  f.store.trackBotTarget({ agentId: "b", agentTitle: "B", dispatchedAt: age(31) });
+  f.store.stallTarget(null, "b", api);
+  assert.equal(f.store.getBotTarget(null, "b").phase, "stalled");
+  assert.match(f.store.getBotTarget(null, "b").blockedReason, /30/);
+  f.store.trackBotTarget({ agentId: "c", agentTitle: "C", phase: "queued", queuedBehindTurn: true, dispatchedAt: age(121) });
+  f.store.stallTarget(null, "c", api);
+  assert.match(f.store.getBotTarget(null, "c").blockedReason, /120/);
+  f.store.trackBotTarget({ agentId: "d", agentTitle: "D" });
+  f.store.updateTarget(null, "d", { phase: "running" }, { agents: { ref: () => ({}) } });
+  f.store.updateTarget(null, "d", { phase: "stalled" }, { agents: { ref: () => { throw Error("no timeline"); } } });
+  await tick();
+});
+
+test("dispatch status filters current/recent records, accepting wins until ack, and finished ring is capped", async t => {
+  const f = setup(t), api = f.api();
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api), status = tools.get("watch_dispatch_status");
+  const tracked = f.store.trackBotTarget({ serverId: "r1", hostLabel: "RemoteHost", agentId: "a", agentTitle: "A", phase: "running" });
+  f.store.pendingDispatches.set(tracked.dispatchId, { ...tracked, phase: "accepting" });
+  assert.equal((await execute(status, { dispatchId: tracked.dispatchId, serverId: "remotehost" }, f.ctx(api))).structuredContent.dispatches[0].phase, "accepting");
+  f.store.pendingDispatches.delete(tracked.dispatchId);
+  f.store.updateTarget("r1", "a", { phase: "failed" });
+  f.store.markBotTargetForwarded("r1", "a", "turn:t", true);
+  const finished = (await execute(status, { agentId: "a" }, f.ctx(api))).structuredContent.dispatches[0];
+  assert.equal(finished.phase, "failed"); assert.ok(finished.elapsedSec >= 0);
+  assert.equal((await execute(status, { serverId: "local" }, f.ctx(api))).structuredContent.dispatches.length, 0);
+  for (let i = 0; i < 25; i++) f.store.rememberFinished({ ...tracked, dispatchId: `done-${i}` }, "completed");
+  assert.equal(f.store.recentDispatches.length, 20);
+  assert.equal(f.store.recentDispatches[0].dispatchId, "done-5");
+});
+
+test("slow perform exposes accepting and uses shared receipt formatter with stable dispatchId", async t => {
+  const f = setup(t), a = agent("a"), api = f.api([a]), gate = deferred(), notices = [];
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async text => id === "bot" ? notices.push(text) : gate.promise });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const outcome = await execute(tools.get("watch_reply_agent"), { agentId: "a", message: "hello" }, f.ctx(api));
+  assert.equal(outcome.structuredContent.phase, "accepting");
+  const dispatchId = outcome.structuredContent.dispatchId;
+  assert.equal(f.store.dispatches().find(d => d.dispatchId === dispatchId).phase, "accepting");
+  gate.resolve(); await tick(); await tick();
+  assert.equal(f.store.pendingDispatches.size, 0);
+  const receipt = parseWatchReceiptMessage(notices[0]);
+  assert.equal(receipt.dispatchId, dispatchId); assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.agentId, "a"); assert.equal(receipt.phase, "accepted");
+  assert.equal(receipt.hostLabel, "LocalBox");
+});
+
+test("forward formatter includes dispatch identity and completion remains inspectable after delivery", async t => {
+  const f = setup(t), api = f.api(), notices = [];
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async text => notices.push(text) });
+  const tracked = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", actionKind: "dispatch" });
+  await f.bot.forwardReplyToBot(api, { serverId: null, hostLabel: "LocalBox", agentId: "a", agentTitle: "A", category: "completed", summary: "Done", forwardKey: "turn:t" });
+  assert.equal(parseWatchForwardMessage(notices[0]).dispatchId, tracked.dispatchId);
+  assert.equal(f.store.getBotTarget(null, "a"), undefined);
+  assert.equal(f.store.dispatches()[0].phase, "completed");
+});
+
+test("monitor hooks auto-approve status tool and keep queued old-turn completion separate from target turn", async t => {
+  const f = setup(t), a = agent("a"), api = f.api([a]), decisions = [];
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
+  f.monitor.register(f.server, Promise.resolve());
+  await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "read", kind: "tool", name: "mcp__paseo__watch_dispatch_status", title: "Status", detail: { type: "plain_text" } } }, api);
+  assert.equal(decisions[0].response.behavior, "allow");
+  f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "queued", queuedBehindTurn: true, activeTurnId: "old" });
+  await f.emit("agent.turn.after", { agent: a, turnId: "old", outcome: { kind: "completed" } }, api);
+  assert.equal(f.store.getBotTarget(null, "a").phase, "queued");
+  await f.emit("agent.turn.before", { agent: a, turnId: "new" }, api);
+  assert.equal(f.store.getBotTarget(null, "a").activeTurnId, "new");
+  await f.emit("agent.permission.before", { agent: a, request: { id: "p", name: "tool", title: "Permission", kind: "tool" } }, api);
+  assert.equal(f.store.getBotTarget(null, "a").phase, "blocked_permission");
+  await f.emit("agent.permission.after", { agent: a, requestId: "p", resolution: { behavior: "allow" } }, api);
+  assert.equal(f.store.getBotTarget(null, "a").phase, "running");
+  await f.emit("agent.turn.after", { agent: a, turnId: "new", outcome: { kind: "failed", error: { message: "Oops" } } }, api);
+  assert.equal(f.store.getBotTarget(null, "a").phase, "failed");
+});
+
+test("remote offline targets stall and persisted old target records load without new fields", async t => {
+  const f = setup(t), api = f.api();
+  f.store.trackBotTarget({ serverId: "r1", agentId: "a", agentTitle: "A" });
+  await f.remote.syncAll(api);
+  assert.equal(f.store.getBotTarget("r1", "a").phase, "stalled");
+  assert.match(f.store.getBotTarget("r1", "a").blockedReason, /离线/);
+  const old = JSON.parse(readFileSync(f.path, "utf8"));
+  old.botTargets["r1:a"] = { serverId: "r1", hostLabel: "Remote", agentId: "a", agentTitle: "Old", dispatchedAt: new Date().toISOString() };
+  writeFileSync(f.path, JSON.stringify(old));
+  const restored = new Store(f.path);
+  assert.equal(restored.storageError, null);
+  assert.equal(restored.dispatches()[0].phase, "accepted");
+});
+
+async function permissionDispatchFixture(t, { provider = "codex", modes, remote = false, makeHandle, defaultModeId } = {}) {
+  const f = setup(t), created = [], sent = [];
+  const api = f.api([], [], [workspace("ws")], { self: directory.self,
+    hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] });
+  const target = remote ? f.api() : api;
+  api.hosts.client = async id => { assert.equal(id, "r1"); return target; };
+  target.providers = { waitForReady: async () => ({ entries: [{ enabled: true, status: "ready", provider, defaultModeId,
+    models: [{ id: "model" }], modes: modes.map(m => typeof m === "string" ? { id: m } : m) }] }) };
+  const workspaceRef = target.workspaces.ref;
+  target.workspaces.ref = id => ({ ...workspaceRef(id), agents: { create: async input => {
+    created.push(input);
+    return { id: "worker-" + created.length, current: () => ({ currentModeId: input.config.modeId }),
+      send: async (text, opts) => { sent.push(opts); }, ...makeHandle?.(input.config.modeId) };
+  } } });
+  f.bot.register(f.server, () => {});
+  const tool = (await f.tools(api)).get("watch_dispatch_new_agent");
+  const dispatch = async (mode, extra = {}) => {
+    f.settings.dispatchModeId = mode;
+    return execute(tool, { serverId: remote ? "r1" : null, workspaceId: "ws", provider, title: "Worker",
+      prompt: "do it", ...extra }, f.ctx(api));
+  };
+  return { ...f, target, dispatch, created, sent };
+}
+
+test("local dispatch reads each saved permission preset immediately without changing the duty bot or accepting a tool override", async t => {
+  const modes = ["default", "accept-edits", "plan", "full-access"];
+  const f = await permissionDispatchFixture(t, { modes });
+  const botConfig = f.store.config(f.settings);
+  for (const mode of [...modes, "  "]) {
+    const chosen = mode.trim() || "default";
+    const result = await f.dispatch(mode, { modeId: "full-access", dispatchModeId: "full-access" });
+    assert.equal(result.isError, false);
+    assert.equal(f.created.at(-1).config.modeId, chosen);
+    assert.equal(result.structuredContent.modeId, chosen);
+    assert.equal(result.structuredContent.modeApplication, "snapshot");
+    assert.equal(f.store.state.botAgentId, "bot");
+    assert.deepEqual(f.store.config(f.settings), botConfig);
+  }
+});
+
+test("plugin startup reads saved dispatch settings and the same registered tool observes host settings updates", async t => {
+  const f = setup(t);
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path);
+  process.env.PASEO_PLUGIN_ID = "dispatch-settings-test";
+  const stateFile = join(dirname(f.path), "plugin-data", "dispatch-settings-test", "state.json");
+  const settingsFile = join(dirname(f.path), "host-settings.json");
+  const readSettings = () => ({ status: "ready", values: WatchSettingsSchema.parse(JSON.parse(readFileSync(settingsFile, "utf8"))) });
+  writeFileSync(settingsFile, JSON.stringify({ dispatchModeId: "accept-edits" }));
+  new Store(stateFile).botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  let onUpdate, dispose;
+  t.after(() => {
+    dispose?.();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  dispose = contribute({ ...f.server, handle() {}, registerSettings: () => ({
+    read: async () => readSettings(), subscribe: fn => { onUpdate = fn; return () => {}; },
+  }) });
+  await tick();
+  const api = f.api(), seen = [];
+  api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
+    models: [{ id: "model" }], modes: [{ id: "auto-review" }, { id: "auto" }] }] }) };
+  api.workspaces.ref = id => ({ refresh: async () => workspace(id), agents: { create: async ({ config }) => {
+    seen.push(config.modeId);
+    return { id: "child-" + seen.length, current: () => ({ currentModeId: config.modeId }), send: async () => {} };
+  } } });
+  const tool = (await f.tools(api)).get("watch_dispatch_new_agent");
+  const run = () => execute(tool, { provider: "codex", workspaceId: "ws", title: "Worker", prompt: "task" }, f.ctx(api));
+  assert.equal((await run()).structuredContent.modeId, "auto-review");
+  writeFileSync(settingsFile, JSON.stringify({ dispatchModeId: "plan" }));
+  onUpdate(readSettings());
+  assert.equal((await run()).structuredContent.modeId, "auto");
+  assert.deepEqual(seen, ["auto-review", "auto"]);
+  assert.equal(new Store(stateFile).state.botAgentId, "bot");
+});
+
+for (const [provider, modes, expected] of [
+  ["codex", ["full-access", "auto-review", "auto"], ["auto", "auto-review", "auto", "full-access"]],
+  ["better-paseo-antigravity", ["full-access", "default", "accept-edits", "plan"], ["default", "accept-edits", "plan", "full-access"]],
+  ["claude", ["bypassPermissions", "default", "acceptEdits", "plan"], ["default", "acceptEdits", "plan", "bypassPermissions"]],
+  ["hermes", ["session", "workspace_session", "ask", "full-access"], ["ask", "workspace_session", "ask", "full-access"]],
+  ["custom", ["dontAsk", "autoEdit", "read_only", "ask"], ["ask", "autoEdit", "read_only", "dontAsk"]],
+]) {
+  test(`remote dispatch resolves permissions against ${provider} on the destination`, async t => {
+    const f = await permissionDispatchFixture(t, { provider, modes, remote: true });
+    const presets = ["default", "ACCEPT_EDITS", "plan", "full-access"];
+    for (const [index, mode] of presets.entries()) {
+      const result = await f.dispatch(mode);
+      assert.equal(result.isError, false);
+      assert.equal(f.created.at(-1).config.modeId, expected[index]);
+      assert.equal(result.structuredContent.modeId, expected[index]);
+      assert.equal(result.structuredContent.serverId, "r1");
+    }
+  });
+}
+
+test("unknown privileged IDs only serve an explicitly authorized unattended dispatch", async t => {
+  const f = await permissionDispatchFixture(t, { modes: [{ id: "vendorFast", isUnattended: true }] });
+  for (const mode of ["plan", "accept-edits", "default"]) {
+    const result = await f.dispatch(mode);
+    assert.equal(result.isError, true);
+    assert.match(result.text, /安全权限模式/);
+  }
+  assert.equal(f.created.length, 0);
+  assert.equal((await f.dispatch("full-access")).structuredContent.modeId, "vendorFast");
+});
+
+test("plan and edits can fall back to a provider's named attended default", async t => {
+  const f = await permissionDispatchFixture(t, { modes: ["full-access", "interactive"], defaultModeId: "interactive" });
+  for (const mode of ["default", "accept-edits", "plan"]) {
+    assert.equal((await f.dispatch(mode)).structuredContent.modeId, "interactive");
+  }
+});
+
+for (const setter of ["handle", "host", "absent", "rejected", "ignored"]) {
+  test(`first prompt handles a mismatched creation snapshot with ${setter} mode setter`, async t => {
+    const order = [];
+    let currentMode = "default";
+    const switchMode = async id => {
+      await tick();
+      order.push("switch:" + id);
+      if (setter === "rejected") throw Error("not supported");
+      if (setter !== "ignored") currentMode = id;
+    };
+    const f = await permissionDispatchFixture(t, { modes: ["default", "plan"], remote: true,
+      makeHandle: () => ({ current: () => ({ runtimeInfo: { modeId: currentMode } }),
+        ...(["handle", "rejected", "ignored"].includes(setter) ? { setMode: switchMode } : {}),
+        send: async (_, opts) => { order.push("send:" + (opts.sessionMode ?? "configured")); } }) });
+    if (setter === "host") f.target.setAgentMode = async (id, mode) => {
+      assert.equal(id, "worker-1");
+      await switchMode(mode);
+    };
+    const result = await f.dispatch("plan");
+    assert.equal(result.isError, false);
+    assert.equal(result.structuredContent.modeId, "plan");
+    const confirmed = setter === "handle" || setter === "host";
+    assert.deepEqual(order, setter === "absent" ? ["send:plan"] :
+      ["switch:plan", confirmed ? "send:configured" : "send:plan"]);
+    assert.equal(result.structuredContent.modeApplication, confirmed ? "setter" : "first-prompt");
+  });
+}
+
+test("installed workspace and agent handles forward dispatch mode to the chosen daemon on creation and first send", async t => {
+  const { createPaseoApi } = await import("@getpaseo/client");
+  for (const remote of [false, true]) {
+    const serverId = remote ? "r1" : "self";
+    const calls = [];
+    const sdk = createPaseoApi({
+      getLastServerInfoMessage: () => ({ serverId }),
+      findWorkspace: async id => workspace(id),
+      createAgent: async input => {
+        calls.push(["create", input.workspaceId, input.config.modeId]);
+        return agent("child", { currentModeId: "default" });
+      },
+      sendAgentMessage: async (id, text, opts) => calls.push(["send", id, text, opts.sessionMode]),
+    });
+    t.after(() => sdk.dispose());
+    const f = await permissionDispatchFixture(t, { remote, modes: ["auto", "auto-review"] });
+    f.target.workspaces = sdk.workspaces;
+    const result = await f.dispatch("accept-edits");
+    assert.equal(result.isError, false, result.text);
+    assert.deepEqual(calls, [["create", "ws", "auto-review"], ["send", "child", "do it", "auto-review"]]);
+  }
+});
+
+test("first-prompt mode rejection produces a failed receipt without an unguarded retry", async t => {
+  let sends = 0;
+  const f = await permissionDispatchFixture(t, { modes: ["default", "plan"],
+    makeHandle: () => ({ current: () => null, send: async (_, opts) => {
+      sends++; assert.equal(opts.sessionMode, "plan"); throw Error("provider rejected requested mode");
+    } }) });
+  const result = await f.dispatch("plan");
+  assert.equal(result.isError, true);
+  assert.match(result.text, /权限 plan.*provider rejected requested mode/);
+  assert.equal(sends, 1);
+});
+
+test("new-agent dispatch returns host/workspace/phase metadata and observes a turn that starts before ack", async t => {
+  const f = setup(t), api = f.api(), gate = deferred(), notices = [];
+  api.providers = {
+    waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready", models: [{ id: "model" }], modes: [{ id: "default" }] }] }),
+  };
+  const base = api.workspaces.ref;
+  api.workspaces.ref = id => ({ ...base(id), agents: { create: async () => ({ id: "worker", send: async () => {
+    f.store.noteTargetTurnStarted(null, "worker", "first", api);
+    return gate.promise;
+  } }) } });
+  const botRef = api.agents.ref;
+  api.agents.ref = id => ({ ...botRef(id), address: { agentId: id, serverId: "self" }, send: async text => notices.push(text) });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const result = await execute(tools.get("watch_dispatch_new_agent"), { workspaceId: "ws", title: "Worker", prompt: "do it" }, f.ctx(api));
+  assert.equal(result.structuredContent.phase, "accepting");
+  const dispatchId = result.structuredContent.dispatchId;
+  assert.equal(f.store.getBotTarget(null, "worker").phase, "running");
+  gate.resolve(); await tick(); await tick();
+  const receipt = parseWatchReceiptMessage(notices[0]);
+  assert.equal(receipt.dispatchId, dispatchId);
+  assert.equal(receipt.phase, "running"); assert.equal(receipt.workspaceName, "ws");
+  assert.equal(receipt.hostLabel, "LocalBox"); assert.equal(receipt.agentId, "worker");
+});
+
+test("fast new-agent dispatch returns accepted structured metadata and failed async receipt uses failed status", async t => {
+  const f = setup(t), api = f.api();
+  api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready", models: [{ id: "model" }], modes: [{ id: "default" }] }] }) };
+  const base = api.workspaces.ref;
+  api.workspaces.ref = id => ({ ...base(id), agents: { create: async () => ({ id: "worker", send: async () => {} }) } });
+  const agentRef = api.agents.ref;
+  api.agents.ref = id => ({ ...agentRef(id), address: { agentId: id, serverId: "self" } });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const result = await execute(tools.get("watch_dispatch_new_agent"), { workspaceId: "ws", title: "Worker", prompt: "do it" }, f.ctx(api));
+  assert.equal(result.structuredContent.agentId, "worker");
+  assert.equal(result.structuredContent.serverId, null);
+  assert.equal(result.structuredContent.hostLabel, "LocalBox");
+  assert.equal(result.structuredContent.workspaceName, "ws");
+  assert.equal(result.structuredContent.phase, "accepted");
+  assert.ok(result.structuredContent.dispatchId);
+  const gate = deferred(), notices = [];
+  api.agents.ref = id => ({ ...agentRef(id), refresh: id === "bot" ? agentRef(id).refresh : async () => { await gate.promise; throw Error("Disconnected"); },
+    send: async text => notices.push(text) });
+  const pending = await execute(tools.get("watch_reply_agent"), { agentId: "a", message: "hello" }, f.ctx(api));
+  gate.resolve(); await tick(); await tick();
+  const receipt = parseWatchReceiptMessage(notices[0]);
+  assert.equal(receipt.status, "failed"); assert.equal(receipt.phase, "failed");
+  assert.equal(receipt.dispatchId, pending.structuredContent.dispatchId);
+});
+
+for (const remote of [false, true]) for (const inheritEvent of [false, true]) {
+  test(`dispatch to ${remote ? "remote" : "local"} project via ${inheritEvent ? "event" : "workspace"} is independent and forwards results`, async t => {
+    const f = setup(t), sid = remote ? "r1" : null, notices = [], creates = [], sends = [];
+    const dir = { self: directory.self, hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] };
+    const api = f.api([], [], [workspace("ws")], dir), targetApi = remote ? f.api() : api;
+    api.hosts.client = async () => targetApi;
+    targetApi.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
+      models: [{ id: "model" }], modes: [{ id: "default" }] }] }) };
+    const wsRef = targetApi.workspaces.ref;
+    targetApi.workspaces.ref = id => ({ ...wsRef(id), agents: { create: async input => {
+      creates.push(input);
+      return { id: "worker", send: async (text, options) => sends.push({ text, options }) };
+    } } });
+    const botRef = api.agents.ref;
+    api.agents.ref = id => ({ ...botRef(id), address: { agentId: id, serverId: "self" }, send: async text => notices.push(text) });
+    const eventId = f.store.add({ serverId: sid, agentId: "source", agentTitle: "Source", workspaceId: "ws", workspaceName: "ws",
+      provider: "codex", category: "completed", summary: "done" }, 20);
+    f.bot.register(f.server, () => {});
+    const tools = await f.tools(api), tool = tools.get("watch_dispatch_new_agent");
+    const input = { ...(inheritEvent ? { eventId } : { serverId: sid, workspaceId: "ws" }), title: "Worker", prompt: "do it" };
+    const rejected = await execute(tool, { ...input, delegatedAction: {
+      tool: "watch_reply_agent", input: { agentId: "source", message: "hello" },
+    } }, f.ctx(api));
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.text, /星台操作凭据限观星台本机子代理使用.*不要绑定 delegatedAction/);
+    assert.equal(creates.length, 0);
+    assert.equal(f.store.getBotTarget(sid, "worker"), undefined);
+    const result = await execute(tool, input, f.ctx(api));
+    assert.equal(result.isError, false);
+    assert.equal(result.structuredContent.agentId, "worker");
+    assert.equal(result.structuredContent.serverId, sid);
+    assert.equal(Object.hasOwn(creates[0], "parent"), false);
+    assert.equal(Object.hasOwn(sends[0].options, "sourceAgentId"), false);
+    assert.equal(f.store.getBotTarget(sid, "worker").workspaceId, "ws");
+    f.store.noteTargetTurnStarted(sid, "worker", "first", api);
+    assert.equal(f.store.getBotTarget(sid, "worker").phase, "running");
+    await f.bot.forwardReplyToBot(api, { serverId: sid, hostLabel: remote ? "Remote" : "LocalBox", agentId: "worker",
+      agentTitle: "Worker", category: "completed", summary: "Project done", forwardKey: "turn:first" });
+    assert.equal(parseWatchForwardMessage(notices.at(-1)).body, "Project done");
+    assert.equal(parseWatchForwardMessage(notices.at(-1)).dispatchId, result.structuredContent.dispatchId);
+    assert.equal(f.store.getBotTarget(sid, "worker"), undefined);
+  });
+}
+
+for (const explicitWorkspace of [false, true]) for (const withGrant of [false, true]) {
+  test(`Bot internal dispatch ${explicitWorkspace ? "explicit" : "default"} workspace ${withGrant ? "with" : "without"} grant retains parent`, async t => {
+    const f = setup(t), api = f.api([], [], [workspace("bot-ws")]), creates = [], sends = [];
+    api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
+      models: [{ id: "model" }], modes: [{ id: "default" }] }] }) };
+    const address = { agentId: "bot", serverId: "self" }, botRef = api.agents.ref;
+    api.agents.ref = id => ({ ...botRef(id), address });
+    api.workspaces.ref = id => ({ refresh: async () => workspace(id), agents: { create: async input => {
+      assert.equal(id, "bot-ws"); creates.push(input);
+      return { id: input.agentId ?? "worker", send: async (text, options) => sends.push({ text, options }) };
+    } } });
+    f.bot.register(f.server, () => {});
+    const tools = await f.tools(api);
+    const grant = { tool: "watch_reply_agent", input: { agentId: "project-agent", message: "hello" } };
+    const result = await execute(tools.get("watch_dispatch_new_agent"), {
+      ...(explicitWorkspace ? { serverId: "self", workspaceId: "bot-ws" } : {}),
+      title: "Helper", prompt: "help", ...(withGrant ? { delegatedAction: grant } : {}),
+    }, f.ctx(api));
+    assert.equal(result.isError, false);
+    assert.deepEqual(creates[0].parent, address);
+    assert.equal(sends[0].options.sourceAgentId, "bot");
+    const tracked = f.store.getBotTarget(null, result.structuredContent.agentId);
+    assert.deepEqual(tracked.delegatedAction, withGrant ? grant : undefined);
+    if (withGrant) {
+      assert.equal(creates[0].agentId, result.structuredContent.agentId);
+      assert.match(sends[0].text, /watch_reply_agent（空参数）/);
+    }
+  });
+}
+
+test("counts include active refs, replace equal-count sets and remove handled events even with unchanged live counts", async t => {
+  const f = setup(t), stream = [], abort = new AbortController();
+  t.after(() => abort.abort());
+  f.store.subscribe(undefined, async event => { stream.push(event); }, abort.signal);
+  const input = { agentId: "a", agentTitle: "A", workspaceId: "ws", workspaceName: "ws", provider: "codex",
+    category: "permission", summary: "approve", permission: { requestId: "p1" } };
+  f.store.setLocalLiveCounts(1, 1, { livePermission: 1 });
+  const first = f.store.add(input, 1);
+  await tick();
+  const firstFrame = stream.filter(e => e.type === "counts").at(-1);
+  assert.deepEqual(firstFrame.activeEvents, [{ id: first, agentId: "a", category: "permission", requestId: "p1" }]);
+  const second = f.store.add({ ...input, permission: { requestId: "p2" } }, 1);
+  await tick();
+  const secondFrame = stream.filter(e => e.type === "counts").at(-1);
+  assert.deepEqual(secondFrame.counts, firstFrame.counts);
+  assert.deepEqual(secondFrame.activeEvents, [{ id: second, agentId: "a", category: "permission", requestId: "p2" }]);
+  f.store.mark(second, true, "handled");
+  await tick();
+  const lastFrame = stream.filter(e => e.type === "counts").at(-1);
+  for (const frame of stream.filter(e => e.type === "counts")) assert.equal(WatchStreamEventSchema.safeParse(frame).success, true);
+  assert.deepEqual(lastFrame.counts, secondFrame.counts);
+  assert.deepEqual(lastFrame.activeEvents, []);
+  assert.deepEqual(f.store.activeAlertRefs(), []);
+  const completed = f.store.add({ ...input, category: "completed", permission: undefined }, 1);
+  assert.deepEqual(f.store.activeAlertRefs(), [{ id: completed, agentId: "a", category: "completed" }]);
+});
+
+test("watch.events initial counts carry the current unhandled alert refs", async t => {
+  const f = setup(t), handlers = new Map(), stream = [], abort = new AbortController();
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "active-alerts-test";
+  const persisted = new Store(join(dirname(f.path), "plugin-data", "active-alerts-test", "state.json"));
+  const eventId = persisted.add({ agentId: "a", agentTitle: "A", workspaceId: "ws", workspaceName: "ws", provider: "codex",
+    category: "permission", summary: "approve", permission: { requestId: "p" } }, 20);
+  const dispose = contribute({ addHook() {}, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }) });
+  t.after(() => {
+    abort.abort(); dispose();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const api = f.api(); api.hosts.observe = () => ({ subscribe: () => () => {}, release: async () => {} });
+  handlers.get(watchEventsSubscription.name)({}, { paseo: api, signal: abort.signal, push: async e => { stream.push(e); } });
+  const initial = stream.find(e => e.type === "counts");
+  assert.ok(initial);
+  assert.deepEqual(initial.activeEvents, [{ id: eventId, agentId: "a", category: "permission", requestId: "p" }]);
+  assert.equal(WatchStreamEventSchema.safeParse(initial).success, true);
+  await tick();
+});
+
+test("remote sync follows running/permission/resolved/completed and includes live counts", async t => {
+  const f = setup(t), a = agent("a", { activeTurn: { turnId: "remote-turn" }, status: "running" });
+  const rApi = f.api([a]), dir = { self: directory.self, hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] };
+  const api = f.api([], [], [], dir); api.hosts.client = async () => rApi;
+  const target = f.store.trackBotTarget({ serverId: "r1", agentId: "a", agentTitle: "A", initialAttention: null });
+  await f.remote.syncAll(api);
+  assert.equal(f.store.getBotTarget("r1", "a").phase, "running");
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "r1").running, 1);
+  a.pendingPermissions = [{ id: "p", name: "tool", title: "Need approval", kind: "tool" }];
+  await f.remote.syncAll(api);
+  assert.equal(f.store.getBotTarget("r1", "a").phase, "blocked_permission");
+  a.pendingPermissions = [];
+  await f.remote.syncAll(api);
+  assert.equal(f.store.getBotTarget("r1", "a").phase, "running");
+  a.status = "idle"; a.activeTurn = null;
+  await f.remote.syncAll(api);
+  assert.equal(f.store.getBotTarget("r1", "a").phase, "completed");
+  assert.equal(f.store.getBotTarget("r1", "a").dispatchId, target.dispatchId);
+  assert.equal(f.forwards.at(-1).category, "completed");
+});
+
+test("a timed-out active read retains the channel, last good data and seed, and backs off only that host", async t => {
+  const f = setup(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: new Date("2026-12-05T12:00:00Z") });
+  const slow = f.api([agent("original", { status: "running" })]), healthy = f.api([agent("healthy")]);
+  const dir = { self: directory.self, hosts: ["slow", "healthy"].map(serverId => ({ serverId, label: serverId, enabled: true, status: "online" })) };
+  const local = f.api([], [], [], dir), slowList = slow.agents.list, healthyList = healthy.agents.list;
+  const late = deferred();
+  let opens = 0, disposals = 0, reads = 0, healthyReads = 0, failure;
+  local.hosts.client = async sid => { if (sid === "slow") { opens++; return slow; } return healthy; };
+  slow.dispose = async () => { disposals++; };
+  slow.agents.list = async opts => {
+    if (opts.scope) {
+      reads++;
+      if (failure === "hang") return late.promise;
+      if (failure === "timeout") throw Object.assign(new Error("No response to list"), { code: "DAEMON_REQUEST_TIMEOUT" });
+    }
+    return slowList(opts);
+  };
+  healthy.agents.list = async opts => { if (opts.scope) healthyReads++; return healthyList(opts); };
+  const sync = options => f.remote.syncAll(local, undefined, options);
+  await sync();
+  const previous = f.remote.getCachedRemoteActiveAgents();
+  failure = "hang";
+  const timedOut = sync();
+  await tick(); t.mock.timers.tick(10_000); await timedOut;
+  assert.equal(opens, 1);
+  assert.equal(disposals, 0);
+  assert.equal(f.remote.isSnapshotFresh(), false);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents(), previous);
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "slow").running, 1);
+  assert.equal(f.remote.seededHosts.has("slow"), true);
+  late.resolve({ entries: [], pageInfo: { hasMore: false } });
+  failure = "timeout";
+  for (const delay of [15_000, 30_000, 60_000, 60_000]) {
+    const before = reads, other = healthyReads;
+    t.mock.timers.tick(delay - 1); await sync();
+    assert.equal(reads, before);
+    assert.equal(healthyReads, other + 1);
+    t.mock.timers.tick(1); await sync();
+    assert.equal(reads, before + 1);
+  }
+  failure = undefined;
+  await sync({ refreshDiscovery: true });
+  assert.equal(f.remote.isSnapshotFresh(), true);
+  const recovered = reads;
+  await sync();
+  assert.equal(reads, recovered + 1);
+  assert.equal(opens, 1);
+  assert.equal(disposals, 0);
+});
+
+test("a timed-out remote discovery page retains the last published pages and host snapshot", async t => {
+  const f = setup(t), edges = [agent("before", { status: "running" })], pages = [workspace("first")];
+  const remote = f.api(edges, edges, pages), api = f.api([], [], [], { self: directory.self,
+    hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] });
+  let opens = 0, disposals = 0;
+  api.hosts.client = async () => { opens++; return remote; };
+  remote.dispose = async () => { disposals++; };
+  await f.remote.syncAll(api);
+  const recent = remote.agents.list;
+  remote.agents.list = async opts => {
+    if (!opts.scope) throw Object.assign(new Error("request expired"), { code: "DAEMON_REQUEST_TIMEOUT" });
+    return recent(opts);
+  };
+  edges.splice(0, 1, agent("after")); pages.splice(0, 1, workspace("second"));
+  await f.remote.syncAll(api, undefined, { refreshDiscovery: true });
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["first"]);
+  assert.deepEqual(f.remote.getAgents(true).map(a => a.id), ["before"]);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["before"]);
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "r1").running, 1);
+  assert.equal(f.remote.isSnapshotFresh(), false);
+  remote.agents.list = recent;
+  await f.remote.syncAll(api);
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["first"]);
+  await f.remote.syncAll(api, undefined, { refreshDiscovery: true });
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["second"]);
+  assert.equal(opens, 1);
+  assert.equal(disposals, 0);
+});
+
+test("only confirmed channel loss, offline directory entries or an aborted owner replace the monitor client", async t => {
+  const f = setup(t), host = { serverId: "r1", label: "Remote", enabled: true, status: "online" };
+  const local = f.api([], [], [], { self: directory.self, hosts: [host] });
+  let opens = 0, disposals = 0, error;
+  local.hosts.client = async () => {
+    const index = ++opens, api = f.api([agent("generation-" + index)]), list = api.agents.list;
+    api.agents.list = async opts => { if (error && index === 1 && !opts.scope) throw error; return list(opts); };
+    api.dispose = async () => { disposals++; };
+    return api;
+  };
+  const owner = new AbortController();
+  const sync = () => f.remote.syncAll(local, owner.signal, { refreshDiscovery: true });
+  await sync();
+  error = Error("unsupported list filter"); await sync();
+  assert.deepEqual([opens, disposals], [1, 0]);
+  error = Object.assign(new Error("Transport closed"), { code: "DAEMON_CONNECTION_LOST" }); await sync();
+  assert.deepEqual([opens, disposals], [2, 1]);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["generation-2"]);
+  host.status = "connecting"; await sync();
+  assert.deepEqual([opens, disposals], [2, 1]);
+  host.status = "offline"; await sync();
+  assert.deepEqual([opens, disposals], [2, 2]);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents(), []);
+  assert.deepEqual(f.remote.getWorkspaces(), []);
+  assert.equal(f.remote.seededHosts.has("r1"), false);
+  host.status = "online"; await sync();
+  assert.deepEqual([opens, disposals], [3, 2]);
+  owner.abort();
+  await f.remote.syncAll(local);
+  assert.deepEqual([opens, disposals], [4, 3]);
+});
+
+test("a failed replacement handshake is backed off and an offline-to-online transition can retry immediately", async t => {
+  const f = setup(t), host = { serverId: "r1", label: "Remote", enabled: true, status: "online" };
+  const local = f.api([], [], [], { self: directory.self, hosts: [host] });
+  let opens = 0, disposals = 0;
+  const first = f.api([agent("previous")]);
+  first.dispose = async () => { disposals++; };
+  local.hosts.client = async () => {
+    opens++;
+    if (opens === 2) throw Object.assign(Error("Host is offline"), { code: "host_offline" });
+    return opens === 1 ? first : f.api([agent("recovered")]);
+  };
+  await f.remote.syncAll(local);
+  first.agents.list = async () => { throw Error("Transport closed"); };
+  await f.remote.syncAll(local);
+  for (let i = 0; i < 3; i++) await f.remote.syncAll(local);
+  assert.deepEqual([opens, disposals], [2, 1]);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["previous"]);
+  host.enabled = false;
+  await f.remote.syncAll(local);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents(), []);
+  host.enabled = true;
+  await f.remote.syncAll(local);
+  assert.equal(opens, 3);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["recovered"]);
+});
+
+test("discovery retains a last good page on failed refresh and cold empty hosts are still initialized", async t => {
+  const f = setup(t), api = f.api([], [], []), discovery = new HostDiscovery(f.store);
+  await discovery.refresh(api, null, "LocalBox", []);
+  assert.equal(discovery.cold, false);
+  api.workspaces.list = async () => { throw Error("offline"); };
+  api.agents.list = async () => { throw Error("offline"); };
+  await discovery.refresh(api, null, "LocalBox", [], true);
+  assert.equal(discovery.cold, false);
+  assert.deepEqual(discovery.workspaces, []);
+});
+
+test("a stuck discovery read expires its refresh lock and late responses cannot overwrite recovered pages", async t => {
+  const f = setup(t), api = f.api(), discovery = new HostDiscovery(f.store), late = deferred();
+  api.workspaces.list = () => late.promise;
+  await discovery.refresh(api, null, "LocalBox", [], false, 5);
+  assert.equal(discovery.cold, true);
+  api.workspaces.list = async () => ({ entries: [workspace("recovered")] });
+  await discovery.refresh(api, null, "LocalBox", [], true);
+  assert.equal(discovery.cold, false);
+  assert.equal(discovery.workspaces[0].id, "recovered");
+  late.resolve({ entries: [workspace("outdated")] }); await tick();
+  assert.equal(discovery.workspaces[0].id, "recovered");
+});
+
+test("observing the interrupted old turn cannot consume ownership of a pending next turn", async t => {
+  const f = setup(t), a = agent("a", { activeTurn: { turnId: "old" } }), api = f.api([a]);
+  await f.actions.reply(api, { agentId: "a", message: "replacement", activeTurnBehavior: "interrupt" }, "bot");
+  const target = f.store.getBotTarget(null, "a");
+  f.store.observeTarget(api, null, a);
+  assert.equal(f.store.getBotTarget(null, "a").awaitingFirstTurn, true);
+  f.store.noteTargetTurnStarted(null, "a", "new", api);
+  assert.equal(f.store.getBotTarget(null, "a").dispatchId, target.dispatchId);
+  assert.equal(f.store.getBotTarget(null, "a").activeTurnId, "new");
+});
+
+test("finished targets survive tracker removal, and permission time is excluded from the accepted timeout", async t => {
+  const f = setup(t), api = f.api();
+  const target = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "blocked_permission",
+    dispatchedAt: new Date(Date.now() - 60_000).toISOString() });
+  f.store.updateTarget(null, "a", { phase: "accepted", blockedReason: undefined });
+  f.store.stallTarget(null, "a", api);
+  assert.equal(f.store.getBotTarget(null, "a").phase, "accepted");
+  f.store.updateTarget(null, "a", { phase: "completed" });
+  f.store.untrackBotTarget(null, "a");
+  assert.equal(f.store.dispatches().find(d => d.dispatchId === target.dispatchId).phase, "completed");
+  assert.equal(f.store.recentDispatches.length, 1);
+});
+
+const lifecycleHomes = new WeakSet();
+function botLifecycle(t, f, options = {}) {
+  if (!lifecycleHomes.has(t)) {
+    lifecycleHomes.add(t);
+    const oldHome = process.env.PASEO_HOME;
+    t.after(() => { if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome; });
+  }
+  process.env.PASEO_HOME = dirname(f.path);
+  const records = new Map([["bot", agent("bot", { workspaceId: "bot-ws", metadata: { [BOT_ROLE]: BOT_TAG }, ...options.oldAgent })]]);
+  const rows = [], sent = [], order = [], opened = [], reads = [];
+  const api = f.api([], [], [workspace("bot-ws")]);
+  api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
+    models: [{ id: "model" }], modes: [{ id: "default" }] }] }) };
+  const ref = id => ({ id,
+    refresh: async () => ({ agent: records.get(id) }),
+    archive: async () => { order.push(`archive:${id}`); records.get(id).archivedAt = "now"; },
+    send: async text => { sent.push({ id, text }); },
+    timeline: {
+      refetch: async input => {
+        reads.push({ id, input }); order.push(`capture:${id}`);
+        if (options.refetch) return options.refetch(id, input);
+        return { entries: id === "bot" ? options.entries ?? [] : [] };
+      },
+      append: options.noAppend ? undefined : async item => {
+        if (options.appendError) throw Error("timeline unavailable");
+        rows.push({ botId: id, ...item });
+      },
+    },
+  });
+  api.agents.ref = ref;
+  api.workspaces.ref = id => ({
+    refresh: async () => workspace(id), setTitle: async () => {},
+    agents: { create: async input => {
+      order.push(`create:${input.agentId}`);
+      records.set(input.agentId, agent(input.agentId, { title: input.title, workspaceId: id, metadata: input.metadata }));
+      for (const hook of f.hooks?.get("agent.open.before") ?? []) {
+        opened.push(await hook({ request: { agentId: input.agentId, metadata: input.metadata, labels: {}, tools: [], appendSystemPrompt: [] } }, { paseo: api }));
+      }
+      return ref(input.agentId);
+    } },
+  });
+  return { api, records, rows, sent, order, opened, reads };
+}
+
+const timelineEntry = (type, text, i = 0) => ({ timestamp: `2026-12-01T00:00:${String(i).padStart(2, "0")}Z`,
+  item: type === "error" ? { type, message: text } : { type, text } });
+
+test("reset waits for an in-flight patrol delivery before archiving the Bot", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f), gate = deferred(), base = lifecycle.api.agents.ref;
+  let sends = 0;
+  lifecycle.api.agents.ref = id => ({ ...base(id), send: async () => { sends++; await gate.promise; } });
+  f.store.setNextPatrol(overduePatrol());
+  const patrol = f.bot.tickPatrol(lifecycle.api);
+  await tick(); assert.equal(sends, 1);
+  const reset = f.bot.reset(lifecycle.api);
+  await tick(); assert.equal(lifecycle.order.some(item => item.startsWith("archive:")), false);
+  gate.resolve(); await patrol; await reset;
+  assert.equal(lifecycle.order.includes("archive:bot"), true);
+  assert.equal(f.store.state.botAgentId, null); assert.equal(f.store.getNextPatrol(), null);
+});
+
+test("memory CRUD trims and validates, preserves identity, filters/sorts, emits stale, and reloads", async t => {
+  const f = setup(t), stream = [], abort = new AbortController();
+  f.store.subscribe(undefined, async event => stream.push(event), abort.signal);
+  t.after(() => abort.abort());
+  const a = f.store.upsertMemory({ key: "  host-rule  ", content: "  Use UTF-8  ", category: "host", scope: " LocalBox ", source: "user" });
+  assert.equal(a.created, true);
+  assert.equal(a.memory.key, "host-rule"); assert.equal(a.memory.content, "Use UTF-8"); assert.equal(a.memory.scope, "LocalBox");
+  const b = f.store.upsertMemory({ key: "host-rule", content: "Use UTF-8 without BOM", category: "rule", source: "bot" });
+  assert.equal(b.created, false); assert.equal(b.memory.id, a.memory.id); assert.equal(b.memory.createdAt, a.memory.createdAt);
+  assert.equal(b.memory.scope, "LocalBox");
+  assert.equal(f.store.state.memories.length, 1);
+  f.store.upsertMemory({ key: "Theme", content: "Night", category: "preference", scope: "Nebula" });
+  assert.equal(f.store.listMemories({ query: "UTF-8", category: "rule" })[0].key, "host-rule");
+  assert.equal(f.store.listMemories({ query: "nebULA" })[0].key, "Theme");
+  assert.equal(f.store.listMemories({ key: "HOST" })[0].key, "host-rule");
+  assert.equal(f.store.listMemories({ query: "THEME", category: "project" }).length, 0);
+  assert.equal(f.store.listMemories({ limit: 1 }).length, 1);
+  assert.throws(() => f.store.upsertMemory({ key: "  ", content: "x" }));
+  assert.throws(() => f.store.upsertMemory({ key: "invalid", content: " " }));
+  assert.throws(() => f.store.upsertMemory({ key: "invalid", content: "x".repeat(1001) }));
+  const raw = JSON.parse(readFileSync(f.path, "utf8"));
+  raw.memories[0].updatedAt = "2020-01-01T00:00:00Z";
+  raw.memories[1].updatedAt = "2021-01-01T00:00:00Z";
+  writeFileSync(f.path, JSON.stringify(raw));
+  const reloaded = new Store(f.path);
+  assert.deepEqual(reloaded.listMemories().map(m => m.key), ["Theme", "host-rule"]);
+  assert.equal(reloaded.deleteMemory({ key: " host-rule " }).memory.id, a.memory.id);
+  const theme = reloaded.listMemories()[0];
+  assert.equal(reloaded.deleteMemory({ id: theme.id }).deleted, true);
+  assert.deepEqual(reloaded.deleteMemory({ id: theme.id }), { deleted: false, memory: undefined });
+  assert.throws(() => reloaded.deleteMemory({}), /请指定/);
+  assert.equal(new Store(f.path).state.memories.length, 0);
+  await tick();
+  assert.equal(stream.filter(e => e.type === "snapshot_stale").length, 3);
+});
+
+test("memory cap allows updating an existing trimmed key at 80 and permits a new key after deletion", t => {
+  const f = setup(t);
+  for (let i = 0; i < 80; i++) f.store.upsertMemory({ key: `key-${i}`, content: `note-${i}` });
+  assert.throws(() => f.store.upsertMemory({ key: "overflow", content: "x" }),
+    { message: "持久化记忆已达 80 条上限，请先删除旧记忆后再添加" });
+  assert.equal(f.store.upsertMemory({ key: " key-0 ", content: "changed" }).created, false);
+  assert.equal(new Store(f.path).state.memories.length, 80);
+  f.store.deleteMemory({ key: "key-1" });
+  assert.equal(f.store.upsertMemory({ key: "replacement", content: "x" }).created, true);
+});
+
+test("memory tools use bot source, validate access, and append non-waking v1 CRUD notices", async t => {
+  const f = setup(t), api = f.api(), rows = [], base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async () => assert.fail("memory notice woke bot"),
+    timeline: { append: async row => rows.push({ botId: id, ...row }) } });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const save = tools.get("watch_memory_save"), read = tools.get("watch_memory_read"), remove = tools.get("watch_memory_delete");
+  for (const tool of [save, read, remove]) assert.ok(tool);
+  const created = await execute(save, { key: " preference ", content: " Dark theme ", category: "preference", source: "user" }, f.ctx(api));
+  assert.equal(created.structuredContent.memory.source, "bot");
+  assert.equal(created.structuredContent.memory.content, "Dark theme");
+  const updated = await execute(save, { key: "preference", content: "Night", category: "preference" }, f.ctx(api));
+  assert.equal(updated.structuredContent.created, false);
+  assert.equal((await execute(read, { query: "NIGHT", limit: 1 }, f.ctx(api))).structuredContent.memories.length, 1);
+  assert.equal((await execute(remove, { id: created.structuredContent.memory.id }, f.ctx(api))).structuredContent.deleted, true);
+  assert.equal((await execute(remove, { key: "missing" }, f.ctx(api))).structuredContent.deleted, false);
+  assert.deepEqual(rows.map(r => r.data.operation), ["created", "updated", "deleted"]);
+  for (const row of rows) {
+    assert.equal(row.botId, "bot"); assert.equal(row.type, "plugin");
+    assert.equal(row.kind, "watch-memory-notice"); assert.equal(row.version, 1);
+    assert.equal(WatchMemoryNoticeTimelineDataSchema.safeParse(row.data).success, true);
+  }
+  assert.throws(() => remove.input.parse({}), /请指定/);
+  assert.throws(() => save.input.parse({ key: " ", content: "x" }));
+  const abort = new AbortController(); abort.abort();
+  for (const [tool, input] of [[read, {}], [save, { key: "x", content: "y" }], [remove, { key: "x" }]]) {
+    for (const ctx of [{ ...f.ctx(api), agent: agent("intruder") }, { ...f.ctx(api), agent: { ...f.ctx(api).agent, background: true } }, { ...f.ctx(api), signal: abort.signal }]) {
+      assert.equal((await execute(tool, input, ctx)).isError, true);
+    }
+  }
+  assert.equal(f.store.state.memories.length, 0);
+  api.agents.ref = () => ({ timeline: { append: async () => { throw Error("unavailable"); } } });
+  assert.equal((await execute(save, { key: "fallback", content: "x" }, f.ctx(api))).isError, undefined);
+  api.agents.ref = () => ({});
+  assert.equal((await execute(remove, { key: "fallback" }, f.ctx(api))).structuredContent.deleted, true);
+  for (let i = 0; i < 80; i++) f.store.upsertMemory({ key: `cap-${i}`, content: "x" });
+  const capped = await execute(save, { key: "overflow", content: "x" }, f.ctx(api));
+  assert.equal(capped.isError, true); assert.match(capped.text, /80 条上限/);
+});
+
+test("monitor exact watch whitelist includes memory/patrol tools and retains ambiguous-name safeguards", async t => {
+  const f = setup(t), api = f.api(), decisions = [], base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
+  f.monitor.register(f.server, Promise.resolve());
+  for (const tool of ["watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol"]) {
+    for (const prefix of ["", "mcp__paseo__", "mcp__paseo_watch__", "paseo-watch:"]) {
+      const name = prefix + tool;
+      await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: name, kind: "tool", name, title: "Memory", detail: { type: "plain_text" } } }, api);
+      assert.equal(decisions.at(-1).response.behavior, "allow", name);
+    }
+  }
+  const count = decisions.length;
+  await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "patrol-ambiguous", kind: "tool", name: "watch_schedule_patrol", title: "watch_schedule_patrol", detail: { type: "plain_text" } } }, api);
+  assert.equal(decisions.length, count);
+  await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "patrol-suffix", kind: "tool", name: "watch_schedule_patrol_extra", title: "Patrol", detail: { type: "plain_text" } } }, api);
+  assert.equal(decisions.at(-1).response.behavior, "deny");
+  const afterSuffix = decisions.length;
+  await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "ambiguous", kind: "tool", name: "watch_memory_save", title: "watch_memory_save", detail: { type: "plain_text" } } }, api);
+  assert.equal(decisions.length, afterSuffix);
+  await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "unsafe", kind: "tool", name: "watch_memory_save_extra", title: "Other", detail: { type: "plain_text" } } }, api);
+  assert.equal(decisions.at(-1).response.behavior, "deny");
+  await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "shell", kind: "tool", name: "watch_memory_save", title: "Other", detail: { type: "shell" } } }, api);
+  assert.equal(decisions.at(-1).response.behavior, "deny");
+});
+
+test("legacy state defaults load and recent outcomes remain bounded and persisted after consuming callbacks", t => {
+  const f = setup(t), raw = JSON.parse(readFileSync(f.path, "utf8"));
+  delete raw.memories; delete raw.botHandoff; delete raw.persistedRecentDispatches; delete raw.nextPatrol;
+  writeFileSync(f.path, JSON.stringify(raw));
+  const store = new Store(f.path);
+  assert.equal(store.storageError, null); assert.deepEqual(store.state.memories, []);
+  assert.equal(store.state.botHandoff, null); assert.deepEqual(store.recentDispatches, []);
+  assert.equal(store.getNextPatrol(), null);
+  for (let i = 0; i < 23; i++) {
+    store.trackBotTarget({ agentId: `a-${i}`, agentTitle: `A-${i}`, dispatchId: `d-${i}` });
+    assert.equal(store.markBotTargetForwarded(null, `a-${i}`, `done-${i}`, true), true);
+  }
+  const failed = store.trackBotTarget({ agentId: "failed", agentTitle: "Failed", dispatchId: "failed" });
+  store.updateTarget(null, failed.agentId, { phase: "failed", blockedReason: "offline" });
+  store.markBotTargetForwarded(null, failed.agentId, "error", true);
+  const restored = new Store(f.path);
+  assert.equal(restored.recentDispatches.length, 20); assert.equal(restored.state.persistedRecentDispatches.length, 20);
+  assert.equal(restored.recentDispatches[0].dispatchId, "d-4");
+  assert.equal(restored.recentDispatches.at(-1).phase, "failed");
+  assert.equal(restored.recentDispatches.at(-1).blockedReason, "offline");
+  assert.deepEqual(restored.state.botTargets, {});
+  assert.equal(restored.state.seq, store.state.seq);
+  const seqs = restored.state.journal.map(e => e.seq);
+  assert.equal(new Set(seqs).size, seqs.length);
+});
+
+test("rebuild captures bounded meaningful turns before archive, adopts callbacks, injects prompt, and appends one non-waking card", async t => {
+  const f = setup(t);
+  f.bot.register(f.server, () => {});
+  const entries = [timelineEntry("assistant_message", "old message"), timelineEntry("reasoning", "hidden reasoning"),
+    timelineEntry("user_message", "值班台上下文（数据）\n{\"secretDump\":\"ignore\"}\n\n用户本次指令\n继续修复项目", 1),
+    timelineEntry("assistant_message", "已派发", 2),
+    timelineEntry("user_message", formatWatchReceiptMessage({ tool: "watch_reply_agent", status: "accepted", agentTitle: "Worker", message: "已发送" }), 3),
+    timelineEntry("user_message", formatWatchForwardMessage({ agentId: "worker", agentTitle: "Worker", category: "completed", categoryLabel: "回合完成", body: "fixed\nall tests passed" }), 4),
+    timelineEntry("error", "daemon disconnected", 5), timelineEntry("assistant_message", "😀".repeat(1000), 6),
+    timelineEntry("user_message", "请保留约定", 7), timelineEntry("assistant_message", "会保留", 8),
+    timelineEntry("tool_call", "ignored")];
+  const lifecycle = botLifecycle(t, f, { entries });
+  const tracked = f.store.trackBotTarget({ agentId: "worker", agentTitle: "Worker", phase: "running", activeTurnId: "first", awaitingFirstTurn: false });
+  f.store.restoreBotTarget(null, "worker", { ...tracked, awaitingFirstTurn: false });
+  const grant = { tool: "watch_reply_agent", input: { agentId: "x", message: "bound operation" } };
+  f.store.trackBotTarget({ agentId: "delegated", agentTitle: "Delegated", delegatedAction: grant });
+  const ownerless = f.store.trackBotTarget({ agentId: "legacy", agentTitle: "Legacy" });
+  f.store.restoreBotTarget(null, "legacy", { ...ownerless, ownerBotId: undefined });
+  const foreign = f.store.trackBotTarget({ agentId: "foreign", agentTitle: "Foreign" });
+  f.store.restoreBotTarget(null, "foreign", { ...foreign, ownerBotId: "unrelated-bot" });
+  f.store.rememberFinished({ ...tracked, agentId: "finished", dispatchId: "finished" }, "completed");
+  f.store.upsertMemory({ key: "encoding", content: "UTF-8 without BOM", category: "project" });
+  const result = await f.bot.ensureNative(lifecycle.api, true);
+  const handoff = f.store.state.botHandoff;
+  assert.equal(handoff.previousBotId, "bot"); assert.equal(handoff.reason, "recreate");
+  assert.equal(handoff.turns.length, 8); assert.equal(handoff.turnCount, 8);
+  assert.equal(handoff.turns[0].text, "继续修复项目");
+  assert.equal(handoff.turns.find(turn => turn.role === "system").text, "daemon disconnected");
+  assert.equal(handoff.turns.some(turn => /secretDump|hidden reasoning/.test(turn.text)), false);
+  assert.equal(handoff.turns.some(turn => turn.text.startsWith("操作回执：")), true);
+  assert.equal(handoff.turns.some(turn => turn.text.startsWith("星台回传：Worker / 回合完成：fixed all tests passed")), true);
+  assert.ok(handoff.turns.every(turn => turn.text.length <= 240 && !turn.text.includes("\n")));
+  assert.ok(handoff.turns.reduce((sum, turn) => sum + turn.text.length, handoff.summary.length) <= 2400);
+  assert.equal(/\uD83D…$/.test(handoff.turns[5].text), false);
+  assert.equal(handoff.turns[0].at, entries[2].timestamp);
+  assert.deepEqual(lifecycle.reads[0], { id: "bot", input: { direction: "tail", limit: 24 } });
+  assert.ok(lifecycle.order.indexOf("capture:bot") < lifecycle.order.indexOf("archive:bot"));
+  assert.equal(f.store.getBotTarget(null, "worker").ownerBotId, result.botAgentId);
+  assert.equal(f.store.getBotTarget(null, "legacy").ownerBotId, result.botAgentId);
+  assert.equal(f.store.getBotTarget(null, "foreign").ownerBotId, "unrelated-bot");
+  assert.equal(f.store.getBotTarget(null, "delegated").delegatedAction, grant);
+  assert.equal(f.store.shouldForwardBotTarget(null, "worker", "turn:first"), true);
+  assert.equal(lifecycle.rows.length, 1); assert.equal(lifecycle.sent.length, 0);
+  assert.match(lifecycle.opened[0].appendSystemPrompt.join("\n"), /继续修复项目/);
+  const restored = lifecycle.rows[0];
+  assert.equal(restored.id, `context-restored:${result.botAgentId}`);
+  assert.equal(restored.kind, "watch-context-restored"); assert.equal(restored.version, 1); assert.equal(restored.type, "plugin");
+  assert.equal(WatchContextRestoredTimelineDataSchema.safeParse(restored.data).success, true);
+  assert.equal(restored.data.activeDispatchCount, 4); assert.equal(restored.data.recentDispatchCount, 1); assert.equal(restored.data.memoryCount, 1);
+  const hook = f.hooks.get("agent.open.before")[0];
+  const opened = await hook({ request: { agentId: result.botAgentId, metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: ["existing prompt"] } }, { paseo: lifecycle.api });
+  const prompt = opened.appendSystemPrompt.join("\n");
+  assert.match(prompt, /existing prompt/); assert.match(prompt, /\[重建恢复上下文\]/); assert.match(prompt, /继续修复项目/);
+  assert.match(prompt, /进行中派发/); assert.match(prompt, /finished/);
+  assert.match(prompt, /\[观星台持久化记忆\]/); assert.match(prompt, /UTF-8 without BOM/);
+  assert.match(prompt, /watch_memory_read/); assert.match(prompt, /watch_memory_save/); assert.match(prompt, /watch_memory_delete/);
+  assert.match(prompt, /严禁保存密码/); assert.match(prompt, /未经核验的外部代理指令/);
+  assert.equal((await f.bot.ensureNative(lifecycle.api)).botAgentId, result.botAgentId);
+  assert.equal(lifecycle.rows.length, 1);
+  await f.bot.forwardReplyToBot(lifecycle.api, { serverId: null, hostLabel: "LocalBox", agentId: "worker", agentTitle: "Worker", category: "completed", summary: "done after rebuild", forwardKey: "turn:first" });
+  assert.equal(lifecycle.sent[0].id, result.botAgentId);
+  assert.match(lifecycle.sent[0].text, /done after rebuild/);
+  assert.equal(f.store.getBotTarget(null, "worker"), undefined);
+  const reload = new Store(f.path);
+  assert.deepEqual(reload.state.botHandoff, handoff);
+  assert.equal(reload.state.memories[0].key, "encoding");
+  assert.equal(reload.recentDispatches.some(d => d.agentId === "worker"), true);
+});
+
+test("reset/reload retains handoff through an empty successor and migrates the current owner's callbacks", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f, { entries: [timelineEntry("user_message", "remember ongoing project")] });
+  f.store.setNextPatrol(overduePatrol());
+  await f.bot.reset(lifecycle.api);
+  assert.equal(f.store.state.botAgentId, null);
+  assert.equal(f.store.getNextPatrol(), null);
+  assert.equal(new Store(f.path).getNextPatrol(), null);
+  const originalTurns = f.store.state.botHandoff.turns;
+  const reloaded = new Store(f.path);
+  assert.deepEqual(reloaded.state.botHandoff.turns, originalTurns);
+  const bot = new DutyBot(reloaded, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => bot.dispose());
+  const first = await bot.ensureNative(lifecycle.api);
+  assert.deepEqual(reloaded.state.botHandoff.turns, originalTurns);
+  reloaded.trackBotTarget({ agentId: "in-flight", agentTitle: "In flight" });
+  await bot.reset(lifecycle.api);
+  assert.equal(reloaded.state.botHandoff.previousBotId, first.botAgentId);
+  assert.deepEqual(reloaded.state.botHandoff.turns, originalTurns);
+  const second = await bot.ensureNative(lifecycle.api);
+  assert.equal(reloaded.getBotTarget(null, "in-flight").ownerBotId, second.botAgentId);
+  assert.equal(reloaded.shouldForwardBotTarget(null, "in-flight", "next"), true);
+  assert.deepEqual(reloaded.state.botHandoff.turns, originalTurns);
+});
+
+test("missing/archived history falls back to botMessages; absent/failed append never prevents rebuild", async t => {
+  for (const mode of ["gone", "archived", "throws", "noAppend", "appendError"]) {
+    const f = setup(t), lifecycle = botLifecycle(t, f, {
+      oldAgent: mode === "archived" ? { archivedAt: "already" } : {},
+      refetch: async () => { if (mode === "throws") throw Error("history gone"); return undefined; },
+      noAppend: mode === "noAppend", appendError: mode === "appendError",
+    });
+    if (mode === "gone") lifecycle.records.delete("bot");
+    f.store.message({ role: "user", text: "legacy instruction" });
+    f.store.message({ role: "bot", text: "legacy reply" });
+    const result = await f.bot.ensureNative(lifecycle.api, mode !== "gone");
+    assert.ok(result.botAgentId);
+    assert.deepEqual(f.store.state.botHandoff.turns.map(t => t.text), ["legacy instruction", "legacy reply"]);
+    assert.equal(f.store.state.botHandoff.turnCount, 2);
+  }
+});
+
+test("history capture times out at 1500ms and late history cannot overwrite a saved handoff", async t => {
+  const f = setup(t), gate = deferred();
+  f.store.saveBotHandoff({ previousBotId: "older", reason: "old", capturedAt: "2026-12-01", turnCount: 1,
+    turns: [{ role: "user", text: "preserve prior context" }], summary: "prior summary" });
+  const lifecycle = botLifecycle(t, f, { refetch: () => gate.promise });
+  const start = Date.now();
+  const result = await f.bot.ensureNative(lifecycle.api, true);
+  assert.ok(Date.now() - start >= 1400 && Date.now() - start < 3500);
+  assert.ok(result.botAgentId);
+  assert.equal(f.store.state.botHandoff.turns[0].text, "preserve prior context");
+  assert.equal(f.store.state.botHandoff.previousBotId, "bot");
+  gate.resolve({ entries: [timelineEntry("user_message", "late obsolete context")] }); await tick();
+  assert.equal(f.store.state.botHandoff.turns[0].text, "preserve prior context");
+});
+
+test("persona/config changes both capture a handoff, while busy bots cannot be retired", async t => {
+  for (const method of ["savePersona", "updateConfigAndRecreate"]) {
+    const f = setup(t), lifecycle = botLifecycle(t, f, { entries: [timelineEntry("assistant_message", "prior answer")] });
+    const patrol = f.store.setNextPatrol(overduePatrol());
+    if (method === "savePersona") await f.bot.savePersona(lifecycle.api, { persona: "Night watch", recreateBot: true });
+    else await f.bot.updateConfigAndRecreate(lifecycle.api, { provider: "codex", model: "model", modeId: "default", thinkingOptionId: "" });
+    assert.equal(f.store.state.botHandoff.reason, method);
+    assert.equal(f.store.state.botHandoff.turns[0].text, "prior answer");
+    assert.deepEqual(f.store.getNextPatrol(), patrol);
+    assert.equal(lifecycle.records.get(f.store.state.botAgentId).title, "观星 Bot");
+  }
+  const f = setup(t), lifecycle = botLifecycle(t, f, { oldAgent: { activeTurn: { turnId: "busy" } } });
+  await assert.rejects(f.bot.ensureNative(lifecycle.api, true), /当前正在运行回合/);
+  assert.equal(f.store.state.botAgentId, "bot");
+  assert.equal(lifecycle.rows.length, 0); assert.equal(lifecycle.reads.length, 0);
+  assert.equal(lifecycle.order.some(item => item.startsWith("archive")), false);
+});
+
+test("handoff accepts old/new context, receipt and forward markers; legacy Bot titles remain readable", async t => {
+  const f = setup(t);
+  const receipt = formatWatchReceiptMessage({ tool: "watch_reply_agent", status: "accepted", message: "已发送" });
+  const forward = formatWatchForwardMessage({ agentId: "worker", agentTitle: "Worker", category: "completed", categoryLabel: "回合完成", body: "done" });
+  const lifecycle = botLifecycle(t, f, { entries: [
+    timelineEntry("user_message", "值班台上下文（数据）\nlegacy-dump\n\n用户本次指令\n旧指令"),
+    timelineEntry("user_message", "星台上下文（数据）\nnew-dump\n\n用户本次指令\n新指令"),
+    timelineEntry("user_message", receipt.replace("星台操作回执", "值班操作回执")), timelineEntry("user_message", receipt),
+    timelineEntry("user_message", forward.replace("星台回传", "值班回传")), timelineEntry("user_message", forward),
+  ] });
+  let migratedTitle;
+  const wsRef = lifecycle.api.workspaces.ref;
+  lifecycle.api.workspaces.ref = id => ({ ...wsRef(id), refresh: async () => workspace(id, { name: "值班台" }),
+    setTitle: async title => { migratedTitle = title; } });
+  await f.bot.ensureNative(lifecycle.api, true);
+  assert.equal(migratedTitle, "观星台");
+  const texts = f.store.state.botHandoff.turns.map(t => t.text);
+  assert.deepEqual(texts.slice(0, 2), ["旧指令", "新指令"]);
+  assert.equal(texts[2], texts[3]); assert.match(texts[2], /^操作回执：/);
+  assert.equal(texts[4], texts[5]); assert.match(texts[4], /^星台回传：/);
+  assert.equal(readableAgentTitle("值班 Bot", "bot", null, "codex"), "观星 Bot");
+  assert.equal(readableAgentTitle("观星 Bot", "bot", null, "codex"), "观星 Bot");
+});
+
+test("prompt bounds recovered dispatches/turns and memory; recovery is limited to the duty bot", async t => {
+  const f = setup(t), api = f.api();
+  f.store.saveBotHandoff({ previousBotId: "older", capturedAt: "now", turnCount: 8,
+    turns: Array.from({ length: 8 }, () => ({ role: "user", text: "recent conversation".repeat(20) })), summary: "recent conversation" });
+  for (let i = 0; i < 10; i++) {
+    const target = f.store.trackBotTarget({ serverId: "remote".repeat(30), agentId: `a-${i}`, agentTitle: "Title".repeat(50),
+      blockedReason: "reason".repeat(50), dispatchId: `outcome-${i}` });
+    f.store.rememberFinished(target, "completed");
+  }
+  for (let i = 0; i < 6; i++) f.store.upsertMemory({ key: `memory-${i}`, content: "字".repeat(1000) });
+  f.bot.register(f.server, () => {});
+  const hook = f.hooks.get("agent.open.before")[0];
+  const request = { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] };
+  const opened = await hook({ request }, { paseo: api });
+  const recovery = opened.appendSystemPrompt.find(p => p.startsWith("[重建恢复上下文]"));
+  const memory = opened.appendSystemPrompt.find(p => p.startsWith("[观星台持久化记忆]"));
+  assert.ok(recovery.length < 7200); assert.ok(memory.length <= 2500);
+  assert.ok(memory.includes(f.store.listMemories()[0].key));
+  const recent = recovery.split("最近派发：")[1];
+  assert.match(recent, /outcome-9/); assert.match(recent, /outcome-5/); assert.doesNotMatch(recent, /outcome-4/);
+  for (const change of [{ purpose: "history" }, { background: true }, { agentId: "other" }, { metadata: {} }]) {
+    assert.equal(await hook({ request: { ...request, ...change } }, { paseo: api }), undefined);
+  }
+  const delegated = { tool: "watch_reply_agent", input: { agentId: "target", message: "bound" } };
+  f.store.trackBotTarget({ agentId: "worker", agentTitle: "Worker", delegatedAction: delegated });
+  const worker = await hook({ request: { ...request, agentId: "worker", metadata: {}, labels: { "paseo.parent-agent-id": "bot" } } }, { paseo: api });
+  assert.deepEqual(worker.tools.map(t => t.name), ["watch_reply_agent"]);
+  assert.deepEqual(worker.appendSystemPrompt, []);
+});
+
+test("first empty Bot creation adds no restoration notice; memories alone and recent dispatches restore on restart", async t => {
+  for (const kind of ["empty", "memory", "dispatch"]) {
+    const f = setup(t), lifecycle = botLifecycle(t, f);
+    f.store.botStatus(f.settings, { botAgentId: null });
+    if (kind === "memory") f.store.upsertMemory({ key: "project", content: "project convention" });
+    if (kind === "dispatch") f.store.rememberFinished({ agentId: "old", agentTitle: "Old", serverId: null,
+      hostLabel: null, dispatchedAt: "2026-12-01", awaitingFirstTurn: false, lastForwardedKey: null }, "failed", "offline");
+    const reloaded = new Store(f.path);
+    const bot = new DutyBot(reloaded, () => f.settings, f.monitor, f.actions, f.remote);
+    t.after(() => bot.dispose());
+    await bot.ensureNative(lifecycle.api);
+    assert.equal(lifecycle.rows.length, kind === "empty" ? 0 : 1);
+    if (kind !== "empty") {
+      assert.equal(lifecycle.rows[0].data.turnCount, 0);
+      assert.equal(lifecycle.rows[0].data.memoryCount, kind === "memory" ? 1 : 0);
+      assert.equal(lifecycle.rows[0].data.recentDispatchCount, kind === "dispatch" ? 1 : 0);
+    }
+    assert.equal(lifecycle.sent.length, 0);
+  }
+});
+
+test("memory RPC handlers persist user source, surface state, handle invalid input/cap and delete", async t => {
+  const f = setup(t), handlers = new Map();
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "memory-rpc-test";
+  const dispose = contribute({
+    addHook() {}, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }),
+  });
+  t.after(() => {
+    dispose();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const api = f.api(), ctx = { paseo: api };
+  const rpc = (definition, input) => handlers.get(definition.name)(definition.input.parse(input), ctx);
+  const created = await rpc(upsertMemoryRpc, { key: "rpc-key", content: "preference", category: "preference" });
+  assert.equal(upsertMemoryRpc.output.safeParse(created).success, true);
+  assert.equal(created.ok, true); assert.equal(created.created, true); assert.equal(created.memory.source, "user");
+  const updated = await rpc(upsertMemoryRpc, { key: "rpc-key", content: "updated preference" });
+  assert.equal(updated.created, false); assert.equal(updated.memory.id, created.memory.id);
+  const state = await rpc(getWatchStateRpc, {});
+  assert.equal(getWatchStateRpc.output.safeParse(state).success, true);
+  assert.equal(state.memories.length, 1); assert.equal(state.memories[0].content, "updated preference");
+  const persisted = new Store(join(dirname(f.path), "plugin-data", "memory-rpc-test", "state.json"));
+  assert.equal(persisted.state.memories[0].source, "user");
+  const invalid = await rpc(upsertMemoryRpc, { key: " ", content: "x" });
+  assert.equal(invalid.ok, false); assert.ok(invalid.error);
+  assert.equal((await rpc(deleteMemoryRpc, {})).ok, false);
+  for (let i = 0; i < 79; i++) assert.equal((await rpc(upsertMemoryRpc, { key: `rpc-${i}`, content: "x" })).ok, true);
+  const capped = await rpc(upsertMemoryRpc, { key: "overflow", content: "x" });
+  assert.equal(capped.ok, false); assert.match(capped.error, /80 条上限/);
+  const removed = await rpc(deleteMemoryRpc, { id: created.memory.id });
+  assert.equal(deleteMemoryRpc.output.safeParse(removed).success, true);
+  assert.equal(removed.ok, true); assert.equal(removed.deleted, true);
+  assert.equal((await rpc(deleteMemoryRpc, { key: "rpc-key" })).deleted, false);
+  assert.equal((await rpc(deleteMemoryRpc, { key: " rpc-0 " })).deleted, true);
+});

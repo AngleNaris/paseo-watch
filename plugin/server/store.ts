@@ -1,0 +1,739 @@
+/// <reference types="node" />
+import { randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import { delegatedAction } from "./delegation";
+import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
+import {
+  BotMessageItemSchema, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
+  type ActiveWatchAlertRef, type BotMessageItem, type BotStatus, type HostWatchCounts, type WatchCounts, type WatchEventItem, type WatchSettings, type WatchStreamEvent, type WatchMemoryItem,
+} from "../shared/contracts";
+
+const configSchema = z.object({
+  provider: z.string(), model: z.string(), modeId: z.string(), thinkingOptionId: z.string(),
+});
+export type BotConfig = z.infer<typeof configSchema>;
+const botTargetSchema = z.object({
+  serverId: z.string().nullable().default(null),
+  hostLabel: z.string().nullable().default(null),
+  agentId: z.string(),
+  agentTitle: z.string(),
+  dispatchedAt: z.string(),
+  dispatchId: z.string().optional(),
+  awaitingFirstTurn: z.boolean().default(true),
+  lastForwardedKey: z.string().nullable().default(null),
+  ownerBotId: z.string().optional(),
+  delegatedAction: delegatedAction.optional(),
+  initialAttention: z.string().nullable().optional(),
+  messageId: z.string().optional(),
+  approvalTurnId: z.string().optional(),
+  actionKind: z.enum(["reply", "dispatch", "permission"]).optional(),
+  phase: WatchDispatchPhaseSchema.optional(),
+  phaseUpdatedAt: z.string().optional(),
+  startedAt: z.string().optional(),
+  activeTurnId: z.string().optional(),
+  queuedBehindTurn: z.boolean().optional(),
+  blockedReason: z.string().optional(),
+  lastStatusTimelinePhase: WatchDispatchPhaseSchema.optional(),
+  workspaceId: z.string().nullable().optional(),
+  workspaceName: z.string().nullable().optional(),
+  pendingPermissionsCount: z.number().optional(),
+});
+export type BotTrackedTarget = z.infer<typeof botTargetSchema>;
+
+const botHandoffSchema = z.object({
+  previousBotId: z.string().nullable().optional(),
+  reason: z.string().optional(),
+  capturedAt: z.string(),
+  turnCount: z.number().int().nonnegative(),
+  turns: z.array(z.object({ role: z.enum(["user", "bot", "system"]), text: z.string(), at: z.string().optional() })),
+  summary: z.string(),
+});
+export type BotHandoff = z.infer<typeof botHandoffSchema>;
+
+const botPatrolSchema = z.object({
+  dueAt: z.string(), setAt: z.string(), reason: z.string().optional(),
+});
+export type BotPatrol = z.infer<typeof botPatrolSchema>;
+
+const schema = z.object({
+  seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema),
+  botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
+  botWorkspaceId: z.string().nullable().default(null),
+  botPersonaOverride: z.string().nullable().default(null),
+  botConfig: configSchema.nullable(), sessionConfig: configSchema.nullable(),
+  botConfigBase: configSchema.optional(),
+  botTargets: z.record(z.string(), botTargetSchema).default({}),
+  memories: z.array(WatchMemoryItemSchema).default([]),
+  persistedRecentDispatches: z.array(botTargetSchema).default([]),
+  botHandoff: botHandoffSchema.nullable().default(null),
+  nextPatrol: botPatrolSchema.nullable().default(null),
+  journal: z.array(WatchStreamEventSchema),
+});
+type State = z.infer<typeof schema>;
+type Change = (draft: State, seq: number) => WatchStreamEvent;
+export function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
+
+export interface HostLiveSnapshot {
+  serverId: string;
+  hostLabel: string;
+  running: number;
+  totalActive: number;
+  livePermission?: number;
+  liveFailed?: number;
+}
+
+function defaultStatePath(): string {
+  const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  const pluginId = (process.env.PASEO_PLUGIN_ID?.trim() || WATCH_PLUGIN_ID).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const isolated = join(paseoHome, "plugin-data", pluginId, "state.json");
+  const legacy = join(paseoHome, "paseo-watch-state.json");
+  if (!existsSync(isolated) && existsSync(legacy)) {
+    try {
+      mkdirSync(dirname(isolated), { recursive: true, mode: 0o700 });
+      copyFileSync(legacy, isolated);
+    } catch {
+      return legacy;
+    }
+  }
+  return isolated;
+}
+
+function emptyState(): State {
+  return {
+    seq: 0,
+    events: [],
+    botMessages: [],
+    botAgentId: null,
+    botWorkspaceId: null,
+    botPersonaOverride: null,
+    botConfig: null,
+    sessionConfig: null,
+    botTargets: {},
+    memories: [],
+    persistedRecentDispatches: [],
+    botHandoff: null,
+    nextPatrol: null,
+    journal: [],
+  };
+}
+
+export class Store {
+  private value: State;
+  private listeners = new Set<(event: WatchStreamEvent) => void>();
+  private liveLocalServerId = "";
+  private liveLocalHostLabel = "";
+  private liveLocalRunning = 0;
+  private liveLocalActive = 0;
+  private liveLocalPermission = 0;
+  private liveLocalFailed = 0;
+  private liveRemoteHosts = new Map<string, HostLiveSnapshot>();
+  private lastBroadcastCountsKey = "";
+  running = false;
+  error: string | null = null;
+  storageError: string | null = null;
+  readonly recentDispatches: BotTrackedTarget[] = [];
+  readonly pendingDispatches = new Map<string, BotTrackedTarget>();
+  private milestones = new Map<string, Set<string>>();
+
+  constructor(private readonly path = defaultStatePath()) {
+    try {
+      this.value = schema.parse(JSON.parse(readFileSync(path, "utf8")));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        this.value = emptyState();
+      } else {
+        const msg = errorText(err);
+        this.storageError = `状态文件读取失败，已降级为空状态：${msg}`;
+        console.warn("[paseo-watch] state load failed, backing up and starting clean:", msg);
+        try {
+          const backup = `${path}.corrupt.${Date.now()}.bak`;
+          renameSync(path, backup);
+        } catch {
+          // Ignore backup failure if file is unreadable or directory read-only.
+        }
+        this.value = emptyState();
+      }
+    }
+    this.recentDispatches.push(...this.value.persistedRecentDispatches.slice(-20));
+  }
+  get state(): Readonly<State> { return this.value; }
+  get localServerId(): string { return this.liveLocalServerId; }
+  rememberSelf(id?: string | null) {
+    if (id?.trim()) this.liveLocalServerId = id.trim();
+  }
+  hostId(id?: string | null): string | null {
+    const value = id?.trim();
+    return !value || value === this.liveLocalServerId ? null : value;
+  }
+
+  private defaults(settings: WatchSettings): BotConfig {
+    return { provider: settings.botProvider, model: settings.botModel,
+      modeId: settings.botModeId, thinkingOptionId: settings.botThinkingOptionId };
+  }
+  config(settings: WatchSettings): BotConfig {
+    const defaults = this.defaults(settings);
+    const base = this.value.botConfigBase;
+    if (base && (Object.keys(defaults) as (keyof BotConfig)[]).some(k => base[k] !== defaults[k])) return defaults;
+    return this.value.botConfig ?? defaults;
+  }
+  persona(settings: WatchSettings): string {
+    return this.value.botPersonaOverride ?? settings.botPersona;
+  }
+  status(settings: WatchSettings): BotStatus {
+    const c = this.config(settings);
+    return { running: this.running, botAgentId: this.value.botAgentId, botWorkspaceId: this.value.botWorkspaceId,
+      provider: c.provider, model: c.model || null, modeId: c.modeId || null,
+      thinkingOptionId: c.thinkingOptionId || null, persona: this.persona(settings), error: this.error };
+  }
+
+  // No await between sequence allocation, atomic rename and fan-out. A failed write leaves the old snapshot live.
+  counts(): WatchCounts {
+    let localQuestion = 0;
+    let localPermission = 0;
+    let localFailed = 0;
+    let localCompleted = 0;
+    const remoteEventCounts = new Map<string, { question: number; permission: number; failed: number; completed: number }>();
+
+    for (const ev of this.value.events) {
+      if (ev.handled) continue;
+      const sid = this.hostId(ev.serverId);
+      if (!sid) {
+        if (ev.category === "question") localQuestion++;
+        else if (ev.category === "permission") localPermission++;
+        else if (ev.category === "failed") localFailed++;
+        else if (ev.category === "completed") localCompleted++;
+      } else {
+        let bucket = remoteEventCounts.get(sid);
+        if (!bucket) {
+          bucket = { question: 0, permission: 0, failed: 0, completed: 0 };
+          remoteEventCounts.set(sid, bucket);
+        }
+        if (ev.category === "question") bucket.question++;
+        else if (ev.category === "permission") bucket.permission++;
+        else if (ev.category === "failed") bucket.failed++;
+        else if (ev.category === "completed") bucket.completed++;
+      }
+    }
+
+    const localPermFinal = Math.max(localPermission, this.liveLocalPermission);
+    const localFailedFinal = Math.max(localFailed, this.liveLocalFailed);
+    const hosts: HostWatchCounts[] = [];
+    if (this.liveLocalServerId) {
+      hosts.push({
+        serverId: this.liveLocalServerId,
+        hostLabel: this.liveLocalHostLabel || this.liveLocalServerId,
+        running: this.liveLocalRunning,
+        question: localQuestion,
+        permission: localPermFinal,
+        failed: localFailedFinal,
+        completed: localCompleted,
+        totalActive: this.liveLocalActive,
+        authoritative: true,
+      });
+    }
+
+    let totalRunning = this.liveLocalRunning;
+    let totalQuestion = localQuestion;
+    let totalPermission = localPermFinal;
+    let totalFailed = localFailedFinal;
+    let totalCompleted = localCompleted;
+    let totalActive = this.liveLocalActive;
+
+    const remoteEntries = Array.from(this.liveRemoteHosts.values()).sort((a, b) =>
+      a.hostLabel.localeCompare(b.hostLabel),
+    );
+    for (const remote of remoteEntries) {
+      if (this.liveLocalServerId && remote.serverId === this.liveLocalServerId) continue;
+      const evBucket = remoteEventCounts.get(remote.serverId);
+      const rRunning = Math.max(0, remote.running);
+      const rQuestion = evBucket?.question ?? 0;
+      const rPermission = Math.max(evBucket?.permission ?? 0, Math.max(0, remote.livePermission ?? 0));
+      const rFailed = Math.max(evBucket?.failed ?? 0, Math.max(0, remote.liveFailed ?? 0));
+      const rCompleted = evBucket?.completed ?? 0;
+      const rActive = Math.max(0, remote.totalActive);
+
+      hosts.push({
+        serverId: remote.serverId,
+        hostLabel: remote.hostLabel || remote.serverId,
+        running: rRunning,
+        question: rQuestion,
+        permission: rPermission,
+        failed: rFailed,
+        completed: rCompleted,
+        totalActive: rActive,
+        authoritative: false,
+      });
+
+      totalRunning += rRunning;
+      totalQuestion += rQuestion;
+      totalPermission += rPermission;
+      totalFailed += rFailed;
+      totalCompleted += rCompleted;
+      totalActive += rActive;
+    }
+
+    return {
+      running: totalRunning,
+      question: totalQuestion,
+      permission: totalPermission,
+      failed: totalFailed,
+      completed: totalCompleted,
+      totalActive,
+      hosts,
+    };
+  }
+
+  activeAlertRefs(): ActiveWatchAlertRef[] {
+    return this.value.events.filter(e => !e.handled).map(e => ({
+      id: e.id, agentId: e.agentId, category: e.category,
+      ...(e.permission?.requestId ? { requestId: e.permission.requestId } : {}),
+    }));
+  }
+
+  private emitCountsIfChanged() {
+    const c = this.counts();
+    const activeEvents = this.activeAlertRefs();
+    const hostSig = (c.hosts ?? [])
+      .map(
+        (h) =>
+          `${h.serverId}|${h.hostLabel}|${h.running}:${h.question}:${h.permission}:${h.failed}:${h.completed}:${h.totalActive}|${h.authoritative ? 1 : 0}`,
+      )
+      .join(";");
+    const key = `${c.running}:${c.question}:${c.permission}:${c.failed}:${c.completed}:${c.totalActive}#${hostSig}#${JSON.stringify(activeEvents)}`;
+    if (key === this.lastBroadcastCountsKey) return;
+    this.lastBroadcastCountsKey = key;
+    const frame: WatchStreamEvent = { type: "counts", seq: this.value.seq, counts: c, activeEvents };
+    for (const listener of this.listeners) listener(frame);
+  }
+
+  setLocalLiveCounts(
+    running: number,
+    totalActive: number,
+    meta?: { serverId?: string | null; hostLabel?: string | null; livePermission?: number; liveFailed?: number },
+  ) {
+    this.rememberSelf(meta?.serverId);
+    if (meta?.hostLabel) this.liveLocalHostLabel = meta.hostLabel;
+    this.liveLocalRunning = Math.max(0, running);
+    this.liveLocalActive = Math.max(0, totalActive);
+    if (meta?.livePermission !== undefined) this.liveLocalPermission = Math.max(0, meta.livePermission);
+    if (meta?.liveFailed !== undefined) this.liveLocalFailed = Math.max(0, meta.liveFailed);
+    this.emitCountsIfChanged();
+  }
+
+  setRemoteHostSnapshots(snapshots: readonly HostLiveSnapshot[]) {
+    this.liveRemoteHosts.clear();
+    for (const snap of snapshots) {
+      if (!snap.serverId) continue;
+      this.liveRemoteHosts.set(snap.serverId, {
+        serverId: snap.serverId,
+        hostLabel: snap.hostLabel || snap.serverId,
+        running: Math.max(0, snap.running),
+        totalActive: Math.max(0, snap.totalActive),
+        livePermission: Math.max(0, snap.livePermission ?? 0),
+        liveFailed: Math.max(0, snap.liveFailed ?? 0),
+      });
+    }
+    this.emitCountsIfChanged();
+  }
+
+  private commit(change: Change) {
+    const old = this.value;
+    const draft = { ...old, seq: old.seq + 1 };
+    const event = change(draft, draft.seq);
+    draft.journal = [...old.journal, event].slice(-512);
+    const tmp = this.path + "." + randomUUID() + ".tmp";
+    try {
+      mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, JSON.stringify(draft), { mode: 0o600, flag: "wx" });
+      renameSync(tmp, this.path);
+      this.storageError = null;
+    } catch (err) {
+      const msg = errorText(err);
+      this.storageError = `状态落盘失败（仅内存生效）：${msg}`;
+      console.warn("[paseo-watch] state persist failed:", msg);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+    this.value = draft;
+    for (const listener of this.listeners) listener(event);
+    this.emitCountsIfChanged();
+  }
+
+  subscribe(since: number | undefined, push: (e: WatchStreamEvent) => Promise<void>, signal: AbortSignal) {
+    if (signal.aborted) return;
+    let queue = Promise.resolve();
+    const close = () => { this.listeners.delete(send); signal.removeEventListener("abort", close); };
+    const send = (e: WatchStreamEvent) => {
+      queue = queue.then(async () => { if (!signal.aborted && this.listeners.has(send)) await push(e); }).catch(close);
+    };
+    this.listeners.add(send);
+    signal.addEventListener("abort", close, { once: true });
+    if (since === undefined) return;
+    const { journal, events, botMessages, seq } = this.value;
+    const first = journal[0]?.seq ?? seq + 1;
+    if (since < first - 1) {
+      const retained: WatchStreamEvent[] = [];
+      for (const event of events) if (event.seq > since && event.seq < first) {
+        retained.push({ type: event.handled ? "attention_updated" : "attention", seq: event.seq, event });
+      }
+      for (const message of botMessages) if (message.seq > since && message.seq < first) {
+        retained.push({ type: "bot_message", seq: message.seq, message });
+      }
+      retained.sort((a,b) => a.seq - b.seq).forEach(send);
+    }
+    journal.filter(e => e.seq > since).forEach(send);
+  }
+
+  stale() { this.commit((_, seq) => ({ type: "snapshot_stale", seq })); }
+  getNextPatrol() { return this.value.nextPatrol; }
+  setNextPatrol(patrol: BotPatrol) {
+    const parsed = botPatrolSchema.parse(patrol);
+    this.commit((s, seq) => { s.nextPatrol = parsed; return { type: "snapshot_stale", seq }; });
+    return parsed;
+  }
+  clearNextPatrol() {
+    if (this.value.nextPatrol) this.commit((s, seq) => {
+      s.nextPatrol = null; return { type: "snapshot_stale", seq };
+    });
+  }
+  saveBotHandoff(handoff: BotHandoff) {
+    const parsed = botHandoffSchema.parse(handoff);
+    this.commit((s, seq) => { s.botHandoff = parsed; return { type: "snapshot_stale", seq }; });
+  }
+  listMemories({ query, category, key, limit = 80 }: {
+    query?: string; category?: WatchMemoryItem["category"]; key?: string; limit?: number;
+  } = {}) {
+    const needle = query?.trim().toLowerCase();
+    const keyNeedle = key?.trim().toLowerCase();
+    return this.value.memories.filter(m => (!category || m.category === category) &&
+      (!keyNeedle || m.key.toLowerCase().includes(keyNeedle)) &&
+      (!needle || [m.key, m.content, m.scope].some(s => s?.toLowerCase().includes(needle))))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, Math.max(0, Math.min(80, limit)));
+  }
+  upsertMemory(input: Pick<WatchMemoryItem, "key" | "content"> &
+    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source">>) {
+    const key = input.key.trim();
+    const previous = this.value.memories.find(m => m.key === key);
+    if (!previous && this.value.memories.length >= 80) {
+      throw new Error("持久化记忆已达 80 条上限，请先删除旧记忆后再添加");
+    }
+    const now = new Date().toISOString();
+    const memory = WatchMemoryItemSchema.parse({ ...previous, ...input, key, content: input.content.trim(),
+      scope: input.scope === undefined ? previous?.scope : input.scope.trim(),
+      id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now });
+    this.commit((s, seq) => {
+      s.memories = previous ? s.memories.map(m => m.id === previous.id ? memory : m) : [...s.memories, memory];
+      return { type: "snapshot_stale", seq };
+    });
+    return { created: !previous, memory };
+  }
+  deleteMemory({ id, key }: { id?: string; key?: string }) {
+    if (!id && !key?.trim()) throw new Error("请指定记忆 id 或 key");
+    const memory = this.value.memories.find(m => id ? m.id === id : m.key === key?.trim());
+    if (memory) this.commit((s, seq) => {
+      s.memories = s.memories.filter(m => m.id !== memory.id);
+      return { type: "snapshot_stale", seq };
+    });
+    return { deleted: !!memory, memory };
+  }
+  trim(max: number) {
+    if (this.value.events.length > max) this.commit((s, seq) => {
+      s.events = s.events.slice(0,max); return { type: "snapshot_stale", seq };
+    });
+  }
+  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max: number) {
+    const id = randomUUID();
+    this.commit((s, seq) => {
+      const event = { ...input, serverId: this.hostId(input.serverId), seq, id, createdAt: new Date().toISOString(), handled: false };
+      s.events = [event, ...s.events].slice(0, max);
+      return { type: "attention", seq, event };
+    });
+    return id;
+  }
+  workspaceName(id: string, name: string) {
+    const previous = this.value.events.find(e => e.id === id);
+    if (!previous || previous.workspaceName === name) return;
+    this.commit((s,seq) => {
+      const event = { ...previous, workspaceName: name };
+      s.events = s.events.map(e => e.id === id ? event : e);
+      return { type: "attention_updated", seq, event };
+    });
+  }
+  mark(id: string, handled: boolean, note: string, decision?: "allow"|"deny") {
+    const old = this.value.events.find(e => e.id === id);
+    if (!old) return;
+    if (old.handled === handled && (!decision || old.permission?.decision === decision)) return old;
+    const event = { ...old, handled, handledAt: handled ? new Date().toISOString() : null, handledNote: handled ? note : null };
+    if (decision && event.permission) event.permission = { ...event.permission, resolved: true, decision };
+    this.commit((s,seq) => {
+      s.events = s.events.map(e => e.id === id ? event : e);
+      return { type: "attention_updated", seq, event };
+    });
+    return event;
+  }
+  targetKey(serverId: string | null | undefined, agentId: string) {
+    return `${this.hostId(serverId) ?? "local"}:${agentId}`;
+  }
+  trackBotTarget(input: Pick<BotTrackedTarget, "agentId" | "agentTitle"> & Partial<BotTrackedTarget> &
+    { serverId?: string | null; hostLabel?: string | null }) {
+    const key = this.targetKey(input.serverId, input.agentId);
+    const entry: BotTrackedTarget = {
+      ...input,
+      serverId: this.hostId(input.serverId),
+      ownerBotId: this.value.botAgentId ?? undefined,
+      delegatedAction: input.delegatedAction,
+      initialAttention: input.initialAttention,
+      messageId: input.messageId,
+      approvalTurnId: input.approvalTurnId,
+      hostLabel: input.hostLabel ?? null,
+      agentId: input.agentId,
+      agentTitle: input.agentTitle,
+      dispatchedAt: input.dispatchedAt ?? new Date().toISOString(),
+      dispatchId: input.dispatchId ?? randomUUID(),
+      phase: input.phase ?? "accepted",
+      phaseUpdatedAt: input.phaseUpdatedAt ?? input.dispatchedAt ?? new Date().toISOString(),
+      awaitingFirstTurn: true,
+      lastForwardedKey: null,
+    };
+    this.commit((s, seq) => {
+      s.botTargets = { ...s.botTargets, [key]: entry };
+      return { type: "snapshot_stale", seq };
+    });
+    return entry;
+  }
+
+  dispatches() {
+    const entries = new Map<string, BotTrackedTarget>();
+    for (const target of [...this.recentDispatches, ...Object.values(this.value.botTargets)]) {
+      entries.set(target.dispatchId ?? this.targetKey(target.serverId, target.agentId), target);
+    }
+    for (const pending of this.pendingDispatches.values()) {
+      const current = entries.get(pending.dispatchId!);
+      entries.set(pending.dispatchId!, { ...pending, ...current, phase: "accepting" });
+    }
+    return [...entries.values()].map(t => {
+      const end = (t.phase === "completed" || t.phase === "failed") && t.phaseUpdatedAt ? Date.parse(t.phaseUpdatedAt) : Date.now();
+      return { ...t, phase: t.phase ?? "accepted", elapsedSec: Math.max(0, Math.floor((end - Date.parse(t.dispatchedAt)) / 1000)),
+        pendingPermissionsCount: t.pendingPermissionsCount ?? 0 };
+    });
+  }
+
+  adoptBotTargets(fromBotId: string | null | undefined, toBotId: string) {
+    const entries = Object.entries(this.value.botTargets).filter(([, t]) => !t.ownerBotId || t.ownerBotId === fromBotId);
+    if (!entries.length) return;
+    this.commit((s, seq) => {
+      s.botTargets = { ...s.botTargets };
+      for (const [key, target] of entries) s.botTargets[key] = { ...target, ownerBotId: toBotId };
+      return { type: "snapshot_stale", seq };
+    });
+  }
+
+  rememberFinished(target: BotTrackedTarget, phase: "completed" | "failed", blockedReason?: string) {
+    const existing = this.recentDispatches.findIndex(t => target.dispatchId ? t.dispatchId === target.dispatchId :
+      this.targetKey(t.serverId, t.agentId) === this.targetKey(target.serverId, target.agentId));
+    if (existing >= 0) this.recentDispatches.splice(existing, 1);
+    this.recentDispatches.push({ ...target, phase, blockedReason: blockedReason ?? target.blockedReason, phaseUpdatedAt:
+      target.phase === phase && target.phaseUpdatedAt ? target.phaseUpdatedAt : new Date().toISOString() });
+    if (this.recentDispatches.length > 20) this.recentDispatches.shift();
+    if (target.dispatchId) this.milestones.delete(target.dispatchId);
+    this.commit((s, seq) => {
+      s.persistedRecentDispatches = [...this.recentDispatches];
+      return { type: "snapshot_stale", seq };
+    });
+  }
+
+  updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi) {
+    const key = this.targetKey(serverId, agentId);
+    const old = this.value.botTargets[key];
+    if (!old) return;
+    const next = { ...old, ...patch };
+    if (next.phase !== old.phase) next.phaseUpdatedAt = new Date().toISOString();
+    const milestone = next.phase && ["running", "queued", "blocked_permission", "stalled"].includes(next.phase);
+    const seen = this.milestones.get(next.dispatchId ?? key) ?? new Set<string>(old.lastStatusTimelinePhase ? [old.lastStatusTimelinePhase] : []);
+    const botId = this.value.botAgentId;
+    const publish = Boolean(paseo && botId && milestone && !seen.has(next.phase!));
+    if (publish) {
+      seen.add(next.phase!);
+      this.milestones.set(next.dispatchId ?? key, seen);
+      next.lastStatusTimelinePhase = next.phase;
+    }
+    if (JSON.stringify(next) !== JSON.stringify(old)) this.commit((s, seq) => {
+      s.botTargets = { ...s.botTargets, [key]: next };
+      return { type: "snapshot_stale", seq };
+    });
+    if ((next.phase === "completed" || next.phase === "failed") && next.phase !== old.phase) {
+      this.rememberFinished(next, next.phase, next.blockedReason);
+    }
+    if (publish) void (async () => {
+      try {
+        await paseo!.agents.ref(botId!).timeline?.append?.({ id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
+          kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
+          data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
+            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined,
+            agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
+            summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })) });
+      } catch { /* Observability must never fail or wake a dispatch. */ }
+    })();
+    return next;
+  }
+
+  observeTarget(paseo: PaseoApi, serverId: string | null, agent: PaseoAgent) {
+    let target = this.getBotTarget(serverId, agent.id);
+    if (!target || target.phase === "completed" || target.phase === "failed") return;
+    const turnId = agent.activeTurn?.turnId;
+    if (turnId && (!target.queuedBehindTurn || target.activeTurnId !== turnId) &&
+        (!target.activeTurnId || target.activeTurnId !== turnId || !target.startedAt)) {
+      this.noteTargetTurnStarted(serverId, agent.id, turnId, paseo);
+      target = this.getBotTarget(serverId, agent.id);
+      if (!target) return;
+    }
+    const count = agent.pendingPermissions?.length ?? 0;
+    if (count) {
+      this.updateTarget(serverId, agent.id, { phase: "blocked_permission", pendingPermissionsCount: count,
+        blockedReason: agent.pendingPermissions[0]?.title || "等待权限审批" }, paseo);
+    } else if (target.phase === "blocked_permission" || target.phase === "stalled" && target.startedAt && turnId) {
+      this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : turnId ? "running" : "accepted",
+        pendingPermissionsCount: 0, blockedReason: undefined }, paseo);
+    } else this.updateTarget(serverId, agent.id, { pendingPermissionsCount: 0 }, paseo);
+    this.stallTarget(serverId, agent.id, paseo);
+  }
+
+  stallTarget(serverId: string | null, agentId: string, paseo: PaseoApi, offline = false) {
+    const target = this.getBotTarget(serverId, agentId);
+    if (!target || target.phase === "completed" || target.phase === "failed") return;
+    const age = Date.now() - Date.parse(target.phaseUpdatedAt ?? target.dispatchedAt);
+    if (offline || ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age > 30_000) ||
+        (target.phase === "queued" && age > 120_000)) {
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: offline ? "目标主机离线或不可用" :
+        target.queuedBehindTurn ? "排队超过 120 秒" : "受理超过 30 秒，尚未开始回合" }, paseo);
+    }
+  }
+  untrackBotTarget(serverId: string | null | undefined, agentId: string) {
+    const key = this.targetKey(serverId, agentId);
+    if (!this.value.botTargets[key]) return;
+    this.commit((s, seq) => {
+      const next = { ...s.botTargets };
+      delete next[key];
+      s.botTargets = next;
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  getBotTarget(serverId: string | null | undefined, agentId: string): BotTrackedTarget | undefined {
+    return this.value.botTargets[this.targetKey(serverId, agentId)];
+  }
+  restoreBotTarget(serverId: string | null | undefined, agentId: string, previous: BotTrackedTarget | undefined) {
+    const key = this.targetKey(serverId, agentId);
+    if (previous) {
+      this.commit((s, seq) => {
+        s.botTargets = { ...s.botTargets, [key]: previous };
+        return { type: "snapshot_stale", seq };
+      });
+    } else if (this.value.botTargets[key]) {
+      this.untrackBotTarget(serverId, agentId);
+    }
+  }
+  shouldForwardBotTarget(serverId: string | null | undefined, agentId: string, forwardKey: string): boolean {
+    const existing = this.value.botTargets[this.targetKey(serverId, agentId)];
+    return Boolean(existing && (!existing.ownerBotId || existing.ownerBotId === this.value.botAgentId) && existing.lastForwardedKey !== forwardKey);
+  }
+  /**
+   * Called on agent.turn.before. The very first turn right after a Bot dispatch belongs to the Bot;
+   * any subsequent direct turn started by the human clears the Bot callback tracker.
+   */
+  noteTargetTurnStarted(serverId: string | null | undefined, agentId: string, turnId?: string, paseo?: PaseoApi) {
+    const key = this.targetKey(serverId, agentId);
+    const existing = this.value.botTargets[key];
+    if (!existing) return;
+    if (existing.queuedBehindTurn && turnId && existing.activeTurnId === turnId) return;
+    if (existing.awaitingFirstTurn || turnId && existing.activeTurnId === turnId) {
+      this.updateTarget(serverId, agentId, { phase: "running", awaitingFirstTurn: false,
+        startedAt: existing.startedAt ?? new Date().toISOString(), activeTurnId: turnId,
+        queuedBehindTurn: false, blockedReason: undefined }, paseo);
+      return;
+    }
+    this.untrackBotTarget(serverId, agentId);
+  }
+  markBotTargetForwarded(serverId: string | null | undefined, agentId: string, forwardKey: string, consume: boolean) {
+    const key = this.targetKey(serverId, agentId);
+    const existing = this.value.botTargets[key];
+    if (!existing) return false;
+    if (existing.lastForwardedKey === forwardKey) return false;
+    if (consume) this.rememberFinished(existing, existing.phase === "failed" ? "failed" : "completed");
+    this.commit((s, seq) => {
+      const next = { ...s.botTargets };
+      if (consume) {
+        delete next[key];
+      } else {
+        next[key] = { ...existing, lastForwardedKey: forwardKey };
+      }
+      s.botTargets = next;
+      return { type: "snapshot_stale", seq };
+    });
+    return true;
+  }
+  resolveAgentEvents(agentId: string, categories: readonly WatchEventItem["category"][], note: string, serverId?: string | null) {
+    const allowed = new Set(categories);
+    const targets = this.value.events.filter(e =>
+      !e.handled &&
+      e.agentId === agentId &&
+      allowed.has(e.category) &&
+      (serverId === undefined || this.hostId(e.serverId) === this.hostId(serverId)),
+    );
+    for (const item of targets) {
+      this.mark(item.id, true, note);
+    }
+    return targets.length;
+  }
+  expireCompleted(maxAgeMinutes: number) {
+    if (maxAgeMinutes <= 0) return 0;
+    const cutoff = Date.now() - maxAgeMinutes * 60_000;
+    const staleItems = this.value.events.filter(e => {
+      if (e.handled || e.category !== "completed") return false;
+      const ts = Date.parse(e.createdAt);
+      return Number.isFinite(ts) && ts < cutoff;
+    });
+    for (const item of staleItems) {
+      this.mark(item.id, true, "超时自动归档");
+    }
+    return staleItems.length;
+  }
+  clearHandled(serverId?: string | null) {
+    const targetSid = this.hostId(serverId);
+    const keep = this.value.events.filter(e => {
+      if (!e.handled) return true;
+      return serverId !== undefined && this.hostId(e.serverId) !== targetSid;
+    });
+    const count = this.value.events.length - keep.length;
+    if (count) this.commit((s,seq) => { s.events = keep; return { type: "snapshot_stale", seq }; });
+    return count;
+  }
+  message(input: Omit<BotMessageItem, "id"|"seq"|"createdAt">) {
+    const message = { ...input, seq: this.value.seq + 1, id: randomUUID(), createdAt: new Date().toISOString() };
+    this.commit((s,seq) => {
+      s.botMessages = [...s.botMessages, message].slice(-100);
+      return { type: "bot_message", seq, message };
+    });
+    return message;
+  }
+  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig">> = {}) {
+    const status = this.status(settings);
+    if (patch.botAgentId !== undefined) status.botAgentId = patch.botAgentId;
+    if (patch.botWorkspaceId !== undefined) status.botWorkspaceId = patch.botWorkspaceId;
+    if (patch.botPersonaOverride !== undefined) status.persona = patch.botPersonaOverride ?? settings.botPersona;
+    if (patch.botConfig) {
+      const c = patch.botConfig;
+      Object.assign(status, { provider: c.provider, model: c.model || null, modeId: c.modeId || null, thinkingOptionId: c.thinkingOptionId || null });
+    }
+    this.commit((s,seq) => {
+      Object.assign(s,patch);
+      if (patch.botConfig) s.botConfigBase = this.defaults(settings);
+      return { type: "bot_status", seq, botStatus: status };
+    });
+    return status;
+  }
+}

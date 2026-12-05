@@ -1,0 +1,16 @@
+Stargaze (`paseo-watch`) adds a programmatic multi-host monitoring queue and an interactive Stargaze Bot to Paseo, with real-time alert streaming for the Stargaze Android companion app.
+
+Instead of polling conversations with an LLM, the plugin subscribes to Paseo lifecycle hooks (`agent.turn.before`, `agent.turn.after`, `agent.permission.before`, `agent.permission.after`, `agent.archive.after`) and remote host state to collect finished turns, questions, pending permission approvals, and errors with zero model token overhead.
+
+## Setup
+
+Requires Paseo 0.18.1 or later. After enabling the plugin, open **Stargaze** from the sidebar or command palette to initialize the native Stargaze Bot workspace on the host, and configure filtering, Bot defaults, memory, or local media preview directories under **Settings -> Plugins -> Stargaze**.
+
+When paired with the Stargaze Android companion app, connect using either a local network URL or Paseo's official Relay pairing link (`paseo pair --relay`). Android notifications display only the event status, conversation title, and host name, without leaking reply content.
+
+## Capabilities, data access, and limits
+
+- **Zero-token attention queue**: Tracks `permission`, `question`, `failed`, and optional `completed` events across the local daemon and connected remote hosts. Supports direct reply (steer or interrupt), one-click permission approval or denial, batch clearing, and jumping to the source conversation.
+- **Native Stargaze Bot and scheduling**: Provides a dedicated native Paseo agent equipped with `watch_*` tools to inspect host attention queues, forward replies, approve permissions, dispatch async tasks to target workspaces, schedule patrol wakeups, and read or update long-term notes.
+- **Persistent state and memory**: Stores queue events, patrol timers, dispatch tracking, and user-managed memory entries locally under `~/.paseo/paseo-watch-state.json`.
+- **Inline media previews**: Renders local images, audio, video, and PDF previews referenced by `fanframe-media` or `dsh-media` blocks, restricted by default to each conversation's working directory unless additional directories or all-path previews are explicitly enabled in plugin settings.

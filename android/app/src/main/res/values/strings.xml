@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">观星台</string>
+
+    <string name="route_lan">LAN</string>
+    <string name="route_relay">Relay</string>
+    <string name="route_public">公网</string>
+    <string name="route_offline">离线</string>
+    <string name="route_checking">探测中</string>
+
+    <string name="tab_bot_chat">星台对话</string>
+    <string name="tab_watch_queue">待关注</string>
+    <string name="status_counters_desc">对话状态概览，点击打开待关注</string>
+    <string name="host_popup_title">已连接主机 (%1$d)</string>
+    <string name="status_running_tip">正在执行</string>
+    <string name="status_question_tip">询问等待回答</string>
+    <string name="status_permission_tip">待权限审批</string>
+    <string name="status_failed_tip">执行出错</string>
+
+    <string name="pref_auto">自动</string>
+    <string name="pref_lan">仅局域网</string>
+    <string name="pref_public">仅远程</string>
+    <string name="remote_mode_relay">官方 Relay</string>
+    <string name="remote_mode_custom">自定义地址</string>
+
+    <string name="action_reload">刷新</string>
+    <string name="action_settings">设置</string>
+    <string name="action_retry">重试</string>
+    <string name="action_open_settings">打开设置</string>
+    <string name="action_fill_password">填写密码</string>
+    <string name="action_recheck_route">重新检测线路</string>
+    <string name="action_back">返回</string>
+    <string name="action_test_routes">测试连接</string>
+    <string name="action_testing_routes">测试中…</string>
+    <string name="action_save">保存配置</string>
+    <string name="action_battery_opt">忽略电池优化</string>
+    <string name="action_notification_perm">通知权限</string>
+    <string name="action_toggle_password">切换密码可见性</string>
+    <string name="action_switch_route_pref">切换线路策略</string>
+
+    <string name="settings_title">设置</string>
+    <string name="section_connection">连接地址</string>
+    <string name="section_monitor">后台监控与通知</string>
+    <string name="section_system">保活与系统权限</string>
+
+    <string name="label_lan_url">局域网地址（可选）</string>
+    <string name="hint_lan_url">http://192.168.1.100:6767</string>
+    <string name="label_remote_mode">远程连接方式</string>
+    <string name="label_relay_pairing_link">Relay 配对链接</string>
+    <string name="hint_relay_pairing_link">https://app.paseo.sh/#offer=... 或 relay://...</string>
+    <string name="hint_relay_pairing_helper">在主机运行 paseo pair --relay 获取链接并粘贴至此，无需公网 IP 或反向代理。</string>
+    <string name="label_relay_webapp_url">Relay 网页端地址</string>
+    <string name="hint_relay_webapp_url">https://app.paseo.sh</string>
+    <string name="relay_preview_valid">已识别主机 %1$s · 节点 %2$s · %3$s</string>
+    <string name="relay_preview_invalid">配对链接无效：%1$s</string>
+    <string name="label_public_url">自定义公网地址</string>
+    <string name="hint_public_url">https://paseo.example.com</string>
+    <string name="label_home_wifi">家庭 Wi-Fi 名称（可选，逗号分隔）</string>
+    <string name="hint_home_wifi">例如 HomeWiFi, HomeWiFi_5G</string>
+    <string name="label_daemon_password">主机访问密码（Host Password）</string>
+    <string name="hint_daemon_password">若主机设置了密码请在此填写（网页与后台共用）</string>
+    <string name="hint_auto_switch_rule">网络变化时自动检测：局域网连通走局域网，否则自动切至远程线路（官方 Relay 或自定义公网）。</string>
+    <string name="label_route_pref">线路切换策略</string>
+    <string name="label_lan_timeout">局域网探活超时 (ms)</string>
+    <string name="hint_lan_timeout">1800</string>
+
+    <string name="label_monitor_status">当前服务状态</string>
+    <string name="label_bg_monitor">启用后台常驻监控</string>
+    <string name="label_notify_permission">待权限审批通知</string>
+    <string name="label_notify_question">等待回答通知</string>
+    <string name="label_notify_failed">执行出错通知</string>
+    <string name="label_notify_completed">回合完成通知</string>
+    <string name="label_dark_chrome">优化暗色滚动条与焦点表现</string>
+
+    <string name="state_stopped">已停止</string>
+    <string name="state_connecting">连接中</string>
+    <string name="state_connected">已连接</string>
+    <string name="state_auth_failed">认证失败</string>
+    <string name="state_disconnected">已断开</string>
+
+    <string name="error_no_url">请至少填写局域网地址，或配置官方 Relay 配对链接 / 自定义公网地址。</string>
+    <string name="error_invalid_url">地址需以 http:// 或 https:// 开头。</string>
+    <string name="error_invalid_relay_link">Relay 配对链接无效，请粘贴完整的 https://app.paseo.sh/#offer=... 或 relay://... 链接。</string>
+    <string name="error_invalid_timeout">探活超时需为 300 至 15000 之间的整数。</string>
+    <string name="msg_config_saved">配置已保存</string>
+    <string name="msg_offline_default">暂未连通任何 Paseo 地址，请检查网络或配置官方 Relay / 局域网地址。</string>
+    <string name="msg_password_required">主机已设置访问密码，请前往设置填写密码。</string>
+    <string name="msg_password_incorrect">主机访问密码校验失败，请前往设置核对。</string>
+    <string name="msg_battery_already_ignored">已加入电池优化白名单</string>
+    <string name="msg_notif_granted">通知权限已开启</string>
+    <string name="msg_notif_denied">通知权限未开启</string>
+    <string name="download_channel">文件下载</string>
+    <string name="download_saved">已保存到下载目录：%1$s</string>
+    <string name="download_open">打开</string>
+    <string name="download_failed">下载失败，请重试。</string>
+    <string name="download_open_failed">没有应用可以打开这个文件。</string>
+    <string name="download_open_chooser">选择打开方式</string>
+    <string name="download_install_permission">请开启「允许来自此来源的应用」以安装 APK</string>
+    <string name="download_permission_denied">需要存储权限才能保存到下载目录。</string>
+    <string name="section_appearance">外观</string>
+    <string name="app_theme_system">跟随系统</string>
+    <string name="app_theme_dark">深色</string>
+    <string name="app_theme_light">浅色</string>
+</resources>

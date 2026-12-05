@@ -1,0 +1,79 @@
+<p align="center">
+  <img src="plugin/assets/icon.png" alt="Stargaze Logo" width="96" />
+</p>
+
+<h1 align="center">观星台 · Stargaze (paseo-watch)</h1>
+
+<p align="center">
+  零 Token 消耗的多主机 Paseo 对话监控插件 + 支持官方 Relay 与局域网自动切线的 Android 伴侣端
+</p>
+
+---
+
+## 核心特性
+
+- **零消耗值班监控**：基于 Paseo 生命周期钩子程序性监听本机与远端主机 Agent 的**权限审批 / 等待回答 / 执行出错 / 回合完成**，平时不调用 LLM。
+- **统一待关注队列 & 原生观星 Bot**：支持在「待关注」视图一键批准/拒绝权限、直回指定对话（插话 / 打断），或交由可自由切换模型的原生观星 Bot 异步派活与定时巡检。
+- **官方 Relay + 局域网自动切线**：Android 端原生支持 Paseo 官方 Relay 配对链接（端到端加密 `Noise_NK` + `app.paseo.sh`）与局域网直连，网络变化时自动探活切换，也可自定义公网反代地址。
+- **隐私安全的后台推送**：Android 前台常驻服务实时接收事件并弹出通知；**通知仅显示状态、对话标题与主机名称**，不暴露回复正文。
+- **顶部多主机实时状态栏 & 主题继承**：完整加载 Paseo Web UI 与已安装的主题插件（如 FanFrame），顶部实时显示各主机运行/提问/审批/出错计数。
+
+## 目录结构
+
+- `plugin/` — Paseo 插件（`paseo-watch`），含服务端钩子、Bot 工具、React Native UI 与 Logo 资源（`assets/icon.png`）。
+- `android/` — 原生 Android（Kotlin + WebView + OkHttp Relay E2EE）工程与 Docker 一键构建脚本。
+
+## 快速开始
+
+### 1. 安装 Paseo 插件
+
+```bash
+# 从 GitHub 安装
+paseo plugin install AngleNaris/paseo-watch:plugin --id paseo-watch
+
+# 或从本地源码目录安装
+paseo plugin install ./plugin --id paseo-watch
+```
+
+安装后在 Paseo 侧边栏打开 **观星台** 即可使用；可在 **设置 -> 插件 -> 观星台** 调整事件过滤、Bot 默认模型与媒体目录权限。
+
+### 2. 配置 Android 伴侣端（推荐官方 Relay）
+
+1. 在运行 Paseo Daemon 的主机上生成官方 Relay 配对链接：
+   ```bash
+   paseo pair --relay
+   ```
+2. 安装并打开观星台 Android APP，进入右上角 **设置**：
+   - **远程连接方式** 选择 **官方 Relay**（默认），将 `https://app.paseo.sh/#offer=...` 或 `relay://...` 配对链接粘贴到 **Relay 配对链接**。
+   - 如需回家自动走内网直连，可同时填写 **局域网地址**（如 `http://192.168.1.100:6767`）；若使用自建反向代理，可切换为 **自定义地址**。
+   - 若主机开启了访问密码，填写 **主机访问密码**，点击 **测试连接** 验证后 **保存配置**。
+
+## 从源码构建与验证
+
+### 插件检查与测试
+
+```bash
+cd plugin
+npm install
+npm run typecheck
+node --test tests/*.test.mjs
+```
+
+### Android APK 构建（无需本机安装 Android SDK）
+
+```bash
+# 仅构建 Debug APK
+docker build -f android/Dockerfile.build --output type=local,dest=android/app/build/outputs/apk/debug android
+```
+
+输出产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`，通过 USB 调试安装：
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+## 数据与隐私说明
+
+- 插件事件流、巡检计划与持久化记忆仅保存在本机 `~/.paseo/paseo-watch-state.json`。
+- Android 端通过官方 Relay 连接时遵循 Paseo 端到端加密（`Noise_NK_25519_ChaChaPoly_SHA256` / `crypto_box`），主机密码仅存于本机应用私有存储。
+- Android 通知栏仅输出事件状态、对话标题与主机名，不携带对话或回复正文内容。

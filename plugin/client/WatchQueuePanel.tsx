@@ -1,0 +1,1891 @@
+import {
+  type PluginScreenProps,
+  useComposers,
+  useRpc,
+} from "@getpaseo/plugin/client";
+import {
+  Icon,
+  Loading,
+  Modal,
+  ScrollView,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Image,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import {
+  getWatchStateRpc,
+  type ProviderOption,
+  type WatchEventItem,
+  type WatchMemoryCategory,
+  type WatchMemoryItem,
+} from "../shared/contracts";
+import { EventCard } from "./EventCard";
+import { IconTooltipButton } from "./IconTooltipButton";
+import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import { useWatchStore } from "./useWatchStore";
+import {
+  type ActiveTurnBehavior,
+  EVENT_FILTER_TABS,
+  type EventFilterKey,
+  extractErrorMessage,
+  filterWatchEvents,
+} from "./watchTypes";
+import {
+  bindWebPasteFiles,
+  disableWebScrollAnchoring,
+  isWebTopTabsMounted,
+  navigateWatchHostSurface,
+  notifyAndroidActiveWatchEvents,
+  notifyAndroidWatchCounts,
+  notifyAndroidWatchRoute,
+  pickWebReplyAttachments,
+  processWebFilesToReplyAttachments,
+  type PickedReplyAttachment,
+  updateWebTopTabsTheme,
+} from "./web";
+
+export interface WatchQueuePanelProps extends PluginScreenProps {
+  onRegisterDirectBotOpener?: (fn: ((agentId: string) => void) | null) => void;
+}
+
+function formatAttachmentSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function pickSafeDefaultMode(modes: ReadonlyArray<{ id: string }>): string {
+  const safePreferred = modes.find((m) => m.id === "auto" || m.id === "default");
+  if (safePreferred) return safePreferred.id;
+  const nonDangerous = modes.find(
+    (m) => m.id !== "full-access" && m.id !== "bypassPermissions",
+  );
+  return nonDangerous?.id ?? modes[0]?.id ?? "";
+}
+
+export function WatchQueuePanel({
+  theme,
+  host,
+  layout,
+  navigation,
+  onRegisterDirectBotOpener,
+}: WatchQueuePanelProps) {
+  const toast = useToast();
+  const getWatchState = useRpc(getWatchStateRpc);
+  const {
+    state,
+    isLoading,
+    isFetching,
+    loadError,
+    subscription,
+    refetch,
+    replyMutation,
+    resolvePermissionMutation,
+    dismissEventMutation,
+    clearHandledMutation,
+    ensureNativeBotMutation,
+    saveBotPersonaMutation,
+    upsertMemoryMutation,
+    deleteMemoryMutation,
+  } = useWatchStore(host.id);
+
+  const [filter, setFilter] = useState<EventFilterKey>("pending");
+  const [hostFilter, setHostFilter] = useState<string>("all");
+  const [openDropdown, setOpenDropdown] = useState<"status" | "host" | null>(null);
+  const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
+  const [inlineDraft, setInlineDraft] = useState("");
+  const [inlineAttachments, setInlineAttachments] = useState<PickedReplyAttachment[]>([]);
+  const [inlineBehavior, setInlineBehavior] = useState<ActiveTurnBehavior>("steer");
+  const [inlineInputFocused, setInlineInputFocused] = useState(false);
+  const scrollRef = useRef<unknown>(null);
+  const inlineBoxRef = useRef<unknown>(null);
+  const inlineInputRef = useRef<unknown>(null);
+  const draftSessionRef = useRef<{ hostId: string; eventId: string | null; gen: number }>({
+    hostId: host.id,
+    eventId: null,
+    gen: 0,
+  });
+  const pendingBotPromptRef = useRef<{ botAgentId: string; text: string } | null>(null);
+  const [resolvingMap, setResolvingMap] = useState<Record<string, "allow" | "deny">>({});
+  const [dismissingMap, setDismissingMap] = useState<Record<string, boolean>>({});
+  const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
+  const [personaOpen, setPersonaOpen] = useState(false);
+  const [personaDraft, setPersonaDraft] = useState("");
+  const [providerOptions, setProviderOptions] = useState<ProviderOption[]>([]);
+  const [providerDraft, setProviderDraft] = useState("");
+  const [modelDraft, setModelDraft] = useState("");
+  const [modeDraft, setModeDraft] = useState("");
+  const [loadingProviders, setLoadingProviders] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
+
+  const botAgentId = state?.botStatus.botAgentId ?? null;
+  // Never fall back to `{ focused: true }`: only bind to the verified Duty Bot agent composer.
+  const botSelector = useMemo(
+    () => ({ agentId: botAgentId ?? "__paseo_watch_no_bot__" } as const),
+    [botAgentId],
+  );
+  const botComposers = useComposers(botSelector);
+
+  useEffect(() => {
+    const pending = pendingBotPromptRef.current;
+    if (!pending || !botAgentId || pending.botAgentId !== botAgentId) return;
+    const composer = botComposers[0];
+    if (!composer) return;
+    pendingBotPromptRef.current = null;
+    composer.insertText(pending.text);
+    void composer.focus().catch(() => {});
+    toast.show("已填入观星 Bot 输入框", { variant: "info" });
+  }, [botAgentId, botComposers, toast]);
+
+  useEffect(() => {
+    draftSessionRef.current = {
+      hostId: host.id,
+      eventId: null,
+      gen: draftSessionRef.current.gen + 1,
+    };
+    setInlineReplyEventId(null);
+    setInlineDraft("");
+    setInlineAttachments([]);
+  }, [host.id]);
+
+  useEffect(() => {
+    if (!personaOpen) return;
+    setPersonaDraft(state?.botStatus.persona ?? "");
+    setProviderDraft(state?.botStatus.provider ?? "");
+    setModelDraft(state?.botStatus.model ?? "");
+    setModeDraft(state?.botStatus.modeId ?? "");
+    let cancelled = false;
+    setLoadingProviders(true);
+    void getWatchState({ includeProviders: true })
+      .then((full) => {
+        if (!cancelled) setProviderOptions(full.providers);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingProviders(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    getWatchState,
+    personaOpen,
+    state?.botStatus.modeId,
+    state?.botStatus.model,
+    state?.botStatus.persona,
+    state?.botStatus.provider,
+  ]);
+
+  const activeProviderOption = useMemo(
+    () => providerOptions.find((p) => p.id === providerDraft) ?? null,
+    [providerDraft, providerOptions],
+  );
+
+  const events = state?.events ?? [];
+  const unreadCount = state?.unreadCount ?? 0;
+  const [webTopTabsActive, setWebTopTabsActive] = useState(() => isWebTopTabsMounted());
+
+  useEffect(() => {
+    const syncTopTabs = () => setWebTopTabsActive(isWebTopTabsMounted());
+    syncTopTabs();
+    const timer = setTimeout(syncTopTabs, 250);
+    return () => clearTimeout(timer);
+  }, [host.id]);
+
+  useEffect(() => {
+    disableWebScrollAnchoring(scrollRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!onRegisterDirectBotOpener) return;
+    if (navigation?.openAgent) {
+      onRegisterDirectBotOpener((agentId: string) => {
+        navigation.openAgent({ agentId, serverId: host.id, focusHost: true });
+      });
+    } else {
+      onRegisterDirectBotOpener(null);
+    }
+    return () => {
+      onRegisterDirectBotOpener(null);
+    };
+  }, [host.id, navigation, onRegisterDirectBotOpener]);
+
+  // Allow pasting screenshots/files directly into the inline card reply composer on web.
+  useEffect(() => {
+    if (Platform.OS !== "web" || !inlineReplyEventId) return;
+    const snap = { ...draftSessionRef.current };
+    return bindWebPasteFiles(inlineBoxRef.current, (files) => {
+      void processWebFilesToReplyAttachments(files).then(({ items, errors }) => {
+        const cur = draftSessionRef.current;
+        if (cur.gen !== snap.gen || cur.hostId !== snap.hostId || cur.eventId !== snap.eventId) {
+          return;
+        }
+        if (items.length > 0) {
+          setInlineAttachments((prev) => [...prev, ...items].slice(0, 8));
+        }
+        if (errors.length > 0) {
+          toast.error(errors[0]!);
+        }
+      });
+    });
+  }, [inlineReplyEventId, toast]);
+
+  // Auto-scroll and focus the inline reply input whenever a card's Reply button opens it.
+  useEffect(() => {
+    if (!inlineReplyEventId) return;
+    let cancelled = false;
+    const locateAndFocus = () => {
+      if (cancelled) return;
+      const box = inlineBoxRef.current as {
+        scrollIntoView?: (opts: { block?: string; behavior?: string }) => void;
+        querySelector?: (sel: string) => {
+          focus?: (opts?: { preventScroll?: boolean }) => void;
+          value?: string;
+          setSelectionRange?: (start: number, end: number) => void;
+        } | null;
+      } | null;
+      const inputEl = inlineInputRef.current as {
+        focus?: (opts?: { preventScroll?: boolean }) => void;
+        setSelectionRange?: (start: number, end: number) => void;
+        value?: string;
+      } | null;
+
+      if (Platform.OS === "web") {
+        try {
+          box?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+        } catch {
+          // Ignore scroll fallback errors on older webviews.
+        }
+      }
+
+      const targetInput =
+        typeof inputEl?.focus === "function"
+          ? inputEl
+          : box?.querySelector?.("textarea,input") ?? null;
+      if (targetInput && typeof targetInput.focus === "function") {
+        try {
+          targetInput.focus({ preventScroll: true });
+        } catch {
+          targetInput.focus();
+        }
+        if (typeof targetInput.setSelectionRange === "function" && typeof targetInput.value === "string") {
+          const len = targetInput.value.length;
+          targetInput.setSelectionRange(len, len);
+        }
+      }
+    };
+
+    const timer = setTimeout(locateAndFocus, 24);
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => locateAndFocus())
+        : 0;
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (raf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(raf);
+      }
+    };
+  }, [inlineReplyEventId]);
+
+  useEffect(() => {
+    updateWebTopTabsTheme(theme.colors);
+  }, [theme.colors]);
+
+  useEffect(() => {
+    notifyAndroidWatchRoute(host.id, state?.botStatus.botWorkspaceId, unreadCount);
+    notifyAndroidWatchCounts(state?.counts, { serverId: host.id, hostLabel: host.label });
+    notifyAndroidActiveWatchEvents(state?.events);
+  }, [host.id, host.label, state?.botStatus.botWorkspaceId, state?.counts, state?.events, unreadCount]);
+  const monitoredHosts = useMemo(
+    () => state?.counts.hosts ?? [],
+    [state?.counts.hosts],
+  );
+  const localServerId = useMemo(
+    () => monitoredHosts.find((h) => h.authoritative)?.serverId ?? host.id,
+    [host.id, monitoredHosts],
+  );
+  const hostScopedEvents = useMemo(() => {
+    if (hostFilter === "all") return events;
+    return events.filter((item) => {
+      const sid = item.serverId ?? localServerId;
+      return sid === hostFilter;
+    });
+  }, [events, hostFilter, localServerId]);
+  const filteredEvents = useMemo(
+    () => filterWatchEvents(hostScopedEvents, filter),
+    [filter, hostScopedEvents],
+  );
+  const handledCount = useMemo(
+    () => hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 1 : 0), 0),
+    [hostScopedEvents],
+  );
+
+  useEffect(() => {
+    if (hostFilter !== "all" && monitoredHosts.length > 0 && !monitoredHosts.some((h) => h.serverId === hostFilter)) {
+      setHostFilter("all");
+    }
+  }, [hostFilter, monitoredHosts]);
+  const canOpenAgent = Boolean(navigation?.openAgent);
+
+  const handleResolvePermission = useCallback(
+    async (event: WatchEventItem, decision: "allow" | "deny") => {
+      if (!event.permission) return;
+      setResolvingMap((prev) => ({ ...prev, [event.id]: decision }));
+      setCardErrors((prev) => {
+        const next = { ...prev };
+        delete next[event.id];
+        return next;
+      });
+      try {
+        const result = await resolvePermissionMutation.mutateAsync({
+          agentId: event.agentId,
+          serverId: event.serverId ?? undefined,
+          requestId: event.permission.requestId,
+          decision,
+          eventId: event.id,
+        });
+        if (!result.ok) {
+          setCardErrors((prev) => ({
+            ...prev,
+            [event.id]: result.error ?? "权限处理失败",
+          }));
+          return;
+        }
+        toast.show(decision === "allow" ? "已批准权限请求" : "已拒绝权限请求", {
+          variant: "success",
+        });
+      } catch (err) {
+        setCardErrors((prev) => ({
+          ...prev,
+          [event.id]: extractErrorMessage(err, "权限处理失败"),
+        }));
+      } finally {
+        setResolvingMap((prev) => {
+          const next = { ...prev };
+          delete next[event.id];
+          return next;
+        });
+      }
+    },
+    [resolvePermissionMutation, toast],
+  );
+
+  const handleToggleHandled = useCallback(
+    async (event: WatchEventItem) => {
+      setDismissingMap((prev) => ({ ...prev, [event.id]: true }));
+      try {
+        await dismissEventMutation.mutateAsync({
+          eventId: event.id,
+          handled: !event.handled,
+        });
+      } catch (err) {
+        setCardErrors((prev) => ({
+          ...prev,
+          [event.id]: extractErrorMessage(err, "更新状态失败"),
+        }));
+      } finally {
+        setDismissingMap((prev) => {
+          const next = { ...prev };
+          delete next[event.id];
+          return next;
+        });
+      }
+    },
+    [dismissEventMutation],
+  );
+
+  const handleClearHandled = useCallback(async () => {
+    try {
+      const res = await clearHandledMutation.mutateAsync({
+        serverId: hostFilter === "all" ? null : hostFilter,
+      });
+      if (res.ok && res.removedCount > 0) {
+        toast.show(`已清理 ${res.removedCount} 条已处理记录`, { variant: "info" });
+      }
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "清理失败"));
+    }
+  }, [clearHandledMutation, hostFilter, toast]);
+
+  const handlePickInlineAttachments = useCallback(async () => {
+    const snap = { ...draftSessionRef.current };
+    const { items, errors } = await pickWebReplyAttachments();
+    const cur = draftSessionRef.current;
+    if (cur.gen !== snap.gen || cur.hostId !== snap.hostId || cur.eventId !== snap.eventId) {
+      return;
+    }
+    if (items.length > 0) {
+      setInlineAttachments((prev) => [...prev, ...items].slice(0, 8));
+    }
+    if (errors.length > 0) {
+      toast.error(errors[0]!);
+    }
+  }, [toast]);
+
+  const handleInlineReplySubmit = useCallback(
+    async (event: WatchEventItem) => {
+      const trimmed = inlineDraft.trim();
+      const hasAttachments = inlineAttachments.length > 0;
+      if ((!trimmed && !hasAttachments) || replyMutation.isPending) return;
+      setCardErrors((prev) => {
+        const next = { ...prev };
+        delete next[event.id];
+        return next;
+      });
+      const images = inlineAttachments
+        .filter((a) => a.kind === "image" && a.dataBase64)
+        .map((a) => ({ data: a.dataBase64!, mimeType: a.mimeType, name: a.name }));
+      const files = inlineAttachments
+        .filter((a) => a.kind === "file" && (a.dataBase64 || typeof a.textContent === "string"))
+        .map((a) => ({
+          fileName: a.name,
+          mimeType: a.mimeType,
+          size: a.size,
+          ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
+          ...(typeof a.textContent === "string" ? { textContent: a.textContent } : {}),
+        }));
+      try {
+        const res = await replyMutation.mutateAsync({
+          agentId: event.agentId,
+          serverId: event.serverId ?? undefined,
+          message: trimmed,
+          eventId: event.id,
+          activeTurnBehavior: inlineBehavior,
+          ...(images.length > 0 ? { images } : {}),
+          ...(files.length > 0 ? { files } : {}),
+        });
+        if (!res.ok) {
+          setCardErrors((prev) => ({ ...prev, [event.id]: res.error ?? "发送失败" }));
+          return;
+        }
+        draftSessionRef.current = {
+          hostId: host.id,
+          eventId: null,
+          gen: draftSessionRef.current.gen + 1,
+        };
+        setInlineDraft("");
+        setInlineAttachments([]);
+        setInlineReplyEventId(null);
+        toast.show(`已回复 ${event.agentTitle}`, { variant: "success" });
+      } catch (err) {
+        setCardErrors((prev) => ({
+          ...prev,
+          [event.id]: extractErrorMessage(err, "发送失败"),
+        }));
+      }
+    },
+    [host.id, inlineAttachments, inlineBehavior, inlineDraft, replyMutation, toast],
+  );
+
+  const handleHandToNativeBot = useCallback(
+    async (event: WatchEventItem) => {
+      try {
+        let targetBotId = botAgentId;
+        if (!targetBotId) {
+          const ensured = await ensureNativeBotMutation.mutateAsync({});
+          targetBotId = ensured.botAgentId;
+        }
+        const hostPrefix = event.hostLabel ? `${event.hostLabel} / ` : "";
+        const serverPart = event.serverId ? ` | serverId=${event.serverId}` : "";
+        const promptSnippet = `[处理事件：${hostPrefix}${event.agentTitle} | agentId=${event.agentId}${serverPart} | eventId=${event.id}]\n`;
+        const targetComposer = targetBotId && targetBotId === botAgentId ? botComposers[0] : undefined;
+        if (targetComposer) {
+          targetComposer.insertText(promptSnippet);
+          await targetComposer.focus().catch(() => {});
+          toast.show("已填入观星 Bot 输入框", { variant: "info" });
+          return;
+        }
+        if (targetBotId && navigation?.openAgent) {
+          pendingBotPromptRef.current = { botAgentId: targetBotId, text: promptSnippet };
+          navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
+          toast.show("已切换到星台对话", { variant: "info" });
+        }
+      } catch (err) {
+        toast.error(extractErrorMessage(err, "转交观星 Bot 失败"));
+      }
+    },
+    [botAgentId, botComposers, ensureNativeBotMutation, host.id, navigation, toast],
+  );
+
+  const handleSavePersona = useCallback(
+    async (recreateBot: boolean) => {
+      try {
+        const providerChanged =
+          Boolean(providerDraft) &&
+          (providerDraft !== (state?.botStatus.provider ?? "") ||
+            modelDraft !== (state?.botStatus.model ?? "") ||
+            modeDraft !== (state?.botStatus.modeId ?? ""));
+
+        const res = await saveBotPersonaMutation.mutateAsync({
+          persona: personaDraft.trim(),
+          recreateBot: recreateBot || providerChanged,
+          ...(providerChanged
+            ? {
+                provider: providerDraft,
+                model: modelDraft,
+                modeId: modeDraft,
+                thinkingOptionId: state?.botStatus.thinkingOptionId ?? "",
+              }
+            : {}),
+        });
+        if (!res.ok) {
+          toast.error(res.error ?? "保存设定失败");
+          return;
+        }
+        setPersonaOpen(false);
+        toast.show(
+          recreateBot || providerChanged
+            ? "已保存并重建观星台 Bot 会话"
+            : "Bot 设定已保存（下次重建生效）",
+          { variant: "success" },
+        );
+        if ((recreateBot || providerChanged) && res.botAgentId && navigation?.openAgent) {
+          navigation.openAgent({ agentId: res.botAgentId, serverId: host.id, focusHost: true });
+        }
+      } catch (err) {
+        toast.error(extractErrorMessage(err, "保存设定失败"));
+      }
+    },
+    [
+      host.id,
+      modeDraft,
+      modelDraft,
+      navigation,
+      personaDraft,
+      providerDraft,
+      saveBotPersonaMutation,
+      state?.botStatus.modeId,
+      state?.botStatus.model,
+      state?.botStatus.provider,
+      state?.botStatus.thinkingOptionId,
+      toast,
+    ],
+  );
+
+  const handleOpenNativeBot = useCallback(async () => {
+    try {
+      const res = await ensureNativeBotMutation.mutateAsync({});
+      if (res.botAgentId && navigation?.openAgent) {
+        navigation.openAgent({ agentId: res.botAgentId });
+      }
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "打开观星 Bot 失败"));
+    }
+  }, [ensureNativeBotMutation, navigation, toast]);
+
+  const handleSaveMemory = useCallback(
+    async (input: {
+      key: string;
+      content: string;
+      category: WatchMemoryCategory;
+      scope?: string;
+    }): Promise<boolean> => {
+      try {
+        const res = await upsertMemoryMutation.mutateAsync(input);
+        if (!res.ok) {
+          toast.error(res.error ?? "保存记忆失败");
+          return false;
+        }
+        toast.show(res.created ? "已写入持久化记忆" : "已更新持久化记忆", {
+          variant: "success",
+        });
+        return true;
+      } catch (err) {
+        toast.error(extractErrorMessage(err, "保存记忆失败"));
+        return false;
+      }
+    },
+    [toast, upsertMemoryMutation],
+  );
+
+  const handleDeleteMemory = useCallback(
+    async (item: WatchMemoryItem) => {
+      setDeletingMemoryId(item.id);
+      try {
+        const res = await deleteMemoryMutation.mutateAsync({ id: item.id, key: item.key });
+        if (!res.ok) {
+          toast.error(res.error ?? "删除记忆失败");
+          return;
+        }
+        toast.show(`已移除记忆 ${item.key}`, { variant: "info" });
+      } catch (err) {
+        toast.error(extractErrorMessage(err, "删除记忆失败"));
+      } finally {
+        setDeletingMemoryId((prev) => (prev === item.id ? null : prev));
+      }
+    },
+    [deleteMemoryMutation, toast],
+  );
+
+  if (isLoading && !state) {
+    return (
+      <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
+        <Loading />
+      </View>
+    );
+  }
+
+  const toolbarActionsEl = (
+    <View style={styles.toolbarActions}>
+      <IconTooltipButton
+        theme={theme}
+        icon="SlidersHorizontal"
+        tooltip="观星台 Bot 设定（切换 Provider / 人格）"
+        onPress={() => setPersonaOpen(true)}
+      />
+
+      {handledCount > 0 ? (
+        <IconTooltipButton
+          theme={theme}
+          icon="CheckCheck"
+          tooltip={hostFilter === "all" ? "清理全部已处理事件" : "清理当前主机已处理事件"}
+          disabled={clearHandledMutation.isPending}
+          loading={clearHandledMutation.isPending}
+          onPress={() => {
+            void handleClearHandled();
+          }}
+        />
+      ) : null}
+
+      <IconTooltipButton
+        theme={theme}
+        icon="RefreshCw"
+        tooltip="刷新待关注队列"
+        disabled={isFetching}
+        loading={isFetching}
+        onPress={() => {
+          void refetch();
+        }}
+      />
+    </View>
+  );
+
+  return (
+    <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
+      {!webTopTabsActive ? (
+        <View
+          style={[
+            styles.viewTabBar,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+              paddingHorizontal: layout.compact ? 10 : 12,
+            },
+          ]}
+        >
+          <View style={styles.viewTabs}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="切换到星台对话"
+              onPress={() => {
+                void handleOpenNativeBot();
+              }}
+              style={({ pressed }) => [
+                styles.viewTab,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <Icon name="Bot" size={13} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.viewTabText, { color: theme.colors.foregroundMuted }]}>
+                星台对话
+              </Text>
+            </Pressable>
+
+            <View
+              style={[
+                styles.viewTab,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.accent,
+                },
+              ]}
+            >
+              <Icon name="Bell" size={13} color={theme.colors.foreground} />
+              <Text
+                style={[
+                  styles.viewTabText,
+                  { color: theme.colors.foreground, fontWeight: "600" },
+                ]}
+              >
+                {unreadCount > 0 ? `待关注 (${unreadCount})` : "待关注"}
+              </Text>
+            </View>
+          </View>
+
+          {toolbarActionsEl}
+        </View>
+      ) : null}
+
+      <View
+        style={[
+          styles.headerBar,
+          {
+            borderBottomColor: theme.colors.border,
+            paddingHorizontal: layout.compact ? 10 : 12,
+          },
+        ]}
+      >
+        <View style={styles.dropdownTriggers}>
+          {(() => {
+            const activeTab = EVENT_FILTER_TABS.find((t) => t.key === filter) ?? EVENT_FILTER_TABS[0]!;
+            const activeCount =
+              filter === "pending"
+                ? hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0)
+                : filter === "all"
+                  ? hostScopedEvents.length
+                  : hostScopedEvents.reduce(
+                      (acc, item) => acc + (!item.handled && item.category === filter ? 1 : 0),
+                      0,
+                    );
+            const isOpen = openDropdown === "status";
+            return (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="筛选状态"
+                  onPress={() => setOpenDropdown((prev) => (prev === "status" ? null : "status"))}
+                  style={[
+                    styles.dropdownBtn,
+                    {
+                      backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownBtnText, { color: theme.colors.foreground }]}
+                >
+                  {activeCount > 0 ? `${activeTab.label} ${activeCount}` : activeTab.label}
+                </Text>
+                <Icon
+                  name={isOpen ? "ChevronUp" : "ChevronDown"}
+                  size={12}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            );
+          })()}
+
+          {monitoredHosts.length > 1
+            ? (() => {
+                const selectedHost =
+                  hostFilter === "all"
+                    ? null
+                    : monitoredHosts.find((h) => h.serverId === hostFilter) ?? null;
+                const hostBtnLabel = selectedHost
+                  ? selectedHost.hostLabel
+                  : `全部主机 (${monitoredHosts.length})`;
+                const isOpen = openDropdown === "host";
+                return (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="筛选主机"
+                      onPress={() => setOpenDropdown((prev) => (prev === "host" ? null : "host"))}
+                      style={[
+                        styles.dropdownBtn,
+                        styles.hostDropdownBtn,
+                        {
+                          backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.dropdownBtnText, { color: theme.colors.foreground }]}
+                    >
+                      {hostBtnLabel}
+                    </Text>
+                    <Icon
+                      name={isOpen ? "ChevronUp" : "ChevronDown"}
+                      size={12}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                );
+              })()
+            : null}
+        </View>
+
+        {webTopTabsActive ? toolbarActionsEl : null}
+      </View>
+
+      {openDropdown ? (
+        <View style={[styles.dropdownOverlay, { top: webTopTabsActive ? 41 : 83 }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭下拉菜单"
+            onPress={() => setOpenDropdown(null)}
+            style={styles.dropdownBackdrop}
+          />
+          <View
+            style={[
+              styles.dropdownMenu,
+              {
+                left: layout.compact ? 10 : 12,
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            {openDropdown === "status"
+              ? EVENT_FILTER_TABS.map((tab, idx) => {
+                  const active = filter === tab.key;
+                  const count =
+                    tab.key === "pending"
+                      ? hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0)
+                      : tab.key === "all"
+                        ? hostScopedEvents.length
+                        : hostScopedEvents.reduce(
+                            (acc, item) => acc + (!item.handled && item.category === tab.key ? 1 : 0),
+                            0,
+                          );
+                  return (
+                    <Pressable
+                      key={tab.key}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setFilter(tab.key);
+                        setOpenDropdown(null);
+                      }}
+                      style={[
+                        styles.dropdownItem,
+                        idx > 0 ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : null,
+                        { backgroundColor: active ? theme.colors.surface2 : "transparent" },
+                      ]}
+                    >
+                      <View style={styles.dropdownItemLeft}>
+                        <Text
+                          style={[
+                            styles.dropdownCheck,
+                            { color: active ? theme.colors.accent : "transparent" },
+                          ]}
+                        >
+                          ✓
+                        </Text>
+                        <Text
+                          style={[
+                            styles.dropdownItemLabel,
+                            {
+                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                              fontWeight: active ? "600" : "400",
+                            },
+                          ]}
+                        >
+                          {tab.label}
+                        </Text>
+                      </View>
+                      <Text
+                        style={[
+                          styles.dropdownItemMeta,
+                          { color: count > 0 ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {String(count)}
+                      </Text>
+                    </Pressable>
+                  );
+                })
+              : (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setHostFilter("all");
+                        setOpenDropdown(null);
+                      }}
+                      style={[
+                        styles.dropdownItem,
+                        { backgroundColor: hostFilter === "all" ? theme.colors.surface2 : "transparent" },
+                      ]}
+                    >
+                      <View style={styles.dropdownItemLeft}>
+                        <Text
+                          style={[
+                            styles.dropdownCheck,
+                            { color: hostFilter === "all" ? theme.colors.accent : "transparent" },
+                          ]}
+                        >
+                          ✓
+                        </Text>
+                        <Text
+                          style={[
+                            styles.dropdownItemLabel,
+                            {
+                              color:
+                                hostFilter === "all"
+                                  ? theme.colors.foreground
+                                  : theme.colors.foregroundMuted,
+                              fontWeight: hostFilter === "all" ? "600" : "400",
+                            },
+                          ]}
+                        >
+                          {`全部主机 (${monitoredHosts.length})`}
+                        </Text>
+                      </View>
+                    </Pressable>
+                    {monitoredHosts.map((h) => {
+                      const active = hostFilter === h.serverId;
+                      const pending = h.question + h.permission + h.failed + h.completed;
+                      const metaParts: string[] = [];
+                      if (h.running > 0) metaParts.push(`运行 ${h.running}`);
+                      if (pending > 0) metaParts.push(`待处理 ${pending}`);
+                      const statusText = metaParts.length > 0 ? metaParts.join(" · ") : "空闲";
+                      return (
+                        <Pressable
+                          key={h.serverId}
+                          accessibilityRole="button"
+                          onPress={() => {
+                            setHostFilter(h.serverId);
+                            setOpenDropdown(null);
+                          }}
+                          style={[
+                            styles.dropdownItem,
+                            {
+                              borderTopWidth: 1,
+                              borderTopColor: theme.colors.border,
+                              backgroundColor: active ? theme.colors.surface2 : "transparent",
+                            },
+                          ]}
+                        >
+                          <View style={styles.dropdownItemLeft}>
+                            <Text
+                              style={[
+                                styles.dropdownCheck,
+                                { color: active ? theme.colors.accent : "transparent" },
+                              ]}
+                            >
+                              ✓
+                            </Text>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.dropdownItemLabel,
+                                {
+                                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                                  fontWeight: active ? "600" : "400",
+                                },
+                              ]}
+                            >
+                              {h.hostLabel}
+                            </Text>
+                          </View>
+                          <Text
+                            style={[
+                              styles.dropdownItemMeta,
+                              {
+                                color:
+                                  metaParts.length > 0
+                                    ? theme.colors.accent
+                                    : theme.colors.foregroundMuted,
+                              },
+                            ]}
+                          >
+                            {statusText}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </>
+                )}
+          </View>
+        </View>
+      ) : null}
+
+      {loadError && state ? (
+        <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
+          <Text style={[styles.noticeText, { color: theme.colors.statusDanger }]}>
+            {extractErrorMessage(loadError, "读取失败")}
+          </Text>
+        </View>
+      ) : state?.storageError ? (
+        <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
+          <Text style={[styles.noticeText, { color: theme.colors.statusWarning }]}>
+            {state.storageError}
+          </Text>
+        </View>
+      ) : subscription.status === "closed" || subscription.status === "error" ? (
+        <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
+          <Text style={[styles.noticeText, { color: theme.colors.statusWarning }]}>
+            {subscription.status === "error"
+              ? `实时订阅异常：${subscription.error.message}`
+              : "实时订阅已断开，重连中"}
+          </Text>
+        </View>
+      ) : null}
+
+      <ScrollView
+        ref={scrollRef as never}
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+      >
+        {loadError && !state ? (
+          <View style={styles.emptyState}>
+            <Icon name="AlertTriangle" size={20} color={theme.colors.statusDanger} />
+            <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
+              无法加载观星台数据
+            </Text>
+            <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
+              {extractErrorMessage(loadError, "请检查主机连接后重试")}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                void refetch();
+              }}
+              style={[
+                styles.emptyActionBtn,
+                {
+                  marginTop: 6,
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+              <Text style={[styles.inlineBtnText, { color: theme.colors.foreground }]}>
+                重试
+              </Text>
+            </Pressable>
+          </View>
+        ) : filteredEvents.length === 0 ? (
+          <View style={styles.emptyState}>
+            <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
+            <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
+              {filter === "pending" ? "当前没有待处理事件" : "当前筛选下暂无记录"}
+            </Text>
+            <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
+              已在原对话回复或已查看的已完成卡片会自动收敛，不会堆积。
+            </Text>
+          </View>
+        ) : (
+          filteredEvents.map((event) => {
+            const replyOpen = inlineReplyEventId === event.id;
+            return (
+              <View key={event.id}>
+                <EventCard
+                  event={event}
+                  defaultHostLabel={state?.localHostLabel ?? null}
+                  theme={theme}
+                  compact={layout.compact}
+                  isReplySelected={replyOpen}
+                  isBotFocused={false}
+                  canOpenAgent={canOpenAgent}
+                  resolvingDecision={resolvingMap[event.id] ?? null}
+                  dismissing={Boolean(dismissingMap[event.id])}
+                  actionError={cardErrors[event.id] ?? null}
+                  onResolvePermission={(item, decision) => {
+                    void handleResolvePermission(item, decision);
+                  }}
+                  onReplyTarget={(item) => {
+                    const nextId = inlineReplyEventId === item.id ? null : item.id;
+                    draftSessionRef.current = {
+                      hostId: host.id,
+                      eventId: nextId,
+                      gen: draftSessionRef.current.gen + 1,
+                    };
+                    setInlineReplyEventId(nextId);
+                    setInlineDraft("");
+                    setInlineAttachments([]);
+                  }}
+                  onFocusBot={(item) => {
+                    void handleHandToNativeBot(item);
+                  }}
+                  onToggleHandled={(item) => {
+                    void handleToggleHandled(item);
+                  }}
+                  onOpenAgent={
+                    canOpenAgent
+                      ? (agentId, serverId) =>
+                          navigation?.openAgent({
+                            agentId,
+                            serverId: serverId ?? undefined,
+                            focusHost: Boolean(serverId),
+                          })
+                      : undefined
+                  }
+                />
+
+                {replyOpen ? (
+                  <View
+                    ref={inlineBoxRef as never}
+                    style={[
+                      styles.inlineReplyBox,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderBottomColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <TextInput
+                      ref={inlineInputRef as never}
+                      value={inlineDraft}
+                      onChangeText={setInlineDraft}
+                      onFocus={() => setInlineInputFocused(true)}
+                      onBlur={() => setInlineInputFocused(false)}
+                      multiline
+                      placeholder={`直接回复 ${event.agentTitle}…（支持粘贴/添加图片与文件）`}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      textAlignVertical="top"
+                      style={[
+                        styles.inlineInput,
+                        {
+                          color: theme.colors.foreground,
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: inlineInputFocused ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    />
+
+                    {inlineAttachments.length > 0 ? (
+                      <View style={styles.attachmentList}>
+                        {inlineAttachments.map((att) => (
+                          <View
+                            key={att.id}
+                            style={[
+                              styles.attachmentChip,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            {att.kind === "image" && att.previewUrl ? (
+                              <Image
+                                source={{ uri: att.previewUrl }}
+                                style={styles.attachmentThumb}
+                                resizeMode="cover"
+                              />
+                            ) : (
+                              <Icon name="FileText" size={13} color={theme.colors.accent} />
+                            )}
+                            <Text
+                              style={[styles.attachmentName, { color: theme.colors.foreground }]}
+                              numberOfLines={1}
+                            >
+                              {att.name}
+                            </Text>
+                            <Text style={[styles.attachmentSize, { color: theme.colors.foregroundMuted }]}>
+                              {formatAttachmentSize(att.size)}
+                            </Text>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`移除附件 ${att.name}`}
+                              onPress={() =>
+                                setInlineAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                              }
+                              style={styles.attachmentRemove}
+                            >
+                              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                            </Pressable>
+                          </View>
+                        ))}
+                      </View>
+                    ) : null}
+
+                    <View style={styles.inlineFooter}>
+                      <View style={styles.inlineBehaviors}>
+                        {Platform.OS === "web" ? (
+                          <IconTooltipButton
+                            theme={theme}
+                            icon="Paperclip"
+                            tooltip="添加图片或文件"
+                            size={28}
+                            backgroundColor={theme.colors.surface0}
+                            placement="top"
+                            align="left"
+                            onPress={() => {
+                              void handlePickInlineAttachments();
+                            }}
+                          />
+                        ) : null}
+                        {(["steer", "interrupt"] as const).map((b) => {
+                          const active = inlineBehavior === b;
+                          return (
+                            <Pressable
+                              key={b}
+                              accessibilityRole="button"
+                              onPress={() => setInlineBehavior(b)}
+                              style={[
+                                styles.behaviorChip,
+                                {
+                                  backgroundColor: active
+                                    ? theme.colors.surface2
+                                    : theme.colors.surface0,
+                                  borderColor: active
+                                    ? theme.colors.accent
+                                    : theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.behaviorText,
+                                  {
+                                    color: active
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  },
+                                ]}
+                              >
+                                {b === "steer" ? "插话" : "打断"}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+
+                      <View style={styles.inlineBtns}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            draftSessionRef.current = {
+                              hostId: host.id,
+                              eventId: null,
+                              gen: draftSessionRef.current.gen + 1,
+                            };
+                            setInlineReplyEventId(null);
+                            setInlineAttachments([]);
+                          }}
+                          style={[
+                            styles.inlineBtn,
+                            { borderColor: theme.colors.border },
+                          ]}
+                        >
+                          <Text style={[styles.inlineBtnText, { color: theme.colors.foregroundMuted }]}>
+                            取消
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={
+                            (!inlineDraft.trim() && inlineAttachments.length === 0) ||
+                            replyMutation.isPending
+                          }
+                          onPress={() => {
+                            void handleInlineReplySubmit(event);
+                          }}
+                          style={[
+                            styles.inlineBtn,
+                            {
+                              backgroundColor:
+                                inlineDraft.trim() || inlineAttachments.length > 0
+                                  ? theme.colors.accent
+                                  : theme.colors.surface2,
+                              borderColor:
+                                inlineDraft.trim() || inlineAttachments.length > 0
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                              opacity:
+                                (!inlineDraft.trim() && inlineAttachments.length === 0) ||
+                                replyMutation.isPending
+                                  ? 0.55
+                                  : 1,
+                            },
+                          ]}
+                        >
+                          {replyMutation.isPending ? (
+                            <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+                          ) : (
+                            <Icon name="Send" size={12} color={theme.colors.accentForeground} />
+                          )}
+                          <Text
+                            style={[
+                              styles.inlineBtnText,
+                              {
+                                color:
+                                  inlineDraft.trim() || inlineAttachments.length > 0
+                                    ? theme.colors.accentForeground
+                                    : theme.colors.foregroundMuted,
+                              },
+                            ]}
+                          >
+                            发送
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })
+        )}
+      </ScrollView>
+
+      <Modal
+        title={`观星台 Bot 设定 · ${host.label}`}
+        open={personaOpen}
+        onOpenChange={setPersonaOpen}
+      >
+        <Modal.Content>
+          <View style={styles.modalBody}>
+            {monitoredHosts.length > 1 ? (
+              <>
+                <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
+                  观星 Bot 运行主机（点击切换）
+                </Text>
+                <View style={styles.chipWrap}>
+                  {monitoredHosts.map((h) => {
+                    const isCurrent = h.serverId === localServerId || h.serverId === host.id;
+                    return (
+                      <Pressable
+                        key={h.serverId}
+                        accessibilityRole="button"
+                        onPress={() => {
+                          if (isCurrent) return;
+                          setPersonaOpen(false);
+                          navigateWatchHostSurface(h.serverId, "watchtower");
+                        }}
+                        style={[
+                          styles.providerChip,
+                          {
+                            backgroundColor: isCurrent ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: isCurrent ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.providerChipText,
+                            {
+                              color: isCurrent ? theme.colors.foreground : theme.colors.foregroundMuted,
+                              fontWeight: isCurrent ? "600" : "400",
+                            },
+                          ]}
+                        >
+                          {isCurrent ? `${h.hostLabel} (当前)` : h.hostLabel}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            ) : null}
+
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
+              Provider（切换后将重建 Bot 会话）
+            </Text>
+            {loadingProviders && providerOptions.length === 0 ? (
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+            ) : (
+              <View style={styles.chipWrap}>
+                {providerOptions.filter((p) => p.available || p.id === providerDraft).map((p) => {
+                  const active = p.id === providerDraft;
+                  return (
+                    <Pressable
+                      key={p.id}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setProviderDraft(p.id);
+                        setModelDraft("");
+                        setModeDraft(pickSafeDefaultMode(p.modes));
+                      }}
+                      style={[
+                        styles.providerChip,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.providerChipText,
+                          {
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontWeight: active ? "600" : "400",
+                          },
+                        ]}
+                      >
+                        {p.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+
+            {activeProviderOption && activeProviderOption.models.length > 0 ? (
+              <>
+                <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
+                  模型
+                </Text>
+                <View style={styles.chipWrap}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setModelDraft("")}
+                    style={[
+                      styles.providerChip,
+                      {
+                        backgroundColor: !modelDraft ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: !modelDraft ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.providerChipText,
+                        { color: !modelDraft ? theme.colors.foreground : theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      默认
+                    </Text>
+                  </Pressable>
+                  {activeProviderOption.models.slice(0, 12).map((m) => {
+                    const active = m.id === modelDraft;
+                    return (
+                      <Pressable
+                        key={m.id}
+                        accessibilityRole="button"
+                        onPress={() => setModelDraft(m.id)}
+                        style={[
+                          styles.providerChip,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.providerChipText,
+                            {
+                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                              fontWeight: active ? "600" : "400",
+                            },
+                          ]}
+                        >
+                          {m.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            ) : null}
+
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
+              人格与系统提示词
+            </Text>
+            <Text style={[styles.modalHint, { color: theme.colors.foregroundMuted }]}>
+              设定观星台 Bot 的语气、角色定位或调度规则。
+            </Text>
+            <TextInput
+              value={personaDraft}
+              onChangeText={setPersonaDraft}
+              multiline
+              placeholder="例如：用简短轻松的口吻汇报进展；遇到高风险命令先提醒我再执行…"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              textAlignVertical="top"
+              style={[
+                styles.personaInput,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saveBotPersonaMutation.isPending}
+                onPress={() => {
+                  void handleSavePersona(false);
+                }}
+                style={[
+                  styles.modalBtn,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text style={[styles.modalBtnText, { color: theme.colors.foreground }]}>
+                  仅保存
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saveBotPersonaMutation.isPending}
+                onPress={() => {
+                  void handleSavePersona(true);
+                }}
+                style={[
+                  styles.modalBtn,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderColor: theme.colors.accent,
+                  },
+                ]}
+              >
+                {saveBotPersonaMutation.isPending ? (
+                  <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+                ) : (
+                  <Icon name="Check" size={13} color={theme.colors.accentForeground} />
+                )}
+                <Text style={[styles.modalBtnText, { color: theme.colors.accentForeground }]}>
+                  保存并立即应用
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground, marginTop: 6 }]}>
+              持久化记忆（重建 Bot 自动带入）
+            </Text>
+            <WatchMemoryPanel
+              theme={theme}
+              memories={state?.memories ?? []}
+              saving={upsertMemoryMutation.isPending}
+              deletingId={deletingMemoryId}
+              onSave={handleSaveMemory}
+              onDelete={handleDeleteMemory}
+            />
+          </View>
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    minWidth: 0,
+  },
+  viewTabBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    height: 44,
+    borderBottomWidth: 1,
+    gap: 8,
+    zIndex: 40,
+  },
+  viewTabs: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  viewTab: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+  },
+  viewTabText: {
+    fontSize: 12.5,
+  },
+  headerBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    height: 38,
+    borderBottomWidth: 1,
+    gap: 6,
+    zIndex: 20,
+  },
+  filterPills: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  filterPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  filterPillText: {
+    fontSize: 12,
+  },
+  toolbarActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  iconAction: {
+    width: 28,
+    height: 28,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  noticeBar: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+  },
+  noticeText: {
+    fontSize: 12,
+  },
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    flexGrow: 1,
+  },
+  emptyState: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 40,
+    paddingHorizontal: 20,
+    gap: 8,
+  },
+  emptyTitle: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  emptySubtitle: {
+    fontSize: 12,
+    lineHeight: 18,
+    textAlign: "center",
+  },
+  emptyActionBtn: {
+    width: "100%",
+    maxWidth: 320,
+    minHeight: 36,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+  },
+  inlineReplyBox: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    gap: 8,
+  },
+  inlineInput: {
+    minHeight: 52,
+    maxHeight: 120,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  attachmentList: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  attachmentChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    maxWidth: 220,
+  },
+  attachmentThumb: {
+    width: 24,
+    height: 24,
+  },
+  attachmentName: {
+    fontSize: 11.5,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  attachmentSize: {
+    fontSize: 11,
+  },
+  attachmentRemove: {
+    padding: 2,
+  },
+  inlineFooter: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    width: "100%",
+  },
+  inlineBehaviors: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  behaviorChip: {
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  behaviorText: {
+    fontSize: 11.5,
+  },
+  inlineBtns: {
+    flex: 1,
+    minWidth: 160,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  inlineBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    borderWidth: 1,
+    height: 32,
+    paddingHorizontal: 12,
+  },
+  inlineBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  modalBody: {
+    gap: 10,
+  },
+  modalSectionLabel: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  chipWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  providerChip: {
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  providerChipText: {
+    fontSize: 12,
+  },
+  modalHint: {
+    fontSize: 12.5,
+    lineHeight: 19,
+  },
+  personaInput: {
+    minHeight: 132,
+    borderWidth: 1,
+    padding: 10,
+    fontSize: 13,
+    lineHeight: 20,
+  },
+  modalActions: {
+    flexDirection: "row",
+    width: "100%",
+    gap: 8,
+  },
+  modalBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    borderWidth: 1,
+    minHeight: 36,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  modalBtnText: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  dropdownTriggers: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+  },
+  dropdownBtn: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 5,
+    height: 28,
+    paddingHorizontal: 9,
+    borderWidth: 1,
+  },
+  hostDropdownBtn: {
+    flex: 1,
+    minWidth: 0,
+  },
+  dropdownBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  dropdownOverlay: {
+    position: "absolute",
+    top: 41,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 40,
+  },
+  dropdownBackdrop: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  dropdownMenu: {
+    position: "absolute",
+    top: 4,
+    minWidth: 204,
+    maxWidth: 280,
+    borderWidth: 1,
+  },
+  dropdownItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  dropdownItemLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  dropdownCheck: {
+    width: 12,
+    fontSize: 11.5,
+    fontWeight: "700",
+  },
+  dropdownItemLabel: {
+    fontSize: 12.5,
+    flexShrink: 1,
+  },
+  dropdownItemMeta: {
+    fontSize: 11.5,
+  },
+});

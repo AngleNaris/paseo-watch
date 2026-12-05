@@ -1,0 +1,130 @@
+import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import { BOT_ROLE, BOT_TAG, runningConversationIds } from "./activity";
+import type { Store } from "./store";
+
+export interface DiscoveredWorkspace {
+  id: string;
+  serverId: string | null;
+  hostLabel: string;
+  name: string;
+  directory: string;
+  status: string;
+  lastPromptAt: string | null;
+}
+
+// Only failures of reads may enter channel recovery. Writes and notification callbacks must not be replayed.
+export class HostReadError extends Error {
+  readonly kind: "timeout" | "closed" | "other";
+  constructor(cause: unknown) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    super(message, { cause });
+    const code = String((cause as { code?: unknown } | null)?.code ?? "").toLowerCase();
+    if (["daemon_request_timeout", "etimedout", "timeout"].includes(code)) {
+      this.kind = "timeout";
+    } else if (["daemon_connection_lost", "host_offline", "transport_closed", "host_channel_closed", "econnreset",
+      "enotconn", "abort_err"].includes(code) || (cause instanceof Error && cause.name === "AbortError")) {
+      this.kind = "closed";
+    } else if (/timed?\s*out|timeout|超时/i.test(message) || (cause instanceof Error && cause.name === "TimeoutError")) {
+      this.kind = "timeout";
+    } else if (/\b(?:transport|connection|channel|socket) (?:is |was )?(?:closed|lost|disconnected|not connected|unavailable)\b|\boffline$|^Paseo API is disposed$/i.test(message)) {
+      this.kind = "closed";
+    } else {
+      this.kind = "other";
+    }
+  }
+}
+
+// Keep discovery separate from attention processing: no timeline reads or per-session RPCs.
+export class HostDiscovery {
+  workspaces: DiscoveredWorkspace[] = [];
+  private recent: PaseoAgent[] = [];
+  private active: PaseoAgent[] = [];
+  private internalIds = new Set<string>();
+  private workspaceAt = 0;
+  private recentAt = 0;
+  private inFlight?: Promise<void>;
+  constructor(private store: Store) {}
+
+  get cold() { return !this.workspaceAt || !this.recentAt; }
+
+  async refresh(api: PaseoApi, serverId: string | null, hostLabel: string, active: PaseoAgent[], force = false, timeoutMs = 1500) {
+    if (serverId === null) this.active = active;
+    if (this.inFlight) return this.inFlight;
+    const run = Promise.allSettled([
+      (async () => {
+        if (!force && Date.now() - this.workspaceAt < 20_000) return;
+        const page = await readWithTimeout(api.workspaces.list({ sort: [{ key: "activity_at", direction: "desc" }], page: { limit: 100 } }), timeoutMs);
+        const workspaces = page.entries.map(ws => ({
+          id: ws.id, serverId, hostLabel, name: ws.name ?? "", directory: ws.workspaceDirectory ?? "",
+          status: ws.status, lastPromptAt: ws.lastUserMessageAt ?? null,
+        }));
+        return () => {
+          this.internalIds = new Set(workspaces.filter(ws => this.internalWorkspace(ws, serverId)).map(ws => ws.id));
+          this.workspaces = workspaces.filter(ws => !this.internalIds.has(ws.id));
+          this.workspaceAt = Date.now();
+        };
+      })(),
+      (async () => {
+        if (!force && Date.now() - this.recentAt < 20_000) return;
+        const page = await readWithTimeout(api.agents.list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 50 } }), timeoutMs);
+        return () => {
+          this.recent = page.entries.map(e => e.agent);
+          this.recentAt = Date.now();
+        };
+      })(),
+    ]).then(pages => {
+      if (serverId !== null) {
+        const failures = pages.flatMap(p => p.status === "rejected" ? [new HostReadError(p.reason)] : []);
+        if (failures.length) throw failures.find(e => e.kind === "closed") ?? failures[0];
+        this.active = active;
+      }
+      for (const page of pages) if (page.status === "fulfilled") page.value?.();
+    }).finally(() => { if (this.inFlight === run) this.inFlight = undefined; });
+    this.inFlight = run;
+    return run;
+  }
+
+  private internalWorkspace(ws: DiscoveredWorkspace, serverId: string | null) {
+    return (!this.store.hostId(serverId) && ws.id === this.store.state.botWorkspaceId) ||
+      /(?:^|[\\/])paseo-watch-bot(?:[\\/]|$)/i.test(ws.directory) || ws.name === "paseo-watch-bot";
+  }
+
+  agents(serverId: string | null, hostLabel: string, includeRecent: boolean, includeSubagents: boolean) {
+    const records = new Map((includeRecent ? this.recent : []).map(a => [a.id, a]));
+    for (const a of this.active) records.set(a.id, a); // Active snapshots win over an older recent page.
+    const running = runningConversationIds([...records.values()], serverId, this.store.state.botAgentId);
+    return [...records.values()].filter(a => !a.archivedAt && !a.background && a.metadata?.[BOT_ROLE] !== BOT_TAG &&
+      (this.store.hostId(serverId) || a.id !== this.store.state.botAgentId) &&
+      (includeSubagents || !a.labels?.["paseo.parent-agent-id"]) &&
+      !this.internalIds.has(a.workspaceId ?? "") &&
+      (this.store.hostId(serverId) || a.workspaceId !== this.store.state.botWorkspaceId))
+      .map(a => {
+        const ws = this.workspaces.find(ws => ws.id === a.workspaceId);
+        return {
+          id: a.id, serverId, hostLabel, title: a.title || ws?.name || "未命名对话",
+          workspaceId: a.workspaceId ?? null, workspaceName: ws?.name ?? null, provider: a.provider,
+          status: a.status, isRunning: running.has(a.id), hasActiveTurn: Boolean(a.activeTurn),
+          pendingPermissionsCount: a.pendingPermissions?.length ?? 0, updatedAt: a.updatedAt,
+          lastUserMessageAt: a.lastUserMessageAt ?? null, requiresAttention: a.requiresAttention,
+          attentionReason: a.attentionReason ?? null, dispatchPhase: this.store.getBotTarget(serverId, a.id)?.phase ?? null,
+        };
+      });
+  }
+}
+
+// Only use on reads: an expired acknowledgement must never cause a write to be repeated.
+export async function readWithTimeout<T>(read: Promise<T>, timeoutMs = 1500): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error("发现查询超时"), { code: "DAEMON_REQUEST_TIMEOUT" })), timeoutMs);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+export async function boundedSync(sync: Promise<unknown>, timeoutMs = 2000) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([sync.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+  } finally { clearTimeout(timer); }
+}

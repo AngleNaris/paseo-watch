@@ -1,0 +1,624 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/settingsRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg_surface_0"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="@color/bg_surface_1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingEnd="12dp">
+
+        <ImageButton
+            android:id="@+id/btnBack"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_btn_icon"
+            android:contentDescription="@string/action_back"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_back" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="@string/settings_title"
+            android:textColor="@color/ink_primary"
+            android:textSize="15.5sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/border_hairline" />
+
+    <ScrollView
+        android:id="@+id/settingsScroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                style="@style/PaseoSectionHeading"
+                android:text="@string/section_appearance" />
+
+            <RadioGroup
+                android:id="@+id/appThemeGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_segment_container"
+                android:orientation="horizontal"
+                android:padding="3dp"
+                android:saveEnabled="false">
+
+                <androidx.appcompat.widget.AppCompatRadioButton
+                    android:id="@+id/appThemeSystem"
+                    style="@style/PaseoThemeSegment"
+                    android:text="@string/app_theme_system" />
+
+                <androidx.appcompat.widget.AppCompatRadioButton
+                    android:id="@+id/appThemeDark"
+                    style="@style/PaseoThemeSegment"
+                    android:text="@string/app_theme_dark" />
+
+                <androidx.appcompat.widget.AppCompatRadioButton
+                    android:id="@+id/appThemeLight"
+                    style="@style/PaseoThemeSegment"
+                    android:text="@string/app_theme_light" />
+            </RadioGroup>
+
+            <TextView
+                style="@style/PaseoSectionHeading"
+                android:layout_marginTop="20dp"
+                android:text="@string/section_connection" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_surface_card"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    style="@style/PaseoFieldLabel"
+                    android:text="@string/label_lan_url" />
+
+                <EditText
+                    android:id="@+id/etLanUrl"
+                    style="@style/PaseoEditText"
+                    android:autofillHints="url"
+                    android:hint="@string/hint_lan_url"
+                    android:inputType="textUri" />
+
+                <TextView
+                    style="@style/PaseoFieldLabel"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/label_remote_mode" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:background="@drawable/bg_segment_container"
+                    android:orientation="horizontal"
+                    android:padding="2dp">
+
+                    <TextView
+                        android:id="@+id/segRemoteRelay"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/remote_mode_relay"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="12.5sp" />
+
+                    <TextView
+                        android:id="@+id/segRemoteCustom"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/remote_mode_custom"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12.5sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/layoutRelayConfig"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/PaseoFieldLabel"
+                        android:text="@string/label_relay_pairing_link" />
+
+                    <EditText
+                        android:id="@+id/etRelayPairingLink"
+                        style="@style/PaseoEditText"
+                        android:layout_height="wrap_content"
+                        android:gravity="top|start"
+                        android:hint="@string/hint_relay_pairing_link"
+                        android:inputType="textUri|textMultiLine"
+                        android:maxLines="3"
+                        android:minHeight="42dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="10dp"
+                        android:scrollHorizontally="false"
+                        android:singleLine="false" />
+
+                    <TextView
+                        android:id="@+id/tvRelayParsedPreview"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:textColor="@color/status_success"
+                        android:textSize="11.5sp"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/hint_relay_pairing_helper"
+                        android:textColor="@color/ink_muted"
+                        android:textSize="11.5sp" />
+
+                    <TextView
+                        style="@style/PaseoFieldLabel"
+                        android:layout_marginTop="10dp"
+                        android:text="@string/label_relay_webapp_url" />
+
+                    <EditText
+                        android:id="@+id/etRelayWebAppUrl"
+                        style="@style/PaseoEditText"
+                        android:autofillHints="url"
+                        android:hint="@string/hint_relay_webapp_url"
+                        android:inputType="textUri" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/layoutCustomPublicConfig"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        style="@style/PaseoFieldLabel"
+                        android:text="@string/label_public_url" />
+
+                    <EditText
+                        android:id="@+id/etPublicUrl"
+                        style="@style/PaseoEditText"
+                        android:autofillHints="url"
+                        android:hint="@string/hint_public_url"
+                        android:inputType="textUri" />
+                </LinearLayout>
+
+                <TextView
+                    style="@style/PaseoFieldLabel"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/label_daemon_password" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:background="@drawable/bg_input_field"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="4dp">
+
+                    <EditText
+                        android:id="@+id/etDaemonPassword"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:autofillHints="password"
+                        android:background="@android:color/transparent"
+                        android:hint="@string/hint_daemon_password"
+                        android:inputType="textPassword"
+                        android:singleLine="true"
+                        android:textColor="@color/ink_primary"
+                        android:textColorHint="@color/ink_muted"
+                        android:textSize="13.5sp" />
+
+                    <ImageButton
+                        android:id="@+id/btnTogglePassword"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
+                        android:background="@drawable/bg_btn_icon"
+                        android:contentDescription="@string/action_toggle_password"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_eye" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/hint_auto_switch_rule"
+                    android:textColor="@color/ink_muted"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etHomeWifiSsids"
+                    style="@style/PaseoEditText"
+                    android:hint="@string/hint_home_wifi"
+                    android:inputType="text"
+                    android:visibility="gone" />
+
+                <TextView
+                    style="@style/PaseoFieldLabel"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/label_route_pref" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:background="@drawable/bg_segment_container"
+                    android:orientation="horizontal"
+                    android:padding="2dp">
+
+                    <TextView
+                        android:id="@+id/segAuto"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/pref_auto"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="12.5sp" />
+
+                    <TextView
+                        android:id="@+id/segForceLan"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/pref_lan"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12.5sp" />
+
+                    <TextView
+                        android:id="@+id/segForcePublic"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="@string/pref_public"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12.5sp" />
+                </LinearLayout>
+
+                <TextView
+                    style="@style/PaseoFieldLabel"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/label_lan_timeout" />
+
+                <EditText
+                    android:id="@+id/etLanTimeoutMs"
+                    style="@style/PaseoEditText"
+                    android:hint="@string/hint_lan_timeout"
+                    android:inputType="number" />
+
+                <LinearLayout
+                    android:id="@+id/btnTestRoutes"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="14dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp">
+
+                    <ImageView
+                        android:id="@+id/ivTestRoutesIcon"
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_route" />
+
+                    <ProgressBar
+                        android:id="@+id/pbTestRoutes"
+                        style="?android:attr/progressBarStyleSmall"
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:indeterminateTint="@color/accent_lan"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/tvTestRoutesLabel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="@string/action_test_routes"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/probeReportBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_segment_container"
+                    android:orientation="vertical"
+                    android:padding="10dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/tvProbeLan"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/tvProbePublic"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/tvProbeRecommended"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <TextView
+                style="@style/PaseoSectionHeading"
+                android:layout_marginTop="20dp"
+                android:text="@string/section_monitor" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_surface_card"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/label_monitor_status"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvMonitorState"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/state_stopped"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvMonitorLastError"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textColor="@color/status_danger"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="10dp"
+                    android:layout_marginBottom="10dp"
+                    android:background="@color/border_hairline" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swBackgroundMonitor"
+                    style="@style/PaseoSwitch"
+                    android:text="@string/label_bg_monitor" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swNotifyPermission"
+                    style="@style/PaseoSwitch"
+                    android:text="@string/label_notify_permission" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swNotifyQuestion"
+                    style="@style/PaseoSwitch"
+                    android:text="@string/label_notify_question" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swNotifyFailed"
+                    style="@style/PaseoSwitch"
+                    android:text="@string/label_notify_failed" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swNotifyCompleted"
+                    style="@style/PaseoSwitch"
+                    android:text="@string/label_notify_completed" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/swForceDarkChrome"
+                    style="@style/PaseoSwitch"
+                    android:text="@string/label_dark_chrome" />
+            </LinearLayout>
+
+            <TextView
+                style="@style/PaseoSectionHeading"
+                android:layout_marginTop="20dp"
+                android:text="@string/section_system" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_surface_card"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:id="@+id/btnNotificationPermission"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp">
+
+                    <ImageView
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_bell" />
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:text="@string/action_notification_perm"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvNotificationPermStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/btnBatteryOptimization"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp">
+
+                    <ImageView
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_shield" />
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:text="@string/action_battery_opt"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvBatteryOptStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/border_hairline" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/bg_surface_1"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <TextView
+            android:id="@+id/tvSaveFeedback"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:textSize="12.5sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/btnSaveConfig"
+            android:layout_width="match_parent"
+            android:layout_height="42dp"
+            android:background="@drawable/bg_btn_primary"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:layout_width="16dp"
+                android:layout_height="16dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_check" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="@string/action_save"
+                android:textColor="@color/accent_lan_ink"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

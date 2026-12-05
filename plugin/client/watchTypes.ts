@@ -1,0 +1,235 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import type {
+  AttentionCategory,
+  BotDispatchedAction,
+  WatchEventItem,
+  WatchMemoryCategory,
+  WatchState,
+  WatchStreamEvent,
+} from "../shared/contracts";
+
+export const MEMORY_CATEGORY_OPTIONS: readonly {
+  key: WatchMemoryCategory;
+  label: string;
+}[] = [
+  { key: "preference", label: "偏好" },
+  { key: "project", label: "项目" },
+  { key: "host", label: "主机" },
+  { key: "rule", label: "规则" },
+  { key: "note", label: "备忘" },
+];
+
+export function getMemoryCategoryLabel(category: string | undefined): string {
+  return MEMORY_CATEGORY_OPTIONS.find((item) => item.key === category)?.label ?? "备忘";
+}
+
+export type EventFilterKey = "pending" | "all" | AttentionCategory;
+export type ActiveTurnBehavior = "steer" | "interrupt";
+
+export const EVENT_FILTER_TABS: readonly { key: EventFilterKey; label: string }[] = [
+  { key: "pending", label: "待处理" },
+  { key: "all", label: "全部" },
+  { key: "permission", label: "权限" },
+  { key: "question", label: "提问" },
+  { key: "failed", label: "出错" },
+  { key: "completed", label: "完成" },
+];
+
+export interface CategoryPresentation {
+  label: string;
+  shortLabel: string;
+  icon: string;
+  color: string;
+}
+
+export function getCategoryPresentation(
+  category: AttentionCategory,
+  theme: PluginTheme,
+): CategoryPresentation {
+  switch (category) {
+    case "permission":
+      return {
+        label: "待权限审批",
+        shortLabel: "权限",
+        icon: "Shield",
+        color: theme.colors.statusWarning,
+      };
+    case "question":
+      return {
+        label: "等待回答",
+        shortLabel: "提问",
+        icon: "HelpCircle",
+        color: theme.colors.accent,
+      };
+    case "failed":
+      return {
+        label: "执行出错",
+        shortLabel: "出错",
+        icon: "AlertCircle",
+        color: theme.colors.statusDanger,
+      };
+    case "completed":
+      return {
+        label: "回合完成",
+        shortLabel: "完成",
+        icon: "CheckCircle",
+        color: theme.colors.statusSuccess,
+      };
+  }
+}
+
+export function getActionLabel(action: BotDispatchedAction["action"]): string {
+  switch (action) {
+    case "reply_agent":
+      return "回复对话";
+    case "resolve_permission":
+      return "审批权限";
+    case "create_agent":
+      return "新建 Agent";
+    case "inspect":
+      return "查看状态";
+  }
+}
+
+export function formatRelativeTime(isoString: string, nowMs: number = Date.now()): string {
+  const parsed = Date.parse(isoString);
+  if (Number.isNaN(parsed)) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSec < 15) return "刚刚";
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 7) return `${diffDay} 天前`;
+  const date = new Date(parsed);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${month}-${day} ${hours}:${minutes}`;
+}
+
+export function filterWatchEvents(
+  events: readonly WatchEventItem[],
+  filter: EventFilterKey,
+): WatchEventItem[] {
+  if (filter === "all") {
+    return [...events];
+  }
+  if (filter === "pending") {
+    return events.filter((item) => !item.handled);
+  }
+  return events.filter((item) => !item.handled && item.category === filter);
+}
+
+export function upsertEventInList(
+  events: readonly WatchEventItem[],
+  incoming: WatchEventItem,
+): WatchEventItem[] {
+  const index = events.findIndex((item) => item.id === incoming.id);
+  let next: WatchEventItem[];
+  if (index >= 0) {
+    const existing = events[index]!;
+    // Reject stale out-of-order stream updates so an older frame can never reopen a handled card.
+    if (existing.seq > incoming.seq) {
+      return [...events];
+    }
+    next = [...events];
+    next[index] = incoming;
+  } else {
+    next = [incoming, ...events];
+  }
+  next.sort((a, b) => {
+    if (b.seq !== a.seq) return b.seq - a.seq;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+  return next;
+}
+
+export function applyWatchStreamEvent(
+  prev: WatchState | undefined,
+  streamEvent: WatchStreamEvent,
+): WatchState | undefined {
+  if (!prev) return prev;
+  const latestSeq = Math.max(prev.latestSeq, streamEvent.seq);
+
+  switch (streamEvent.type) {
+    case "attention":
+    case "attention_updated": {
+      if (streamEvent.seq < prev.latestSeq) {
+        const existing = prev.events.find((item) => item.id === streamEvent.event.id);
+        if (existing && existing.seq >= streamEvent.event.seq) {
+          return prev;
+        }
+        // If snapshot already moved past this seq and the card isn't present (e.g. cleared/dismissed), ignore stale frame.
+        if (!existing && streamEvent.type === "attention") {
+          return prev;
+        }
+      }
+      const events = upsertEventInList(prev.events, streamEvent.event);
+      const unreadCount = events.reduce((count, item) => count + (item.handled ? 0 : 1), 0);
+      return {
+        ...prev,
+        latestSeq,
+        unreadCount,
+        events,
+      };
+    }
+    case "bot_message": {
+      if (streamEvent.seq < prev.latestSeq) {
+        const existing = prev.botMessages.find((msg) => msg.id === streamEvent.message.id);
+        if (existing && existing.seq >= streamEvent.message.seq) return prev;
+      }
+      const existingIndex = prev.botMessages.findIndex(
+        (msg) => msg.id === streamEvent.message.id,
+      );
+      const botMessages =
+        existingIndex >= 0
+          ? prev.botMessages.map((msg, idx) =>
+              idx === existingIndex ? streamEvent.message : msg,
+            )
+          : [...prev.botMessages, streamEvent.message];
+      botMessages.sort((a, b) => a.seq - b.seq);
+      return {
+        ...prev,
+        latestSeq,
+        botMessages,
+      };
+    }
+    case "bot_status": {
+      if (streamEvent.seq < prev.latestSeq) return prev;
+      return {
+        ...prev,
+        latestSeq,
+        botStatus: streamEvent.botStatus,
+      };
+    }
+    case "counts": {
+      return {
+        ...prev,
+        latestSeq,
+        counts: streamEvent.counts,
+      };
+    }
+    case "snapshot_stale": {
+      return {
+        ...prev,
+        latestSeq,
+      };
+    }
+  }
+}
+
+export function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  return fallback;
+}

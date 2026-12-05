@@ -1,0 +1,16 @@
+{
+  "id": "paseo-watch",
+  "name": "Stargaze",
+  "description": "Programmatic multi-agent observatory: monitors local and remote host conversations with zero LLM overhead, unifies pending attention and direct replies with a native Stargaze Bot, and streams real-time notifications to the Stargaze Android companion.",
+  "translations": {
+    "zh-CN": {
+      "name": "观星台 · Stargaze",
+      "description": "零消耗程序性监控本机与远程主机对话状态，在纯净双标签页面汇总完成、提问、待审批与出错事件，支持直接回复、一键审批、内嵌媒体灯箱与原生观星 Bot 调度，并实时推送至观星台安卓端。"
+    }
+  },
+  "icon": "assets/icon.png",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}

@@ -1,0 +1,23 @@
+FROM eclipse-temurin:17-jdk AS toolchain
+ARG GRADLE_VERSION=8.10.2
+ARG SDK_TOOLS=11076708
+ENV ANDROID_HOME=/opt/android-sdk
+ENV PATH="/opt/gradle/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:${PATH}"
+RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 3 "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip && \
+    echo "31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26  /tmp/gradle.zip" | sha256sum -c - && \
+    unzip -q /tmp/gradle.zip -d /opt && mv "/opt/gradle-${GRADLE_VERSION}" /opt/gradle && rm /tmp/gradle.zip
+RUN mkdir -p "$ANDROID_HOME/cmdline-tools" && curl -fsSL --retry 3 "https://dl.google.com/android/repository/commandlinetools-linux-${SDK_TOOLS}_latest.zip" -o /tmp/tools.zip && \
+    unzip -q /tmp/tools.zip -d /tmp/sdk-tools && mv /tmp/sdk-tools/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest" && rm /tmp/tools.zip && \
+    yes | sdkmanager --licenses >/dev/null && sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+FROM toolchain AS dependencies
+WORKDIR /project
+COPY settings.gradle.kts build.gradle.kts gradle.properties ./
+COPY app/build.gradle.kts app/proguard-rules.pro ./app/
+RUN --mount=type=cache,target=/root/.gradle gradle --no-daemon :app:dependencies
+FROM dependencies AS build
+ARG GRADLE_BUILD_FLAGS=""
+COPY app/src ./app/src
+RUN --mount=type=cache,target=/root/.gradle --mount=type=cache,id=paseo-watch-debug-key,target=/root/.android gradle --no-daemon ${GRADLE_BUILD_FLAGS} :app:testDebugUnitTest :app:assembleDebug
+FROM scratch AS apk
+COPY --from=build /project/app/build/outputs/apk/debug/app-debug.apk /app-debug.apk

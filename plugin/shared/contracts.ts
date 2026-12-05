@@ -1,0 +1,460 @@
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const WATCH_PLUGIN_ID = "paseo-watch";
+
+export const AttentionCategorySchema = z.enum([
+  "completed",
+  "question",
+  "permission",
+  "failed",
+]);
+export type AttentionCategory = z.infer<typeof AttentionCategorySchema>;
+
+export const WatchPermissionSchema = z.object({
+  requestId: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  toolName: z.string().optional(),
+  kind: z.string().optional(),
+  resolved: z.boolean().default(false),
+  decision: z.enum(["allow", "deny"]).optional(),
+});
+export type WatchPermission = z.infer<typeof WatchPermissionSchema>;
+
+export const WatchEventItemSchema = z.object({
+  id: z.string(),
+  seq: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  category: AttentionCategorySchema,
+  serverId: z.string().nullable().optional(),
+  hostLabel: z.string().nullable().optional(),
+  agentId: z.string(),
+  agentTitle: z.string(),
+  workspaceId: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  provider: z.string(),
+  turnId: z.string().nullable().optional(),
+  summary: z.string(),
+  detail: z.string().optional(),
+  permission: WatchPermissionSchema.optional(),
+  handled: z.boolean(),
+  handledAt: z.string().nullable().optional(),
+  handledNote: z.string().nullable().optional(),
+});
+export type WatchEventItem = z.infer<typeof WatchEventItemSchema>;
+
+export const BotDispatchedActionSchema = z.object({
+  action: z.enum(["reply_agent", "resolve_permission", "create_agent", "inspect"]),
+  agentId: z.string().nullable().optional(),
+  agentTitle: z.string().nullable().optional(),
+  status: z.enum(["ok", "error"]),
+  note: z.string(),
+});
+export type BotDispatchedAction = z.infer<typeof BotDispatchedActionSchema>;
+
+export const BotMessageItemSchema = z.object({
+  id: z.string(),
+  seq: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  role: z.enum(["user", "bot", "system"]),
+  text: z.string(),
+  targetAgentId: z.string().nullable().optional(),
+  targetAgentTitle: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  dispatchedActions: z.array(BotDispatchedActionSchema).optional(),
+});
+export type BotMessageItem = z.infer<typeof BotMessageItemSchema>;
+
+export const ActiveAgentSummarySchema = z.object({
+  id: z.string(),
+  serverId: z.string().nullable().optional(),
+  hostLabel: z.string().nullable().optional(),
+  title: z.string(),
+  workspaceId: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  provider: z.string(),
+  status: z.string(),
+  pendingPermissionsCount: z.number().int().nonnegative(),
+});
+export type ActiveAgentSummary = z.infer<typeof ActiveAgentSummarySchema>;
+
+export const ProviderModelOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  thinkingOptions: z.array(z.string()).optional(),
+});
+
+export const ProviderOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  available: z.boolean(),
+  models: z.array(ProviderModelOptionSchema),
+  modes: z.array(z.object({ id: z.string(), label: z.string() })),
+});
+export type ProviderOption = z.infer<typeof ProviderOptionSchema>;
+
+export const BotStatusSchema = z.object({
+  running: z.boolean(),
+  botAgentId: z.string().nullable(),
+  botWorkspaceId: z.string().nullable().optional(),
+  provider: z.string(),
+  model: z.string().nullable(),
+  modeId: z.string().nullable(),
+  thinkingOptionId: z.string().nullable(),
+  persona: z.string().optional(),
+  error: z.string().nullable(),
+});
+export type BotStatus = z.infer<typeof BotStatusSchema>;
+
+export const DispatchPermissionModeSchema = z.enum([
+  "default",
+  "accept-edits",
+  "plan",
+  "full-access",
+]);
+export type DispatchPermissionMode = z.infer<typeof DispatchPermissionModeSchema>;
+
+export const WatchSettingsSchema = z.object({
+  botProvider: z.string().default("codex"),
+  botModel: z.string().default(""),
+  botModeId: z.string().default("full-access"),
+  /** Default permission mode applied when Duty Bot dispatches new agents/subagents via watch_dispatch_new_agent. */
+  dispatchModeId: z.string().default("default"),
+  botThinkingOptionId: z.string().default(""),
+  botPersona: z.string().default(""),
+  completedAutoArchiveMinutes: z.number().int().min(0).max(1440).default(30),
+  notifyOnCompleted: z.boolean().default(true),
+  notifyOnQuestion: z.boolean().default(true),
+  notifyOnPermission: z.boolean().default(true),
+  notifyOnFailed: z.boolean().default(true),
+  includeSubagents: z.boolean().default(false),
+  maxEvents: z.number().int().min(20).max(500).default(120),
+  /** Opt-in host toggle to bypass workspace/directory containment for media previews (mirrors FanFrame, default: false). */
+  mediaAllowAllPaths: z.boolean().default(false),
+  /** Additional absolute directories explicitly allowed for media previews on this host. */
+  mediaExtraAllowedDirs: z.array(z.string().min(1)).default([]),
+});
+export type WatchSettings = z.infer<typeof WatchSettingsSchema>;
+
+export const watchSettings = defineSettings({
+  id: "paseo-watch-settings",
+  scope: "host",
+  version: 1,
+  schema: WatchSettingsSchema,
+});
+
+export const HostWatchCountsSchema = z.object({
+  serverId: z.string().min(1),
+  hostLabel: z.string(),
+  running: z.number().int().nonnegative(),
+  question: z.number().int().nonnegative(),
+  permission: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  totalActive: z.number().int().nonnegative(),
+  authoritative: z.boolean(),
+});
+export type HostWatchCounts = z.infer<typeof HostWatchCountsSchema>;
+
+export const WatchCountsSchema = z.object({
+  running: z.number().int().nonnegative(),
+  question: z.number().int().nonnegative(),
+  permission: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  totalActive: z.number().int().nonnegative(),
+  hosts: z.array(HostWatchCountsSchema).optional(),
+});
+export type WatchCounts = z.infer<typeof WatchCountsSchema>;
+
+export const WatchMemoryCategorySchema = z.enum([
+  "preference",
+  "project",
+  "host",
+  "rule",
+  "note",
+]);
+export type WatchMemoryCategory = z.infer<typeof WatchMemoryCategorySchema>;
+
+export const WatchMemoryItemSchema = z.object({
+  id: z.string(),
+  key: z.string().min(1).max(80),
+  category: WatchMemoryCategorySchema.default("note"),
+  content: z.string().min(1).max(1000),
+  scope: z.string().max(120).optional(),
+  source: z.enum(["bot", "user"]).default("bot"),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WatchMemoryItem = z.infer<typeof WatchMemoryItemSchema>;
+
+export const WatchStateSchema = z.object({
+  latestSeq: z.number().int().nonnegative(),
+  unreadCount: z.number().int().nonnegative(),
+  localHostLabel: z.string().optional(),
+  storageError: z.string().nullable().optional(),
+  counts: WatchCountsSchema,
+  events: z.array(WatchEventItemSchema),
+  botMessages: z.array(BotMessageItemSchema),
+  botStatus: BotStatusSchema,
+  activeAgents: z.array(ActiveAgentSummarySchema),
+  providers: z.array(ProviderOptionSchema),
+  memories: z.array(WatchMemoryItemSchema).default([]),
+});
+export type WatchState = z.infer<typeof WatchStateSchema>;
+
+export const getWatchStateRpc = defineRpc({
+  name: "watch.get-state",
+  input: z.object({
+    includeProviders: z.boolean().optional(),
+  }),
+  output: WatchStateSchema,
+});
+
+export const ReplyImageAttachmentSchema = z.object({
+  data: z.string().min(1).max(15 * 1024 * 1024),
+  mimeType: z.string().min(1).max(128),
+  name: z.string().max(256).optional(),
+});
+export type ReplyImageAttachment = z.infer<typeof ReplyImageAttachmentSchema>;
+
+export const ReplyFileAttachmentSchema = z.object({
+  fileName: z.string().min(1).max(256),
+  mimeType: z.string().max(128).default("application/octet-stream"),
+  size: z.number().int().nonnegative().max(15 * 1024 * 1024),
+  dataBase64: z.string().max(21 * 1024 * 1024).optional(),
+  textContent: z.string().max(600 * 1024).optional(),
+});
+export type ReplyFileAttachment = z.infer<typeof ReplyFileAttachmentSchema>;
+
+export const replyAgentRpc = defineRpc({
+  name: "watch.reply-agent",
+  input: z.object({
+    agentId: z.string().min(1),
+    serverId: z.string().nullable().optional(),
+    message: z.string(),
+    eventId: z.string().optional(),
+    activeTurnBehavior: z.enum(["queue", "steer", "interrupt"]).optional(),
+    images: z.array(ReplyImageAttachmentSchema).max(8).optional(),
+    files: z.array(ReplyFileAttachmentSchema).max(8).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+    event: WatchEventItemSchema.optional(),
+  }),
+});
+
+export const resolvePermissionRpc = defineRpc({
+  name: "watch.resolve-permission",
+  input: z.object({
+    agentId: z.string().min(1),
+    serverId: z.string().nullable().optional(),
+    requestId: z.string().min(1),
+    decision: z.enum(["allow", "deny"]),
+    eventId: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+    event: WatchEventItemSchema.optional(),
+  }),
+});
+
+export const dismissEventRpc = defineRpc({
+  name: "watch.dismiss-event",
+  input: z.object({
+    eventId: z.string().min(1),
+    handled: z.boolean().default(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    event: WatchEventItemSchema.optional(),
+  }),
+});
+
+export const clearHandledRpc = defineRpc({
+  name: "watch.clear-handled",
+  input: z.object({
+    serverId: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    removedCount: z.number().int().nonnegative(),
+  }),
+});
+
+export const sendBotMessageRpc = defineRpc({
+  name: "watch.send-bot-message",
+  input: z.object({
+    prompt: z.string().min(1),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    modeId: z.string().optional(),
+    thinkingOptionId: z.string().optional(),
+    focusEventId: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    userMessage: BotMessageItemSchema,
+    botMessage: BotMessageItemSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const updateBotConfigRpc = defineRpc({
+  name: "watch.update-bot-config",
+  input: z.object({
+    provider: z.string().min(1),
+    model: z.string().default(""),
+    modeId: z.string().default(""),
+    thinkingOptionId: z.string().default(""),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    botStatus: BotStatusSchema,
+    error: z.string().optional(),
+  }),
+});
+
+export const resetBotSessionRpc = defineRpc({
+  name: "watch.reset-bot-session",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    botStatus: BotStatusSchema,
+  }),
+});
+
+export const ensureNativeBotRpc = defineRpc({
+  name: "watch.ensure-native-bot",
+  input: z.object({
+    recreate: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workspaceId: z.string().nullable(),
+    botAgentId: z.string().nullable(),
+    botStatus: BotStatusSchema,
+    error: z.string().optional(),
+  }),
+});
+
+export const saveBotPersonaRpc = defineRpc({
+  name: "watch.save-bot-persona",
+  input: z.object({
+    persona: z.string().max(8000),
+    recreateBot: z.boolean().optional(),
+    provider: z.string().min(1).optional(),
+    model: z.string().optional(),
+    modeId: z.string().optional(),
+    thinkingOptionId: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workspaceId: z.string().nullable(),
+    botAgentId: z.string().nullable(),
+    botStatus: BotStatusSchema,
+    error: z.string().optional(),
+  }),
+});
+
+export const readMediaRpc = defineRpc({
+  name: "watch.read-media",
+  input: z.object({
+    path: z.string().min(1),
+    serverId: z.string().nullable().optional(),
+    agentId: z.string().min(1).max(128).optional(),
+    eventId: z.string().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    blocked: z.boolean().optional(),
+    kind: z.enum(["image", "video", "audio", "pdf"]).optional(),
+    mime: z.string().optional(),
+    name: z.string().optional(),
+    dataBase64: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const upsertMemoryRpc = defineRpc({
+  name: "watch.upsert-memory",
+  input: z.object({
+    key: z.string().min(1).max(80),
+    content: z.string().min(1).max(1000),
+    category: WatchMemoryCategorySchema.default("note"),
+    scope: z.string().max(120).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    created: z.boolean().optional(),
+    memory: WatchMemoryItemSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const deleteMemoryRpc = defineRpc({
+  name: "watch.delete-memory",
+  input: z.object({
+    id: z.string().min(1).optional(),
+    key: z.string().min(1).max(80).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    deleted: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const ActiveWatchAlertRefSchema = z.object({
+  id: z.string(),
+  agentId: z.string(),
+  category: AttentionCategorySchema,
+  requestId: z.string().optional(),
+});
+export type ActiveWatchAlertRef = z.infer<typeof ActiveWatchAlertRefSchema>;
+
+export const WatchStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("attention"),
+    seq: z.number().int().nonnegative(),
+    event: WatchEventItemSchema,
+  }),
+  z.object({
+    type: z.literal("attention_updated"),
+    seq: z.number().int().nonnegative(),
+    event: WatchEventItemSchema,
+  }),
+  z.object({
+    type: z.literal("bot_message"),
+    seq: z.number().int().nonnegative(),
+    message: BotMessageItemSchema,
+  }),
+  z.object({
+    type: z.literal("bot_status"),
+    seq: z.number().int().nonnegative(),
+    botStatus: BotStatusSchema,
+  }),
+  z.object({
+    type: z.literal("counts"),
+    seq: z.number().int().nonnegative(),
+    counts: WatchCountsSchema,
+    activeEvents: z.array(ActiveWatchAlertRefSchema).optional(),
+  }),
+  z.object({
+    type: z.literal("snapshot_stale"),
+    seq: z.number().int().nonnegative(),
+  }),
+]);
+export type WatchStreamEvent = z.infer<typeof WatchStreamEventSchema>;
+
+export const watchEventsSubscription = defineSubscription({
+  name: "watch.events",
+  input: z.object({
+    sinceSeq: z.number().int().nonnegative().optional(),
+  }),
+  event: WatchStreamEventSchema,
+});
