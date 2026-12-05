@@ -25,19 +25,20 @@ test("real React media cards at 390px/1200px: consent, binary RPC, image lightbo
   const root = join(dir, "workspace"); await mkdir(root);
   let browserServer, browser, http, media;
   const ports = [];
-  const ownedBrowserPids = new Set();
+  const ownedBrowserPids = new Map();
   const processSnapshot = async () => {
     if (process.platform !== "win32") return [];
-    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 });
+    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{Name='CreatedMs';Expression={([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}} | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 });
     return JSON.parse(stdout);
   };
   const captureOwnedTree = async () => {
     if (!browserServer) return;
-    ownedBrowserPids.add(browserServer.process().pid);
     const processes = await processSnapshot();
+    const root = processes.find(p => p.ProcessId === browserServer.process().pid);
+    if (root && !ownedBrowserPids.has(root.ProcessId)) ownedBrowserPids.set(root.ProcessId, root.CreatedMs);
     for (let previous = -1; previous !== ownedBrowserPids.size;) {
       previous = ownedBrowserPids.size;
-      for (const p of processes) if (ownedBrowserPids.has(p.ParentProcessId)) ownedBrowserPids.add(p.ProcessId);
+      for (const p of processes) if (ownedBrowserPids.has(p.ParentProcessId) && p.CreatedMs >= ownedBrowserPids.get(p.ParentProcessId)) ownedBrowserPids.set(p.ProcessId, p.CreatedMs);
     }
   };
   t.after(async () => {
@@ -50,7 +51,7 @@ test("real React media cards at 390px/1200px: consent, binary RPC, image lightbo
     await clean(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     for (const port of ports) await assert.rejects(fetch(`http://127.0.0.1:${port}`));
     if (browserServer) assert.notEqual(browserServer.process().exitCode, null, "Chromium still running");
-    const survivors = (await processSnapshot()).filter(p => ownedBrowserPids.has(p.ProcessId));
+    const survivors = (await processSnapshot()).filter(p => ownedBrowserPids.get(p.ProcessId) === p.CreatedMs);
     assert.deepEqual(survivors, [], "owned Chromium descendant survived teardown");
     assert.deepEqual(cleanupErrors, []);
     t.diagnostic("Test HTTP listener released; Chromium/FFmpeg exited; samples/cache/profile removed");
@@ -109,7 +110,7 @@ createRoot(document.getElementById('root')).render(<App/>);window.fixtureCleanup
     try {
       if (req.url?.startsWith("/rpc/")) {
         let body = ""; for await (const part of req) body += part; const input = JSON.parse(body); requests.push({ method: req.url, ...input });
-        const value = req.url.endsWith(".inspect") ? await media.inspect(input, api) : req.url.endsWith(".chunk") ? await media.chunk(input, api) : await media.fetch(input, api);
+        const value = req.url.endsWith(".cancel") ? media.cancel(input.transferId) : req.url.endsWith(".inspect") ? await media.inspect(input, api) : req.url.endsWith(".chunk") ? await media.chunk(input, api) : await media.fetch(input, api);
         res.writeHead(200, { "Content-Type": value instanceof Uint8Array ? "application/octet-stream" : "application/json" }).end(value instanceof Uint8Array ? value : JSON.stringify(value)); return;
       }
       if (req.url === "/app.js") { res.writeHead(200, { "Content-Type": "text/javascript" }).end(bundle); return; }
@@ -153,6 +154,10 @@ createRoot(document.getElementById('root')).render(<App/>);window.fixtureCleanup
     await page.getByRole('button', { name: '加载此媒体文件' }).first().click(); await page.waitForFunction(() => document.querySelectorAll('img').length === 2);
     assert.ok(requests.slice(before).some(r => r.agentId === "other")); assert.deepEqual(errors, []);
     await page.getByRole('button', { name: '加载此媒体文件' }).click(); await page.waitForFunction(() => document.querySelectorAll('img').length === 3);
+    // The React commit can precede the browser's (lazy) image request. Assert the
+    // completed load rather than racing the server log after node insertion.
+    await page.locator('img[src$="/external.png"]').scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => [...document.images].some(img => img.src.endsWith('/external.png') && img.complete && img.naturalWidth > 0));
     assert.ok(requests.slice(before).some(r => r.external));
     await captureOwnedTree();
     if (process.env.WATCH_MEDIA_QA_DIR) { await mkdir(process.env.WATCH_MEDIA_QA_DIR, { recursive: true }); await page.screenshot({ path: join(process.env.WATCH_MEDIA_QA_DIR, `media-${width}.png`), fullPage: true }); }

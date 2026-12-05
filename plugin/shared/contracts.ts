@@ -159,6 +159,9 @@ export const watchSettings = defineSettings({
 });
 
 export const HostWatchCountsSchema = z.object({
+  lastSuccessAt: z.string().nullable().optional(),
+  stale: z.boolean().optional(),
+  businessHealth: z.enum(["healthy", "degraded", "unreachable"]).optional(),
   serverId: z.string().min(1),
   hostLabel: z.string(),
   running: z.number().int().nonnegative(),
@@ -172,6 +175,7 @@ export const HostWatchCountsSchema = z.object({
 export type HostWatchCounts = z.infer<typeof HostWatchCountsSchema>;
 
 export const WatchCountsSchema = z.object({
+  countsRevision: z.number().int().nonnegative().optional(),
   running: z.number().int().nonnegative(),
   question: z.number().int().nonnegative(),
   permission: z.number().int().nonnegative(),
@@ -205,6 +209,9 @@ export const WatchMemoryItemSchema = z.object({
 export type WatchMemoryItem = z.infer<typeof WatchMemoryItemSchema>;
 
 export const WatchStateSchema = z.object({
+  countsRevision: z.number().int().nonnegative().optional(),
+  stale: z.boolean().optional(),
+  lastSuccessAt: z.string().nullable().optional(),
   latestSeq: z.number().int().nonnegative(),
   unreadCount: z.number().int().nonnegative(),
   localHostLabel: z.string().optional(),
@@ -454,6 +461,7 @@ export const WatchStreamEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("counts"),
+    countsRevision: z.number().int().nonnegative().optional(),
     seq: z.number().int().nonnegative(),
     counts: WatchCountsSchema,
     activeEvents: z.array(ActiveWatchAlertRefSchema).optional(),
@@ -468,6 +476,7 @@ export type WatchStreamEvent = z.infer<typeof WatchStreamEventSchema>;
 export const watchEventsSubscription = defineSubscription({
   name: "watch.events",
   input: z.object({
+    recoveryEpoch: z.number().int().nonnegative().optional(),
     sinceSeq: z.number().int().nonnegative().optional(),
   }),
   event: WatchStreamEventSchema,

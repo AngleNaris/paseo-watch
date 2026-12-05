@@ -1,6 +1,6 @@
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearHandledRpc,
   deleteMemoryRpc,
@@ -17,10 +17,37 @@ import {
   type WatchState,
   type WatchStreamEvent,
 } from "../shared/contracts";
-import { applyWatchStreamEvent, upsertEventInList } from "./watchTypes";
+import { applyWatchStreamEvent, upsertEventInList, WatchCacheGate } from "./watchTypes";
+import { backoff, deadline } from "../shared/network";
+const pendingSnapshots = new Map<string, Promise<WatchState>>();
+export function loadWatchSnapshot(hostId: string, full: boolean, read: () => Promise<WatchState>, signal?: AbortSignal) {
+  const key = JSON.stringify([hostId, full]);
+  let pending = pendingSnapshots.get(key);
+  if (!pending) {
+    if (pendingSnapshots.size >= 128) return Promise.reject(new Error("状态读取队列已满"));
+    pending = Promise.resolve().then(read); const current = pending;
+    pendingSnapshots.set(key, current);
+    void current.finally(() => { if (pendingSnapshots.get(key) === current) pendingSnapshots.delete(key); }).catch(() => {});
+  }
+  return deadline(pending, 15_000, signal);
+}
+
+const cacheGates = new Map<string, WatchCacheGate>();
+export function watchCacheGate(hostId: string) {
+  let gate = cacheGates.get(hostId);
+  if (!gate) { gate = new WatchCacheGate(); cacheGates.set(hostId, gate); }
+  while (cacheGates.size > 64) cacheGates.delete(cacheGates.keys().next().value!);
+  return gate;
+}
+export function watchSnapshotSharing(hostId: string) {
+  return (old: unknown, incoming: unknown) => watchCacheGate(hostId).snapshot(old as WatchState | undefined, incoming as WatchState);
+}
 
 export function watchStateQueryKey(hostId: string, includeProviders: boolean) {
   return ["paseo-watch", "state", hostId, includeProviders ? "full" : "lite"] as const;
+}
+export function captureWatchMutation(hostId: string) {
+  return { hostId, queryKey: watchStateQueryKey(hostId, true), liteQueryKey: watchStateQueryKey(hostId, false) };
 }
 
 type StreamBusListener = (event: WatchStreamEvent) => void;
@@ -28,6 +55,7 @@ const streamBusListeners = new Map<string, Set<StreamBusListener>>();
 
 export function publishWatchStreamEvent(hostId: string | null | undefined, event: WatchStreamEvent): void {
   if (!hostId) return;
+  if (!watchCacheGate(hostId).accept(event)) return;
   const set = streamBusListeners.get(hostId);
   if (!set || set.size === 0) return;
   for (const listener of set) {
@@ -55,10 +83,16 @@ export function useWatchStreamBusSync(hostId: string): void {
       set = new Set();
       streamBusListeners.set(hostId, set);
     }
+    let staleTimer: ReturnType<typeof setTimeout> | null = null;
     const listener: StreamBusListener = (streamEvent) => {
       if (streamEvent.type === "snapshot_stale") {
-        void queryClient.invalidateQueries({ queryKey: fullKey });
-        void queryClient.invalidateQueries({ queryKey: liteKey });
+        if (!staleTimer) {
+          staleTimer = setTimeout(() => {
+            staleTimer = null;
+            void queryClient.invalidateQueries({ queryKey: liteKey });
+            void queryClient.invalidateQueries({ queryKey: fullKey });
+          }, 350);
+        }
         return;
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
@@ -70,6 +104,10 @@ export function useWatchStreamBusSync(hostId: string): void {
     };
     set.add(listener);
     return () => {
+      if (staleTimer) {
+        clearTimeout(staleTimer);
+        staleTimer = null;
+      }
       const current = streamBusListeners.get(hostId);
       if (current) {
         current.delete(listener);
@@ -91,18 +129,41 @@ export function useWatchStreamSync(hostId: string) {
   const cachedSeq =
     queryClient.getQueryData<WatchState>(fullKey)?.latestSeq ??
     queryClient.getQueryData<WatchState>(liteKey)?.latestSeq;
+  const [recoveryEpoch, setRecoveryEpoch] = useState(0);
   const subscriptionInput = useMemo(
-    () => (typeof cachedSeq === "number" ? { sinceSeq: cachedSeq } : {}),
+    () => ({ sinceSeq: cachedSeq ?? 0, recoveryEpoch }),
     // Intentionally only seed on hostId mount so normal event flow does not restart the stream.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hostId, recoveryEpoch],
+  );
+
+  const staleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (staleTimerRef.current) {
+        clearTimeout(staleTimerRef.current);
+        staleTimerRef.current = null;
+      }
+    },
     [hostId],
   );
 
   const handleStreamEvent = useCallback(
     (streamEvent: WatchStreamEvent) => {
-      if (streamEvent.type === "snapshot_stale") {
+      if (streamEvent.type === "counts" && streamEvent.seq > Math.max(queryClient.getQueryData<WatchState>(fullKey)?.latestSeq ?? 0,
+          queryClient.getQueryData<WatchState>(liteKey)?.latestSeq ?? 0)) {
         void queryClient.invalidateQueries({ queryKey: fullKey });
         void queryClient.invalidateQueries({ queryKey: liteKey });
+      }
+      if (!watchCacheGate(hostId).accept(streamEvent)) return;
+      if (streamEvent.type === "snapshot_stale") {
+        if (!staleTimerRef.current) {
+          staleTimerRef.current = setTimeout(() => {
+            staleTimerRef.current = null;
+            void queryClient.invalidateQueries({ queryKey: fullKey });
+            void queryClient.invalidateQueries({ queryKey: liteKey });
+          }, 350);
+        }
         return;
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
@@ -112,7 +173,7 @@ export function useWatchStreamSync(hostId: string) {
         applyWatchStreamEvent(prev, streamEvent),
       );
     },
-    [fullKey, liteKey, queryClient],
+    [hostId, fullKey, liteKey, queryClient],
   );
 
   const subscription = useSubscription(
@@ -122,12 +183,29 @@ export function useWatchStreamSync(hostId: string) {
   );
 
   const prevStatusRef = useRef<string>(subscription.status);
+  const recoveryAttempts = useRef(0);
+  useEffect(() => { recoveryAttempts.current = 0; }, [hostId]);
+  useEffect(() => {
+    if (subscription.status === "live") { recoveryAttempts.current = 0; return; }
+    if (subscription.status !== "closed" && subscription.status !== "error") return;
+    if (recoveryAttempts.current >= 6) return;
+    const timer = setTimeout(() => setRecoveryEpoch(epoch => epoch + 1), backoff(++recoveryAttempts.current, 500, 15_000));
+    return () => clearTimeout(timer);
+  }, [hostId, recoveryEpoch, subscription.status]);
+  useEffect(() => {
+    // Also compensates SDK-transparent reconnects which leave status permanently "live".
+    const timer = setInterval(() => {
+      void queryClient.invalidateQueries({ queryKey: fullKey });
+      void queryClient.invalidateQueries({ queryKey: liteKey });
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [fullKey, liteKey, queryClient]);
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = subscription.status;
     if (
       subscription.status === "live" &&
-      (prev === "closed" || prev === "error")
+      prev !== "live"
     ) {
       // Catch up any events missed while disconnected.
       void queryClient.invalidateQueries({ queryKey: fullKey });
@@ -156,12 +234,13 @@ export function useWatchStore(hostId: string) {
 
   const stateQuery = useQuery({
     queryKey,
-    queryFn: () => getWatchState({ includeProviders: true }),
+    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: true }), signal),
     staleTime: 10_000,
+    structuralSharing: watchSnapshotSharing(hostId),
   });
 
   const patchEventInCache = useCallback(
-    (updated: WatchEventItem | undefined) => {
+    (updated: WatchEventItem | undefined, source: ReturnType<typeof captureWatchMutation>) => {
       if (!updated) return;
       const updateState = (prev: WatchState | undefined): WatchState | undefined => {
         if (!prev) return prev;
@@ -174,8 +253,8 @@ export function useWatchStore(hostId: string) {
           events,
         };
       };
-      queryClient.setQueryData<WatchState>(queryKey, updateState);
-      queryClient.setQueryData<WatchState>(liteQueryKey, updateState);
+      queryClient.setQueryData<WatchState>(source.queryKey, updateState);
+      queryClient.setQueryData<WatchState>(source.liteQueryKey, updateState);
     },
     [liteQueryKey, queryClient, queryKey],
   );
@@ -184,27 +263,33 @@ export function useWatchStore(hostId: string) {
 
   const replyMutation = useMutation({
     mutationFn: replyAgent,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (result.ok && result.event) {
-        patchEventInCache(result.event);
+        patchEventInCache(result.event, source);
       }
     },
   });
 
   const resolvePermissionMutation = useMutation({
     mutationFn: resolvePermission,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (result.ok && result.event) {
-        patchEventInCache(result.event);
+        patchEventInCache(result.event, source);
       }
     },
   });
 
   const dismissEventMutation = useMutation({
     mutationFn: dismissEvent,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (result.ok && result.event) {
-        patchEventInCache(result.event);
+        patchEventInCache(result.event, source);
       }
     },
   });
@@ -212,12 +297,14 @@ export function useWatchStore(hostId: string) {
   const clearHandledMutation = useMutation({
     mutationFn: (input?: { serverId?: string | null }) =>
       clearHandled({ serverId: input?.serverId ?? undefined }),
-    onSuccess: (result, vars) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, vars, source) => {
+      if (!source) return;
       if (!result.ok) return;
       const targetSid = vars?.serverId?.trim() || null;
       const stripHandled = (prev: WatchState | undefined): WatchState | undefined => {
         if (!prev) return prev;
-        const localSid = prev.counts.hosts?.find((h) => h.authoritative)?.serverId ?? hostId;
+        const localSid = prev.counts.hosts?.find((h) => h.authoritative)?.serverId ?? source.hostId;
         const events = prev.events.filter((item) => {
           if (!item.handled) return true;
           if (!targetSid) return false;
@@ -229,57 +316,70 @@ export function useWatchStore(hostId: string) {
           unreadCount: events.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0),
         };
       };
-      queryClient.setQueryData<WatchState>(queryKey, stripHandled);
-      queryClient.setQueryData<WatchState>(liteQueryKey, stripHandled);
+      queryClient.setQueryData<WatchState>(source.queryKey, stripHandled);
+      queryClient.setQueryData<WatchState>(source.liteQueryKey, stripHandled);
     },
   });
 
   const updateBotConfigMutation = useMutation({
     mutationFn: updateBotConfig,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (!result.ok) return;
-      queryClient.setQueryData<WatchState>(queryKey, (prev) =>
+      queryClient.setQueryData<WatchState>(source.queryKey, (prev) =>
         prev ? { ...prev, botStatus: result.botStatus } : prev,
       );
+      queryClient.setQueryData<WatchState>(source.liteQueryKey, (prev) => prev ? { ...prev, botStatus: result.botStatus } : prev);
     },
   });
 
   const ensureNativeBotMutation = useMutation({
     mutationFn: ensureNativeBot,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (!result.ok) return;
-      queryClient.setQueryData<WatchState>(queryKey, (prev) =>
+      queryClient.setQueryData<WatchState>(source.queryKey, (prev) =>
         prev ? { ...prev, botStatus: result.botStatus } : prev,
       );
+      queryClient.setQueryData<WatchState>(source.liteQueryKey, (prev) => prev ? { ...prev, botStatus: result.botStatus } : prev);
     },
   });
 
   const saveBotPersonaMutation = useMutation({
     mutationFn: saveBotPersona,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (!result.ok) return;
-      queryClient.setQueryData<WatchState>(queryKey, (prev) =>
+      queryClient.setQueryData<WatchState>(source.queryKey, (prev) =>
         prev ? { ...prev, botStatus: result.botStatus } : prev,
       );
-      void queryClient.invalidateQueries({ queryKey });
+      queryClient.setQueryData<WatchState>(source.liteQueryKey, (prev) => prev ? { ...prev, botStatus: result.botStatus } : prev);
+      void queryClient.invalidateQueries({ queryKey: source.queryKey });
     },
   });
 
   const upsertMemoryMutation = useMutation({
     mutationFn: upsertMemory,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (!result.ok) return;
-      void queryClient.invalidateQueries({ queryKey });
-      void queryClient.invalidateQueries({ queryKey: liteQueryKey });
+      void queryClient.invalidateQueries({ queryKey: source.queryKey });
+      void queryClient.invalidateQueries({ queryKey: source.liteQueryKey });
     },
   });
 
   const deleteMemoryMutation = useMutation({
     mutationFn: deleteMemory,
-    onSuccess: (result) => {
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source) return;
       if (!result.ok) return;
-      void queryClient.invalidateQueries({ queryKey });
-      void queryClient.invalidateQueries({ queryKey: liteQueryKey });
+      void queryClient.invalidateQueries({ queryKey: source.queryKey });
+      void queryClient.invalidateQueries({ queryKey: source.liteQueryKey });
     },
   });
 

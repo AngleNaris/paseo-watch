@@ -32,6 +32,7 @@ const botTargetSchema = z.object({
   delegatedAction: delegatedAction.optional(),
   initialAttention: z.string().nullable().optional(),
   messageId: z.string().optional(),
+  notifyBot: z.boolean().optional(),
   approvalTurnId: z.string().optional(),
   actionKind: z.enum(["reply", "dispatch", "permission"]).optional(),
   phase: WatchDispatchPhaseSchema.optional(),
@@ -63,6 +64,8 @@ const botPatrolSchema = z.object({
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
+  failedReceipts: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), failedAt: z.string(), error: z.string() })).default([]),
+  receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number() })).default([]),
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
   })),
@@ -87,6 +90,9 @@ type Change = (draft: State, seq: number) => WatchStreamEvent;
 export function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
 
 export interface HostLiveSnapshot {
+  businessHealth?: "healthy" | "degraded" | "unreachable";
+  lastSuccessAt?: string | null;
+  stale?: boolean;
   serverId: string;
   hostLabel: string;
   running: number;
@@ -113,6 +119,8 @@ function defaultStatePath(): string {
 
 function emptyState(): State {
   return {
+    failedReceipts: [],
+    receiptOutbox: [],
     seq: 0,
     events: [],
     autoForwardedStates: {},
@@ -143,8 +151,16 @@ export class Store {
   private liveLocalActive = 0;
   private liveLocalPermission = 0;
   private liveLocalFailed = 0;
+  private liveLocalStale = false;
   private liveRemoteHosts = new Map<string, HostLiveSnapshot>();
   private lastBroadcastCountsKey = "";
+  private lastObservationFlushAt = 0;
+  private observationDirty = false;
+  private disposed = false;
+  private observationTimer?: ReturnType<typeof setTimeout>;
+  private countsVersion = Date.now() * 1000;
+  private countsSignature = "";
+  private subscriberClosers = new Set<() => void>();
   running = false;
   error: string | null = null;
   storageError: string | null = null;
@@ -249,6 +265,7 @@ export class Store {
         completed: localCompleted,
         totalActive: this.liveLocalActive,
         authoritative: true,
+        ...(this.liveLocalStale ? { stale: true, businessHealth: "degraded" as const } : {}),
       });
     }
 
@@ -282,6 +299,9 @@ export class Store {
         completed: rCompleted,
         totalActive: rActive,
         authoritative: false,
+        lastSuccessAt: remote.lastSuccessAt,
+        stale: remote.stale,
+        businessHealth: remote.businessHealth ?? (remote.stale ? "degraded" : "healthy"),
       });
 
       totalRunning += rRunning;
@@ -292,7 +312,7 @@ export class Store {
       totalActive += rActive;
     }
 
-    return {
+    const result = {
       running: totalRunning,
       question: totalQuestion,
       permission: totalPermission,
@@ -301,6 +321,9 @@ export class Store {
       totalActive,
       hosts,
     };
+    const signature = JSON.stringify(result);
+    if (signature !== this.countsSignature) { this.countsSignature = signature; this.countsVersion++; }
+    return { ...result, countsRevision: this.countsVersion };
   }
 
   activeAlertRefs(): ActiveWatchAlertRef[] {
@@ -319,22 +342,24 @@ export class Store {
           `${h.serverId}|${h.hostLabel}|${h.running}:${h.question}:${h.permission}:${h.failed}:${h.completed}:${h.totalActive}|${h.authoritative ? 1 : 0}`,
       )
       .join(";");
-    const key = `${c.running}:${c.question}:${c.permission}:${c.failed}:${c.completed}:${c.totalActive}#${hostSig}#${JSON.stringify(activeEvents)}`;
+    const key = `${this.countsSignature}#${hostSig}#${JSON.stringify(activeEvents)}`;
     if (key === this.lastBroadcastCountsKey) return;
     this.lastBroadcastCountsKey = key;
-    const frame: WatchStreamEvent = { type: "counts", seq: this.value.seq, counts: c, activeEvents };
+    c.countsRevision = ++this.countsVersion;
+    const frame: WatchStreamEvent = { type: "counts", seq: this.value.seq, countsRevision: c.countsRevision, counts: c, activeEvents };
     for (const listener of this.listeners) listener(frame);
   }
 
   setLocalLiveCounts(
     running: number,
     totalActive: number,
-    meta?: { serverId?: string | null; hostLabel?: string | null; livePermission?: number; liveFailed?: number },
+    meta?: { serverId?: string | null; hostLabel?: string | null; livePermission?: number; liveFailed?: number; stale?: boolean },
   ) {
     this.rememberSelf(meta?.serverId);
     if (meta?.hostLabel) this.liveLocalHostLabel = meta.hostLabel;
     this.liveLocalRunning = Math.max(0, running);
     this.liveLocalActive = Math.max(0, totalActive);
+    this.liveLocalStale = meta?.stale ?? false;
     if (meta?.livePermission !== undefined) this.liveLocalPermission = Math.max(0, meta.livePermission);
     if (meta?.liveFailed !== undefined) this.liveLocalFailed = Math.max(0, meta.liveFailed);
     this.emitCountsIfChanged();
@@ -345,9 +370,12 @@ export class Store {
     for (const snap of snapshots) {
       if (!snap.serverId) continue;
       this.liveRemoteHosts.set(snap.serverId, {
+        lastSuccessAt: snap.lastSuccessAt,
+        stale: snap.stale,
+        businessHealth: snap.businessHealth,
         serverId: snap.serverId,
         hostLabel: snap.hostLabel || snap.serverId,
-        running: Math.max(0, snap.running),
+        running: snap.stale ? 0 : Math.max(0, snap.running),
         totalActive: Math.max(0, snap.totalActive),
         livePermission: Math.max(0, snap.livePermission ?? 0),
         liveFailed: Math.max(0, snap.liveFailed ?? 0),
@@ -356,17 +384,17 @@ export class Store {
     this.emitCountsIfChanged();
   }
 
-  private commit(change: Change) {
-    const old = this.value;
-    const draft = { ...old, seq: old.seq + 1 };
-    const event = change(draft, draft.seq);
-    draft.journal = [...old.journal, event].slice(-512);
+  private writeDisk(draft: State) {
     const tmp = this.path + "." + randomUUID() + ".tmp";
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
       writeFileSync(tmp, JSON.stringify(draft), { mode: 0o600, flag: "wx" });
       replaceAtomicFile(tmp, this.path);
       this.storageError = null;
+      this.lastObservationFlushAt = Date.now();
+      this.observationDirty = false;
+      clearTimeout(this.observationTimer);
+      this.observationTimer = undefined;
     } catch (err) {
       const msg = errorText(err);
       this.storageError = `状态落盘失败（仅内存生效）：${msg}`;
@@ -374,20 +402,68 @@ export class Store {
     } finally {
       rmSync(tmp, { force: true });
     }
+  }
+
+  private commit(change: Change) {
+    if (this.disposed) return;
+    const old = this.value;
+    const draft = { ...old, seq: old.seq + 1 };
+    const event = change(draft, draft.seq);
+    const prevJournal =
+      event.type === "snapshot_stale" && old.journal.at(-1)?.type === "snapshot_stale"
+        ? old.journal.slice(0, -1)
+        : old.journal;
+    draft.journal = [...prevJournal, event].slice(-512);
+    this.writeDisk(draft);
     this.value = draft;
     for (const listener of this.listeners) listener(event);
     this.emitCountsIfChanged();
   }
 
-  subscribe(since: number | undefined, push: (e: WatchStreamEvent) => Promise<void>, signal: AbortSignal) {
+  subscribe(since: number | undefined, push: (e: WatchStreamEvent) => Promise<void>, signal: AbortSignal,
+    onClose?: (error?: Error) => void, limits = { items: 128, bytes: 1024 * 1024, sendMs: 5000 }) {
     if (signal.aborted) return;
-    let queue = Promise.resolve();
-    const close = () => { this.listeners.delete(send); signal.removeEventListener("abort", close); };
+    const queue: { event: WatchStreamEvent; bytes: number }[] = [];
+    let replay: WatchStreamEvent[] = [], replayIndex = 0;
+    let queuedBytes = 0, sending = false, closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const close = (error?: Error) => { if (closed) return; closed = true; clearTimeout(timer); queue.length = 0; queuedBytes = 0;
+      replay = []; this.listeners.delete(send); this.subscriberClosers.delete(stop); signal.removeEventListener("abort", stop); onClose?.(error); };
+    const stop = () => close();
+    const drain = async () => {
+      if (sending || closed) return;
+      sending = true;
+      try {
+        while ((queue.length || replayIndex < replay.length) && !closed) {
+          // Pull historical frames directly from the bounded retained journal before newer live frames.
+          const historic = replayIndex < replay.length ? replay[replayIndex++] : undefined;
+          const item = historic ? { event: historic, bytes: Buffer.byteLength(JSON.stringify(historic)) } : queue.shift()!;
+          if (!historic) queuedBytes -= item.bytes;
+          if (item.bytes > limits.bytes) { close(new Error("订阅事件超过字节上限，请重新获取快照")); return; }
+          await new Promise<void>((resolve, reject) => {
+            timer = setTimeout(() => { const error = new Error("慢订阅发送超时，请凭游标重连"); close(error); reject(error); }, limits.sendMs);
+            Promise.resolve().then(() => push(item.event)).then(resolve, reject);
+          });
+          clearTimeout(timer);
+        }
+      } catch (error) { close(error instanceof Error ? error : new Error(String(error))); }
+      finally { sending = false; }
+    };
     const send = (e: WatchStreamEvent) => {
-      queue = queue.then(async () => { if (!signal.aborted && this.listeners.has(send)) await push(e); }).catch(close);
+      if (closed || signal.aborted) return;
+      if (e.type === "counts" || e.type === "snapshot_stale") {
+        const i = queue.findIndex(item => item.event.type === e.type);
+        if (i >= 0) { queuedBytes -= queue[i]!.bytes; queue.splice(i, 1); }
+      }
+      const bytes = Buffer.byteLength(JSON.stringify(e));
+      if (queue.length + 1 > limits.items || queuedBytes + bytes > limits.bytes) { close(new Error("慢订阅队列已满，请凭游标重连")); return; }
+      queue.push({ event: e, bytes }); queuedBytes += bytes;
+      void drain();
     };
     this.listeners.add(send);
-    signal.addEventListener("abort", close, { once: true });
+    this.subscriberClosers.add(stop);
+    signal.addEventListener("abort", stop, { once: true });
+    send({ type: "counts", seq: this.value.seq, countsRevision: this.counts().countsRevision, counts: this.counts(), activeEvents: this.activeAlertRefs() });
     if (since === undefined) return;
     const { journal, events, botMessages, seq } = this.value;
     const first = journal[0]?.seq ?? seq + 1;
@@ -399,9 +475,20 @@ export class Store {
       for (const message of botMessages) if (message.seq > since && message.seq < first) {
         retained.push({ type: "bot_message", seq: message.seq, message });
       }
-      retained.sort((a,b) => a.seq - b.seq).forEach(send);
+      replay.push(...retained);
     }
-    journal.filter(e => e.seq > since).forEach(send);
+    let latestStale: WatchStreamEvent | null = null;
+    for (const item of journal) {
+      if (item.seq <= since) continue;
+      if (item.type === "snapshot_stale") {
+        latestStale = item;
+      } else {
+        replay.push(item);
+      }
+    }
+    if (latestStale) replay.push(latestStale);
+    replay.sort((a, b) => a.seq - b.seq);
+    void drain();
   }
 
   stale() { this.commit((_, seq) => ({ type: "snapshot_stale", seq })); }
@@ -474,7 +561,7 @@ export class Store {
     const previous = this.value.events.find(e => e.id === id);
     if (!previous || previous.workspaceName === name) return;
     this.commit((s,seq) => {
-      const event = { ...previous, workspaceName: name };
+      const event = { ...previous, seq, workspaceName: name };
       s.events = s.events.map(e => e.id === id ? event : e);
       return { type: "attention_updated", seq, event };
     });
@@ -490,6 +577,7 @@ export class Store {
     const event = { ...old, proposalDispatchId: old.proposalDispatchId ?? dispatchId ?? randomUUID(),
       permission: { ...old.permission, botProposal } };
     this.commit((s, seq) => {
+      event.seq = seq;
       s.events = s.events.map(e => e.id === id ? event : e);
       const key = this.targetKey(old.serverId, old.agentId);
       const target = s.botTargets[key];
@@ -507,6 +595,7 @@ export class Store {
     if (decision && event.permission) event.permission = { ...event.permission, resolved: true, decision };
     if (handled && event.permission?.botProposal) event.permission = { ...event.permission, botProposal: undefined };
     this.commit((s,seq) => {
+      event.seq = seq;
       s.events = s.events.map(e => e.id === id ? event : e);
       return { type: "attention_updated", seq, event };
     });
@@ -522,19 +611,70 @@ export class Store {
     return this.value.monitorHosts[this.hostId(serverId) ?? "local"];
   }
   saveObservation(serverId: string | null, agentId: string, cursor: Observation) {
+    if (this.disposed) return;
     const key = this.targetKey(serverId, agentId);
-    if (JSON.stringify(this.value.monitorCursors[key]) === JSON.stringify(cursor)) return;
-    this.commit((s, seq) => {
-      s.monitorCursors = { ...s.monitorCursors, [key]: cursor };
-      return { type: "snapshot_stale", seq };
-    });
+    const old = this.value.monitorCursors[key];
+    if (JSON.stringify(old && { ...old, observedAt: undefined }) === JSON.stringify({ ...cursor, observedAt: undefined }) &&
+        old?.observedAt && Date.now() - Date.parse(old.observedAt) < 60_000) return;
+    const next: State = {
+      ...this.value,
+      monitorCursors: { ...this.value.monitorCursors, [key]: { ...cursor, observedAt: new Date().toISOString() } },
+    };
+    this.value = next;
+    this.observationDirty = true;
+    if (!this.observationTimer) {
+      this.observationTimer = setTimeout(() => { this.observationTimer = undefined; if (this.observationDirty) this.writeDisk(this.value); }, 100);
+      (this.observationTimer as unknown as { unref(): void }).unref();
+    }
   }
   finishObservation(serverId: string | null, seenAt: string) {
+    if (this.disposed) return;
+    const hostKey = this.hostId(serverId) ?? "local";
+    const hadSeen = Boolean(this.value.monitorHosts[hostKey]) && Boolean(this.value.lastSeenAt);
+    const next: State = {
+      ...this.value,
+      monitorHosts: { ...this.value.monitorHosts, [hostKey]: seenAt },
+      lastSeenAt: seenAt,
+    };
+    this.value = next;
+    this.pruneCursors();
+    if (this.observationDirty || !hadSeen || Date.now() - this.lastObservationFlushAt >= 30_000) {
+      this.writeDisk(this.value);
+    }
+  }
+  private pruneCursors(now = Date.now()) {
+    const entries = Object.entries(this.value.monitorCursors).sort((a, b) => (Date.parse(b[1].observedAt ?? "") || 0) - (Date.parse(a[1].observedAt ?? "") || 0));
+    const kept = entries.filter(([key, value], i) => this.value.botTargets[key] ||
+      (i < 10_000 && (!value.observedAt || now - Date.parse(value.observedAt) < 30 * 86400_000)));
+    if (kept.length !== entries.length) { this.value = { ...this.value, monitorCursors: Object.fromEntries(kept) }; this.observationDirty = true; }
+  }
+  enqueueReceipt(id: string, botId: string, text: string) {
+    if (this.value.receiptOutbox.some(item => item.id === id)) return;
+    if (this.value.receiptOutbox.length >= 128) {
+      this.failReceipt(id, botId, text, "回执补发队列已满"); return;
+    }
+    this.commit((s, seq) => { s.receiptOutbox = [...s.receiptOutbox, { id, botId, text, attempts: 0, nextAttemptAt: 0 }]; return { type: "snapshot_stale", seq }; });
+  }
+  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number }) {
+    this.commit((s, seq) => { s.receiptOutbox = s.receiptOutbox.flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []); return { type: "snapshot_stale", seq }; });
+  }
+  failReceipt(id: string, botId: string, text: string, error: string) {
+    const failed = { id, botId, text, error, failedAt: new Date().toISOString() };
     this.commit((s, seq) => {
-      s.monitorHosts = { ...s.monitorHosts, [this.hostId(serverId) ?? "local"]: seenAt };
-      s.lastSeenAt = seenAt;
-      return { type: "snapshot_stale", seq };
+      s.receiptOutbox = s.receiptOutbox.filter(item => item.id !== id);
+      s.failedReceipts = [...s.failedReceipts.filter(item => item.id !== id), failed].slice(-128);
+      const message = { id: randomUUID(), seq, createdAt: failed.failedAt, role: "system" as const,
+        text: `回执 ${id} 补发失败：${error}。操作追踪仍保留，请核对派发状态；无需重新派发。` };
+      s.botMessages = [...s.botMessages, message].slice(-100);
+      return { type: "bot_message", seq, message };
     });
+  }
+  dispose() {
+    if (this.disposed) return;
+    clearTimeout(this.observationTimer); this.observationTimer = undefined;
+    if (this.observationDirty) this.writeDisk(this.value);
+    this.disposed = true;
+    for (const close of this.subscriberClosers) close();
   }
   wasForwarded(sid: string | null, agentId: string, key: string, eventId?: string) {
     const receipt = JSON.stringify([this.targetKey(sid, agentId), key]);
@@ -552,7 +692,7 @@ export class Store {
     s.autoForwardedStates = receipts;
     const previous = eventId && s.events.find(e => e.id === eventId);
     if (!previous || previous.forwardDelivered) return { type: "snapshot_stale", seq };
-    const event = { ...previous, forwardDelivered: true };
+    const event = { ...previous, seq, forwardDelivered: true };
     s.events = s.events.map(e => e.id === eventId ? event : e);
     return { type: "attention_updated", seq, event };
   }
@@ -702,6 +842,12 @@ export class Store {
         target.queuedBehindTurn ? "排队超过 120 秒" : "受理超过 30 秒，尚未开始回合" }, paseo);
     }
   }
+  degradeTargets(serverId: string | null, reason: string) {
+    for (const target of Object.values(this.value.botTargets)) {
+      if (this.hostId(target.serverId) !== this.hostId(serverId) || target.phase === "completed" || target.phase === "failed" || target.blockedReason?.includes("确认不明")) continue;
+      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason });
+    }
+  }
   untrackBotTarget(serverId: string | null | undefined, agentId: string) {
     const key = this.targetKey(serverId, agentId);
     if (!this.value.botTargets[key]) return;
@@ -716,6 +862,8 @@ export class Store {
     return this.value.botTargets[this.targetKey(serverId, agentId)];
   }
   restoreBotTarget(serverId: string | null | undefined, agentId: string, previous: BotTrackedTarget | undefined) {
+    const previousId = previous?.dispatchId;
+    if (previousId && this.recentDispatches.some(t => t.dispatchId === previousId && (t.phase === "failed" || t.phase === "completed"))) previous = undefined;
     const key = this.targetKey(serverId, agentId);
     if (previous) {
       this.commit((s, seq) => {
@@ -728,7 +876,7 @@ export class Store {
   }
   shouldForwardBotTarget(serverId: string | null | undefined, agentId: string, forwardKey: string): boolean {
     const existing = this.value.botTargets[this.targetKey(serverId, agentId)];
-    return Boolean(existing && (!existing.ownerBotId || existing.ownerBotId === this.value.botAgentId) && existing.lastForwardedKey !== forwardKey);
+    return Boolean(existing && existing.notifyBot !== false && (!existing.ownerBotId || existing.ownerBotId === this.value.botAgentId) && existing.lastForwardedKey !== forwardKey);
   }
   /**
    * Called on agent.turn.before. The very first turn right after a Bot dispatch belongs to the Bot;

@@ -8,6 +8,9 @@ import { WatchSettingsSchema, type WatchSettings, type replyAgentRpc, type resol
 import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
 import type { RemoteHostWatcher } from "./remote-hosts";
 import { Store } from "./store";
+import { guardedRead } from "./network";
+import { HostReadError } from "./discovery";
+import { deadline } from "../shared/network";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
@@ -47,6 +50,7 @@ async function pruneOldUploads(uploadDir: string) {
 }
 
 export class Actions {
+  private replyQueues = new Map<string, { tail: Promise<unknown>; count: number }>();
   constructor(
     private store: Store,
     private monitor: Monitor,
@@ -56,7 +60,7 @@ export class Actions {
 
   private async target(api: PaseoApi, id: string) {
     const ref = api.agents.ref(id);
-    const found = await ref.refresh();
+    const found = await guardedRead(api, `agent:${id}`, () => ref.refresh());
     if (!found || found.agent.archivedAt || found.agent.background || found.agent.metadata?.[BOT_ROLE] === BOT_TAG) {
       throw new Error("目标对话不存在、已归档或在后台运行");
     }
@@ -64,6 +68,30 @@ export class Actions {
   }
 
   async reply(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string) {
+    const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
+    const sid = await this.remoteHosts.eventHost(paseo, input.serverId, event);
+    const key = this.store.targetKey(sid, input.agentId);
+    let queue = this.replyQueues.get(key);
+    if (queue && queue.count >= 8) throw new Error("该对话的回复队列已满");
+    const previous = queue?.tail;
+    if (!queue) { queue = { tail: Promise.resolve(), count: 0 }; this.replyQueues.set(key, queue); }
+    const currentQueue = queue;
+    currentQueue.count++;
+    const run = async () => {
+      const target = this.store.getBotTarget(sid, input.agentId);
+      if (target?.phase === "stalled" && target.blockedReason?.includes("确认不明")) {
+        throw new Error(`前次消息 ${target.messageId ?? target.dispatchId} 确认不明，请先核对原对话，勿重复派发`);
+      }
+      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId);
+    };
+    const result = (previous ? previous.catch(() => {}).then(run) : run()).finally(() => {
+      if (--currentQueue.count === 0 && this.replyQueues.get(key) === currentQueue) this.replyQueues.delete(key);
+    });
+    currentQueue.tail = result;
+    return result;
+  }
+
+  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
       if (!event) throw new Error("指定事件不存在或已清理");
@@ -199,7 +227,7 @@ export class Actions {
 
       // Snapshot previous Bot target tracking so a failed send leaves tracking unchanged.
       const previousTarget = this.store.getBotTarget(serverId, input.agentId);
-      const messageId = sourceAgentId ? randomUUID() : undefined;
+      const messageId = randomUUID();
       if (sourceAgentId) {
         const phase = agent.pendingPermissions.length > 0 ? "blocked_permission" :
           agent.activeTurn ? input.activeTurnBehavior === "queue" ? "queued" : "running" : "accepted";
@@ -226,16 +254,25 @@ export class Actions {
 
       try {
         // Cross-host send doesn't pass local sourceAgentId if target is on a remote host (daemon validates sourceAgentId locally).
-        await ref.send(effectiveText, {
+        await deadline(ref.send(effectiveText, {
           messageId,
           sourceAgentId: remote ? undefined : sourceAgentId,
           activeTurnBehavior: input.activeTurnBehavior,
           ...(sendImages ? { images: sendImages } : {}),
           ...(sendAttachments.length > 0 ? { attachments: sendAttachments } : {}),
-        });
+        }), 15_000);
       } catch (sendErr) {
         const failed = this.store.getBotTarget(serverId, input.agentId);
-        if (failed?.dispatchId === trackedAfterSend?.dispatchId && failed) this.store.rememberFinished(failed, "failed", String(sendErr));
+        const uncertain = new HostReadError(sendErr).kind !== "other";
+        if (uncertain) {
+          this.remoteHosts.reportFailure(serverId, sendErr);
+          if (failed?.dispatchId === trackedAfterSend?.dispatchId && failed) {
+            this.store.updateTarget(serverId, input.agentId, { phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
+          } else if (!sourceAgentId) this.store.trackBotTarget({ serverId, hostLabel, agentId: input.agentId,
+            agentTitle: agent.title || input.agentId, messageId, dispatchId, notifyBot: false, actionKind: "reply", phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
+          throw Object.assign(new Error(`消息确认不明（${messageId}），请核对原对话，勿重复派发`), { code: "ACK_UNCERTAIN" });
+        }
+        if (trackedAfterSend) this.store.rememberFinished(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend, "failed", String(sendErr));
         if (this.store.getBotTarget(serverId, input.agentId)?.dispatchId === trackedAfterSend?.dispatchId) {
           this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
         }
@@ -244,8 +281,8 @@ export class Actions {
 
       return event && !event.permission ? this.store.mark(event.id, true, "已发送回复") : event;
     } catch (err) {
-      for (const filePath of createdFiles) {
-        await rm(filePath, { force: true });
+      if ((err as { code?: string })?.code !== "ACK_UNCERTAIN") {
+        for (const filePath of createdFiles) await rm(filePath, { force: true });
       }
       throw err;
     } finally {
@@ -304,7 +341,7 @@ export class Actions {
           }
         });
         subscription = sub;
-        await sub.ready;
+        await deadline(sub.ready, 5000);
       }
       // Re-read after all asynchronous preparation, immediately before the only permission write.
       if (fromBot && !this.settings().botCanResolvePermissions) return propose();
@@ -327,8 +364,11 @@ export class Actions {
       return this.monitor.permission(input.agentId, input.requestId, serverId);
     } catch (err) {
       if (createdTracker && createdTracker === this.store.getBotTarget(serverId, input.agentId)) {
-        this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
+        if (new HostReadError(err).kind !== "other") this.store.updateTarget(serverId, input.agentId,
+          { phase: "stalled", blockedReason: "权限处理确认不明，请核对原对话" });
+        else this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
       }
+      this.remoteHosts.reportFailure(serverId, err);
       throw err;
     } finally {
       try { await subscription?.release(); } finally { await resolved.release(); }

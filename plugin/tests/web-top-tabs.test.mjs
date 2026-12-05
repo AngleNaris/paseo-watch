@@ -37,12 +37,15 @@ async function exerciseTabs(api) {
   const other = makeShell();
   const active = makeShell();
   document.body.prepend(other, active);
+  let mountedNotices = 0;
+  const unsubscribe = api.subscribeWebTopTabs(() => mountedNotices++);
   const tabs = api.mountWebTopTabs({ serverId: "local", onSelectQueue() {}, onSelectBot() {} });
   tabs.update({ botWorkspaceId: "bot" });
   await frame();
   const bar = document.querySelector("#paseo-watch-web-top-tabs");
   const row = active.querySelector(".row");
   check(row.contains(bar), "expected tabs in desktop ScreenHeader");
+  check(mountedNotices === 1, "mounted state did not publish synchronously");
   check(getComputedStyle(other.firstChild).opacity === "1", "unrelated ScreenHeader was blanked");
   check(getComputedStyle(row.firstChild).display === "none", "native title still showing");
   const controls = document.querySelector('[data-testid="desktop-window-controls"]');
@@ -57,6 +60,13 @@ async function exerciseTabs(api) {
   await Promise.resolve();
   await frame();
   check(bar.getBoundingClientRect().right === row.getBoundingClientRect().right, "blank space in fullscreen");
+  controls.hidden = false;
+  await Promise.resolve();
+  await frame();
+  check(gap() === 10, "window controls returning from fullscreen missed clearance");
+  controls.hidden = true;
+  await Promise.resolve();
+  await frame();
 
   const mutations = [];
   const audit = new MutationObserver(rs => mutations.push(...rs));
@@ -83,6 +93,7 @@ async function exerciseTabs(api) {
   check(!api.isWebTopTabsMounted(), "detached subtree reported as mounted");
   await Promise.resolve();
   check(replacement.contains(bar), "header replacement missed pre-paint mutation delivery");
+  check(mountedNotices === 1, "replacement published a transient unmounted state");
   history.pushState({}, "", "/h/local/workspace/bot");
   await frame();
   check(bar.querySelector('[aria-selected="true"]').textContent.startsWith("星台对话"), "stale active tab");
@@ -94,6 +105,7 @@ async function exerciseTabs(api) {
   await frame();
   check(!bar.isConnected && getComputedStyle(replacement.querySelector("span")).display !== "none",
     "native header was not restored");
+  check(mountedNotices === 2, "leaving watch route did not publish unmounted state");
 
   other.remove();
   replacement.remove();
@@ -106,7 +118,18 @@ async function exerciseTabs(api) {
   document.body.prepend(compact);
   await Promise.resolve();
   check(compact.contains(bar), "late compact header did not acquire the tabs");
+  check(mountedNotices === 3, "late header did not publish mounted state");
+  compact.style.display = "none";
+  await Promise.resolve();
+  await frame();
+  check(!api.isWebTopTabsMounted(), "hidden retained header still reported mounted");
+  compact.style.display = "flex";
+  await Promise.resolve();
+  await frame();
+  check(compact.contains(bar), "retained header becoming visible did not recover tabs");
   tabs.destroy();
+  check(mountedNotices === 6, "visibility/disposal did not publish mounted state");
+  unsubscribe();
   check(!bar.isConnected && !document.getElementById("paseo-watch-web-top-tabs-style"), "tabs survived disposal");
 }
 
@@ -200,11 +223,12 @@ async function exerciseMobileTabs(api) {
   check(getComputedStyle(queueTab).borderTopWidth === "0px", "queueTab still has UA button border");
   check(getComputedStyle(botTab).height === "26px", `expected 26px mobile tab height, got ${getComputedStyle(botTab).height}`);
 
-  // Even if external stylesheet were removed, inline styles keep native header hidden & buttons dark.
+  // Restore the one static stylesheet at mutation delivery, before the next paint.
   document.getElementById("paseo-watch-web-top-tabs-style")?.remove();
-  check(getComputedStyle(header.firstElementChild).display === "none", "native menu reappeared without stylesheet");
+  await Promise.resolve();
+  check(getComputedStyle(header.firstElementChild).display === "none", "native menu reappeared after stylesheet replacement");
   check(getComputedStyle(botTab).backgroundColor === "rgb(37, 43, 51)" || getComputedStyle(botTab).backgroundColor === "rgba(0, 0, 0, 0)",
-    "inline tab colors missing");
+    "static tab colors missing");
 
   // Re-heal styleEl on render & verify menu click delegation + clean restore on leaving watch route.
   tabs.update({ unreadCount: 4 });
@@ -325,10 +349,11 @@ async function exerciseWideSplit(api) {
   check(mutations.length === 0 && frames.length === 0, "split header kept mutating");
   audit.disconnect();
 
-  // Shrink below 900px workspace container width -> collapses cleanly to single column + restores tabs.
+  // Change the outer usable area via the app sidebar, never the self-shrinking conversation column.
   const workspaceRow = shell.querySelector(".workspace-row");
-  workspaceRow.style.flex = "0 0 820px";
-  workspaceRow.style.width = "820px";
+  const appSidebar = shell.querySelector('[data-testid="desktop-sidebar"]');
+  appSidebar.style.flex = "0 0 620px";
+  appSidebar.style.width = "620px";
   window.dispatchEvent(new Event("resize"));
   await frame();
   check(!api.isWebSplitMode(), "split mode stayed active below 900px");
@@ -340,8 +365,8 @@ async function exerciseWideSplit(api) {
   // Re-expand and navigate to /surface/watch-queue (standalone plugin screen has no explorer dock beside it) -> redirects seamlessly into split view.
   botHost.style.display = "none";
   otherHost.style.display = "none";
-  workspaceRow.style.flex = "1 1 0%";
-  workspaceRow.style.width = "";
+  appSidebar.style.flex = "0 0 240px";
+  appSidebar.style.width = "240px";
   history.pushState({}, "", "/h/local/plugin/paseo-watch/surface/watch-queue");
   await frame();
   check(botSelectCount === 1, `expected wide queue redirect to call onSelectBot once, got ${botSelectCount}`);

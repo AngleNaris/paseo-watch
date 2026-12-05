@@ -7,6 +7,9 @@ export type { BotForwardCallback } from "./attention";
 import { runningConversationIds } from "./activity";
 import { Store, errorText, type HostLiveSnapshot } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
+import { guardedRead, hasExpiredRead, NetworkBudget } from "./network";
+import { backoff } from "../shared/network";
+import { listActiveAgents } from "./activity";
 
 export interface WatchHost {
   isLocal: boolean;
@@ -15,6 +18,9 @@ export interface WatchHost {
   enabled: boolean;
   status: string;
   lastOnlineAt?: string | null;
+  lastSuccessAt?: string | null;
+  stale?: boolean;
+  businessHealth?: "healthy" | "degraded" | "unreachable";
 }
 
 interface CachedRemoteClient {
@@ -31,12 +37,40 @@ export class RemoteHostWatcher {
   private workspaceNames = new Map<string, { name: string; expires: number }>();
   private samples = new Map<string, { agents: ActiveAgentSummary[]; snapshot: HostLiveSnapshot }>();
   private retries = new Map<string, { failures: number; nextRetryAtMs: number }>();
+  private listBackoff = { failures: 0, nextRetryAtMs: 0 };
 
-  private inFlightSync: Promise<void> | null = null;
-  private resyncRequested = false;
+  private hostFlights = new Map<string, Promise<void>>();
   private syncGen = 0;
   private lastSyncedAtMs = 0;
   private lastLoggedSummary = "";
+  private budget = new NetworkBudget(4);
+  private hostBudgets = new Map<string, NetworkBudget>();
+  private hostBudget(sid: string) {
+    let budget = this.hostBudgets.get(sid);
+    if (!budget) { budget = new NetworkBudget(1, 8); this.hostBudgets.set(sid, budget); }
+    return budget;
+  }
+  private async acquire(sid: string, signal?: AbortSignal) {
+    const releaseHost = await this.hostBudget(sid).acquire(signal);
+    try {
+      if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) throw new Error("目标主机正在退避，请稍后核对状态");
+      const cached = this.clients.get(sid)?.api;
+      if (cached && hasExpiredRead(cached)) {
+        // Retire an unresponsive transport before granting the single half-open probe.
+        this.clients.delete(sid);
+        await readWithTimeout(cached.dispose(), 2000);
+      }
+      const releaseGlobal = await this.budget.acquire(signal);
+      return () => { releaseGlobal(); releaseHost(); };
+    } catch (error) { releaseHost(); throw error; }
+  }
+  private createClient(origin: PaseoApi, sid: string, signal?: AbortSignal) {
+    return guardedRead(origin, `client:${sid}`, async readSignal => {
+      const api = await origin.hosts.client(sid);
+      if (readSignal.aborted) { await api.dispose().catch(() => {}); readSignal.throwIfAborted(); }
+      return api;
+    }, 4000, signal);
+  }
 
   constructor(
     private store: Store,
@@ -47,6 +81,10 @@ export class RemoteHostWatcher {
   getHosts() {
     const counts = this.store.counts().hosts ?? [];
     return this.directory.map(host => ({ ...host,
+      discoveryFreshness: host.serverId ? this.discoveries.get(host.serverId)?.freshness : undefined,
+      ...(host.serverId ? { lastSuccessAt: this.samples.get(host.serverId)?.snapshot.lastSuccessAt ?? null,
+        stale: this.samples.get(host.serverId)?.snapshot.stale ?? !host.isLocal,
+        businessHealth: this.retries.has(host.serverId) || this.samples.get(host.serverId)?.snapshot.stale ? "degraded" as const : this.samples.has(host.serverId) || host.isLocal ? "healthy" as const : "unreachable" as const } : {}),
       ...(host.enabled && (host.status === "online" || host.status === "connecting") ? counts.find(c => c.serverId === host.serverId) : undefined) ??
         { running: 0, totalActive: 0, permission: 0, failed: 0 },
     }));
@@ -55,12 +93,13 @@ export class RemoteHostWatcher {
   getWorkspaces() { return [...this.discoveries.values()].flatMap(d => d.workspaces); }
   getAgents(includeRecent = true) {
     return [...this.discoveries.entries()].flatMap(([sid, d]) =>
-      d.agents(sid, this.directory.find(h => h.serverId === sid)?.label ?? sid, includeRecent, this.settings().includeSubagents));
+      d.agents(sid, this.directory.find(h => h.serverId === sid)?.label ?? sid, includeRecent, this.settings().includeSubagents)
+        .map(agent => this.samples.get(sid)?.snapshot.stale ? { ...agent, status: "unknown", isRunning: false, hasActiveTurn: false } : agent));
   }
 
   async normalizeHost(paseo: PaseoApi, id?: string | null) {
     if (id?.trim() && !this.store.localServerId) {
-      const dir = await paseo.hosts.list();
+      const dir = await guardedRead(paseo, "hosts", () => paseo.hosts.list());
       this.store.rememberSelf(dir.self.serverId);
     }
     return this.store.hostId(id);
@@ -82,9 +121,13 @@ export class RemoteHostWatcher {
   markSnapshotStale(): void {
     this.lastSyncedAtMs = 0;
   }
+  reportFailure(serverId: string | null, error: unknown) {
+    if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error);
+  }
 
   invalidateOrigin(origin: PaseoApi): void {
     this.syncGen++;
+    this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
     for (const [sid, entry] of this.clients.entries()) {
       if (entry.origin === origin || entry.signal?.aborted) {
         this.dropClient(sid);
@@ -113,7 +156,7 @@ export class RemoteHostWatcher {
     serverId?: string | null,
   ): Promise<{ api: PaseoApi; serverId: string | null; hostLabel: string | null; release: () => Promise<void> }> {
     serverId = this.store.hostId(serverId);
-    const dir = serverId ? await localPaseo.hosts.list() : null;
+    const dir = serverId ? await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list()) : null;
     this.store.rememberSelf(dir?.self.serverId);
     serverId = this.store.hostId(serverId);
     if (!serverId || !dir) {
@@ -123,14 +166,17 @@ export class RemoteHostWatcher {
     if (!match) {
       throw new Error(`远程主机 ${serverId} 当前离线或不可用`);
     }
-    const api = await localPaseo.hosts.client(serverId);
+    const releaseSlot = await this.acquire(serverId);
+    let api: PaseoApi;
+    try { api = await this.createClient(localPaseo, serverId); }
+    catch (error) { this.deferHost(serverId, error); releaseSlot(); throw error; }
     const label = match.label?.trim() || this.remoteHostLabels.get(serverId)?.label || serverId;
     return {
       api,
       serverId,
       hostLabel: label,
       release: async () => {
-        await api.dispose().catch(() => {});
+        try { await api.dispose().catch(() => {}); } finally { releaseSlot(); }
       },
     };
   }
@@ -140,17 +186,17 @@ export class RemoteHostWatcher {
     const key = `${serverId}:${workspaceId}`;
     const hit = this.workspaceNames.get(key);
     if (hit && hit.expires > Date.now()) return hit.name;
-    const ws = await api.workspaces.ref(workspaceId).refresh().catch(() => null);
+    const ws = await guardedRead(api, `workspace:${workspaceId}`, () => api.workspaces.ref(workspaceId).refresh(), 1500).catch(() => null);
     const label = workspaceDisplayName(ws);
     if (label) {
       this.workspaceNames.set(key, { name: label, expires: Date.now() + 60_000 });
       return label;
     }
-    return null;
+    return hit?.name ?? null;
   }
 
   getCachedRemoteActiveAgents(): ActiveAgentSummary[] {
-    return [...this.samples.values()].flatMap(sample => sample.agents);
+    return [...this.samples.values()].flatMap(sample => sample.agents.map(agent => sample.snapshot.stale && agent.status === "running" ? { ...agent, status: "unknown" } : agent));
   }
 
   private async resolveHostLabel(serverId: string, directoryLabel: string | null | undefined, remoteApi: PaseoApi): Promise<string> {
@@ -159,7 +205,7 @@ export class RemoteHostWatcher {
     const cached = this.remoteHostLabels.get(serverId);
     if (cached && cached.expires > Date.now()) return cached.label;
     try {
-      const remoteDir = await readWithTimeout(remoteApi.hosts.list());
+      const remoteDir = await guardedRead(remoteApi, "hosts", () => remoteApi.hosts.list(), 1500);
       const selfMeta = remoteDir.self as { label?: string | null; hostname?: string | null };
       const resolved = selfMeta.label?.trim() || selfMeta.hostname?.trim() || "";
       if (resolved) {
@@ -171,8 +217,9 @@ export class RemoteHostWatcher {
       if (error.kind !== "other") throw error;
       // Ignore remote host metadata lookup error; fall back to serverId.
     }
-    this.remoteHostLabels.set(serverId, { label: serverId, expires: Date.now() + 60_000 });
-    return serverId;
+    const fallback = cached?.label || serverId;
+    this.remoteHostLabels.set(serverId, { label: fallback, expires: Date.now() + 60_000 });
+    return fallback;
   }
 
   syncAll(
@@ -181,22 +228,8 @@ export class RemoteHostWatcher {
     options?: { cacheClients?: boolean; queueIfBusy?: boolean; refreshDiscovery?: boolean },
   ): Promise<void> {
     if (signal?.aborted) return Promise.resolve();
-    if (this.inFlightSync) {
-      if (options?.queueIfBusy) this.resyncRequested = true;
-      return this.inFlightSync;
-    }
     const cacheClients = options?.cacheClients !== false;
-    const run = this.runSyncPass(localPaseo, signal, cacheClients, options?.refreshDiscovery).finally(() => {
-      if (this.inFlightSync === run) {
-        this.inFlightSync = null;
-      }
-      if (this.resyncRequested && !signal?.aborted) {
-        this.resyncRequested = false;
-        void this.syncAll(localPaseo, signal, { cacheClients });
-      }
-    });
-    this.inFlightSync = run;
-    return run;
+    return this.runSyncPass(localPaseo, signal, cacheClients, options?.refreshDiscovery);
   }
 
   private async runSyncPass(
@@ -205,16 +238,30 @@ export class RemoteHostWatcher {
     cacheClients: boolean,
     refreshDiscovery = false,
   ): Promise<void> {
-    const myGen = ++this.syncGen;
+    const myGen = this.syncGen;
     const isStale = () => Boolean(signal?.aborted || myGen !== this.syncGen);
+    // Aging is independent of any RPC succeeding.
+    for (const target of Object.values(this.store.state.botTargets)) this.store.stallTarget(target.serverId, target.agentId, localPaseo);
     if (this.settings().autoForwardToBot) this.store.archiveForwardedCompletions();
+    if (Date.now() < this.listBackoff.nextRetryAtMs) {
+      return;
+    }
 
     let dir;
     try {
-      dir = await readWithTimeout(localPaseo.hosts.list());
+      dir = await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list(), 4000, signal);
+      this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
       this.store.rememberSelf(dir.self.serverId);
     } catch (err) {
       if (!isStale()) {
+        const failures = this.listBackoff.failures + 1;
+        const delay = 5_000 * 2 ** Math.min(failures - 1, 3);
+        this.listBackoff = { failures, nextRetryAtMs: Date.now() + delay };
+        for (const sample of this.samples.values()) {
+          sample.snapshot = { ...sample.snapshot, stale: true };
+          this.store.degradeTargets(sample.snapshot.serverId, "主机目录不可达，运行状态待核对");
+        }
+        this.store.setRemoteHostSnapshots([...this.samples.values()].map(sample => sample.snapshot));
         console.warn("[paseo-watch] hosts.list failed:", errorText(err));
       }
       return;
@@ -238,23 +285,33 @@ export class RemoteHostWatcher {
       if (sid && !retained.has(sid)) this.store.stallTarget(sid, target.agentId, localPaseo, true);
     }
 
-    for (const host of dir.hosts) {
+    await Promise.all(dir.hosts.map(async host => {
       if (isStale()) return;
       const sid = host.serverId;
-      if (!sid || !this.store.hostId(sid) || !host.enabled || host.status !== "online") continue;
+      if (!sid || !this.store.hostId(sid) || !host.enabled || host.status !== "online") return;
       if (this.clients.get(sid)?.signal?.aborted) {
         this.dropClient(sid);
         this.retries.delete(sid);
       }
-      if (!refreshDiscovery && Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) continue;
-      const sample = await this.readOnlineHost(localPaseo, sid, host.label,
-        signal, cacheClients, refreshDiscovery, isStale);
-      if (isStale()) return;
-      if (sample) {
-        this.samples.set(sid, sample);
-        this.retries.delete(sid);
-      }
-    }
+      if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) return;
+      const existing = this.hostFlights.get(sid);
+      if (existing) return existing;
+      const job = (async () => {
+        const release = await this.acquire(sid, signal).catch(() => null);
+        if (!release) return;
+        let sample;
+        try { sample = await this.readOnlineHost(localPaseo, sid, host.label,
+          signal, cacheClients, refreshDiscovery, isStale); }
+        finally { release(); }
+        if (isStale()) return;
+        if (sample) {
+          this.samples.set(sid, sample); this.retries.delete(sid);
+          this.store.setRemoteHostSnapshots([...this.samples.values()].map(s => s.snapshot));
+        }
+      })().finally(() => { if (this.hostFlights.get(sid) === job) this.hostFlights.delete(sid); });
+      this.hostFlights.set(sid, job);
+      return job;
+    }));
     if (isStale()) return;
 
     const hostSnapshots = [...this.samples.values()].map(s => s.snapshot);
@@ -274,10 +331,14 @@ export class RemoteHostWatcher {
     void entry.api.dispose().catch(() => {});
   }
 
-  private deferHost(sid: string, error: unknown) {
+  private deferHost(sid: string, error: unknown, stale = true) {
     const failures = (this.retries.get(sid)?.failures ?? 0) + 1;
-    const delay = 15_000 * 2 ** Math.min(failures - 1, 2);
+    const delay = backoff(failures, 15_000, 60_000);
     this.retries.set(sid, { failures, nextRetryAtMs: Date.now() + delay });
+    const sample = this.samples.get(sid);
+    if (sample) sample.snapshot = { ...sample.snapshot, stale, businessHealth: "degraded" };
+    if (stale) this.store.degradeTargets(sid, "目标主机业务不可达，运行状态待核对");
+    this.store.setRemoteHostSnapshots([...this.samples.values()].map(s => s.snapshot));
     console.warn("[paseo-watch] remote sync deferred:", sid, errorText(error));
   }
 
@@ -288,7 +349,7 @@ export class RemoteHostWatcher {
     while (!isStale()) {
       let ephemeral: PaseoApi | undefined;
       if (!api) {
-        try { api = await localPaseo.hosts.client(sid); }
+        try { api = await this.createClient(localPaseo, sid, signal); }
         catch (error) {
           if (!isStale()) this.deferHost(sid, error);
           return null;
@@ -301,10 +362,11 @@ export class RemoteHostWatcher {
         else ephemeral = api;
       }
       try {
-        const label = await this.resolveHostLabel(sid, directoryLabel, api);
-        return await this.syncHost(localPaseo, sid, label, api, isStale, refreshDiscovery);
-      } catch (error) {
-        if (!(error instanceof HostReadError)) throw error;
+        const label = directoryLabel?.trim() || this.remoteHostLabels.get(sid)?.label || sid;
+        return await guardedRead(api, "sync", readSignal => this.syncHost(localPaseo, sid, label, api!,
+          () => isStale() || readSignal.aborted, refreshDiscovery, readSignal), 15_000, signal);
+      } catch (cause) {
+        const error = cause instanceof HostReadError ? cause : new HostReadError(cause);
         if (isStale()) return null;
         if (error.kind === "closed") {
           if (this.clients.get(sid)?.api === api) this.dropClient(sid);
@@ -330,28 +392,40 @@ export class RemoteHostWatcher {
     remoteApi: PaseoApi,
     isStale: () => boolean,
     refreshDiscovery = false,
+    signal?: AbortSignal,
   ): Promise<{ agents: ActiveAgentSummary[]; snapshot: HostLiveSnapshot } | null> {
     const seenAt = new Date().toISOString();
     const settings = this.settings();
     const entries: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"][] = [];
     try {
-      let cursor: string | undefined;
-      do {
-        if (isStale()) return null;
-        const page = await readWithTimeout(remoteApi.agents.list({ scope: "active", page: { limit: 200, cursor } }), 10000);
-        for (const item of page.entries) {
-          entries.push(item.agent);
-        }
-        cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
-      } while (cursor);
+      entries.push(...await guardedRead(remoteApi, "active", readSignal => listActiveAgents(remoteApi, readSignal), 10_000, signal));
     } catch (err) {
       throw new HostReadError(err);
     }
     if (isStale()) return null;
 
+    // Publish active state before optional discovery/timeline work can fail or time out.
+    const visible = entries.filter(a => !a.archivedAt && !a.background && a.id !== this.store.state.botAgentId &&
+      a.metadata?.[BOT_ROLE] !== BOT_TAG && (settings.includeSubagents || !a.labels?.["paseo.parent-agent-id"] || this.store.getBotTarget(serverId, a.id)));
+    const liveRunning = runningConversationIds(entries, serverId);
+    const activeSample = { agents: visible.map(a => ({ id: a.id, serverId, hostLabel, title: readableAgentTitle(a.title, a.id, null, a.provider),
+      workspaceId: a.workspaceId ?? null, workspaceName: null, provider: a.provider, status: liveRunning.has(a.id) ? "running" : a.status,
+      pendingPermissionsCount: a.pendingPermissions.length })), snapshot: { serverId, hostLabel,
+      lastSuccessAt: seenAt, stale: false, running: visible.filter(a => liveRunning.has(a.id)).length,
+      totalActive: visible.filter(a => a.status !== "closed").length, livePermission: visible.reduce((n, a) => n + a.pendingPermissions.length, 0),
+      liveFailed: visible.filter(a => a.status === "error").length } };
+    this.samples.set(serverId, activeSample);
+    this.store.setRemoteHostSnapshots([...this.samples.values()].map(s => s.snapshot));
+
     const discovery = this.discoveries.get(serverId) ?? new HostDiscovery(this.store);
     this.discoveries.set(serverId, discovery);
-    await discovery.refresh(remoteApi, serverId, hostLabel, entries, refreshDiscovery, 8000);
+    let auxiliaryError: unknown;
+    if (hostLabel === serverId) {
+      try { hostLabel = await this.resolveHostLabel(serverId, undefined, remoteApi); }
+      catch (error) { auxiliaryError = error; }
+    }
+    if (isStale()) return null;
+    await discovery.refresh(remoteApi, serverId, hostLabel, entries, refreshDiscovery, 1500, signal).catch(error => { auxiliaryError = error; });
     if (isStale()) return null;
     for (const ws of discovery.workspaces) this.workspaceNames.set(`${serverId}:${ws.id}`, { name: ws.name, expires: Date.now() + 60_000 });
     for (const target of Object.values(this.store.state.botTargets)) {
@@ -428,8 +502,8 @@ export class RemoteHostWatcher {
       const trackedCompletion = Boolean(target && !running && target.initialAttention !== undefined &&
         attnTs && attnTs !== target.initialAttention && (attnReason === "finished" || (!attnReason && reqAttn) || isFailed));
       const readTurn = async () => {
-        const timeline = await remoteApi.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })
-          .catch(() => null);
+        const timeline = await guardedRead(remoteApi, `timeline:${agent.id}`, () => remoteApi.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }), 2500, signal)
+          .catch(error => { auxiliaryError = error; return null; });
         const rows = timeline?.entries ?? [];
         const lastTurnId = rows.at(-1)?.turnId ?? null;
         return { available: rows.length > 0, lastTurnId, rows: lastTurnId ? rows.filter(row => row.turnId === lastTurnId) : rows };
@@ -525,11 +599,18 @@ export class RemoteHostWatcher {
     }
 
     this.store.finishObservation(serverId, seenAt);
+    if (auxiliaryError) {
+      const error = auxiliaryError instanceof HostReadError ? auxiliaryError : new HostReadError(auxiliaryError);
+      if (error.kind === "closed") throw error;
+      if (error.kind === "timeout") { this.deferHost(serverId, error, false); return null; }
+    }
     return {
       agents: activeSummaries,
       snapshot: {
         serverId,
         hostLabel,
+        lastSuccessAt: seenAt,
+        stale: false,
         running: runningCount,
         totalActive: liveActiveCount,
         livePermission,
@@ -541,6 +622,7 @@ export class RemoteHostWatcher {
   dispose() {
     this.samples.clear();
     this.retries.clear();
+    this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
     this.discoveries.clear();
     this.syncGen++;
     for (const entry of this.clients.values()) {

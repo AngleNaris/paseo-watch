@@ -8,7 +8,7 @@ import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { getWatchStateRpc } from "../shared/contracts";
 import { STARGAZE_SVG_ICON } from "./stargazeIcon";
-import { useWatchStreamBusSync, watchStateQueryKey } from "./useWatchStore";
+import { useWatchStreamBusSync, watchStateQueryKey, watchSnapshotSharing, loadWatchSnapshot } from "./useWatchStore";
 
 export interface WatchSidebarItemProps extends PluginSidebarItemProps {
   onOpenWatch?: () => void;
@@ -26,8 +26,9 @@ export function WatchSidebarItem({
 
   const stateQuery = useQuery({
     queryKey: liteKey,
-    queryFn: () => getWatchState({ includeProviders: false }),
+    queryFn: ({ signal }) => loadWatchSnapshot(host.id, false, () => getWatchState({ includeProviders: false }), signal),
     staleTime: 15_000,
+    structuralSharing: watchSnapshotSharing(host.id),
   });
 
   useWatchStreamBusSync(host.id);

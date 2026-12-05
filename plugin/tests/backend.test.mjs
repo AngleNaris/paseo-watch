@@ -25,9 +25,10 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function setup(t, overrides = {}) {
   const tmp = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), ".backend-"));
-  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => { for (const owned of ownedStores) owned.dispose(); rmSync(tmp, { recursive: true, force: true }); });
   const path = join(tmp, "state.json");
   const store = new Store(path);
+  const ownedStores = new Set([store]);
   const settings = WatchSettingsSchema.parse({ ...overrides });
   store.botStatus(settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
   store.rememberSelf("self");
@@ -59,7 +60,7 @@ function setup(t, overrides = {}) {
     workspaces: { list: async () => ({ entries: workspaces }), ref: id => ({ refresh: async () => workspaces.find(w => w.id === id) }) },
     dispose: async () => {},
   });
-  return { store, path, settings, monitor, remote, actions, bot, server, emit, tools, ctx, api, forwards, hooks };
+  return { store, ownedStores, path, settings, monitor, remote, actions, bot, server, emit, tools, ctx, api, forwards, hooks };
 }
 
 const execute = (tool, input, ctx) => tool.execute(tool.input.parse(input), ctx);
@@ -180,6 +181,7 @@ test("Actions without a settings provider defaults to proposals and rejects a st
 });
 
 function forwardingFixture(t, f, store = f.store) {
+  f.ownedStores.add(store);
   const send = (api, payload) => bot.forwardReplyToBot(api, payload);
   const monitor = new Monitor(store, () => f.settings, send);
   const remote = new RemoteHostWatcher(store, () => f.settings, send);
@@ -1300,13 +1302,14 @@ test("counts include active refs, replace equal-count sets and remove handled ev
   const second = f.store.add({ ...input, permission: { requestId: "p2" } }, 1);
   await tick();
   const secondFrame = stream.filter(e => e.type === "counts").at(-1);
-  assert.deepEqual(secondFrame.counts, firstFrame.counts);
+  assert.deepEqual({ ...secondFrame.counts, countsRevision: 0 }, { ...firstFrame.counts, countsRevision: 0 });
+  assert.ok(secondFrame.countsRevision > firstFrame.countsRevision);
   assert.deepEqual(secondFrame.activeEvents, [{ id: second, agentId: "a", category: "permission", requestId: "p2" }]);
   f.store.mark(second, true, "handled");
   await tick();
   const lastFrame = stream.filter(e => e.type === "counts").at(-1);
   for (const frame of stream.filter(e => e.type === "counts")) assert.equal(WatchStreamEventSchema.safeParse(frame).success, true);
-  assert.deepEqual(lastFrame.counts, secondFrame.counts);
+  assert.deepEqual({ ...lastFrame.counts, countsRevision: 0 }, { ...secondFrame.counts, countsRevision: 0 });
   assert.deepEqual(lastFrame.activeEvents, []);
   assert.deepEqual(f.store.activeAlertRefs(), []);
   const completed = f.store.add({ ...input, category: "completed", permission: undefined }, 1);
@@ -1329,6 +1332,7 @@ test("watch.events initial counts carry the current unhandled alert refs", async
   });
   const api = f.api(); api.hosts.observe = () => ({ subscribe: () => () => {}, release: async () => {} });
   handlers.get(watchEventsSubscription.name)({}, { paseo: api, signal: abort.signal, push: async e => { stream.push(e); } });
+  await tick();
   const initial = stream.find(e => e.type === "counts");
   assert.ok(initial);
   assert.deepEqual(initial.activeEvents, [{ id: eventId, agentId: "a", category: "permission", requestId: "p" }]);
@@ -1359,6 +1363,7 @@ test("remote sync follows running/permission/resolved/completed and includes liv
 
 test("a timed-out active read retains the channel, last good data and seed, and backs off only that host", async t => {
   const f = setup(t);
+  t.mock.method(Math, "random", () => 1);
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: new Date("2026-12-05T12:00:00Z") });
   const slow = f.api([agent("original", { status: "running" })]), healthy = f.api([agent("healthy")]);
   const dir = { self: directory.self, hosts: ["slow", "healthy"].map(serverId => ({ serverId, label: serverId, enabled: true, status: "online" })) };
@@ -1385,10 +1390,13 @@ test("a timed-out active read retains the channel, last good data and seed, and 
   assert.equal(opens, 1);
   assert.equal(disposals, 0);
   assert.equal(f.remote.isSnapshotFresh(), false);
-  assert.deepEqual(f.remote.getCachedRemoteActiveAgents(), previous);
-  assert.equal(f.remote.getHosts().find(h => h.serverId === "slow").running, 1);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), previous.map(a => a.id));
+  assert.equal(f.remote.getCachedRemoteActiveAgents().find(a => a.serverId === "slow").status, "unknown");
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "slow").running, 0);
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "slow").stale, true);
   assert.ok(f.store.hostLastSeen("slow"));
   late.resolve({ entries: [], pageInfo: { hasMore: false } });
+  await tick();
   failure = "timeout";
   for (const delay of [15_000, 30_000, 60_000, 60_000]) {
     const before = reads, other = healthyReads;
@@ -1400,6 +1408,9 @@ test("a timed-out active read retains the channel, last good data and seed, and 
   }
   failure = undefined;
   await sync({ refreshDiscovery: true });
+  assert.equal(f.remote.isSnapshotFresh(), false, "explicit refresh respects backoff");
+  t.mock.timers.tick(60_000);
+  await sync({ refreshDiscovery: true });
   assert.equal(f.remote.isSnapshotFresh(), true);
   const recovered = reads;
   await sync();
@@ -1408,8 +1419,9 @@ test("a timed-out active read retains the channel, last good data and seed, and 
   assert.equal(disposals, 0);
 });
 
-test("a timed-out remote discovery page retains the last published pages and host snapshot", async t => {
+test("a timed-out auxiliary page preserves its cache while successful workspaces and active state publish independently", async t => {
   const f = setup(t), edges = [agent("before", { status: "running" })], pages = [workspace("first")];
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: new Date("2026-12-05T12:00:00Z") });
   const remote = f.api(edges, edges, pages), api = f.api([], [], [], { self: directory.self,
     hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] });
   let opens = 0, disposals = 0;
@@ -1423,14 +1435,15 @@ test("a timed-out remote discovery page retains the last published pages and hos
   };
   edges.splice(0, 1, agent("after")); pages.splice(0, 1, workspace("second"));
   await f.remote.syncAll(api, undefined, { refreshDiscovery: true });
-  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["first"]);
-  assert.deepEqual(f.remote.getAgents(true).map(a => a.id), ["before"]);
-  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["before"]);
-  assert.equal(f.remote.getHosts().find(h => h.serverId === "r1").running, 1);
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["second"]);
+  assert.deepEqual(f.remote.getAgents(true).map(a => a.id), ["before", "after"]);
+  assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["after"]);
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "r1").running, 0);
   assert.equal(f.remote.isSnapshotFresh(), false);
   remote.agents.list = recent;
   await f.remote.syncAll(api);
-  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["first"]);
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["second"]);
+  t.mock.timers.tick(15_000);
   await f.remote.syncAll(api, undefined, { refreshDiscovery: true });
   assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["second"]);
   assert.equal(opens, 1);
@@ -1506,16 +1519,18 @@ test("discovery retains a last good page on failed refresh and cold empty hosts 
   assert.deepEqual(discovery.workspaces, []);
 });
 
-test("a stuck discovery read expires its refresh lock and late responses cannot overwrite recovered pages", async t => {
+test("a stuck discovery read retains its underlying slot and late responses cannot overwrite recovered pages", async t => {
   const f = setup(t), api = f.api(), discovery = new HostDiscovery(f.store), late = deferred();
   api.workspaces.list = () => late.promise;
   await discovery.refresh(api, null, "LocalBox", [], false, 5);
   assert.equal(discovery.cold, true);
   api.workspaces.list = async () => ({ entries: [workspace("recovered")] });
   await discovery.refresh(api, null, "LocalBox", [], true);
+  assert.equal(discovery.cold, true, "do not overlap a timed-out RPC on the same channel");
+  late.resolve({ entries: [workspace("outdated")] }); await tick();
+  await discovery.refresh(api, null, "LocalBox", [], true);
   assert.equal(discovery.cold, false);
   assert.equal(discovery.workspaces[0].id, "recovered");
-  late.resolve({ entries: [workspace("outdated")] }); await tick();
   assert.equal(discovery.workspaces[0].id, "recovered");
 });
 
@@ -1637,7 +1652,7 @@ test("memory CRUD trims and validates, preserves identity, filters/sorts, emits 
   assert.throws(() => reloaded.deleteMemory({}), /请指定/);
   assert.equal(new Store(f.path).state.memories.length, 0);
   await tick();
-  assert.equal(stream.filter(e => e.type === "snapshot_stale").length, 3);
+  assert.equal(stream.filter(e => e.type === "snapshot_stale").length, 1, "replaceable invalidations coalesce while queued");
 });
 
 test("memory cap allows updating an existing trimmed key at 80 and permits a new key after deletion", t => {
@@ -2015,4 +2030,96 @@ test("memory RPC handlers persist user source, surface state, handle invalid inp
   assert.equal(removed.ok, true); assert.equal(removed.deleted, true);
   assert.equal((await rpc(deleteMemoryRpc, { key: "rpc-key" })).deleted, false);
   assert.equal((await rpc(deleteMemoryRpc, { key: " rpc-0 " })).deleted, true);
+});
+
+test("internal observations never emit snapshot_stale, reconnect replay coalesces stale bursts, and hosts.list backs off", async t => {
+  const f = setup(t);
+  const liveStream = [];
+  const ac = new AbortController();
+  t.after(() => ac.abort());
+  f.store.subscribe(undefined, async e => { liveStream.push(e); }, ac.signal);
+
+  const seqBefore = f.store.state.seq;
+  f.store.saveObservation(null, "agent-1", {
+    status: "idle",
+    activeTurnId: null,
+    attentionTimestamp: null,
+    updatedAt: "2026-12-05T00:00:00Z",
+    generation: 1,
+  });
+  f.store.finishObservation(null, "2026-12-05T00:00:01Z");
+  f.store.finishObservation(null, "2026-12-05T00:00:06Z");
+  await tick();
+  assert.equal(f.store.state.seq, seqBefore, "observation updates must not bump seq");
+  assert.equal(liveStream.filter(e => e.type === "snapshot_stale").length, 0, "observation updates must not emit snapshot_stale");
+  const reloaded = new Store(f.path);
+  assert.equal(reloaded.observation(null, "agent-1")?.status, "idle");
+  assert.equal(reloaded.state.lastSeenAt, "2026-12-05T00:00:01Z", "initial observation persists immediately while rapid repeats throttle disk writes");
+
+  // Reconnect replay coalesces multiple snapshot_stale journal entries into at most one.
+  const baseSeq = f.store.state.seq;
+  f.store.stale();
+  f.store.upsertMemory({ key: "k1", content: "v1" });
+  f.store.add({ agentId: "a1", agentTitle: "A1", category: "completed", summary: "ok" });
+  f.store.stale();
+  f.store.stale();
+  const replayed = [];
+  const ac2 = new AbortController();
+  t.after(() => ac2.abort());
+  f.store.subscribe(baseSeq, async e => { replayed.push(e); }, ac2.signal);
+  await tick();
+  assert.equal(replayed.filter(e => e.type === "snapshot_stale").length, 1, "reconnect replay must coalesce snapshot_stale bursts");
+  assert.equal(replayed.some(e => e.type === "attention"), true, "real events must still replay");
+
+  // hosts.list failures back off instead of hammering the daemon every cycle.
+  let listCalls = 0;
+  const failingApi = f.api();
+  failingApi.hosts.list = async () => { listCalls++; throw new Error("daemon offline"); };
+  await f.remote.syncAll(failingApi, undefined, { queueIfBusy: true });
+  await f.remote.syncAll(failingApi, undefined, { queueIfBusy: true });
+  assert.equal(listCalls, 1, "failed hosts.list must back off and not spin");
+});
+
+test("concurrent getWatchStateRpc calls coalesce daemon reads and never trigger a snapshot_stale feedback loop", async t => {
+  const f = setup(t), handlers = new Map();
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "storm-guard-test";
+  const dispose = contribute({
+    addHook() {}, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }),
+  });
+  t.after(async () => {
+    await dispose();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  let agentListCalls = 0;
+  let providerCalls = 0;
+  const api = f.api();
+  const baseList = api.agents.list.bind(api.agents);
+  api.agents.list = async (opts) => {
+    if (opts?.scope === "active") {
+      agentListCalls++;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    return baseList(opts);
+  };
+  api.providers = { waitForReady: async () => { providerCalls++; return { entries: [] }; } };
+  const ac = new AbortController();
+  t.after(() => ac.abort());
+  const pushed = [];
+  handlers.get(watchEventsSubscription.name)({}, { paseo: api, signal: ac.signal, push: async e => { pushed.push(e); } });
+  await new Promise(r => setTimeout(r, 60));
+  agentListCalls = 0;
+  pushed.length = 0;
+
+  const getState = handlers.get(getWatchStateRpc.name);
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () => getState({ includeProviders: true }, { paseo: api })),
+  );
+  assert.equal(results.length, 8);
+  assert.equal(agentListCalls, 1, "concurrent getWatchStateRpc calls must share one activeWithCounts read");
+  assert.equal(providerCalls, 1, "concurrent getWatchStateRpc calls must share one providers read");
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(pushed.filter(e => e.type === "snapshot_stale").length, 0, "getWatchStateRpc must not emit snapshot_stale loops");
 });

@@ -12,7 +12,8 @@ import {
   View,
   type ViewStyle,
 } from "react-native";
-import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc } from "../shared/media";
+import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } from "../shared/media";
+import { retryRead } from "../shared/network";
 import {
   createWebMediaUrl,
   decodeMediaText,
@@ -181,6 +182,7 @@ function InlineWatchMedia({
   const inspectMedia = useRpc(inspectMediaRpc);
   const fetchMedia = useRpc(fetchMediaRpc);
   const readChunk = useRpc(readMediaChunkRpc);
+  const cancelMedia = useRpc(cancelMediaRpc);
   const [consented, setConsented] = useState(!requireConsent);
   const [progress, setProgress] = useState(0);
   const [attempt, setAttempt] = useState(0);
@@ -220,23 +222,26 @@ function InlineWatchMedia({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
+    const transferId = `media-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let createdBlobUrl: string | null = null;
     setLoading(true);
     setError(null);
     setResolvedUrl(null);
     setTextPreview(undefined);
 
-    const target = { path: src, serverId: serverId ?? null, ...(agentId ? { agentId } : {}), ...(eventId ? { eventId } : {}) };
+    const target = { path: src, transferId, serverId: serverId ?? null, ...(agentId ? { agentId } : {}), ...(eventId ? { eventId } : {}) };
     setProgress(0);
     void (async () => {
-      const info = serverId ? await fetchMedia(target) : await inspectMedia(target);
-      const readTarget = serverId ? { path: info.path } : target;
+      const info = serverId ? await fetchMedia(target) : await retryRead(() => inspectMedia(target), controller.signal);
+      if (cancelled) return;
+      const readTarget = serverId ? { path: info.path, transferId } : target;
       if (info.size > 128 * 1024 * 1024) throw Error("文件超过预览上限");
       const parts: Uint8Array[] = [];
       for (let offset = 0; offset < info.size; offset += 512 * 1024) {
         if (cancelled) return;
         const length = Math.min(512 * 1024, info.size - offset);
-        const bytes = await readChunk({ ...readTarget, offset, length, version: info.version });
+        const bytes = await retryRead(() => readChunk({ ...readTarget, offset, length, version: info.version }), controller.signal);
         if (bytes.length !== length) throw Error("媒体分片不完整，请重试");
         parts.push(bytes);
         if (!cancelled) setProgress(Math.round((offset + bytes.length) / info.size * 100));
@@ -268,11 +273,13 @@ function InlineWatchMedia({
 
     return () => {
       cancelled = true;
+      controller.abort();
+      void cancelMedia({ transferId }).catch(() => {});
       if (createdBlobUrl) {
         revokeWebBlobUrl(createdBlobUrl);
       }
     };
-  }, [agentId, eventId, isLocal, mediaKind, inspectMedia, fetchMedia, readChunk, serverId, src, title, consented, attempt]);
+  }, [agentId, eventId, isLocal, mediaKind, inspectMedia, fetchMedia, readChunk, cancelMedia, serverId, src, title, consented, attempt]);
 
   useEffect(() => {
     if (Platform.OS !== "web" || !resolvedUrl || !consented) return;

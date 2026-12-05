@@ -7,7 +7,8 @@ import type { ActiveAgentSummary, ProviderOption, WatchSettings } from "../share
 import { attentionKey, offerAttention, recordAttention, type BotForwardCallback } from "./attention";
 import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 import { Store } from "./store";
-import { HostDiscovery, readWithTimeout } from "./discovery";
+import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
+import { guardedRead } from "./network";
 
 import { BOT_ROLE, BOT_TAG, listActiveAgents, runningConversationIds } from "./activity";
 export { BOT_ROLE, BOT_TAG };
@@ -130,7 +131,7 @@ export class Monitor {
       return { serverId: this.localHostInfoCache.serverId, label: this.localHostInfoCache.label };
     }
     try {
-      const dir = await readWithTimeout(paseo.hosts.list());
+      const dir = await guardedRead(paseo, "hosts", () => paseo.hosts.list(), 1500);
       const selfMeta = dir.self as { serverId?: string | null; label?: string | null; hostname?: string | null };
       const serverId = selfMeta.serverId?.trim() || null;
       this.store.rememberSelf(serverId);
@@ -157,10 +158,10 @@ export class Monitor {
     if (!id) return null;
     const hit = this.names.get(id);
     if (hit && hit.expires > Date.now()) return hit.name;
-    const workspace = await paseo.workspaces.ref(id).refresh().catch(() => null);
+    const workspace = await guardedRead(paseo, `workspace:${id}`, () => paseo.workspaces.ref(id).refresh(), 1500).catch(() => null);
     const label = workspaceDisplayName(workspace);
     if (label) this.names.set(id, { name: label, expires: Date.now() + 60_000 });
-    return label;
+    return label ?? hit?.name ?? null;
   }
   private ignore(agent: PluginHookAgent) {
     return agent.background || agent.metadata?.[BOT_ROLE] === BOT_TAG || agent.id === this.store.state.botAgentId ||
@@ -210,7 +211,7 @@ export class Monitor {
         const settings = this.settings();
         const source = await this.source(paseo, agent);
         const dispatchId = targetTurn ? target?.dispatchId : undefined;
-        const live = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+        const live = (await guardedRead(paseo, `agent:${agent.id}`, () => paseo.agents.ref(agent.id).refresh()).catch(() => null))?.agent;
         const current = observe({ ...live, status: "idle", activeTurn: null }, this.store.observation(null, agent.id));
         if (outcome.kind === "failed") {
           if (target && targetTurn) this.store.updateTarget(null, agent.id, { phase: "failed", blockedReason: undefined });
@@ -222,9 +223,9 @@ export class Monitor {
             attentionKey({ turnId: identity.turnId, category: "failed", summary: outcome.error.message })), hookCompletion: true });
           return;
         }
-        const timeline = await paseo.agents.ref(agent.id).timeline.refetch({
+        const timeline = await guardedRead(paseo, `timeline:${agent.id}`, () => paseo.agents.ref(agent.id).timeline.refetch({
           direction: "tail", limit: 1, wholeTurns: true,
-        }).catch(() => null);
+        }), 2500).catch(() => null);
         if (!timeline?.entries.length) {
           this.store.saveObservation(null, agent.id, { ...current, pendingCompletion: true, pendingTurnId: turnId ?? undefined });
           return;
@@ -286,7 +287,7 @@ export class Monitor {
       if (event) this.store.mark(event.id, true, resolution.behavior === "allow" ? "权限已批准" : "权限已拒绝", resolution.behavior);
       this.noteResolution(null, agent.id, requestId, resolution.behavior);
       const target = this.store.getBotTarget(null, agent.id);
-      const live = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+      const live = (await guardedRead(paseo, `agent:${agent.id}`, () => paseo.agents.ref(agent.id).refresh()).catch(() => null))?.agent;
       const remaining = live?.pendingPermissions.filter(p => p.id !== requestId);
       if (target) this.store.updateTarget(null, agent.id, {
         phase: remaining?.length ? "blocked_permission" : target.queuedBehindTurn ? "queued" : live?.activeTurn || target.startedAt ? "running" : "accepted",
@@ -320,10 +321,10 @@ export class Monitor {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const acknowledged = new Promise<"allow" | "deny">((resolve, reject) => {
       this.resolutions.set(key, resolve);
-      timer = setTimeout(() => reject(new Error("尚未收到主机的权限处理回执，请刷新确认")), 10000);
+      timer = setTimeout(() => reject(Object.assign(new Error("尚未收到主机的权限处理回执，请刷新确认"), { code: "DAEMON_REQUEST_TIMEOUT" })), 10000);
     });
     try {
-      const [, decision] = await Promise.all([send(), acknowledged]);
+      const [, decision] = await Promise.all([readWithTimeout(send(), 10000), acknowledged]);
       return decision;
     } finally {
       clearTimeout(timer);
@@ -385,7 +386,7 @@ export class Monitor {
             this.store.saveObservation(null, agent.id, current);
             return;
           }
-          const timeline = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }).catch(() => null);
+          const timeline = await guardedRead(paseo, `timeline:${agent.id}`, () => paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }), 2500).catch(() => null);
           const expectedTurnId = expectedCompletionTurn(previous);
           // Preserve a retryable completion; a historical baseline must stay silent.
           if (!timeline?.entries.length && !failed) {
@@ -449,15 +450,18 @@ export class Monitor {
         if (!this.store.state.events.find(e => e.id === ev.id)?.handled) await offerAttention(this.store, settings, this.onBotForward,
           paseo, { ...ev, workspaceId: live.workspaceId ?? ev.workspaceId }, ev.id, ev.forwardDispatchId, !!live.labels?.["paseo.parent-agent-id"]);
       }
-    } catch {
-      // Non-fatal background sync.
+    } catch (error) {
+      if (new HostReadError(error).kind !== "other") {
+        this.store.setLocalLiveCounts(0, this.cachedActive.length, { stale: true });
+        this.store.degradeTargets(null, "本机业务读取超时，运行状态待核对");
+      }
     } finally {
       this.reconciling = false;
     }
   }
   private async localActivity(paseo: PaseoApi, resolveWorkspaceNames: boolean, forceDiscovery = false) {
     const localHostInfo = await this.getLocalHostInfo(paseo);
-    const records = await readWithTimeout(listActiveAgents(paseo), 4000);
+    const records = await guardedRead(paseo, "active", signal => listActiveAgents(paseo, signal), 4000);
     await this.discovery.refresh(paseo, null, localHostInfo.label, records, forceDiscovery);
     for (const ws of this.discovery.workspaces) this.names.set(ws.id, { name: ws.name, expires: Date.now() + 60_000 });
     const botId = this.store.state.botAgentId;
@@ -492,12 +496,12 @@ export class Monitor {
 }
 
 export async function providers(paseo: PaseoApi): Promise<ProviderOption[]> {
-  const { entries } = await paseo.providers.waitForReady({ timeoutMs: 8000 });
+  const { entries } = await guardedRead(paseo, "providers:ready", () => paseo.providers.waitForReady({ timeoutMs: 8000 }), 8000);
   return Promise.all(entries.map(async entry => {
     const available = entry.enabled && entry.status === "ready";
     const [models, modes] = await Promise.all([
-      entry.models ?? (available ? paseo.providers.listModels(entry.provider).then(r => r.models ?? []) : []),
-      entry.modes ?? (available ? paseo.providers.listModes(entry.provider).then(r => r.modes ?? []) : []),
+      entry.models ?? (available ? guardedRead(paseo, `models:${entry.provider}`, () => paseo.providers.listModels(entry.provider)).then(r => r.models ?? []) : []),
+      entry.modes ?? (available ? guardedRead(paseo, `modes:${entry.provider}`, () => paseo.providers.listModes(entry.provider)).then(r => r.modes ?? []) : []),
     ]);
     return { id: entry.provider, label: entry.label || entry.provider, available,
       models: models.filter(m => m.isSelectable !== false).map(m => ({ id: m.id, label: m.label, thinkingOptions: m.thinkingOptions?.map(t => t.id) })),

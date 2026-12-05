@@ -106,6 +106,7 @@ interface DomWindow {
   setInterval(fn: () => void, ms: number): number;
   clearInterval(id: number): void;
   __paseoWatchSharedTabs?: SharedWebTopTabsManager;
+  __paseoWatchTopTabsListeners?: Set<() => void>;
   __paseoWatchHistoryPatched?: boolean;
   __paseoWatchLightboxDispose?: () => void;
   __paseoWatchAndroidCounts?: Map<string, { hosts: HostWatchCounts[]; updatedAt: number }>;
@@ -187,7 +188,7 @@ export const WATCH_SPLIT_MIN_WIDTH = 900;
 const BAR_ID = "paseo-watch-web-top-tabs";
 const STYLE_ID = "paseo-watch-web-top-tabs-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
-const SHARED_MANAGER_VERSION = 9;
+const SHARED_MANAGER_VERSION = 10;
 let lastTheme: WebTopTabsTheme = {
   surface0: "#121518",
   surface1: "#181C20",
@@ -209,6 +210,14 @@ export async function openExternal(url: string): Promise<void> {
 export function isWebTopTabsMounted(): boolean {
   const mgr = Platform.OS === "web" ? window.__paseoWatchSharedTabs : undefined;
   return Boolean(mgr && typeof mgr.isMounted === "function" && mgr.isMounted());
+}
+
+/** React consumes the same mounted state as the DOM owner, without delayed probing. */
+export function subscribeWebTopTabs(listener: () => void): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const listeners = window.__paseoWatchTopTabsListeners ??= new Set();
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
 export function isWebSplitMode(): boolean {
@@ -1290,9 +1299,12 @@ function setAttrIfChanged(el: DomElement, name: string, value: string): void {
   el.setAttribute(name, value);
 }
 
-function setStyleIfChanged(el: DomElement, prop: string, value: string): void {
-  if (el.style[prop] === value) return;
-  el.style[prop] = value;
+function removeAttrIfPresent(el: DomElement | null, name: string): void {
+  if (el?.getAttribute?.(name) != null) el.removeAttribute(name);
+}
+
+function setCssVariableIfChanged(el: DomElement, name: string, value: string): void {
+  if (el.style.getPropertyValue?.(name) !== value) el.style.setProperty?.(name, value);
 }
 
 function hideBotWorkspacesFromSidebar(botWorkspaceIds: Set<string>): void {
@@ -1399,43 +1411,17 @@ function calcPaddingRightForControls(
   return Math.max(basePadPx, Math.ceil(elRect.right - ctrlRect.left) + 10);
 }
 
-function measureSplitContainer(
-  mode: "bot" | "queue",
-  headerRow: DomElement | null,
-): { containerEl: DomElement | null; width: number } {
-  if (mode === "bot") {
-    const mains = document.querySelectorAll('[data-testid="workspace-pane-main"]');
-    for (let i = mains.length - 1; i >= 0; i -= 1) {
-      const main = mains[i];
-      if (!main || !isVisibleOnScreen(main)) continue;
-      let cur: DomElement | null = main.parentElement;
-      for (let depth = 0; depth < 4 && cur; depth += 1) {
-        if (cur.querySelector?.('[id^="file-explorer-gesture-host-"],[data-testid="workspace-explorer-sidebar"]')) {
-          const w = cur.getBoundingClientRect().width;
-          if (w > 0) return { containerEl: cur, width: w };
-        }
-        cur = cur.parentElement;
-      }
-      const parent = main.parentElement;
-      if (parent) {
-        const w = parent.getBoundingClientRect().width;
-        if (w > 0) return { containerEl: parent, width: w };
-      }
-      const mw = main.getBoundingClientRect().width;
-      if (mw > 0) return { containerEl: main, width: mw };
-    }
-  }
-  if (headerRow) {
-    const hw = headerRow.getBoundingClientRect().width;
-    if (hw > 0) return { containerEl: headerRow, width: hw };
-  }
+function measureSplitContainer(): { containerEl: DomElement | null; width: number } {
+  // The layout viewport and app sidebar are outside the workspace/explorer split.
+  // Never fall back to a pane/header or a depth-limited ancestor: opening the dock
+  // shrinks those nodes, producing a ResizeObserver-driven 900px feedback loop.
   const vw = window.innerWidth || 1024;
   const sidebars = document.querySelectorAll('[data-testid="desktop-sidebar"]');
   for (let i = 0; i < sidebars.length; i += 1) {
     const sb = sidebars[i];
     if (sb && isVisibleOnScreen(sb)) {
       const sw = sb.getBoundingClientRect().width;
-      if (sw > 0 && sw < vw) return { containerEl: null, width: vw - sw };
+      if (sw > 0 && sw < vw) return { containerEl: sb, width: vw - sw };
     }
   }
   return { containerEl: null, width: vw };
@@ -1474,14 +1460,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Replace the entire headerRow content uniformly on BOTH Duty Bot & Watch Queue pages so switching tabs causes zero visual shift.
     `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}),`,
     `html[${ATTR_MODE}] :has(> #${BAR_ID}) > :not(#${BAR_ID}) { display: none !important; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; }`,
     `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; } }`,
-    `#${BAR_ID} > button:first-child { width: var(--pw-control-height); height: var(--pw-control-height); color: var(--pw-muted); }`,
-    `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height); background-color: var(--pw-surface); border-color: var(--pw-border); }`,
-    `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height); line-height: var(--pw-tab-height); background: transparent; color: var(--pw-muted); font-weight: 400; }`,
-    `#${BAR_ID} [aria-selected="true"] { background: var(--pw-focus-bg); color: var(--pw-fg); font-weight: 600; }`,
-    `#${BAR_ID} [aria-haspopup="menu"] { display: flex; max-width: var(--pw-host-width); color: var(--pw-fg); }`,
-    `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none; }`,
+    `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; color: var(--pw-muted); }`,
+    `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); }`,
+    `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height) !important; line-height: var(--pw-tab-height) !important; background: transparent; color: var(--pw-muted); font-weight: 400; }`,
+    `#${BAR_ID} [aria-selected="true"] { background: var(--pw-focus-bg) !important; color: var(--pw-fg); font-weight: 600; }`,
+    `#${BAR_ID} [aria-haspopup="menu"] { display: flex !important; max-width: var(--pw-host-width) !important; color: var(--pw-fg); }`,
+    `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none !important; }`,
     // Ensure WatchSidebarItem keeps room for its unread badge inside FanFrame's 3-column nav grid.
     `[data-ff-sidebar-nav-cell="true"] [data-ff-sidebar-nav-row="true"]:has([data-testid^="plugin-sidebar-item-watchtower-nav"]) [data-ff-sidebar-nav-btn="true"] { width: auto !important; flex: 1 1 0% !important; min-width: 0 !important; }`,
     // In wide split mode, hide the top view-switcher tabs cleanly while preserving title + settings button; restore automatically when single-column.
@@ -1489,6 +1476,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { flex: 1 1 0%; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height); display: none; align-items: center; justify-content: center; border-width: 1px; border-style: solid; padding: 0; margin: 0; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"]:hover { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-split-title"] { color: var(--pw-fg); }`,
+    `html[${ATTR_SPLIT}="1"] #${BAR_ID} [data-testid="paseo-watch-split-title"] { display: block !important; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); color: var(--pw-muted); }`,
+    `html[${ATTR_SPLIT}="1"] #${BAR_ID} [data-testid="paseo-watch-split-settings"]:not([hidden]) { display: flex !important; }`,
+    `html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { padding-right: var(--pw-dock-padding-right, 12px) !important; }`,
     // On Duty Bot page: hide redundant agent tab row always, and hide right explorer pane unless split mode is active & hosting watch-queue-dock.
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] > div:first-child > :not([data-testid="composer-dock-header"]) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="workspace-explorer-sidebar"],`,
@@ -1693,32 +1685,21 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let activeSplit = false;
   let mountedRow: DomElement | null = null;
   let taggedHeaderRow: DomElement | null = null;
-  const hiddenHeaderChildren = new Map<DomElement, { display: string; priority: string }>();
   let headerNeedsLookup = true;
   let appliedTheme: WebTopTabsTheme | undefined;
   let hostMenuEl: DomElement | null = null;
   let isRendering = false;
-  let mutatingHeaderGuard = false;
+  let publishedMounted = false;
+  const publishMounted = () => {
+    const mounted = !disposedManager && Boolean(bar.isConnected && activeEntry);
+    if (publishedMounted === mounted) return;
+    publishedMounted = mounted;
+    for (const listener of window.__paseoWatchTopTabsListeners ?? []) listener();
+  };
 
   const restoreHeaderSiblings = () => {
-    mutatingHeaderGuard = true;
-    try {
-      for (const [child, prev] of hiddenHeaderChildren) {
-        if (prev.display) {
-          child.style.setProperty?.("display", prev.display, prev.priority);
-          if (!child.style.setProperty) child.style.display = prev.display;
-        } else if (child.style.removeProperty) {
-          child.style.removeProperty("display");
-        } else {
-          child.style.display = "";
-        }
-      }
-      hiddenHeaderChildren.clear();
-      taggedHeaderRow?.removeAttribute(ATTR_HEADER);
-      taggedHeaderRow = null;
-    } finally {
-      mutatingHeaderGuard = false;
-    }
+    removeAttrIfPresent(taggedHeaderRow, ATTR_HEADER);
+    taggedHeaderRow = null;
   };
 
   const syncHeaderSiblings = (headerRow: DomElement | null) => {
@@ -1726,31 +1707,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       restoreHeaderSiblings();
     }
     if (!headerRow) return;
-    mutatingHeaderGuard = true;
-    try {
-      setAttrIfChanged(headerRow, ATTR_HEADER, "1");
-      taggedHeaderRow = headerRow;
-      const kids = headerRow.children;
-      if (!kids) return;
-      for (let i = 0; i < kids.length; i += 1) {
-        const child = kids[i];
-        if (!child || child === bar) continue;
-        const curVal = child.style.getPropertyValue?.("display") ?? child.style.display ?? "";
-        const curPrio = child.style.getPropertyPriority?.("display") ?? "";
-        if (!hiddenHeaderChildren.has(child)) {
-          hiddenHeaderChildren.set(child, { display: curVal, priority: curPrio });
-        }
-        if (curVal !== "none" || curPrio !== "important") {
-          if (child.style.setProperty) {
-            child.style.setProperty("display", "none", "important");
-          } else {
-            child.style.display = "none";
-          }
-        }
-      }
-    } finally {
-      mutatingHeaderGuard = false;
-    }
+    setAttrIfChanged(headerRow, ATTR_HEADER, "1");
+    taggedHeaderRow = headerRow;
   };
 
   const closeHostMenu = () => {
@@ -2118,12 +2076,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     queueBtn.removeEventListener("click", handleQueueClick);
     hostSwitchBtn.removeEventListener("click", handleHostSwitchClick);
     settingsBtn.removeEventListener("click", handleSettingsClick);
-    document.documentElement?.removeAttribute(ATTR_MODE);
-    document.documentElement?.removeAttribute(ATTR_SPLIT);
+    removeAttrIfPresent(document.documentElement, ATTR_MODE);
+    removeAttrIfPresent(document.documentElement, ATTR_SPLIT);
+    const rootStyle = document.documentElement?.style;
+    for (const name of ["surface", "focus-bg", "border", "fg", "muted", "accent", "dock-padding-right"]) {
+      if (rootStyle?.getPropertyValue?.(`--pw-${name}`)) rootStyle.removeProperty?.(`--pw-${name}`);
+    }
     restoreHeaderSiblings();
     mountedRow = null;
     bar.remove();
     styleEl.remove();
+    publishMounted();
     if (window.__paseoWatchSharedTabs === manager) {
       delete window.__paseoWatchSharedTabs;
     }
@@ -2166,8 +2129,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         lastNotifiedSplitKey = "";
         lastRedirectedQueuePath = "";
         closeHostMenu();
-        rootEl?.removeAttribute(ATTR_MODE);
-        rootEl?.removeAttribute(ATTR_SPLIT);
+        removeAttrIfPresent(rootEl, ATTR_MODE);
+        removeAttrIfPresent(rootEl, ATTR_SPLIT);
         restoreHeaderSiblings();
         mountedRow = null;
         observeLayout(null, null, null, null);
@@ -2190,7 +2153,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       headerNeedsLookup = false;
       mountedRow = headerRow;
       const controls = headerRow ? visibleWindowControls() : null;
-      const splitInfo = measureSplitContainer(mode, headerRow);
+      const splitInfo = measureSplitContainer();
       const dockHeaderEl = document.querySelectorAll('[data-testid="paseo-watch-dock-header"]')[0] ?? null;
       const hasDockMounted = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]').length > 0;
       observeLayout(headerRow, controls, splitInfo.containerEl, dockHeaderEl);
@@ -2203,7 +2166,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (splitActive) {
           setAttrIfChanged(rootEl, ATTR_SPLIT, "1");
         } else {
-          rootEl.removeAttribute(ATTR_SPLIT);
+          removeAttrIfPresent(rootEl, ATTR_SPLIT);
         }
       }
 
@@ -2222,97 +2185,43 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         }
       }
 
-      if (splitActive && dockHeaderEl && isVisibleOnScreen(dockHeaderEl)) {
-        const dockPadRight = `${calcPaddingRightForControls(dockHeaderEl, controls, 12)}px`;
-        mutatingHeaderGuard = true;
-        try {
-          setStyleIfChanged(dockHeaderEl, "paddingRight", dockPadRight);
-        } finally {
-          mutatingHeaderGuard = false;
-        }
+      if (rootEl) {
+        const dockPadRight = splitActive && dockHeaderEl && isVisibleOnScreen(dockHeaderEl)
+          ? calcPaddingRightForControls(dockHeaderEl, controls, 12) : 12;
+        setCssVariableIfChanged(rootEl, "--pw-dock-padding-right", `${dockPadRight}px`);
       }
-
-      const isNarrow = (window.innerWidth || 1024) < 640;
-      const controlPx = isNarrow ? "32px" : "26px";
-      const tabPx = isNarrow ? "26px" : "20px";
-      const hostMaxPx = isNarrow ? "108px" : "150px";
 
       const currentTheme = manager.theme;
       const hostName = entry.hostLabel?.trim() || "";
       const availableHosts = collectAvailableHosts();
       const multiHost = availableHosts.length > 1;
 
-      if (!appliedTheme || !isSameWebTopTabsTheme(appliedTheme, currentTheme)) {
-        bar.style.setProperty?.("--pw-surface", currentTheme.surface1);
-        bar.style.setProperty?.("--pw-focus-bg", currentTheme.surface2);
-        bar.style.setProperty?.("--pw-border", currentTheme.border);
-        bar.style.setProperty?.("--pw-fg", currentTheme.foreground);
-        bar.style.setProperty?.("--pw-muted", currentTheme.foregroundMuted);
-        bar.style.setProperty?.("--pw-accent", currentTheme.accent);
-        appliedTheme = currentTheme;
+      if (rootEl && (!appliedTheme || !isSameWebTopTabsTheme(appliedTheme, currentTheme))) {
+        setCssVariableIfChanged(rootEl, "--pw-surface", currentTheme.surface1);
+        setCssVariableIfChanged(rootEl, "--pw-focus-bg", currentTheme.surface2);
+        setCssVariableIfChanged(rootEl, "--pw-border", currentTheme.border);
+        setCssVariableIfChanged(rootEl, "--pw-fg", currentTheme.foreground);
+        setCssVariableIfChanged(rootEl, "--pw-muted", currentTheme.foregroundMuted);
+        setCssVariableIfChanged(rootEl, "--pw-accent", currentTheme.accent);
+        appliedTheme = { ...currentTheme };
       }
-      setStyleIfChanged(menuBtn, "width", controlPx);
-      setStyleIfChanged(menuBtn, "height", controlPx);
-      setStyleIfChanged(menuBtn, "color", currentTheme.foregroundMuted);
-
-      if (splitActive) {
-        setAttrIfChanged(group, "hidden", "");
-        setStyleIfChanged(group, "display", "none");
-        const titleText = !multiHost && hostName ? `观星台 · ${hostName}` : "观星台";
-        if (splitTitleEl.textContent !== titleText) splitTitleEl.textContent = titleText;
-        setStyleIfChanged(splitTitleEl, "display", "block");
-        setStyleIfChanged(splitTitleEl, "color", currentTheme.foreground);
-        if (entry.onOpenSettings) {
-          settingsBtn.removeAttribute("hidden");
-          setStyleIfChanged(settingsBtn, "display", "flex");
-          setStyleIfChanged(settingsBtn, "width", controlPx);
-          setStyleIfChanged(settingsBtn, "height", controlPx);
-          setStyleIfChanged(settingsBtn, "backgroundColor", currentTheme.surface1);
-          setStyleIfChanged(settingsBtn, "borderColor", currentTheme.border);
-          setStyleIfChanged(settingsBtn, "color", currentTheme.foregroundMuted);
-        } else {
-          setAttrIfChanged(settingsBtn, "hidden", "");
-          setStyleIfChanged(settingsBtn, "display", "none");
-        }
-      } else {
-        group.removeAttribute("hidden");
-        setStyleIfChanged(group, "display", "flex");
-        setStyleIfChanged(splitTitleEl, "display", "none");
-        setAttrIfChanged(settingsBtn, "hidden", "");
-        setStyleIfChanged(settingsBtn, "display", "none");
-        setStyleIfChanged(group, "height", controlPx);
-        setStyleIfChanged(group, "backgroundColor", currentTheme.surface1);
-        setStyleIfChanged(group, "borderColor", currentTheme.border);
-      }
+      const titleText = !multiHost && hostName ? `观星台 · ${hostName}` : "观星台";
+      if (splitTitleEl.textContent !== titleText) splitTitleEl.textContent = titleText;
+      if (entry.onOpenSettings) removeAttrIfPresent(settingsBtn, "hidden");
+      else setAttrIfChanged(settingsBtn, "hidden", "");
 
       const botLabel = !multiHost && hostName ? `星台对话 · ${hostName}` : "星台对话";
       if (botBtn.textContent !== botLabel) botBtn.textContent = botLabel;
       setAttrIfChanged(botBtn, "title", hostName ? `星台对话（运行于主机 ${hostName}）` : "星台对话");
       setAttrIfChanged(botBtn, "aria-selected", onBot ? "true" : "false");
-      setStyleIfChanged(botBtn, "height", tabPx);
-      setStyleIfChanged(botBtn, "lineHeight", tabPx);
-      setStyleIfChanged(botBtn, "backgroundColor", onBot ? currentTheme.surface2 : "transparent");
-      setStyleIfChanged(botBtn, "color", onBot ? currentTheme.foreground : currentTheme.foregroundMuted);
-      setStyleIfChanged(botBtn, "fontWeight", onBot ? "600" : "400");
 
       const badgeText = entry.unreadCount > 99 ? "99+" : String(entry.unreadCount);
       const queueLabel = entry.unreadCount > 0 ? `待关注 ${badgeText}` : "待关注";
       if (queueBtn.textContent !== queueLabel) queueBtn.textContent = queueLabel;
       setAttrIfChanged(queueBtn, "aria-selected", onQueue ? "true" : "false");
-      setStyleIfChanged(queueBtn, "height", tabPx);
-      setStyleIfChanged(queueBtn, "lineHeight", tabPx);
-      setStyleIfChanged(queueBtn, "backgroundColor", onQueue ? currentTheme.surface2 : "transparent");
-      setStyleIfChanged(queueBtn, "color", onQueue ? currentTheme.foreground : currentTheme.foregroundMuted);
-      setStyleIfChanged(queueBtn, "fontWeight", onQueue ? "600" : "400");
 
       if (multiHost) {
-        hostSwitchBtn.removeAttribute("hidden");
-        setStyleIfChanged(hostSwitchBtn, "display", "flex");
-        setStyleIfChanged(hostSwitchBtn, "height", controlPx);
-        setStyleIfChanged(hostSwitchBtn, "maxWidth", hostMaxPx);
-        setStyleIfChanged(hostSwitchBtn, "backgroundColor", currentTheme.surface1);
-        setStyleIfChanged(hostSwitchBtn, "borderColor", currentTheme.border);
-        setStyleIfChanged(hostSwitchBtn, "color", currentTheme.foreground);
+        removeAttrIfPresent(hostSwitchBtn, "hidden");
         const switchText = hostName || entry.serverId || `${availableHosts.length}主机`;
         if (hostSwitchLabel.textContent !== switchText) hostSwitchLabel.textContent = switchText;
         if (hostMenuEl) {
@@ -2320,7 +2229,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         }
       } else {
         setAttrIfChanged(hostSwitchBtn, "hidden", "");
-        setStyleIfChanged(hostSwitchBtn, "display", "none");
         closeHostMenu();
       }
 
@@ -2354,8 +2262,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
     } finally {
       isRendering = false;
+      publishMounted();
+      deferredCallback?.();
     }
-    deferredCallback?.();
   };
 
   const scheduleRender = () => {
@@ -2439,7 +2348,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let observer: { observe: (t: DomElement, o: { childList?: boolean; subtree?: boolean }) => void; disconnect: () => void } | null = null;
   if (window.MutationObserver && document.body) {
     observer = new window.MutationObserver((records?: DomMutationRecord[]) => {
-      if (mutatingHeaderGuard) return;
+      if (!styleEl.isConnected) {
+        renderNow();
+        return;
+      }
       const path = window.location.pathname || "";
       if (path !== lastWatchedPath || (mountedRow && !bar.isConnected)) {
         headerNeedsLookup = true;
@@ -2450,13 +2362,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID}`)) return false;
         if (type === "attributes") {
           if (!activeEntry) return false;
-          if (target === mountedRow && target.getAttribute?.(ATTR_HEADER) === "1" && !Array.from(mountedRow.children ?? []).some(c => c !== bar && c.style.display !== "none")) return false;
-          if (hiddenHeaderChildren.has(target) && (target.style.getPropertyValue?.("display") ?? target.style.display) === "none") return false;
-          if (target.getAttribute?.("data-testid") === "paseo-watch-dock-header" && target.style.paddingRight === `${calcPaddingRightForControls(target, visibleWindowControls(), 12)}px`) return false;
-          if (target.contains?.(bar) || target.matches?.(headerAnchors)) return true;
-          return !!target.querySelector?.(headerAnchors);
+          // Visibility and safe-area changes matter; native sibling styles do not:
+          // CSS owns their hiding, even when React replaces an entire style/class.
+          return target === mountedRow ||
+            target.matches?.('[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="composer-dock-header"]') ||
+            Boolean(target.contains?.(bar) && !isVisibleOnScreen(bar)) ||
+            Boolean(target.querySelector?.('[data-testid="composer-dock-header"],[data-testid="plugin-surface-title"]'));
         }
-        if (target.closest?.(anchors)) return true;
+        // Inspect the changed nodes, never their workspace ancestor. Timeline/card
+        // childList updates are content updates, not a request to redo the layout.
         return Array.from(addedNodes).some(containsAnchor) || Array.from(removedNodes).some(containsAnchor);
       });
       if (!relevant) return;
@@ -2466,8 +2380,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     });
     const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "hidden", "style", "class"] };
     observer.observe(document.body, options);
+    if (document.head) observer.observe(document.head, { childList: true });
   }
-  const pollId = window.setInterval(() => {
+  // Modern web hosts already provide navigation events and structural observation.
+  // Poll only as a fallback for older WebViews that cannot supply those signals.
+  const pollId = observer && window.history ? 0 : window.setInterval(() => {
     const path = window.location.pathname || "";
     const matched = resolveActiveEntry(path);
     if (path !== lastWatchedPath || (!observer && Boolean(matched) !== bar.isConnected)) {
@@ -2517,13 +2434,23 @@ export function mountWebTopTabs(options: {
 
   return {
     update(patch) {
-      if (patch.serverId !== undefined) entry.serverId = patch.serverId;
-      if (patch.hostLabel !== undefined) entry.hostLabel = patch.hostLabel;
-      if (patch.botWorkspaceId !== undefined) entry.botWorkspaceId = patch.botWorkspaceId;
-      if (patch.unreadCount !== undefined) entry.unreadCount = patch.unreadCount;
-      if (patch.knownHosts !== undefined) entry.knownHosts = patch.knownHosts;
-      if (patch.theme) manager.theme = patch.theme;
-      manager.render();
+      let changed = false;
+      for (const field of ["serverId", "hostLabel", "botWorkspaceId", "unreadCount"] as const) {
+        const value = patch[field];
+        if (value !== undefined && value !== entry[field]) {
+          Object.assign(entry, { [field]: value });
+          changed = true;
+        }
+      }
+      if (patch.knownHosts !== undefined && JSON.stringify(patch.knownHosts) !== JSON.stringify(entry.knownHosts)) {
+        entry.knownHosts = patch.knownHosts;
+        changed = true;
+      }
+      if (patch.theme && !isSameWebTopTabsTheme(manager.theme, patch.theme)) {
+        manager.theme = patch.theme;
+        changed = true;
+      }
+      if (changed) manager.render();
     },
     destroy() {
       manager.unregister(key);

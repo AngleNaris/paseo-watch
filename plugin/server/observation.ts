@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 export const observationSchema = z.object({
+  observedAt: z.string().optional(),
   status: z.string(),
   activeTurnId: z.string().nullable(),
   attentionTimestamp: z.string().nullable(),

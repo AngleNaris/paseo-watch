@@ -21,7 +21,7 @@ async function fixture(t, options = {}) {
   const remote = { normalizeHost: async (_, sid) => sid && sid !== "self" ? sid : null,
     apiFor: async (_, sid) => ({ api, release: async () => { releases++; } }) };
   let releases = 0;
-  const media = new WatchMedia(store, () => settings, remote, join(dir, "media-cache"), options.peer, options.limits);
+  const media = new WatchMedia(store, () => settings, remote, join(dir, "media-cache"), options.peer, options.limits, options.network);
   const services = [media];
   t.after(async () => { for (const service of services.reverse()) await service.dispose(); await rm(dir, { recursive: true, force: true, maxRetries: 3 }); });
   return { media, dir, root, api, store, settings, remote, services, releases: () => releases };
@@ -115,6 +115,80 @@ test("partial, failed and cancelled transfers leave no cache entries or partial 
   assert.deepEqual(await readdir(f.media.directory), []); assert.equal(closes, 1);
   const abort = new AbortController(); abort.abort();
   await assert.rejects(f.media.fetch({ path: "/work/movie.mp4", serverId: "remote" }, f.api, abort.signal));
+});
+
+test("one transient chunk failure retries only that offset and preserves already downloaded chunks", async t => {
+  const bytes = Buffer.alloc(CHUNK_BYTES * 2 + 7, 51), offsets = []; let failed = false, closes = 0;
+  const f = await fixture(t, { network: { chunkMs: 50, transferMs: 2000, retryBaseMs: 1 }, peer: async () => ({
+    close: async () => { closes++; }, invoke: async (method, input) => {
+      if (method.endsWith("inspect")) return { path: "/work/movie.mp4", title: "movie.mp4", kind: "video", mime: "video/mp4", size: bytes.length, version: "v" };
+      offsets.push(input.offset);
+      if (input.offset === CHUNK_BYTES && !failed) { failed = true; throw Error("network temporarily unavailable"); }
+      return new Uint8Array(bytes.subarray(input.offset, input.offset + input.length));
+    },
+  }) });
+  const result = await f.media.fetch({ path: "/work/movie.mp4", serverId: "remote" }, f.api);
+  assert.deepEqual(await readFile(result.path), bytes);
+  assert.deepEqual(offsets, [0, CHUNK_BYTES, CHUNK_BYTES, CHUNK_BYTES * 2]); assert.equal(closes, 2);
+});
+
+test("chunk timeout retires its channel before retrying the same offset", async t => {
+  let opens = 0, closes = 0, lateResolve; const offsets = [];
+  const f = await fixture(t, { network: { chunkMs: 10, transferMs: 1000, retryBaseMs: 1 }, peer: async () => {
+    const generation = ++opens;
+    return { close: async () => { closes++; }, invoke: async (method, input) => {
+      if (method.endsWith("inspect")) return { path: "/work/movie.mp4", title: "movie", kind: "video", mime: "video/mp4", size: 3, version: "v" };
+      offsets.push(input.offset);
+      if (generation === 1) return new Promise(resolve => { lateResolve = resolve; });
+      assert.equal(closes, 1, "timed-out channel must close before retry starts"); return new Uint8Array([1,2,3]);
+    } };
+  } });
+  const result = await f.media.fetch({ path: "/work/movie.mp4", serverId: "remote" }, f.api);
+  assert.deepEqual([...await readFile(result.path)], [1,2,3]); assert.deepEqual(offsets, [0,0]);
+  lateResolve(new Uint8Array([9,9,9])); assert.deepEqual([...await readFile(result.path)], [1,2,3]); assert.equal(closes, 2);
+});
+
+test("explicit mid-transfer cancel closes RPC, stops later chunks and cleans partial files", async t => {
+  let release, closes = 0; const offsets = [], started = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, { network: { chunkMs: 100, transferMs: 1000, retryBaseMs: 1 }, peer: async () => ({ close: async () => { closes++; }, invoke: async (method,input) => {
+    if (method.endsWith("inspect")) return { path: "/work/movie.mp4", title: "movie", kind: "video", mime: "video/mp4", size: CHUNK_BYTES * 3, version: "v" };
+    offsets.push(input.offset); if (input.offset) { release(); return new Promise(() => {}); } return new Uint8Array(CHUNK_BYTES);
+  } }) });
+  const transfer = f.media.fetch({ path: "/work/movie.mp4", serverId: "remote", transferId: "cancel-me" }, f.api);
+  const rejected = assert.rejects(transfer, /取消/); await started; f.media.cancel("cancel-me"); await rejected;
+  await Promise.allSettled([...f.media.jobs.values()].map(job => job.promise));
+  assert.deepEqual(offsets, [0,CHUNK_BYTES]); assert.deepEqual(await readdir(f.media.directory), []); assert.equal(closes,1);
+  f.media.cancel("arrived-before-fetch"); await assert.rejects(f.media.fetch({ path:"/work/movie.mp4", serverId:"remote", transferId:"arrived-before-fetch" },f.api),/取消/);
+});
+
+test("same-source consumers share one transfer; cancelling one consumer preserves the other", async t => {
+  let resolve, opens=0; const pending=new Promise(r=>{resolve=r;});
+  const f=await fixture(t,{peer:async()=>{opens++;return {close:async()=>{},invoke:async(method)=>method.endsWith("inspect")?
+    {path:"/work/shared.mp4",title:"shared",kind:"video",mime:"video/mp4",size:3,version:"v"}:pending};}});
+  const target={path:"/work/shared.mp4",serverId:"remote"};
+  const one=f.media.fetch({...target,transferId:"one"},f.api), two=f.media.fetch({...target,transferId:"two"},f.api);
+  const rejected=assert.rejects(one,/取消/); f.media.cancel("one"); resolve(new Uint8Array([4,5,6]));
+  await rejected; const result=await two; assert.equal(opens,1); assert.deepEqual([...await readFile(result.path)],[4,5,6]);
+});
+
+test("media transfer concurrency and queue admission stay bounded under a burst", async t => {
+  let resolve, ready, active=0, maximum=0; const pending=new Promise(r=>{resolve=r;}), started=new Promise(r=>{ready=r;});
+  const f=await fixture(t,{peer:async()=>{active++;maximum=Math.max(maximum,active);if(active===2)ready();return {close:async()=>{active--;},invoke:async(method,input)=>method.endsWith("inspect")?
+    {path:input.path,title:"burst",kind:"video",mime:"video/mp4",size:3,version:"v"}:pending};}});
+  const jobs=Array.from({length:19},(_,i)=>f.media.fetch({path:`/work/movie-${i}.mp4`,serverId:"remote",transferId:`burst-${i}`},f.api));
+  const all=Promise.allSettled(jobs);await started;assert.equal(maximum,2);
+  resolve(new Uint8Array([1,2,3]));const outcomes=await all;assert.equal(outcomes.filter(r=>r.status==="rejected").length,1);
+  assert.match(outcomes.find(r=>r.status==="rejected").reason.message,/队列已满/);assert.equal(active,0);
+});
+
+test("transfer deadline cancels an unresponsive chunk and removes the unfinished cache",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  let closes=0, ready;const started=new Promise(resolve=>{ready=resolve;});
+  const f=await fixture(t,{network:{chunkMs:1000,transferMs:25,retryBaseMs:1},peer:async()=>({close:async()=>{closes++;},invoke:async method=>method.endsWith("inspect")?
+    {path:"/work/timeout.mp4",title:"timeout",kind:"video",mime:"video/mp4",size:3,version:"v"}:new Promise(()=>{ready();})})});
+  const rejected=assert.rejects(f.media.fetch({path:"/work/timeout.mp4",serverId:"remote"},f.api),/超时/);
+  await started;t.mock.timers.tick(25);await rejected;
+  await Promise.allSettled([...f.media.jobs.values()].map(job=>job.promise));assert.equal(closes,1);assert.deepEqual(await readdir(f.media.directory),[]);
 });
 
 test("cache capacity and TTL remove oldest files, manifests and orphans", async t => {

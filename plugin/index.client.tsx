@@ -24,6 +24,9 @@ import {
   getWatchStateRpc,
   watchEventsSubscription,
 } from "./shared/contracts";
+import type { WatchStreamEvent } from "./shared/contracts";
+import { backoff, deadline } from "./shared/network";
+import { newerCountsRevision } from "./client/watchTypes";
 
 export default function contribute(client: PluginClientContext) {
   let activeWorkspaceId: string | null = null;
@@ -35,6 +38,18 @@ export default function contribute(client: PluginClientContext) {
   let registeredAndroidCountsKey: string | null = null;
   let unreadCount = 0;
   let disposed = false;
+  const lifetime = new AbortController();
+  const pendingStreamEvents: WatchStreamEvent[] = [];
+  let latestAppliedSeq = 0;
+  let latestObservedSeq = 0;
+  let countsRevision = 0;
+  let summaryGeneration = 0;
+  const summaryHealth = { lastSuccessfulSummaryAt: 0, stale: true };
+  const publishEvent = (event: WatchStreamEvent) => {
+    if (selfServerId) publishWatchStreamEvent(selfServerId, event);
+    else { pendingStreamEvents.push(event); if (pendingStreamEvents.length > 512) pendingStreamEvents.shift(); }
+  };
+  const flushEarlyEvents = () => { if (selfServerId) for (const event of pendingStreamEvents.splice(0)) publishWatchStreamEvent(selfServerId, event); };
 
   const pushAndroidCounts = (counts: Parameters<typeof notifyAndroidWatchCounts>[0]) => {
     const nextKey = notifyAndroidWatchCounts(counts, {
@@ -48,7 +63,7 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const hostsFromCounts = (counts: Parameters<typeof notifyAndroidWatchCounts>[0]): WebTopTabsKnownHost[] => {
-    if (!counts?.hosts || counts.hosts.length === 0) return knownHosts;
+    if (!counts?.hosts) return knownHosts;
     const now = Date.now();
     return counts.hosts.map((h) => ({
       serverId: h.serverId,
@@ -146,6 +161,7 @@ export default function contribute(client: PluginClientContext) {
     .then((dir) => {
       if (disposed) return;
       selfServerId = dir.self.serverId ?? null;
+      flushEarlyEvents();
       const selfMeta = dir.self as { label?: string | null; hostname?: string | null };
       selfHostLabel = selfMeta.label?.trim() || selfMeta.hostname?.trim() || selfServerId;
       if (knownHosts.length === 0) {
@@ -186,30 +202,95 @@ export default function contribute(client: PluginClientContext) {
     });
   };
 
-  const refreshStateSummary = async () => {
-    try {
-      const state = await client.rpc(getWatchStateRpc, { includeProviders: false });
-      if (disposed) return;
-      unreadCount = state.unreadCount;
-      if (state.localHostLabel && !selfHostLabel) {
-        selfHostLabel = state.localHostLabel;
-      }
-      lastCounts = state.counts;
-      knownHosts = hostsFromCounts(state.counts);
-      notifyAndroidWatchRoute(selfServerId, state.botStatus.botWorkspaceId ?? activeWorkspaceId, unreadCount);
-      pushAndroidCounts(state.counts);
-      syncWorkspaceSwitchers(
-        state.botStatus.botWorkspaceId ?? activeWorkspaceId,
-        state.botStatus.botAgentId ?? activeBotAgentId,
-      );
-    } catch {
-      // Ignore transient startup failure.
+  let summaryInFlight: Promise<void> | null = null;
+  let summaryPending = false;
+  let summaryTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSummaryAt = 0;
+  let summaryFailures = 0;
+  let pendingSummaryRpc: ReturnType<typeof client.rpc<typeof getWatchStateRpc.input, typeof getWatchStateRpc.output>> | null = null;
+
+  const refreshStateSummary = () => {
+    if (disposed) return;
+    if (summaryInFlight) {
+      summaryPending = true;
+      return;
     }
+    const elapsed = Date.now() - lastSummaryAt;
+    if (lastSummaryAt > 0 && elapsed < 800) {
+      if (!summaryTimer) {
+        summaryTimer = setTimeout(() => {
+          summaryTimer = null;
+          refreshStateSummary();
+        }, 800 - elapsed);
+      }
+      return;
+    }
+    if (summaryTimer) {
+      clearTimeout(summaryTimer);
+      summaryTimer = null;
+    }
+    const generation = summaryGeneration;
+    const run = (async () => {
+      try {
+        if (!pendingSummaryRpc) {
+          const pending = client.rpc(getWatchStateRpc, { includeProviders: false });
+          pendingSummaryRpc = pending;
+          void pending.finally(() => { if (pendingSummaryRpc === pending) pendingSummaryRpc = null; }).catch(() => {});
+        }
+        const state = await deadline(pendingSummaryRpc, 12_000, lifetime.signal);
+        if (disposed) return;
+        if (generation !== summaryGeneration && state.latestSeq < latestObservedSeq) { summaryPending = true; return; }
+        lastSummaryAt = Date.now();
+        summaryFailures = 0;
+        summaryHealth.lastSuccessfulSummaryAt = lastSummaryAt;
+        summaryHealth.stale = state.stale ?? false;
+        latestAppliedSeq = Math.max(latestAppliedSeq, state.latestSeq);
+        unreadCount = state.unreadCount;
+        if (state.localHostLabel && !selfHostLabel) {
+          selfHostLabel = state.localHostLabel;
+        }
+        const revision = state.countsRevision ?? state.counts.countsRevision ?? 0;
+        if (newerCountsRevision(countsRevision, revision)) {
+          countsRevision = revision;
+          lastCounts = state.counts;
+          knownHosts = hostsFromCounts(state.counts);
+          pushAndroidCounts(state.counts);
+        }
+        notifyAndroidWatchRoute(selfServerId, state.botStatus.botWorkspaceId ?? activeWorkspaceId, unreadCount);
+        syncWorkspaceSwitchers(
+          state.botStatus.botWorkspaceId ?? activeWorkspaceId,
+          state.botStatus.botAgentId ?? activeBotAgentId,
+        );
+      } catch {
+        summaryHealth.stale = true;
+        lastSummaryAt = Date.now();
+        summaryFailures++;
+        if (summaryFailures <= 6) summaryPending = true;
+      }
+    })().finally(() => {
+      if (summaryInFlight === run) summaryInFlight = null;
+      if (summaryPending && !disposed) {
+        summaryPending = false;
+        if (!summaryTimer) {
+          summaryTimer = setTimeout(() => {
+            summaryTimer = null;
+            refreshStateSummary();
+          }, summaryFailures ? backoff(summaryFailures, 800, 30_000) : 500);
+        }
+      }
+    });
+    summaryInFlight = run;
   };
 
-  const subHandle = client.subscribe(watchEventsSubscription, {}, (ev) => {
-    publishWatchStreamEvent(selfServerId, ev);
+  let subscriptionFailures = 0;
+  let subscriptionTimer: ReturnType<typeof setTimeout> | null = null;
+  let subHandle: ReturnType<typeof client.subscribe> | undefined;
+  const onEvent = (ev: WatchStreamEvent) => {
+    latestObservedSeq = Math.max(latestObservedSeq, ev.seq);
+    publishEvent(ev);
     if (ev.type === "bot_status") {
+      summaryGeneration++;
+      latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
       syncWorkspaceSwitchers(
         ev.botStatus.botWorkspaceId ?? activeWorkspaceId,
         ev.botStatus.botAgentId ?? activeBotAgentId,
@@ -217,15 +298,37 @@ export default function contribute(client: PluginClientContext) {
       return;
     }
     if (ev.type === "counts") {
+      // Every server-side subscription resume emits counts, including SDK-transparent recovery.
+      if (ev.seq > latestAppliedSeq) refreshStateSummary();
+      const revision = ev.countsRevision ?? ev.counts.countsRevision ?? 0;
+      if (!newerCountsRevision(countsRevision, revision)) return;
+      summaryGeneration++;
+      countsRevision = revision;
       lastCounts = ev.counts;
+      if (ev.activeEvents) unreadCount = ev.activeEvents.length;
       knownHosts = hostsFromCounts(ev.counts);
-      webTopTabs.update({ knownHosts });
+      webTopTabs.update({ knownHosts, unreadCount });
       pushAndroidCounts(ev.counts);
       return;
     }
-    void refreshStateSummary();
-  });
-  void refreshStateSummary();
+    latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
+    summaryGeneration++;
+    refreshStateSummary();
+  };
+  const subscribe = () => {
+    if (disposed) return;
+    subHandle?.();
+    const closed = () => {
+      if (disposed || subscriptionTimer || subscriptionFailures >= 6) return;
+      summaryHealth.stale = true;
+      subscriptionTimer = setTimeout(() => { subscriptionTimer = null; subscribe(); refreshStateSummary(); }, backoff(++subscriptionFailures, 500, 15_000));
+    };
+    subHandle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, onEvent, { onClosed: closed });
+    void subHandle.ready?.then(() => { subscriptionFailures = 0; refreshStateSummary(); }, closed);
+  };
+  subscribe();
+  const summaryPoll = setInterval(refreshStateSummary, 15_000);
+  refreshStateSummary();
 
   function BoundWatchSidebarItem(props: PluginSidebarItemProps) {
     useEffect(() => {
@@ -235,6 +338,7 @@ export default function contribute(client: PluginClientContext) {
     useEffect(() => {
       if (!selfServerId && props.host.id) {
         selfServerId = props.host.id;
+        flushEarlyEvents();
         selfHostLabel = props.host.label || selfHostLabel;
         webTopTabs.update({ serverId: selfServerId, hostLabel: selfHostLabel });
       }
@@ -352,10 +456,17 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     disposed = true;
+    lifetime.abort();
+    clearInterval(summaryPoll);
+    if (subscriptionTimer) clearTimeout(subscriptionTimer);
+    if (summaryTimer) {
+      clearTimeout(summaryTimer);
+      summaryTimer = null;
+    }
     clearAndroidWatchCounts(registeredAndroidCountsKey ?? selfServerId);
     registeredAndroidCountsKey = null;
     webTopTabs.destroy();
-    subHandle();
+    subHandle?.();
     for (const cleanup of cleanups) {
       cleanup();
     }

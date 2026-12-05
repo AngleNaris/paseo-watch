@@ -23,8 +23,7 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
     private val clientId = prefs.getString("clientId", null) ?: ("paseo-watch-android-" + UUID.randomUUID()).also {
         prefs.edit().putString("clientId", it).apply()
     }
-    private data class Seen(val origin: String, val at: Long, val id: String)
-    private val recent = mutableMapOf<String, Seen>()
+    private val deduplicator = NotificationDeduplicator()
 
     private fun notify(server: String, e: WatchNotificationEvent, origin: String) {
         val config = coordinator.config.value
@@ -36,12 +35,7 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
             else -> false
         }
         val now = SystemClock.elapsedRealtime()
-        recent.entries.removeAll { now - it.value.at > 10000 }
-        val family = if (e.category == "question") "completed" else e.category
-        val key = "$server/${e.agentId}/$family"
-        val previous = recent[key]
-        val duplicate = previous != null && (previous.id == e.id || previous.origin != origin)
-        if (!duplicate || origin == "plugin") recent[key] = Seen(origin, now, e.id)
+        val duplicate = deduplicator.duplicate(server, e, origin, now)
         if (!duplicate && enabled) deliver(e)
     }
 
@@ -62,6 +56,7 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                 return
             } catch (e: Exception) {
                 coordinator.connection(MonitorConnectionState.DISCONNECTED, e.localizedMessage ?: "连接中断")
+                coordinator.transportFailed(url)
             }
             delay(backoff[attempt])
             attempt = (attempt + 1).coerceAtMost(backoff.lastIndex)
@@ -75,6 +70,7 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
         var subscriptionId: String? = null
         var subscriptionPending = false
         var ping: Job? = null
+        val heartbeat = DaemonHeartbeat()
         fun subscribe() {
             subscriptionPending = true
             val message = obj("type" to "plugin.rpc.subscribe.request", "requestId" to "sub_watch",
@@ -86,6 +82,11 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
             socket.handshake(this, clientId, password)
             while (isActive) {
                 val frame = socket.receive()
+                if (frame.optString("type") == "pong" && heartbeat.pong(SystemClock.elapsedRealtime())) {
+                    connected()
+                    coordinator.transportHealthy(request.url.toString())
+                    continue
+                }
                 if (frame.optString("type") != "session") continue
                 val message = frame.optJSONObject("message") ?: continue
                 val type = message.optString("type")
@@ -100,12 +101,15 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                     cursor = prefs.getLong("seq/$server", 0L)
                     handshakeTimeout.cancel()
                     coordinator.connection(MonitorConnectionState.CONNECTED)
-                    connected()
                     subscribe()
                     ping = launch {
                         while (isActive) {
                             delay(25000)
+                            heartbeat.sent(SystemClock.elapsedRealtime())
                             socket.send(obj("type" to "ping").toString())
+                            delay(10000)
+                            // Idle business subscriptions are healthy only if daemon pong arrived.
+                            heartbeat.checkDeadline(SystemClock.elapsedRealtime())
                             if (subscriptionId == null) {
                                 if (subscriptionPending) socket.fail("等待观星台订阅超时")
                                 else subscribe()
@@ -144,7 +148,8 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                                     for (i in 0 until activeEvents.length()) {
                                         val item = activeEvents.optJSONObject(i) ?: continue
                                         add(ActiveWatchAlertRef(item.optString("id"), item.optString("agentId"),
-                                            item.optString("category"), item.optString("requestId")))
+                                            item.optString("category"), item.optString("requestId"),
+                                            item.optString("serverId").ifBlank { host }))
                                     }
                                 }
                                 coordinator.reconcileActiveNotifications(refs)
@@ -158,7 +163,8 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                         val data = envelope.optJSONObject("event")
                         if (envelope.optString("type") == "attention_updated" && data != null && data.optBoolean("handled")) {
                             WatchNotificationChannels.cancelAlert(appContext, data.optString("id"), data.optString("agentId"),
-                                data.optString("category"), data.optJSONObject("permission")?.optString("requestId").orEmpty())
+                                data.optString("category"), data.optJSONObject("permission")?.optString("requestId").orEmpty(),
+                                data.optString("serverId").ifBlank { host })
                         }
                         if (seq <= cursor) continue
                         if (envelope.optString("type") == "attention" && data != null && !data.optBoolean("handled")) {
@@ -166,7 +172,8 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                             if (agent.isNotBlank() && data.optString("id").isNotBlank()) {
                                 val evHost = data.optString("hostLabel").ifBlank { serverLabel }
                                 val evWs = data.optString("workspaceName")
-                                notify(host, WatchNotificationEvent(
+                                val eventServer = data.optString("serverId").ifBlank { host }
+                                notify(eventServer, WatchNotificationEvent(
                                     id = data.optString("id"),
                                     category = data.optString("category"),
                                     agentId = agent,
@@ -175,7 +182,8 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                                     timestampMs = timestamp(data.optString("createdAt")),
                                     hostLabel = evHost,
                                     workspaceName = evWs,
-                                    requestId = data.optJSONObject("permission")?.optString("requestId").orEmpty()
+                                    requestId = data.optJSONObject("permission")?.optString("requestId").orEmpty(),
+                                    serverId = eventServer
                                 ), "plugin")
                             }
                         }
@@ -200,7 +208,8 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                             summary = "",
                             timestampMs = timestamp(stamp),
                             hostLabel = serverLabel,
-                            requestId = permission?.optString("id").orEmpty()
+                            requestId = permission?.optString("id").orEmpty(),
+                            serverId = host
                         ), type)
                     }
                 }

@@ -27,6 +27,7 @@ internal object WatchNotificationChannels {
     private const val AGENT_ID = "watch_agent_id"
     private const val CATEGORY = "watch_category"
     private const val REQUEST_ID = "watch_request_id"
+    private const val SERVER_ID = "watch_server_id"
     private val themeColor = Color.rgb(92, 170, 184)
     private val turnCategories = setOf("completed", "question", "failed")
 
@@ -43,7 +44,7 @@ internal object WatchNotificationChannels {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(WatchIntentExtras.EXTRA_OPEN_WATCH, true)
             if (event != null) {
-                data = Uri.Builder().scheme("paseowatch").authority("attention").appendPath(event.id).build()
+                data = Uri.Builder().scheme("paseowatch").authority("attention").appendPath(event.serverId).appendPath(event.id).build()
                 putExtra(WatchIntentExtras.EXTRA_AGENT_ID, event.agentId)
                 putExtra(WatchIntentExtras.EXTRA_EVENT_ID, event.id)
             }
@@ -126,6 +127,7 @@ internal object WatchNotificationChannels {
                 putString(AGENT_ID, e.agentId)
                 putString(CATEGORY, e.category)
                 putString(REQUEST_ID, e.requestId)
+                putString(SERVER_ID, e.serverId)
             })
             .setContentIntent(open(context, e))
             .setAutoCancel(true)
@@ -134,12 +136,13 @@ internal object WatchNotificationChannels {
             if (e.category != "permission" && e.agentId.isNotBlank()) {
                 for (sbn in activeAlerts(manager)) {
                     val extras = sbn.notification.extras
-                    if (extras.getString(AGENT_ID) == e.agentId && extras.getString(CATEGORY) in turnCategories) {
+                    if (extras.getString(SERVER_ID).orEmpty() == e.serverId &&
+                        extras.getString(AGENT_ID) == e.agentId && extras.getString(CATEGORY) in turnCategories) {
                         manager.cancel(sbn.tag, sbn.id)
                     }
                 }
             }
-            manager.notify(e.id, 0, builder.build())
+            manager.notify(alertTag(e.serverId, e.id), 0, builder.build())
             true
         } catch (_: SecurityException) {
             false
@@ -150,16 +153,17 @@ internal object WatchNotificationChannels {
         it.notification.channelId == ALERT && it.id != STATUS_ID && it.tag != "resume"
     }
 
-    fun cancelAlert(context: Context, eventId: String, agentId: String = "", category: String = "", requestId: String = "") {
+    private fun alertTag(serverId: String, eventId: String) = "${serverId.length}:$serverId$eventId"
+
+    private fun identity(extras: Bundle, tag: String?) = AlertIdentity(
+        extras.getString(EVENT_ID).orEmpty().ifBlank { tag.orEmpty() }, extras.getString(SERVER_ID).orEmpty(),
+        extras.getString(AGENT_ID).orEmpty(), extras.getString(CATEGORY).orEmpty(), extras.getString(REQUEST_ID).orEmpty())
+
+    fun cancelAlert(context: Context, eventId: String, agentId: String = "", category: String = "", requestId: String = "", serverId: String = "") {
         val manager = context.getSystemService(NotificationManager::class.java)
+        val handled = AlertIdentity(eventId, serverId, agentId, category, requestId)
         for (sbn in activeAlerts(manager)) {
-            val extras = sbn.notification.extras
-            val previousCategory = extras.getString(CATEGORY).orEmpty()
-            val sameFamily = category.isNotBlank() && (category == previousCategory ||
-                category in turnCategories && previousCategory in turnCategories)
-            if (eventId.isNotBlank() && (extras.getString(EVENT_ID) == eventId || sbn.tag == eventId) ||
-                requestId.isNotBlank() && extras.getString(REQUEST_ID) == requestId ||
-                agentId.isNotBlank() && extras.getString(AGENT_ID) == agentId && sameFamily) {
+            if (identity(sbn.notification.extras, sbn.tag).matchesHandled(handled)) {
                 manager.cancel(sbn.tag, sbn.id)
             }
         }
@@ -168,27 +172,10 @@ internal object WatchNotificationChannels {
     fun reconcileActiveAlerts(context: Context, activeEvents: List<ActiveWatchAlertRef>) {
         val manager = context.getSystemService(NotificationManager::class.java)
         val notifications = activeAlerts(manager)
-        val byId = activeEvents.associateBy { it.id }
-        // Prefer the plugin notification when both it and a host fallback represent the same event.
-        val represented = notifications.mapNotNull { sbn ->
-            (sbn.notification.extras.getString(EVENT_ID) ?: sbn.tag)?.takeIf { it in byId }
-        }.toMutableSet()
-        for (sbn in notifications) {
-            val extras = sbn.notification.extras
-            val eventId = extras.getString(EVENT_ID).orEmpty().ifBlank { sbn.tag.orEmpty() }
-            if (eventId in byId) continue
-            val agentId = extras.getString(AGENT_ID).orEmpty()
-            val category = extras.getString(CATEGORY).orEmpty()
-            val requestId = extras.getString(REQUEST_ID).orEmpty()
-            // Host permission IDs equal request IDs; other host IDs use agent/category/timestamp.
-            val hostFallback = requestId.isNotBlank() && eventId == requestId ||
-                agentId.isNotBlank() && eventId.startsWith("$agentId/")
-            val matching = if (hostFallback) activeEvents.firstOrNull {
-                requestId.isNotBlank() && it.requestId == requestId ||
-                    agentId.isNotBlank() && it.agentId == agentId && it.category == category &&
-                    (requestId.isBlank() || it.requestId.isBlank() || requestId == it.requestId)
-            } else null
-            if (matching == null || !represented.add(matching.id)) manager.cancel(sbn.tag, sbn.id)
+        val identities = notifications.map { identity(it.notification.extras, it.tag) }
+        for (index in reconciledAlertRemovals(identities, activeEvents)) {
+            val sbn = notifications[index]
+            manager.cancel(sbn.tag, sbn.id)
         }
     }
 

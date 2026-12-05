@@ -40,7 +40,8 @@ export async function offerAttention(store: Store, settings: WatchSettings, forw
   if (!forward) return;
   const sid = store.hostId(e.serverId);
   const internal = !sid && !!e.workspaceId && e.workspaceId === store.state.botWorkspaceId;
-  const tracked = dispatchId && store.getBotTarget(sid, e.agentId)?.dispatchId === dispatchId;
+  const target = store.getBotTarget(sid, e.agentId);
+  const tracked = dispatchId && target?.dispatchId === dispatchId && target.notifyBot !== false;
   if (!tracked && (!settings.autoForwardToBot || internal || (subagent && !settings.includeSubagents) ||
       !eventId || !notificationEnabled(settings, e.category))) return;
   const forwardKey = attentionKey(e);

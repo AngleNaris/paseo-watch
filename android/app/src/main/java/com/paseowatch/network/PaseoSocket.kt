@@ -87,7 +87,7 @@ internal class PaseoSocket(client: OkHttpClient, request: Request, offer: RelayO
         }
     }
 
-    fun fail(reason: String) { incoming.close(IOException(reason)) }
+    fun fail(reason: String) { incoming.close(IOException(reason)); socket.cancel() }
     override fun close() { socket.cancel(); incoming.cancel() }
 }
 

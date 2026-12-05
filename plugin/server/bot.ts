@@ -1,4 +1,4 @@
-import type { PaseoApi, PaseoAgentConfig } from "@getpaseo/client";
+import type { PaseoApi, PaseoAgentConfig, PaseoAgentHandle } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type AgentToolContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,7 +10,9 @@ import { WatchMemoryCategorySchema, type WatchMemoryItem, type BotDispatchedActi
 import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, parseWatchForwardMessage, parseWatchReceiptMessage,
   WATCH_CONTEXT_RESTORED_KIND, WATCH_CONTEXT_RESTORED_VERSION, WATCH_MEMORY_NOTICE_KIND, WATCH_MEMORY_NOTICE_VERSION } from "../shared/timelineCards";
 import { forwardedCompletionNote, notificationEnabled, type ForwardPayload } from "./attention";
-import { boundedSync, readWithTimeout } from "./discovery";
+import { boundedSync, readWithTimeout, HostReadError } from "./discovery";
+import { guardedRead } from "./network";
+import { backoff, deadline } from "../shared/network";
 import { prepareDispatchMode, resolveDispatchMode } from "./dispatch-mode";
 import { createTask, delegatedAction, permissionTask, replyTask, type DelegatedAction } from "./delegation";
 import { Actions } from "./actions";
@@ -59,7 +61,7 @@ async function resolveConfig(
   let providerId = c.provider.trim();
   if (!providerId || providerId.includes("/")) throw new Error("无效的 Provider");
 
-  const readyRes = await paseo.providers.waitForReady({ timeoutMs: 5000 }).catch(() => null);
+  const readyRes = await guardedRead(paseo, "providers:ready", () => paseo.providers.waitForReady({ timeoutMs: 5000 }), 5000).catch(() => null);
   const readyEntries = (readyRes?.entries ?? []).filter(e => e.enabled && e.status === "ready");
   let entry = readyEntries.find(e => e.provider === providerId);
   let providerSwitched = false;
@@ -85,7 +87,7 @@ async function resolveConfig(
   let model = providerSwitched ? "" : c.model.trim();
   const modelRes = entry?.models?.length
     ? { models: entry.models, error: undefined }
-    : await paseo.providers.listModels(providerId).catch(err => ({ models: [], error: errorText(err) }));
+    : await guardedRead(paseo, `models:${providerId}`, () => paseo.providers.listModels(providerId)).catch(err => ({ models: [], error: errorText(err) }));
   const options = modelRes?.models?.filter(m => m.isSelectable !== false) ?? [];
   if (options.length > 0) {
     if (!model || !options.some(m => m.id === model)) {
@@ -96,7 +98,7 @@ async function resolveConfig(
 
   const modeRes = entry?.modes?.length
     ? { modes: entry.modes }
-    : await paseo.providers.listModes(providerId).catch(() => null);
+    : await guardedRead(paseo, `modes:${providerId}`, () => paseo.providers.listModes(providerId)).catch(() => null);
   const modes = modeRes?.modes ?? [];
   let modeId = providerSwitched ? "" : c.modeId.trim();
   if (purpose === "dispatch") {
@@ -150,6 +152,7 @@ export class DutyBot {
   private patrolTimer?: ReturnType<typeof setTimeout>;
   private patrolTimerDueAt?: string;
   private tickingPatrol = false;
+  private flushingReceipts = false;
   constructor(
     private store: Store,
     private settings: () => WatchSettings,
@@ -211,7 +214,7 @@ export class DutyBot {
       const botAgentId = this.store.state.botAgentId;
       if (!botAgentId || !eligible()) return;
       const ref = localPaseo.agents.ref(botAgentId);
-      const snap = (await ref.refresh().catch(() => null))?.agent;
+      const snap = (await guardedRead(localPaseo, `agent:${ref.id}`, () => ref.refresh()).catch(() => null))?.agent;
       if (!snap || snap.archivedAt || snap.background || snap.metadata?.[BOT_ROLE] !== BOT_TAG || botAgentId !== this.store.state.botAgentId)
         throw new Error("值班 Bot 暂不可用");
       if (!eligible()) return;
@@ -220,7 +223,7 @@ export class DutyBot {
       hash[6] = (hash[6]! & 0x0f) | 0x80; // RFC 9562 UUIDv8, derived from the receipt.
       hash[8] = (hash[8]! & 0x3f) | 0x80;
       const messageId = hash.subarray(0, 16).toString("hex").replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
-      await ref.send(notice, { messageId, activeTurnBehavior: snap.activeTurn ? "steer" : undefined });
+      await guardedRead(localPaseo, `forward:${messageId}`, () => ref.send(notice, { messageId, activeTurnBehavior: snap.activeTurn ? "steer" : undefined }), 8000);
       // Mark forwarded / consume tracker ONLY after delivery succeeds so transient disconnect can retry.
       const consume = payload.category !== "permission";
       this.retryForwards.delete(key);
@@ -279,7 +282,7 @@ export class DutyBot {
         const botId = this.store.state.botAgentId;
         if (!botId || this.resetting || this.store.running) return;
         const ref = paseo.agents.ref(botId);
-        const snap = (await ref.refresh())?.agent;
+        const snap = (await guardedRead(paseo, `agent:${botId}`, () => ref.refresh()))?.agent;
         if (!snap || snap.archivedAt || snap.status === "closed" || snap.background || snap.metadata?.[BOT_ROLE] !== BOT_TAG ||
             snap.activeTurn || snap.status === "running" || this.store.running || this.resetting || this.stopped ||
             botId !== this.store.state.botAgentId || patrol !== this.store.getNextPatrol()) return;
@@ -292,6 +295,27 @@ export class DutyBot {
   }
 
   dispose() { this.stopped = true; this.clearPatrolTimer(); }
+
+  async flushReceipts(paseo: PaseoApi) {
+    if (this.stopped || this.flushingReceipts) return;
+    this.flushingReceipts = true;
+    try {
+      for (const receipt of this.store.state.receiptOutbox) {
+        if (this.stopped || receipt.nextAttemptAt > Date.now()) continue;
+        if (receipt.attempts >= 6) { this.store.failReceipt(receipt.id, receipt.botId, receipt.text, "已耗尽 6 次补发尝试"); continue; }
+        try {
+          // Same message ID on every attempt, including across plugin restarts.
+          await guardedRead(this, `receipt:${receipt.id}`, () => paseo.agents.ref(receipt.botId).send(receipt.text,
+            { messageId: receipt.id, activeTurnBehavior: "steer" }), 8000);
+          this.store.updateReceipt(receipt.id);
+        } catch (error) {
+          const attempts = receipt.attempts + 1;
+          if (attempts >= 6) this.store.failReceipt(receipt.id, receipt.botId, receipt.text, errorText(error));
+          else this.store.updateReceipt(receipt.id, { attempts, nextAttemptAt: Date.now() + backoff(attempts, 1000, 60_000) });
+        }
+      }
+    } finally { this.flushingReceipts = false; }
+  }
 
   private async dispatch(paseo: PaseoApi, botId: string, input: z.infer<typeof createTask>, grant?: DelegatedAction, dispatchId?: string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
@@ -306,7 +330,7 @@ export class DutyBot {
     const hostLabel = target.hostLabel ?? await this.monitor.getLocalHostLabel(paseo);
     const workspaceName = [...this.monitor.discovery.workspaces, ...this.remoteHosts.getWorkspaces()]
       .find(ws => this.store.hostId(ws.serverId) === sid && ws.id === workspaceId)?.name ??
-      (await target.api.workspaces.ref(workspaceId).refresh().catch(() => null))?.name;
+      (await guardedRead(target.api, `workspace:${workspaceId}`, () => target.api.workspaces.ref(workspaceId).refresh()).catch(() => null))?.name;
     const workerId = randomUUID();
     try {
       const settings = this.settings();
@@ -316,22 +340,42 @@ export class DutyBot {
       }, "dispatch");
       if (this.stopped || botId !== this.store.state.botAgentId) throw new Error("星台会话已关闭");
       if (grant) this.openingWorkers.set(workerId, grant);
-      const ref = await target.api.workspaces.ref(workspaceId).agents.create({
-        ...(grant ? { agentId: workerId } : {}),
-        config, title: input.title, ...(isBotSubagent ? { parent: paseo.agents.ref(botId).address } : {}),
-      });
-      const mode = await prepareDispatchMode(target.api, ref, resolved.modeId);
-      // Install callback and capability before starting the turn (including a one-token turn).
       const messageId = randomUUID();
-      const tracked = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: ref.id, dispatchId,
+      const provisional = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: workerId, dispatchId, messageId,
+        actionKind: "dispatch", phase: "accepting", workspaceId, workspaceName, agentTitle: input.title, delegatedAction: grant });
+      let ref: PaseoAgentHandle;
+      try {
+        ref = await deadline(target.api.workspaces.ref(workspaceId).agents.create({
+          agentId: workerId, requestId: provisional.dispatchId,
+          config, title: input.title, ...(isBotSubagent ? { parent: paseo.agents.ref(botId).address } : {}),
+        }), 15_000);
+      } catch (error) {
+        if (new HostReadError(error).kind !== "other") {
+          this.remoteHosts.reportFailure(sid, error);
+          this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "创建确认不明，请按对话标识核对，勿重复派发" });
+          throw Object.assign(new Error(`对话 ${workerId} 创建确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
+        }
+        this.store.rememberFinished(provisional, "failed", errorText(error)); this.store.untrackBotTarget(sid, workerId); throw error;
+      }
+      const mode = await deadline(prepareDispatchMode(target.api, ref, resolved.modeId), 4000).catch(error => {
+        this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "权限模式确认不明，尚未发送消息" }); throw error;
+      });
+      if (ref.id !== workerId) this.store.untrackBotTarget(sid, workerId);
+      // Install callback and capability before starting the turn (including a one-token turn).
+      const tracked = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: ref.id, dispatchId: provisional.dispatchId,
         actionKind: "dispatch", phase: "accepted", workspaceId, workspaceName,
         agentTitle: input.title, delegatedAction: grant, initialAttention: null, messageId });
       try {
-        await ref.send(input.prompt + (grant ? "\n本次指定的星台操作已绑定，请调用 " + grant.tool + "（空参数）执行一次。" : ""),
+        await deadline(ref.send(input.prompt + (grant ? "\n本次指定的星台操作已绑定，请调用 " + grant.tool + "（空参数）执行一次。" : ""),
           { messageId, ...(mode.modeApplication === "first-prompt" ? { sessionMode: mode.sessionMode } : {}),
-            ...(isBotSubagent ? { sourceAgentId: botId } : {}) });
+            ...(isBotSubagent ? { sourceAgentId: botId } : {}) }), 15_000);
       } catch (err) {
         const current = this.store.getBotTarget(sid, ref.id);
+        if (new HostReadError(err).kind !== "other") {
+          this.remoteHosts.reportFailure(sid, err);
+          if (current?.dispatchId === tracked.dispatchId) this.store.updateTarget(sid, ref.id, { phase: "stalled", blockedReason: "首条消息确认不明，请核对原对话，勿重复派发" });
+          throw Object.assign(new Error(`对话 ${ref.id} 已创建，消息 ${messageId} 确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
+        }
         this.store.rememberFinished(current && current.dispatchId === tracked.dispatchId ? current : tracked, "failed", errorText(err));
         if (current?.dispatchId === tracked.dispatchId) this.store.untrackBotTarget(sid, ref.id);
         throw new Error((isBotSubagent ? "子代理 " : "项目对话 ") + ref.id + " 已创建，首条消息未获确认（权限 " + resolved.modeId + "）：" + errorText(err));
@@ -410,6 +454,8 @@ export class DutyBot {
       }).catch(err => {
         const note = errorText(err);
         turn?.actions.push({ action, status: "error", note });
+        const uncertain = this.trackedDispatch(dispatchId);
+        if (uncertain?.phase === "stalled") return { text: note, isError: true, structuredContent: this.targetData(uncertain) };
         if (!this.store.recentDispatches.some(t => t.dispatchId === dispatchId)) this.store.rememberFinished(pending, "failed", note);
         return { text: note, isError: true, structuredContent: this.targetData({ ...pending, phase: "failed" }) };
       }).finally(() => { this.pendingJobs--; this.store.pendingDispatches.delete(dispatchId); });
@@ -425,11 +471,12 @@ export class DutyBot {
         if (this.stopped || this.store.state.botAgentId !== botId) return;
         const meta = outcome.structuredContent;
         const phase = meta?.phase;
-        await ctx.paseo.agents.ref(botId).send(formatWatchReceiptMessage({
+        this.store.enqueueReceipt(randomUUID(), botId, formatWatchReceiptMessage({
           tool: operation.tool, status: outcome.isError || phase === "failed" ? "failed" : phase === "queued" ? "queued" :
             phase === "blocked_permission" || phase === "stalled" ? "blocked" : phase === "completed" || operation.tool === "watch_resolve_permission" ? "ok" : "accepted",
           ...meta, phase, dispatchId: meta?.dispatchId ?? dispatchId, message: outcome.text,
-        }), { activeTurnBehavior: "steer" });
+        }));
+        await this.flushReceipts(ctx.paseo);
       }).catch(err => console.error("Watch bot receipt:", errorText(err)));
       return { text: "已派发到后台，主机尚未回执；结束本回合，勿重发。", structuredContent: { status: "pending", dispatchId, phase: "accepting" } };
     } finally { clearTimeout(timer); }
@@ -473,7 +520,7 @@ export class DutyBot {
         agents.some(a => this.store.hostId(a.serverId) === this.store.hostId(h.serverId)) || events.some(e => this.store.hostId(e.serverId) === this.store.hostId(h.serverId))));
     if (!hosts.some(h => h.isLocal) && hostMatches(localServerId, localHostLabel) && matches(localHostLabel, localServerId)) {
       hosts.unshift({ ...(this.store.counts().hosts?.find(h => h.serverId === localServerId) ?? { running: 0, totalActive: 0, permission: 0, failed: 0 }),
-        isLocal: true, serverId: localServerId, label: localHostLabel, enabled: true, status: "online" });
+        isLocal: true, serverId: localServerId, label: localHostLabel, enabled: true, status: "online", discoveryFreshness: this.monitor.discovery.freshness });
     }
     const activeDispatches = dispatches.filter(d => d.phase !== "completed" && d.phase !== "failed").length;
     const end = input.offset + input.limit;
@@ -646,7 +693,7 @@ export class DutyBot {
       this.store.botStatus(this.settings());
       let text: string;
       if (outcome.kind === "completed") {
-        const tail = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+        const tail = await guardedRead(paseo, `timeline:${agent.id}`, () => paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }));
         const rows = tail.entries.filter(row => !turnId || row.turnId === turnId);
         text = extractTimelineReply(rows).text || "星台回合已结束";
       } else {
@@ -701,7 +748,7 @@ export class DutyBot {
     let turns: BotHandoff["turns"] = [];
     if (previousBotId) {
       try {
-        const tail = await readWithTimeout(paseo.agents.ref(previousBotId).timeline.refetch({ direction: "tail", limit: 24 }), 1500);
+        const tail = await guardedRead(paseo, `timeline:${previousBotId}`, () => paseo.agents.ref(previousBotId).timeline.refetch({ direction: "tail", limit: 24 }), 1500);
         for (const { item, timestamp } of tail?.entries ?? []) {
           if (item.type !== "user_message" && item.type !== "assistant_message" && item.type !== "error") continue;
           const text = handoffText(item.type === "error" ? item.message : item.text);
@@ -725,7 +772,7 @@ export class DutyBot {
     const id = this.store.state.botAgentId;
     if (!id) { await this.captureHandoff(paseo, null, reason); return; }
     const ref = paseo.agents.ref(id);
-    const snapshot = (await ref.refresh().catch(() => null))?.agent;
+    const snapshot = (await guardedRead(paseo, `agent:${ref.id}`, () => ref.refresh()).catch(() => null))?.agent;
     if (snapshot && !snapshot.archivedAt && snapshot.metadata?.[BOT_ROLE] === BOT_TAG) {
       if (!allowBusy && snapshot.activeTurn) {
         throw new Error("观星 Bot 当前正在运行回合，请等待完成后再重建或重置");
@@ -770,7 +817,7 @@ export class DutyBot {
 
     let workspaceId = this.store.state.botWorkspaceId;
     if (workspaceId) {
-      const ws = await paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
+      const ws = await guardedRead(paseo, `workspace:${workspaceId}`, () => paseo.workspaces.ref(workspaceId!).refresh()).catch(() => null);
       if (!ws) workspaceId = null;
       // Migrate legacy workspace names while reusing the existing workspace.
       else if (ws.name === "值班台") {
@@ -786,7 +833,7 @@ export class DutyBot {
     const desired = this.store.config(this.settings());
     const existingId = this.store.state.botAgentId;
     if (!recreate && existingId) {
-      const snap = (await paseo.agents.ref(existingId).refresh().catch(() => null))?.agent;
+      const snap = (await guardedRead(paseo, `agent:${existingId}`, () => paseo.agents.ref(existingId).refresh()).catch(() => null))?.agent;
       const sameProvider = !snap?.provider || snap.provider === desired.provider;
       if (
         snap &&
@@ -895,7 +942,7 @@ export class DutyBot {
     const { botAgentId, sessionConfig } = this.store.state;
     if (botAgentId && sessionConfig && (Object.keys(c) as (keyof BotConfig)[]).every(k => c[k] === sessionConfig[k])) {
       const ref = paseo.agents.ref(botAgentId);
-      const snapshot = (await ref.refresh().catch(() => null))?.agent;
+      const snapshot = (await guardedRead(paseo, `agent:${ref.id}`, () => ref.refresh()).catch(() => null))?.agent;
       if (snapshot && snapshot.metadata?.[BOT_ROLE] === BOT_TAG && !snapshot.archivedAt) {
         if (snapshot.pendingPermissions.length) throw new Error("观星 Bot 有待人工确认的请求");
         return ref;

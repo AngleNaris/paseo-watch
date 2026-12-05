@@ -6,6 +6,8 @@ import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.paseowatch.network.NetworkChangeWatcher
 import com.paseowatch.network.NetworkRouteResolver
+import com.paseowatch.network.LanFailureCircuit
+import com.paseowatch.network.endpoint
 import com.paseowatch.service.PaseoWatchService
 import com.paseowatch.service.WatchNotificationChannels
 import kotlinx.coroutines.*
@@ -25,6 +27,8 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
     override val monitorStatus = status.asStateFlow()
     private val resolver = NetworkRouteResolver()
     private val routeLock = Mutex()
+    private val lanCircuit = LanFailureCircuit()
+    private var lanRecovery: Job? = null
     private var refresh: Job? = null
     private var started = false
     private data class CountSourceSnapshot(val hosts: List<HostLiveCounts>, val updatedAtMs: Long)
@@ -39,6 +43,8 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
 
     private val watcher = NetworkChangeWatcher(context) {
         scope.launch {
+            lanCircuit.reset()
+            lanRecovery?.cancel()
             refresh?.cancel()
             refresh = launch {
                 delay(400)
@@ -77,6 +83,8 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
             old.homeWifiSsids != newConfig.homeWifiSsids
         ) {
             scope.launch {
+                lanCircuit.reset()
+                lanRecovery?.cancel()
                 refreshRoute(forceReprobe = true)
                 version.update { it + 1 }
             }
@@ -91,7 +99,8 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
         if (forceReprobe || value.checkedAtMs == 0L) {
             do {
                 val configAtStart = config.value
-                value = resolver.resolve(configAtStart)
+                value = resolver.resolve(configAtStart, lanCircuit.blocked(configAtStart.lanUrl,
+                    configAtStart.routePreference, SystemClock.elapsedRealtime()))
             } while (configAtStart != config.value)
             currentRoute.value = value
             status.update { it.copy(activeRoute = value) }
@@ -100,6 +109,25 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
     }
 
     override suspend fun testRoutes(candidate: WatchConfig) = resolver.test(candidate)
+
+    private fun isCurrentLanSocket(url: String): Boolean = currentRoute.value.kind == RouteKind.LAN &&
+        endpoint(config.value.lanUrl)?.newBuilder()?.addPathSegment("ws")?.build()?.toString() == url
+
+    fun transportHealthy(url: String) {
+        if (isCurrentLanSocket(url)) lanCircuit.healthy(config.value.lanUrl)
+    }
+
+    suspend fun transportFailed(url: String) {
+        if (!isCurrentLanSocket(url) || !lanCircuit.failed(config.value.lanUrl,
+                config.value.routePreference, SystemClock.elapsedRealtime())) return
+        // Schedule recovery independently: publishing a new route cancels this socket owner.
+        lanRecovery?.cancel()
+        lanRecovery = scope.launch {
+            delay(lanCircuit.cooldownMs)
+            refreshRoute(forceReprobe = true)
+        }
+        refreshRoute(forceReprobe = true)
+    }
     override fun setRoutePreference(pref: RoutePreference) = saveConfig(config.value.copy(routePreference = pref))
 
     override fun clearUnreadCount() {

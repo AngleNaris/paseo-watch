@@ -12,6 +12,8 @@ import { inspectMediaRpc, readMediaChunkRpc, mediaInfo, mediaTarget, parseMediaR
 import type { WatchSettings } from "../shared/contracts";
 import type { Store } from "./store";
 import type { RemoteHostWatcher } from "./remote-hosts";
+import { guardedRead, NetworkBudget } from "./network";
+import { backoff, deadline, pause } from "../shared/network";
 
 type Info = z.infer<typeof mediaInfo>;
 type Target = z.infer<typeof mediaTarget>;
@@ -93,9 +95,16 @@ export class WatchMedia {
   private timer: ReturnType<typeof setInterval>;
   private stopped = false;
   private lifetime = new AbortController();
+  private budget = new NetworkBudget(2, 16, 5000);
+  private jobs = new Map<string, { controller: AbortController; consumers: Set<string>; promise: Promise<Info & { localUrl: string; block: string }> }>();
+  private consumers = new Map<string, AbortController>();
+  private cancelled = new Map<string, number>();
+  private partials = new Set<string>();
+  private reserved = 0;
   constructor(private store: Store, private settings: () => WatchSettings, private remote: RemoteHostWatcher,
     readonly directory = join(process.env.PASEO_HOME || join(homedir(), ".paseo"), "paseo-watch-bot", "media-cache"),
-    private peer = openPeerMedia, private limits = { capacity: CACHE_LIMIT, ttl: CACHE_TTL }) {
+    private peer = openPeerMedia, private limits = { capacity: CACHE_LIMIT, ttl: CACHE_TTL },
+    private network = { chunkMs: 10_000, transferMs: 120_000, retryBaseMs: 250 }) {
     this.timer = setInterval(() => { void this.exclusive(async () => { await this.init(); await this.prune(); }).catch(() => {}); }, 60_000);
     // Shared RN timer types are numeric; this module always runs in the Node server.
     (this.timer as unknown as { unref(): void }).unref();
@@ -129,6 +138,7 @@ export class WatchMedia {
     for (const name of await readdir(this.directory).catch(() => [])) {
       if (!/^[a-f0-9-]{36}\.[a-z0-9]+(?:\.json|\.part)?$/.test(name)) continue;
       const p = join(this.directory, name);
+      if (this.partials.has(p.replace(/(?:\.part|\.json)$/, ""))) continue;
       if (!this.entries.has(p.replace(/\.json$/, ""))) await rm(p, { force: true });
     }
   }
@@ -154,7 +164,7 @@ export class WatchMedia {
       const roots = [...this.settings().mediaExtraAllowedDirs];
       if (target.agentId) {
         const ref = api.agents.ref(target.agentId);
-        const current = await ref.refresh();
+        const current = await guardedRead(api, `agent:${target.agentId}`, () => ref.refresh());
         if (!current?.agent) throw Error("目标对话不存在");
         if (current.agent.cwd || ref.cwd) roots.push(current.agent.cwd || ref.cwd!);
       }
@@ -178,12 +188,17 @@ export class WatchMedia {
     } catch (err) { await handle.close(); throw err; }
   }
   async inspect(input: Target, api: PaseoApi) {
-    const a = await this.authorized(input, api); await a.handle.close(); return a.info;
+    if (input.transferId && this.cancelled.has(input.transferId)) throw Error("媒体传输已取消");
+    const a = await this.authorized(input, api); await a.handle.close();
+    if (input.transferId && this.cancelled.has(input.transferId)) throw Error("媒体传输已取消");
+    return a.info;
   }
   async chunk(input: Target & { version: string; offset: number; length: number }, api: PaseoApi) {
+    if (input.transferId && this.cancelled.has(input.transferId)) throw Error("媒体传输已取消");
     if (!Number.isSafeInteger(input.offset) || input.offset < 0 || !Number.isInteger(input.length) || input.length < 1 || input.length > CHUNK_BYTES) throw Error("无效的分片范围");
     const a = await this.authorized(input, api);
     try {
+      if (input.transferId && this.cancelled.has(input.transferId)) throw Error("媒体传输已取消");
       if (a.info.version !== input.version) throw Error("文件已改变，请重新获取");
       const bytes = Buffer.alloc(Math.min(input.length, Math.max(0, a.info.size - input.offset)));
       const { bytesRead } = await a.handle.read(bytes, 0, bytes.length, input.offset);
@@ -192,8 +207,43 @@ export class WatchMedia {
     } finally { await a.handle.close(); }
   }
   async fetch(input: Target, api: PaseoApi, signal?: AbortSignal) {
-    signal = AbortSignal.any([this.lifetime.signal, ...(signal ? [signal] : []), AbortSignal.timeout(120_000)]);
-    return this.exclusive(async () => {
+    const id = input.transferId ?? randomUUID();
+    for (const [key, at] of this.cancelled) if (at < Date.now() - 300_000) this.cancelled.delete(key);
+    if (this.cancelled.has(id) || this.stopped) throw new Error("媒体传输已取消");
+    if (this.consumers.has(id)) throw new Error("传输标识已使用");
+    const consumer = new AbortController();
+    this.consumers.set(id, consumer);
+    const key = JSON.stringify([input.serverId ?? null, input.agentId ?? null, input.eventId ?? null, input.path]);
+    let job = this.jobs.get(key);
+    if (!job) {
+      const controller = new AbortController();
+      const created = { controller, consumers: new Set<string>(), promise: undefined as unknown as Promise<Info & { localUrl: string; block: string }> };
+      created.promise = this.runTransfer(input, api, controller.signal).finally(() => { if (this.jobs.get(key) === created) this.jobs.delete(key); });
+      this.jobs.set(key, created); job = created;
+    }
+    job.consumers.add(id);
+    try {
+      return await deadline(job.promise, this.network.transferMs + 6000, AbortSignal.any([consumer.signal, ...(signal ? [signal] : [])]));
+    } finally {
+      this.consumers.delete(id); job.consumers.delete(id);
+      if (!job.consumers.size) job.controller.abort(new Error("媒体传输已取消"));
+    }
+  }
+  cancel(transferId: string) {
+    this.cancelled.set(transferId, Date.now());
+    while (this.cancelled.size > 1024) this.cancelled.delete(this.cancelled.keys().next().value!);
+    this.consumers.get(transferId)?.abort(new Error("媒体传输已取消"));
+    return { ok: true };
+  }
+  private async runTransfer(input: Target, api: PaseoApi, signal: AbortSignal) {
+    signal = AbortSignal.any([this.lifetime.signal, signal]);
+    // Waiting for a slot has its own short deadline; it does not consume the transfer budget.
+    const release = await this.budget.acquire(signal);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("媒体传输超时")), this.network.transferMs);
+    signal = AbortSignal.any([signal, controller.signal]);
+    let reservation = 0;
+    try {
       await this.init(); signal?.throwIfAborted();
       const target = await this.target(input, api);
       let sourcePath = input.path;
@@ -205,26 +255,57 @@ export class WatchMedia {
       // Validate remote path spelling without interpreting it using the origin OS.
       if (!this.entries.has(sourcePath) || target.serverId) assertPublicPath(sourcePath);
       if (!/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(sourcePath) || sourcePath.includes("\0")) throw Error("请指定绝对路径");
-      const peer = target.serverId ? await this.peer(target.serverId) : undefined;
-      const abort = () => { void peer?.close().catch(() => {}); };
+      let peer: Awaited<ReturnType<typeof openPeerMedia>> | undefined;
+      const closePeer = async () => { const current = peer; peer = undefined; await current?.close().catch(() => {}); };
+      const connect = async () => {
+        if (!target.serverId || peer) return;
+        const pending = this.peer(target.serverId);
+        let expired = false;
+        // A late channel creation must be closed even if its owner has already timed out.
+        void pending.then(p => { if (expired || signal.aborted) void p.close().catch(() => {}); }, () => {});
+        peer = await deadline(pending, this.network.chunkMs, signal, () => { expired = true; });
+      };
+      const abort = () => { void closePeer(); };
       signal!.addEventListener("abort", abort, { once: true });
       const request = { path: sourcePath, agentId: target.agentId };
+      const read = async <T>(method: string, query: Target, local: () => Promise<T>): Promise<T> => {
+        for (let attempt = 0; ; attempt++) {
+          signal.throwIfAborted();
+          try {
+            await connect();
+            return await guardedRead(peer ?? api, `media:${method}:${JSON.stringify(query)}`, () => peer ? peer.invoke(method, query) as Promise<T> : local(), this.network.chunkMs, signal);
+          } catch (error) {
+            signal.throwIfAborted();
+            const message = error instanceof Error ? error.message : String(error);
+            if (attempt >= 2 || !/timeout|timed out|超时|network|connection|socket|transport|econn|offline|temporar/i.test(message + String((error as { code?: string })?.code ?? ""))) throw error;
+            // Retire the timed-out transport before opening a replacement. Completed chunks stay on disk.
+            await closePeer();
+            await pause(backoff(attempt + 1, this.network.retryBaseMs, 2000), signal);
+          }
+        }
+      };
       let destination: string | undefined;
       try {
         signal!.throwIfAborted();
-        const info = mediaInfo.parse(peer ? await peer.invoke(inspectMediaRpc.name, request) : await this.inspect(request, api));
+        const info = mediaInfo.parse(await read(inspectMediaRpc.name, request, () => this.inspect(request, api)));
         if (!this.entries.has(info.path) || target.serverId) assertPublicPath(info.path);
         const [kind, mime] = spec(info.path);
         if (info.size > Math.min(MEDIA_LIMIT, this.limits.capacity, kind === "text" ? 2 * MiB : MEDIA_LIMIT)) throw Error("文件超过体积限制");
-        await this.prune(Date.now(), info.size);
+        await this.exclusive(async () => {
+          await this.prune(Date.now(), info.size + this.reserved);
+          const used = [...this.entries.values()].reduce((sum, entry) => sum + entry.size, 0);
+          if (used + this.reserved + info.size > this.limits.capacity) throw Error("媒体缓存空间不足，请稍后重试");
+          this.reserved += info.size; reservation = info.size;
+        });
         destination = join(this.directory, randomUUID() + extname(info.path).toLowerCase());
+        this.partials.add(destination);
         const out = await open(destination + ".part", "wx", 0o600);
         try {
           for (let offset = 0; offset < info.size;) {
             signal?.throwIfAborted(); if (this.stopped) throw Error("媒体服务已关闭");
             const length = Math.min(CHUNK_BYTES, info.size - offset);
             const query = { ...request, version: info.version, offset, length };
-            const bytes = peer ? await peer.invoke(readMediaChunkRpc.name, query) : await this.chunk(query, api);
+            const bytes = await read(readMediaChunkRpc.name, query, () => this.chunk(query, api));
             if (!(bytes instanceof Uint8Array) || bytes.length !== length) throw Error("媒体分片不完整或协议不兼容");
             let written = 0;
             while (written < bytes.length) { const result = await out.write(bytes, written, bytes.length - written, offset + written); if (!result.bytesWritten) throw Error("缓存写入失败"); written += result.bytesWritten; }
@@ -241,8 +322,8 @@ export class WatchMedia {
       } catch (err) {
         if (destination) { this.entries.delete(destination); await rm(destination + ".part", { force: true }); await rm(destination, { force: true }); await rm(destination + ".json", { force: true }); }
         throw err;
-      } finally { signal!.removeEventListener("abort", abort); await peer?.close(); }
-    });
+      } finally { if (destination) this.partials.delete(destination); signal!.removeEventListener("abort", abort); await closePeer(); }
+    } finally { clearTimeout(timer); this.reserved -= reservation; release(); }
   }
   async list(input: { serverId?: string | null; agentId?: string; eventId?: string; limit?: number }, api: PaseoApi) {
     const target = await this.target({ ...input, path: "/unused" }, api);
@@ -257,7 +338,7 @@ export class WatchMedia {
     }
     const connection = await this.remote.apiFor(api, target.serverId);
     try {
-      const timeline = await connection.api.agents.ref(target.agentId).timeline.refetch({ direction: "tail", limit: input.limit ?? 30 });
+      const timeline = await guardedRead(connection.api, `timeline:${target.agentId}`, () => connection.api.agents.ref(target.agentId!).timeline.refetch({ direction: "tail", limit: input.limit ?? 30 }));
       const references: unknown[] = [];
       for (const row of timeline.entries) {
         const item = row.item as unknown as Record<string, unknown>;
@@ -331,6 +412,7 @@ export class WatchMedia {
     this.http?.closeAllConnections();
     if (this.http) await new Promise<void>(ok => this.http!.close(() => ok()));
     await this.serial;
+    await Promise.allSettled([...this.jobs.values()].map(job => job.promise));
     if (this.initialized) { await this.initialized; await this.prune(); }
   }
 }

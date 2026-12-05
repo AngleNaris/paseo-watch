@@ -100,10 +100,12 @@ internal class NetworkRouteResolver {
         return ResolvedRoute(kind, current.url, current.latency, why, System.currentTimeMillis())
     }
 
-    suspend fun resolve(c: WatchConfig): ResolvedRoute {
+    suspend fun resolve(c: WatchConfig, skipLan: Boolean = false): ResolvedRoute {
         val skipped = Probe("")
         val lan = if (c.routePreference == RoutePreference.FORCE_PUBLIC) {
             skipped
+        } else if (skipLan && c.routePreference == RoutePreference.AUTO) {
+            Probe(endpoint(c.lanUrl)?.toString()?.trimEnd('/').orEmpty(), error = "LAN 连接连续失败，冷却中")
         } else {
             probe(c.lanUrl, c.lanProbeTimeoutMs)
         }

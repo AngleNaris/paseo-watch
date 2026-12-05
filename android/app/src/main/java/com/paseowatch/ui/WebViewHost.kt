@@ -66,6 +66,7 @@ class WebViewHost(
     private var downloadPassword: String = ""
     private var lastLoadedBaseUrl: String? = null
     private var lastAuthSignature: String = ""
+    private var pageServerId: String = ""
     private var forceDarkChrome: Boolean = false
     private var documentStartScript: ScriptHandler? = null
     private var relayDocumentStartScript: ScriptHandler? = null
@@ -88,6 +89,7 @@ class WebViewHost(
             }
             "watchRouteInfo" -> {
                 val serverId = obj.optString("serverId")
+                pageServerId = serverId
                 val workspaceId = obj.optString("workspaceId")
                 val unreadCount = obj.optInt("unreadCount", 0).coerceAtLeast(0)
                 webView.post { callbacks.onWatchRouteInfo(serverId, workspaceId, unreadCount) }
@@ -114,7 +116,7 @@ class WebViewHost(
             "activeWatchEvents" -> {
                 val eventsJson = obj.optString("eventsJson")
                 if (eventsJson.length > 65536) return
-                val parsed = parseActiveWatchEventsJson(eventsJson)
+                val parsed = parseActiveWatchEventsJson(eventsJson, pageServerId)
                 if (parsed != null) {
                     webView.post { callbacks.onActiveWatchEvents(parsed) }
                 }
@@ -182,7 +184,8 @@ class WebViewHost(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                downloads.cancelBlob()
+                downloads.cancelAll()
+                pageServerId = ""
                 callbacks.onWebCountsReset()
                 callbacks.onMainFrameStarted()
             }
@@ -226,7 +229,7 @@ class WebViewHost(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?
             ): Boolean {
-                downloads.cancelBlob()
+                downloads.close()
                 callbacks.onRenderProcessCrashed()
                 return true
             }
@@ -465,6 +468,7 @@ class WebViewHost(
     }
 
     fun destroy() {
+        downloads.close()
         updateControlBridge(emptySet())
         updateDownloadBridge(emptySet())
         documentStartScript?.remove()
@@ -671,7 +675,7 @@ class WebViewHost(
             }
         }
 
-        private fun parseActiveWatchEventsJson(eventsJson: String): List<ActiveWatchAlertRef>? {
+        private fun parseActiveWatchEventsJson(eventsJson: String, serverId: String): List<ActiveWatchAlertRef>? {
             return try {
                 val arr = JSONArray(eventsJson)
                 val out = ArrayList<ActiveWatchAlertRef>(arr.length())
@@ -686,7 +690,8 @@ class WebViewHost(
                             id = id,
                             agentId = agentId,
                             category = category,
-                            requestId = item.optString("requestId").trim()
+                            requestId = item.optString("requestId").trim(),
+                            serverId = item.optString("serverId").trim().ifBlank { serverId }
                         )
                     )
                 }

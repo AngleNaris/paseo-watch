@@ -4,6 +4,7 @@ import { z } from "zod";
 export const mediaKind = z.enum(["image", "video", "audio", "pdf", "text", "file"]);
 export type MediaKind = z.infer<typeof mediaKind>;
 export const mediaTarget = z.object({
+  transferId: z.string().min(1).max(128).optional(),
   path: z.string().trim().min(1).max(4096),
   agentId: z.string().min(1).max(128).optional(),
   eventId: z.string().min(1).max(128).optional(),
@@ -20,6 +21,7 @@ export const readMediaChunkRpc = defineRpc({ name: "watch.media.chunk", input: m
   offset: z.number().int().nonnegative(), length: z.number().int().min(1).max(512 * 1024),
   version: z.string(),
 }), output: z.instanceof(Uint8Array) });
+export const cancelMediaRpc = defineRpc({ name: "watch.media.cancel", input: z.object({ transferId: z.string().min(1).max(128) }), output: z.object({ ok: z.boolean() }) });
 
 export function inferMediaKind(path: string): MediaKind | null {
   const p = path.split(/[?#]/)[0]!.toLowerCase();

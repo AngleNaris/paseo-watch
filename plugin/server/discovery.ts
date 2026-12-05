@@ -1,6 +1,8 @@
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import { BOT_ROLE, BOT_TAG, runningConversationIds } from "./activity";
 import type { Store } from "./store";
+import { guardedRead } from "./network";
+import { deadline } from "../shared/network";
 
 export interface DiscoveredWorkspace {
   id: string;
@@ -42,18 +44,20 @@ export class HostDiscovery {
   private internalIds = new Set<string>();
   private workspaceAt = 0;
   private recentAt = 0;
+  get freshness() { return { workspacesAt: this.workspaceAt, recentAt: this.recentAt }; }
   private inFlight?: Promise<void>;
   constructor(private store: Store) {}
 
   get cold() { return !this.workspaceAt || !this.recentAt; }
 
-  async refresh(api: PaseoApi, serverId: string | null, hostLabel: string, active: PaseoAgent[], force = false, timeoutMs = 1500) {
-    if (serverId === null) this.active = active;
+  async refresh(api: PaseoApi, serverId: string | null, hostLabel: string, active: PaseoAgent[], force = false, timeoutMs = 1500, signal?: AbortSignal) {
+    if (signal?.aborted) return;
+    this.active = active;
     if (this.inFlight) return this.inFlight;
     const run = Promise.allSettled([
       (async () => {
         if (!force && Date.now() - this.workspaceAt < 20_000) return;
-        const page = await readWithTimeout(api.workspaces.list({ sort: [{ key: "activity_at", direction: "desc" }], page: { limit: 100 } }), timeoutMs);
+        const page = await guardedRead(api, "discovery:workspaces", () => api.workspaces.list({ sort: [{ key: "activity_at", direction: "desc" }], page: { limit: 100 } }), timeoutMs, signal);
         const workspaces = page.entries.map(ws => ({
           id: ws.id, serverId, hostLabel, name: ws.name ?? "", directory: ws.workspaceDirectory ?? "",
           status: ws.status, lastPromptAt: ws.lastUserMessageAt ?? null,
@@ -66,19 +70,19 @@ export class HostDiscovery {
       })(),
       (async () => {
         if (!force && Date.now() - this.recentAt < 20_000) return;
-        const page = await readWithTimeout(api.agents.list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 50 } }), timeoutMs);
+        const page = await guardedRead(api, "discovery:recent", () => api.agents.list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 50 } }), timeoutMs, signal);
         return () => {
           this.recent = page.entries.map(e => e.agent);
           this.recentAt = Date.now();
         };
       })(),
     ]).then(pages => {
+      if (signal?.aborted) return;
+      for (const page of pages) if (page.status === "fulfilled") page.value?.();
       if (serverId !== null) {
         const failures = pages.flatMap(p => p.status === "rejected" ? [new HostReadError(p.reason)] : []);
         if (failures.length) throw failures.find(e => e.kind === "closed") ?? failures[0];
-        this.active = active;
       }
-      for (const page of pages) if (page.status === "fulfilled") page.value?.();
     }).finally(() => { if (this.inFlight === run) this.inFlight = undefined; });
     this.inFlight = run;
     return run;
@@ -113,13 +117,8 @@ export class HostDiscovery {
 }
 
 // Only use on reads: an expired acknowledgement must never cause a write to be repeated.
-export async function readWithTimeout<T>(read: Promise<T>, timeoutMs = 1500): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([read, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(Object.assign(new Error("发现查询超时"), { code: "DAEMON_REQUEST_TIMEOUT" })), timeoutMs);
-    })]);
-  } finally { clearTimeout(timer); }
+export async function readWithTimeout<T>(read: Promise<T>, timeoutMs = 1500, signal?: AbortSignal): Promise<T> {
+  return deadline(read, timeoutMs, signal);
 }
 
 export async function boundedSync(sync: Promise<unknown>, timeoutMs = 2000) {

@@ -3,11 +3,13 @@ import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 export const BOT_ROLE = "paseoWatch.role";
 export const BOT_TAG = "duty-bot";
 
-export async function listActiveAgents(paseo: PaseoApi) {
+export async function listActiveAgents(paseo: PaseoApi, signal?: AbortSignal) {
   const agents: PaseoAgent[] = [];
   let cursor: string | undefined;
   do {
+    signal?.throwIfAborted();
     const page = await paseo.agents.list({ scope: "active", page: { limit: 200, cursor } });
+    signal?.throwIfAborted();
     for (const entry of page.entries) agents.push(entry.agent);
     cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
   } while (cursor);

@@ -75,14 +75,16 @@ data class WatchNotificationEvent(
     val timestampMs: Long,
     val hostLabel: String = "",
     val workspaceName: String = "",
-    val requestId: String = ""
+    val requestId: String = "",
+    val serverId: String = ""
 )
 
 data class ActiveWatchAlertRef(
     val id: String,
     val agentId: String,
     val category: String,
-    val requestId: String = ""
+    val requestId: String = "",
+    val serverId: String = ""
 )
 
 data class HostLiveCounts(

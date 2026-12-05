@@ -210,10 +210,14 @@ export function applyWatchStreamEvent(
       };
     }
     case "counts": {
+      const incomingRevision = streamEvent.countsRevision ?? streamEvent.counts.countsRevision ?? 0;
+      const currentRevision = prev.countsRevision ?? prev.counts.countsRevision ?? 0;
+      if (!newerCountsRevision(currentRevision, incomingRevision) || (!incomingRevision && streamEvent.seq < prev.latestSeq)) return prev;
       return {
         ...prev,
-        latestSeq,
+        latestSeq: prev.latestSeq,
         counts: streamEvent.counts,
+        countsRevision: incomingRevision,
       };
     }
     case "snapshot_stale": {
@@ -222,6 +226,40 @@ export function applyWatchStreamEvent(
         latestSeq,
       };
     }
+  }
+}
+
+/** The same gate is used at the final cache write for full/lite queries and stream updates. */
+export function mergeWatchSnapshot(previous: WatchState | undefined, incoming: WatchState): WatchState {
+  if (!previous) return incoming;
+  const base = previous.latestSeq > incoming.latestSeq ? { ...previous, providers: incoming.providers.length ? incoming.providers : previous.providers } : incoming;
+  const previousRevision = previous.countsRevision ?? previous.counts.countsRevision ?? 0;
+  const incomingRevision = incoming.countsRevision ?? incoming.counts.countsRevision ?? 0;
+  return !newerCountsRevision(previousRevision, incomingRevision) || (!incomingRevision && previous.latestSeq > incoming.latestSeq) ? { ...base, counts: previous.counts, countsRevision: previousRevision } :
+    { ...base, counts: incoming.counts, countsRevision: incomingRevision };
+}
+export function newerCountsRevision(current: number, incoming: number) { return incoming > current || (!incoming && !current); }
+
+export class WatchCacheGate {
+  private events: WatchStreamEvent[] = [];
+  private lastCountsRevision = 0;
+  accept(event: WatchStreamEvent) {
+    if (event.type === "counts") {
+      const revision = event.countsRevision ?? event.counts.countsRevision ?? 0;
+      if (revision < this.lastCountsRevision) return false;
+      if (revision && revision === this.lastCountsRevision) return true; // Another cache may still need this frame; never replace the buffered original.
+      this.lastCountsRevision = revision;
+      this.events = this.events.filter(item => item.type !== "counts");
+    }
+    this.events.push(event);
+    if (this.events.length > 512) this.events.splice(0, this.events.length - 512);
+    return true;
+  }
+  snapshot(previous: WatchState | undefined, incoming: WatchState) {
+    let next = mergeWatchSnapshot(previous, incoming);
+    for (const event of this.events) if (event.type === "counts" || event.seq > incoming.latestSeq) next = applyWatchStreamEvent(next, event)!;
+    this.lastCountsRevision = Math.max(this.lastCountsRevision, next.countsRevision ?? next.counts.countsRevision ?? 0);
+    return next;
   }
 }
 

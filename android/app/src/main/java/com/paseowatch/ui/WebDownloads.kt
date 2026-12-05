@@ -39,6 +39,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -53,6 +58,21 @@ internal class WebDownloads(
     private val requestPermission: ((Boolean) -> Unit) -> Unit
 ) {
     private val context = view.context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val client = OkHttpClient.Builder()
+        .readTimeout(45, TimeUnit.SECONDS)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val origin = request.tag(HttpUrl::class.java)
+            val cookies = if (origin != null && request.url.sameOrigin(origin)) {
+                CookieManager.getInstance().getCookie(request.url.toString())
+            } else null
+            val outgoing = if (cookies.isNullOrBlank()) request else request.newBuilder().header("Cookie", cookies).build()
+            chain.proceed(outgoing)
+        }.build()
+    private val httpDownloads = HttpDownloadManager(client)
+    private var closed = false
+    private var generation = 0L
     private var blobId: String? = null
     private var transfer: BlobTransfer? = null
 
@@ -66,49 +86,42 @@ internal class WebDownloads(
         mimeType: String?,
         bearer: String?
     ) {
+        if (closed) return
+        val requestedGeneration = generation
         val target = url.toHttpUrlOrNull()
         if (target == null) {
             showFailure()
             return
         }
         requestPermission { granted ->
+            if (closed || generation != requestedGeneration) return@requestPermission
             if (!granted) {
                 showPermissionDenied()
                 return@requestPermission
             }
-            scope.launch(Dispatchers.Main) {
-                val result = scope.async {
-                    val request = Request.Builder().url(target).tag(HttpUrl::class.java, target)
-                    if (!userAgent.isNullOrBlank()) request.header("User-Agent", userAgent)
-                    val initial = client.newCall(request.build()).execute()
-                    val response = if (
-                        (initial.code == 401 || initial.code == 403) && !bearer.isNullOrBlank() &&
-                        bearer.all { it.code in 0x21..0x7e } && initial.request.url.sameOrigin(target)
-                    ) {
-                        initial.close()
-                        client.newCall(request.header("Authorization", "Bearer $bearer").build()).execute()
-                    } else {
-                        initial
-                    }
-
-                    response.use {
-                        val body = it.body
-                        if (!it.isSuccessful || it.code == 206 || body == null) {
-                            throw IOException("Download HTTP status " + it.code)
-                        }
-                        val type = body.contentType()?.toString() ?: mimeType
-                        val name = URLUtilCompat.guessFileName(
-                            it.request.url.toString(), it.header("Content-Disposition") ?: disposition, type
-                        )
-                        save(name, type) { output -> body.byteStream().use { input -> input.copyTo(output) } }
-                    }
+            val result = httpDownloads.submit {
+                suspend fun saveResponse(it: okhttp3.Response): SavedFile {
+                    val body = it.body
+                    if (!it.isSuccessful || it.code == 206 || body == null) throw IOException("Download HTTP status " + it.code)
+                    val type = body.contentType()?.toString() ?: mimeType
+                    val name = URLUtilCompat.guessFileName(it.request.url.toString(), it.header("Content-Disposition") ?: disposition, type)
+                    return save(name, type) { output -> body.byteStream().use { input -> copy(input, output) } }
                 }
-                reportResult(result)
-            }
+                val request = Request.Builder().url(target).tag(HttpUrl::class.java, target)
+                if (!userAgent.isNullOrBlank()) request.header("User-Agent", userAgent)
+                val saved = response(request.build()) { initial ->
+                    if ((initial.code == 401 || initial.code == 403) && !bearer.isNullOrBlank() &&
+                        bearer.all { it.code in 0x21..0x7e } && initial.request.url.sameOrigin(target)) null
+                    else saveResponse(initial)
+                }
+                saved ?: response(request.header("Authorization", "Bearer $bearer").build()) { saveResponse(it) }
+            } ?: run { showFailure(); return@requestPermission }
+            scope.launch(Dispatchers.Main) { reportResult(result) }
         }
     }
 
     fun onBlobMessage(raw: String, reply: (Boolean) -> Unit) {
+        if (closed) { reply(false); return }
         if (raw.length > MAX_CHUNK * 4 / 3 + 1024) {
             reply(false)
             return
@@ -166,11 +179,28 @@ internal class WebDownloads(
         transfer = null
     }
 
+    fun cancelAll() {
+        generation++
+        cancelBlob()
+        httpDownloads.cancelAll()
+        scope.coroutineContext.cancelChildren()
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        cancelAll()
+        httpDownloads.close()
+        scope.cancel()
+        client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
+    }
+
     fun showFailure() = toast(R.string.download_failed)
 
     private fun beginBlob(id: String, message: JSONObject, reply: (Boolean) -> Unit) {
         val size = message.optLong("size", -1)
-        if (blobId != null || size < 0) {
+        if (blobId != null || size < 0 || size > MAX_DOWNLOAD_BYTES) {
             reply(false)
             return
         }
@@ -188,17 +218,19 @@ internal class WebDownloads(
             }
             val chunks = Channel<ByteArray>(Channel.RENDEZVOUS)
             val saved = scope.async {
-                save(message.optString("name"), message.optString("mimeType")) { output ->
-                    var remaining = size
-                    while (true) {
-                        val received = withTimeout(120_000) { chunks.receiveCatching() }
-                        received.exceptionOrNull()?.let { throw it }
-                        val bytes = received.getOrNull() ?: break
-                        if (bytes.size > remaining) throw IOException("Unexpected download size")
-                        output.write(bytes)
-                        remaining -= bytes.size
+                withTimeout(300_000) {
+                    save(message.optString("name"), message.optString("mimeType")) { output ->
+                        var remaining = size
+                        while (true) {
+                            val received = withTimeout(120_000) { chunks.receiveCatching() }
+                            received.exceptionOrNull()?.let { throw it }
+                            val bytes = received.getOrNull() ?: break
+                            if (bytes.size > remaining) throw IOException("Unexpected download size")
+                            output.write(bytes)
+                            remaining -= bytes.size
+                        }
+                        if (remaining != 0L) throw IOException("Incomplete download")
                     }
-                    if (remaining != 0L) throw IOException("Incomplete download")
                 }
             }
             val current = BlobTransfer(chunks, saved)
@@ -239,6 +271,7 @@ internal class WebDownloads(
             try {
                 val stream = resolver.openOutputStream(uri) ?: throw IOException("Couldn't open download")
                 stream.buffered().use { write(it) }
+                coroutineContext.ensureActive()
                 val published = resolver.update(uri, ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }, null, null)
@@ -260,6 +293,7 @@ internal class WebDownloads(
         val pending = File.createTempFile(".paseo-", ".part", directory)
         try {
             pending.outputStream().buffered().use { write(it) }
+            coroutineContext.ensureActive()
             val file = publishLegacyFile(pending, name)
             val uri = FileProvider.getUriForFile(context, context.packageName + ".downloads", file)
             return SavedFile(uri, file.name, mimeType)
@@ -288,7 +322,7 @@ internal class WebDownloads(
         }
     }
 
-    private fun stageFileProviderUri(file: SavedFile): Uri {
+    private suspend fun stageFileProviderUri(file: SavedFile): Uri {
         // FileProvider URIs already belong to our authority.
         if (file.uri.authority == context.packageName + ".downloads") {
             return file.uri
@@ -302,13 +336,25 @@ internal class WebDownloads(
                 runCatching { existing.delete() }
             }
         }
-        val target = File(dir, file.name)
-        context.contentResolver.openInputStream(file.uri)?.use { input ->
-            target.outputStream().buffered().use { output ->
-                input.copyTo(output)
-            }
-        } ?: throw IOException("Couldn't read saved download")
-        return FileProvider.getUriForFile(context, context.packageName + ".downloads", target)
+        val target = File.createTempFile("open-", "-" + file.name, dir)
+        try {
+            context.contentResolver.openInputStream(file.uri)?.use { input ->
+                target.outputStream().buffered().use { output ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+            } ?: throw IOException("Couldn't read saved download")
+            coroutineContext.ensureActive()
+            return FileProvider.getUriForFile(context, context.packageName + ".downloads", target)
+        } catch (error: Exception) {
+            target.delete()
+            throw error
+        }
     }
 
     private fun buildViewIntent(uri: Uri, name: String, mimeType: String, asActivity: Boolean): Intent {
@@ -376,7 +422,11 @@ internal class WebDownloads(
     }
 
     private suspend fun reportResult(result: Deferred<SavedFile>): Boolean {
-        val file = runCatching { result.await() }.getOrElse {
+        val file = try { result.await() } catch (e: CancellationException) {
+            coroutineContext.ensureActive()
+            showFailure()
+            return false
+        } catch (_: Exception) {
             showFailure()
             return false
         }
@@ -388,7 +438,9 @@ internal class WebDownloads(
             } else {
                 file.uri
             }
-        }.getOrNull()
+        }.getOrElse { if (it is CancellationException) throw it else null }
+        coroutineContext.ensureActive()
+        if (closed) return false
 
         val message = context.getString(R.string.download_saved, file.name)
         val notifUri = stagedUri ?: file.uri
@@ -441,24 +493,10 @@ internal class WebDownloads(
         private val DOWNLOAD_DIRECTORY = Environment.DIRECTORY_DOWNLOADS + "/" + DOWNLOAD_FOLDER
         private const val DOWNLOAD_CHANNEL = "web_downloads"
         private const val MAX_CHUNK = 256 * 1024
+        private const val MAX_DOWNLOAD_BYTES = 512L * 1024 * 1024
         private val BLOB_ID = Regex("[0-9]{1,16}-[0-9]{1,12}")
         private val UNSAFE_FILENAME = Regex("""[/\\:*?"<>|\p{Cc}\p{Cf}]""")
         private val legacyPublishLock = Any()
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val client = OkHttpClient.Builder()
-            .readTimeout(45, TimeUnit.SECONDS)
-            .addNetworkInterceptor { chain ->
-                val request = chain.request()
-                val origin = request.tag(HttpUrl::class.java)
-                val cookies = if (origin != null && request.url.sameOrigin(origin)) {
-                    CookieManager.getInstance().getCookie(request.url.toString())
-                } else {
-                    null
-                }
-                val outgoing = if (cookies.isNullOrBlank()) request else request.newBuilder().header("Cookie", cookies).build()
-                chain.proceed(outgoing)
-            }
-            .build()
 
         private fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
             scheme == other.scheme && host == other.host && port == other.port

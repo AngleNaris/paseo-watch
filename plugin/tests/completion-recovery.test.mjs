@@ -13,7 +13,7 @@ const { WatchSettingsSchema } = await import("../shared/contracts.ts");
 
 function fixture(t, remote, autoForwardToBot = true) {
   const dir = mkdtempSync(join(tmpdir(), "watch-recovery-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { instances.forEach(i => i.dispose()); rmSync(dir, { recursive: true, force: true }); });
   const path = join(dir, "state.json"), sid = remote ? "remote" : null;
   const settings = WatchSettingsSchema.parse({ autoForwardToBot, completedAutoArchiveMinutes: 0 });
   const a = { id: "parent", title: "Parent", workspaceId: "project", provider: "codex", status: "running",
@@ -58,7 +58,7 @@ function fixture(t, remote, autoForwardToBot = true) {
     const instance = { store, monitor, watcher, bot,
       scan: () => remote ? watcher.syncAll(local) : monitor.reconcile(local),
       emit: (name, payload) => hooks.get(name)(payload, { paseo: local }),
-      dispose: () => { watcher.dispose(); bot.dispose(); } };
+      dispose: () => { watcher.dispose(); bot.dispose(); store.dispose(); } };
     instances.push(instance);
     return instance;
   };

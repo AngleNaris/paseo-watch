@@ -20,12 +20,14 @@ import {
   WatchSettingsSchema,
 } from "./shared/contracts";
 import { WatchMedia } from "./server/media";
-import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc } from "./shared/media";
+import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } from "./shared/media";
 import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
 import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
+import { deadline } from "./shared/network";
+import { guardedRead } from "./server/network";
 
 export default function contribute(server: PluginServerContext) {
   const store = new Store();
@@ -64,19 +66,28 @@ export default function contribute(server: PluginServerContext) {
     observedSession = next;
     try {
       const sub = next.paseo.hosts.observe();
+      let syncDebounce: ReturnType<typeof setTimeout> | null = null;
       const triggerSync = () => {
-        const current = getLiveSession();
-        if (current) {
-          void remoteHosts
-            .syncAll(current.paseo, current.signal, { queueIfBusy: true })
-            .catch(err => console.warn("[paseo-watch] observer sync failed:", errorText(err)));
-        }
+        if (syncDebounce) return;
+        syncDebounce = setTimeout(() => {
+          syncDebounce = null;
+          const current = getLiveSession();
+          if (current) {
+            void remoteHosts
+              .syncAll(current.paseo, current.signal, { queueIfBusy: true })
+              .catch(err => console.warn("[paseo-watch] observer sync failed:", errorText(err)));
+          }
+        }, 1_000);
       };
       const unsub = sub.subscribe({
         snapshot: triggerSync,
         update: triggerSync,
       });
       hostObserverUnsub = () => {
+        if (syncDebounce) {
+          clearTimeout(syncDebounce);
+          syncDebounce = null;
+        }
         try { unsub(); } catch { /* ignore */ }
         void sub.release().catch(() => {});
       };
@@ -145,6 +156,10 @@ export default function contribute(server: PluginServerContext) {
     try {
       const live = getLiveSession();
       const patrolApi = live?.paseo ?? dutyApi;
+      if (patrolApi) {
+        for (const target of Object.values(store.state.botTargets)) store.stallTarget(target.serverId, target.agentId, patrolApi);
+        void bot.flushReceipts(patrolApi);
+      }
       if (patrolApi) void bot.tickPatrol(patrolApi).catch(err => console.warn("[paseo-watch] patrol failed:", errorText(err)));
       if (live) {
         void monitor.reconcile(live.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
@@ -160,25 +175,68 @@ export default function contribute(server: PluginServerContext) {
     }
   }, 5_000);
 
+  let inFlightLocalSummary: Promise<Awaited<ReturnType<Monitor["activeWithCounts"]>>> | null = null;
+  let inFlightProviders: Promise<Awaited<ReturnType<typeof providers>>> | null = null;
+  let cachedProviders: { options: Awaited<ReturnType<typeof providers>>; expires: number } | null = null;
+  let cachedLocalSummary: Awaited<ReturnType<Monitor["activeWithCounts"]>> | null = null;
+  let lastLocalSummaryAt: string | null = null;
+
+  const loadLocalSummary = (paseo: PaseoApi) => {
+    if (inFlightLocalSummary) return inFlightLocalSummary;
+    const run = guardedRead(monitor, "summary", () => monitor.activeWithCounts(paseo), 6500).then(summary => {
+      cachedLocalSummary = summary; lastLocalSummaryAt = new Date().toISOString(); return summary;
+    }).finally(() => {
+      if (inFlightLocalSummary === run) inFlightLocalSummary = null;
+    });
+    inFlightLocalSummary = run;
+    return run;
+  };
+
+  const loadProviders = (paseo: PaseoApi) => {
+    if (cachedProviders && cachedProviders.expires > Date.now()) {
+      return Promise.resolve(cachedProviders.options);
+    }
+    if (inFlightProviders) return inFlightProviders;
+    const run = guardedRead(monitor, "providers", () => providers(paseo), 8500)
+      .then((options) => {
+        cachedProviders = { options, expires: Date.now() + 30_000 };
+        return options;
+      })
+      .finally(() => {
+        if (inFlightProviders === run) inFlightProviders = null;
+      });
+    inFlightProviders = run;
+    return run;
+  };
+
   server.handle(getWatchStateRpc, async ({ includeProviders }, { paseo }) => {
     await ready;
     const live = getLiveSession();
     if (live) {
-      // Trigger background sync on a long-lived subscription PaseoApi (never the short-lived RPC PaseoApi).
-      void monitor.reconcile(live.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
-      void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+      // Only trigger background remote refresh when stale; live timers & hooks already maintain state without feedback loops.
+      if (!remoteHosts.isSnapshotFresh(15_000)) {
+        void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+      }
     } else if (!remoteHosts.isSnapshotFresh()) {
       // No active subscriber or stale snapshot: await an ephemeral remote sync before this RPC's PaseoApi is disposed.
-      await remoteHosts.syncAll(paseo, undefined, { cacheClients: false }).catch(() => {});
+      const controller = new AbortController();
+      try { await deadline(remoteHosts.syncAll(paseo, controller.signal, { cacheClients: false }), 4500, undefined, () => controller.abort()); }
+      catch { /* Return the latest per-host caches; cancellation prevents further pages. */ }
     }
-    if (!live && values.autoForwardToBot) await monitor.reconcile(paseo);
+    if (!live && values.autoForwardToBot) await deadline(monitor.reconcile(paseo), 1000).catch(() => {});
+    let localStale = false;
     const [localSummary, options] = await Promise.all([
-      monitor.activeWithCounts(paseo),
-      includeProviders ? providers(paseo) : [],
+      loadLocalSummary(paseo).catch(() => {
+        localStale = true;
+        return cachedLocalSummary ?? { agents: [], running: 0, totalActive: 0, livePermission: 0, liveFailed: 0,
+          localHostInfo: { serverId: store.localServerId || null, label: monitor.localHostLabel || "本机" } };
+      }),
+      includeProviders ? loadProviders(paseo).catch(() => cachedProviders?.options ?? []) : Promise.resolve([]),
     ]);
-    store.setLocalLiveCounts(localSummary.running, localSummary.totalActive, {
+    store.setLocalLiveCounts(localStale ? 0 : localSummary.running, localSummary.totalActive, {
       serverId: localSummary.localHostInfo.serverId,
       hostLabel: localSummary.localHostInfo.label,
+      stale: localStale,
       livePermission: localSummary.livePermission,
       liveFailed: localSummary.liveFailed,
     });
@@ -186,6 +244,9 @@ export default function contribute(server: PluginServerContext) {
     const { seq, events, botMessages } = store.state;
     return {
       latestSeq: seq,
+      countsRevision: store.counts().countsRevision,
+      stale: localStale,
+      lastSuccessAt: lastLocalSummaryAt,
       unreadCount: events.filter(e => !e.handled).length,
       localHostLabel: localSummary.localHostInfo.label,
       storageError: store.storageError,
@@ -280,6 +341,7 @@ export default function contribute(server: PluginServerContext) {
     await ready;
     return media.fetch(input, paseo);
   });
+  server.handle(cancelMediaRpc, input => media.cancel(input.transferId));
   server.handle(inspectMediaRpc, async (input, { paseo }) => {
     await ready;
     return media.inspect(input, paseo);
@@ -326,8 +388,10 @@ export default function contribute(server: PluginServerContext) {
     }
     void monitor.reconcile(context.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
     void remoteHosts.syncAll(context.paseo, context.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
-    store.subscribe(sinceSeq, e => context.push(e), context.signal);
-    void context.push({ type: "counts", seq: store.state.seq, counts: store.counts(), activeEvents: store.activeAlertRefs() }).catch(() => {});
+    return new Promise<void>((resolve, reject) => {
+      if (context.signal.aborted) { resolve(); return; }
+      store.subscribe(sinceSeq, e => context.push(e), context.signal, error => { if (error) reject(error); else resolve(); });
+    });
   });
 
   return async () => {
@@ -341,5 +405,6 @@ export default function contribute(server: PluginServerContext) {
     remoteHosts.dispose();
     cleanupSettings();
     await media.dispose();
+    store.dispose();
   };
 }

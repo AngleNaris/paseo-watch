@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
  * Emits a callback ONLY when the active default network genuinely changes
  * (different network handle, transport type switch such as Wi-Fi <-> Cellular, or active network lost).
  * Ignores routine signal/bandwidth/IPv6/validation chatter while staying on the same Wi-Fi.
+ * Socket failures on an unchanged network are handled by the coordinator's LAN circuit.
  */
 internal class NetworkChangeWatcher(context: Context, private val changed: () -> Unit) {
     private val manager = context.getSystemService(ConnectivityManager::class.java)

@@ -10,7 +10,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -49,6 +49,7 @@ import {
   notifyAndroidWatchRoute,
   pickWebReplyAttachments,
   processWebFilesToReplyAttachments,
+  subscribeWebTopTabs,
   type PickedReplyAttachment,
   updateWebTopTabsTheme,
 } from "./web";
@@ -196,14 +197,9 @@ export function WatchQueuePanel({
 
   const events = state?.events ?? [];
   const unreadCount = state?.unreadCount ?? 0;
-  const [webTopTabsActive, setWebTopTabsActive] = useState(() => isWebTopTabsMounted());
-
-  useEffect(() => {
-    const syncTopTabs = () => setWebTopTabsActive(isWebTopTabsMounted());
-    syncTopTabs();
-    const timer = setTimeout(syncTopTabs, 250);
-    return () => clearTimeout(timer);
-  }, [host.id]);
+  const webTopTabsActive = useSyncExternalStore(
+    subscribeWebTopTabs, isWebTopTabsMounted, () => false,
+  );
 
   useEffect(() => {
     disableWebScrollAnchoring(scrollRef.current);
@@ -631,14 +627,6 @@ export function WatchQueuePanel({
     },
     [deleteMemoryMutation, toast],
   );
-
-  if (isLoading && !state) {
-    return (
-      <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-        <Loading />
-      </View>
-    );
-  }
 
   const toolbarActionsEl = (
     <View style={styles.toolbarActions}>
@@ -1086,7 +1074,7 @@ export function WatchQueuePanel({
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
       >
-        {loadError && !state ? (
+        {isLoading && !state ? <Loading /> : loadError && !state ? (
           <View style={styles.emptyState}>
             <Icon name="AlertTriangle" size={20} color={theme.colors.statusDanger} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
