@@ -85,13 +85,16 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  let syncAttention: (() => void) | undefined;
   const apply = (state: Awaited<ReturnType<typeof settings.read>>) => {
     if (state.status !== "ready") return;
     const old = store.config(values);
     const oldPersona = values.botPersona;
+    const previouslyForwarding = values.autoForwardToBot;
     values = state.values;
     store.trim(values.maxEvents);
     store.expireCompleted(values.completedAutoArchiveMinutes);
+    if (!previouslyForwarding && values.autoForwardToBot) syncAttention?.();
     const current = store.config(values);
     if (
       oldPersona !== values.botPersona ||
@@ -114,10 +117,10 @@ export default function contribute(server: PluginServerContext) {
 
   const remoteHosts = new RemoteHostWatcher(store, () => values, forwardToBot);
   const monitor = new Monitor(store, () => values, forwardToBot);
-  const actions = new Actions(store, monitor, remoteHosts);
+  const actions = new Actions(store, monitor, remoteHosts, () => values);
   const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts);
   botRef = bot;
-  monitor.register(server, ready);
+
   // Hooks and agent tools receive the plugin process's API (independent of UI subscriptions).
   let dutyApi: PaseoApi | null = null;
   const observeDuty = (paseo: PaseoApi) => {
@@ -126,7 +129,15 @@ export default function contribute(server: PluginServerContext) {
     void monitor.reconcile(paseo);
     void remoteHosts.syncAll(paseo).catch(err => console.warn("[paseo-watch] duty sync:", errorText(err)));
   };
+  monitor.register(server, ready, api => { dutyApi = api; });
   bot.register(server, observeDuty);
+  syncAttention = () => {
+    const live = getLiveSession();
+    const api = live?.paseo ?? dutyApi;
+    if (!api) return;
+    void monitor.reconcile(api);
+    void remoteHosts.syncAll(api, live?.signal, { queueIfBusy: true }).catch(err => console.warn("[paseo-watch] sync:", errorText(err)));
+  };
 
   const reconcileTimer = setInterval(() => {
     try {
@@ -136,7 +147,7 @@ export default function contribute(server: PluginServerContext) {
       if (live) {
         void monitor.reconcile(live.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
         void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
-      } else if (dutyApi && store.state.botAgentId) {
+      } else if (dutyApi && (store.state.botAgentId || values.autoForwardToBot)) {
         void monitor.reconcile(dutyApi);
         void remoteHosts.syncAll(dutyApi).catch(err => console.warn("[paseo-watch] duty sync:", errorText(err)));
       } else {
@@ -158,6 +169,7 @@ export default function contribute(server: PluginServerContext) {
       // No active subscriber or stale snapshot: await an ephemeral remote sync before this RPC's PaseoApi is disposed.
       await remoteHosts.syncAll(paseo, undefined, { cacheClients: false }).catch(() => {});
     }
+    if (!live && values.autoForwardToBot) await monitor.reconcile(paseo);
     const [localSummary, options] = await Promise.all([
       monitor.activeWithCounts(paseo),
       includeProviders ? providers(paseo) : [],

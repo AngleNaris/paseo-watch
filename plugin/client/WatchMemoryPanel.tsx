@@ -129,7 +129,11 @@ export function WatchMemoryPanel({
               setKeyDraft(text);
               setFormError(null);
             }}
-            placeholder="标识 key（如 pref.tone）"
+            placeholder={
+              categoryDraft === "goal"
+                ? "标识 key（如 goal.paseo-watch）"
+                : "标识 key（如 pref.tone）"
+            }
             placeholderTextColor={theme.colors.foregroundMuted}
             style={[
               styles.input,
@@ -144,7 +148,11 @@ export function WatchMemoryPanel({
           <TextInput
             value={scopeDraft}
             onChangeText={setScopeDraft}
-            placeholder="范围（可选，如 remote-host）"
+            placeholder={
+              categoryDraft === "goal"
+                ? "所属项目/工作区（如 paseo-watch）"
+                : "范围（可选，如 remote-host）"
+            }
             placeholderTextColor={theme.colors.foregroundMuted}
             style={[
               styles.input,
@@ -165,7 +173,11 @@ export function WatchMemoryPanel({
             setFormError(null);
           }}
           multiline
-          placeholder="写入你的偏好、主机/项目约定或长期事项（Bot 重建后也会自动带入）…"
+          placeholder={
+            categoryDraft === "goal"
+              ? "填写该项目或阶段的明确任务目标，启用自动转发后观星 Bot 将以此为指挥与推进依据…"
+              : "写入你的偏好、项目任务目标、主机约定或长期事项（Bot 重建后也会自动带入）…"
+          }
           placeholderTextColor={theme.colors.foregroundMuted}
           textAlignVertical="top"
           style={[
@@ -269,11 +281,22 @@ export function WatchMemoryPanel({
                         styles.catPill,
                         {
                           backgroundColor: theme.colors.surface2,
-                          borderColor: theme.colors.border,
+                          borderColor:
+                            item.category === "goal" ? theme.colors.accent : theme.colors.border,
                         },
                       ]}
                     >
-                      <Text style={[styles.catText, { color: theme.colors.foreground }]}>
+                      <Text
+                        style={[
+                          styles.catText,
+                          {
+                            color:
+                              item.category === "goal"
+                                ? theme.colors.accent
+                                : theme.colors.foreground,
+                          },
+                        ]}
+                      >
                         {getMemoryCategoryLabel(item.category)}
                       </Text>
                     </View>
@@ -361,7 +384,7 @@ const styles = StyleSheet.create({
   },
   chip: {
     flex: 1,
-    minWidth: 64,
+    minWidth: 72,
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1,

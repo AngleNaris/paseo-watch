@@ -837,11 +837,22 @@ function WatchMemoryNoticeBar({
             styles.pill,
             {
               backgroundColor: theme.colors.surface0,
-              borderColor: theme.colors.border,
+              borderColor:
+                data.category === "goal" ? theme.colors.accent : theme.colors.border,
             },
           ]}
         >
-          <Text style={[styles.hostText, { color: theme.colors.foregroundMuted }]}>
+          <Text
+            style={[
+              styles.hostText,
+              {
+                color:
+                  data.category === "goal"
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted,
+              },
+            ]}
+          >
             {data.scope ? `${categoryLabel} · ${data.scope}` : categoryLabel}
           </Text>
         </View>

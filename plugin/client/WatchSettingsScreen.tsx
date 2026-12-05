@@ -452,6 +452,26 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
 
       <SettingsSection title="观星 Bot 人格与默认模型">
         <SettingsCard>
+          <SettingsSwitch
+            label="启用自动转发给 Bot"
+            hint="开启后自动将本机与远端主机的所有待关注消息（完成 / 提问 / 审批 / 出错）转发给观星 Bot 处理，并结合「任务目标」记忆自主指挥与汇报（自动去重防循环，保存即生效）"
+            value={Boolean(currentDraft.autoForwardToBot)}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) => (prev ? { ...prev, autoForwardToBot: value } : prev));
+            }}
+          />
+          <SettingsSwitch
+            label="启用代我审批"
+            hint="默认关闭：观星 Bot 仅提交审批提案，须由你在待关注卡片点击确认后才会执行权限审批。开启后才允许 Bot 自动代为批准或拒绝工具权限（高风险，请谨慎开启）"
+            value={Boolean(currentDraft.botCanResolvePermissions)}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) => (prev ? { ...prev, botCanResolvePermissions: value } : prev));
+            }}
+          />
           <SettingsInput
             key={`${revision}-persona`}
             label="观星 Bot 人格 / 自定义系统提示词"

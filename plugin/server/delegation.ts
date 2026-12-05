@@ -2,7 +2,8 @@ import { z } from "zod";
 import { replyAgentRpc, resolvePermissionRpc } from "../shared/contracts";
 
 export const replyTask = replyAgentRpc.input.partial({ agentId: true });
-export const permissionTask = resolvePermissionRpc.input.partial({ agentId: true, requestId: true });
+export const permissionTask = resolvePermissionRpc.input.partial({ agentId: true, requestId: true })
+  .extend({ reason: z.string().trim().max(400).optional() });
 export const createTask = z.object({
   serverId: z.string().nullable().optional(),
   eventId: z.string().optional(),

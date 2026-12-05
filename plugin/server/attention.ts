@@ -1,0 +1,70 @@
+import { createHash } from "node:crypto";
+import type { PaseoApi } from "@getpaseo/client";
+import type { WatchEventItem, WatchSettings } from "../shared/contracts";
+import type { Store } from "./store";
+
+type EventInput = Omit<WatchEventItem, "id" | "createdAt" | "seq" | "handled">;
+export interface ForwardPayload {
+  serverId: string | null;
+  hostLabel: string | null;
+  agentId: string;
+  agentTitle: string;
+  category: WatchEventItem["category"];
+  summary: string;
+  detail?: string;
+  forwardKey: string;
+  eventId?: string;
+  workspaceId?: string | null;
+  workspaceName?: string | null;
+  automatic?: boolean;
+  subagent?: boolean;
+  dispatchId?: string;
+}
+export type BotForwardCallback = (api: PaseoApi, payload: ForwardPayload) => Promise<void>;
+
+export function attentionKey(e: Pick<EventInput, "category" | "turnId" | "permission" | "summary" | "detail">) {
+  if (e.category === "permission" && e.permission?.requestId) return `perm:${e.permission.requestId}`;
+  const identity = e.turnId || createHash("sha256").update(e.detail || e.summary).digest("hex");
+  return `turn:${identity}:${e.category}`;
+}
+
+export function notificationEnabled(s: WatchSettings, category: WatchEventItem["category"]) {
+  return { permission: s.notifyOnPermission, completed: s.notifyOnCompleted, failed: s.notifyOnFailed, question: s.notifyOnQuestion }[category];
+}
+
+// Call only for a live source already checked for background, duty Bot and subagent visibility.
+export async function offerAttention(store: Store, settings: WatchSettings, forward: BotForwardCallback | undefined,
+  api: PaseoApi, e: EventInput, eventId?: string, dispatchId?: string, subagent = false) {
+  if (!forward) return;
+  const sid = store.hostId(e.serverId);
+  const internal = !sid && !!e.workspaceId && e.workspaceId === store.state.botWorkspaceId;
+  const tracked = dispatchId && store.getBotTarget(sid, e.agentId)?.dispatchId === dispatchId;
+  if (!tracked && (!settings.autoForwardToBot || internal || (subagent && !settings.includeSubagents) ||
+      !eventId || !notificationEnabled(settings, e.category))) return;
+  const forwardKey = attentionKey(e);
+  if (store.wasForwarded(sid, e.agentId, forwardKey, eventId)) return;
+  await forward(api, { ...e, serverId: sid, hostLabel: e.hostLabel ?? null, eventId, forwardKey,
+    automatic: !tracked, subagent, dispatchId: tracked ? dispatchId : undefined });
+}
+
+export async function recordAttention(store: Store, settings: WatchSettings, forward: BotForwardCallback | undefined,
+  api: PaseoApi, input: EventInput, dispatchId?: string, subagent = false) {
+  const sid = store.hostId(input.serverId);
+  if (!input.turnId && input.category !== "permission") {
+    // A later snapshot can omit the turn ID that the hook supplied for this still-open event.
+    const known = store.state.events.find(e => !e.handled && e.turnId && e.agentId === input.agentId &&
+      store.hostId(e.serverId) === sid && e.category === input.category && (e.detail || e.summary) === (input.detail || input.summary));
+    if (known) input = { ...input, turnId: known.turnId };
+  }
+  const key = attentionKey(input);
+  const previous = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && attentionKey(e) === key);
+  if (previous?.handled) return;
+  let eventId = previous?.id;
+  if (!eventId) {
+    if (input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);
+    if (notificationEnabled(settings, input.category) || (dispatchId && input.category === "permission")) {
+      eventId = store.add(input, settings.maxEvents, dispatchId);
+    }
+  }
+  await offerAttention(store, settings, forward, api, input, eventId, dispatchId, subagent);
+}

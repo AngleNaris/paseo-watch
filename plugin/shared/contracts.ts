@@ -11,6 +11,13 @@ export const AttentionCategorySchema = z.enum([
 ]);
 export type AttentionCategory = z.infer<typeof AttentionCategorySchema>;
 
+export const BotPermissionProposalSchema = z.object({
+  decision: z.enum(["allow", "deny"]),
+  reason: z.string().max(400).optional(),
+  proposedAt: z.string(),
+});
+export type BotPermissionProposal = z.infer<typeof BotPermissionProposalSchema>;
+
 export const WatchPermissionSchema = z.object({
   requestId: z.string(),
   title: z.string().optional(),
@@ -19,6 +26,7 @@ export const WatchPermissionSchema = z.object({
   kind: z.string().optional(),
   resolved: z.boolean().default(false),
   decision: z.enum(["allow", "deny"]).optional(),
+  botProposal: BotPermissionProposalSchema.optional(),
 });
 export type WatchPermission = z.infer<typeof WatchPermissionSchema>;
 
@@ -130,6 +138,10 @@ export const WatchSettingsSchema = z.object({
   notifyOnPermission: z.boolean().default(true),
   notifyOnFailed: z.boolean().default(true),
   includeSubagents: z.boolean().default(false),
+  /** Automatically forward all attention-requiring events (local and remote) to Duty Bot when enabled. */
+  autoForwardToBot: z.boolean().default(false),
+  /** Opt-in toggle allowing Duty Bot to directly resolve tool permissions; default false requires human card confirmation. */
+  botCanResolvePermissions: z.boolean().default(false),
   maxEvents: z.number().int().min(20).max(500).default(120),
   /** Opt-in host toggle to bypass workspace/directory containment for media previews (mirrors FanFrame, default: false). */
   mediaAllowAllPaths: z.boolean().default(false),
@@ -172,6 +184,7 @@ export type WatchCounts = z.infer<typeof WatchCountsSchema>;
 export const WatchMemoryCategorySchema = z.enum([
   "preference",
   "project",
+  "goal",
   "host",
   "rule",
   "note",

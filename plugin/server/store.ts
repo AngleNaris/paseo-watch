@@ -60,7 +60,10 @@ const botPatrolSchema = z.object({
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
-  seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema),
+  seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
+    forwardDelivered: z.boolean().optional(), forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
+  })),
+  autoForwardedStates: z.record(z.string(), z.literal(true)).default({}),
   botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
   botWorkspaceId: z.string().nullable().default(null),
   botPersonaOverride: z.string().nullable().default(null),
@@ -106,6 +109,7 @@ function emptyState(): State {
   return {
     seq: 0,
     events: [],
+    autoForwardedStates: {},
     botMessages: [],
     botAgentId: null,
     botWorkspaceId: null,
@@ -159,6 +163,8 @@ export class Store {
         this.value = emptyState();
       }
     }
+    // Older trackers predate dispatch IDs. Give their callbacks a durable identity on the next write.
+    for (const target of Object.values(this.value.botTargets)) target.dispatchId ??= randomUUID();
     this.recentDispatches.push(...this.value.persistedRecentDispatches.slice(-20));
   }
   get state(): Readonly<State> { return this.value; }
@@ -446,10 +452,10 @@ export class Store {
       s.events = s.events.slice(0,max); return { type: "snapshot_stale", seq };
     });
   }
-  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max: number) {
+  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max: number, forwardDispatchId?: string) {
     const id = randomUUID();
     this.commit((s, seq) => {
-      const event = { ...input, serverId: this.hostId(input.serverId), seq, id, createdAt: new Date().toISOString(), handled: false };
+      const event = { ...input, forwardDispatchId, serverId: this.hostId(input.serverId), seq, id, createdAt: new Date().toISOString(), handled: false };
       s.events = [event, ...s.events].slice(0, max);
       return { type: "attention", seq, event };
     });
@@ -464,12 +470,33 @@ export class Store {
       return { type: "attention_updated", seq, event };
     });
   }
+  proposePermission(id: string, decision: "allow" | "deny", reason?: string, dispatchId?: string) {
+    const old = this.value.events.find(e => e.id === id);
+    if (!old?.permission || old.category !== "permission" || old.handled || old.permission.resolved) throw new Error("权限请求已失效或已处理");
+    const previous = old.permission.botProposal;
+    const explanation = reason?.trim() || undefined;
+    if (explanation && explanation.length > 400) throw new Error("审批建议理由最多 400 字");
+    if (previous?.decision === decision && previous.reason === explanation) return old;
+    const botProposal = { decision, reason: explanation, proposedAt: new Date().toISOString() };
+    const event = { ...old, proposalDispatchId: old.proposalDispatchId ?? dispatchId ?? randomUUID(),
+      permission: { ...old.permission, botProposal } };
+    this.commit((s, seq) => {
+      s.events = s.events.map(e => e.id === id ? event : e);
+      const key = this.targetKey(old.serverId, old.agentId);
+      const target = s.botTargets[key];
+      if (target) s.botTargets = { ...s.botTargets, [key]: { ...target, phase: "blocked_permission",
+        blockedReason: "审批提案等待用户在待关注卡片确认", phaseUpdatedAt: botProposal.proposedAt } };
+      return { type: "attention_updated", seq, event };
+    });
+    return event;
+  }
   mark(id: string, handled: boolean, note: string, decision?: "allow"|"deny") {
     const old = this.value.events.find(e => e.id === id);
     if (!old) return;
     if (old.handled === handled && (!decision || old.permission?.decision === decision)) return old;
     const event = { ...old, handled, handledAt: handled ? new Date().toISOString() : null, handledNote: handled ? note : null };
     if (decision && event.permission) event.permission = { ...event.permission, resolved: true, decision };
+    if (handled && event.permission?.botProposal) event.permission = { ...event.permission, botProposal: undefined };
     this.commit((s,seq) => {
       s.events = s.events.map(e => e.id === id ? event : e);
       return { type: "attention_updated", seq, event };
@@ -478,6 +505,25 @@ export class Store {
   }
   targetKey(serverId: string | null | undefined, agentId: string) {
     return `${this.hostId(serverId) ?? "local"}:${agentId}`;
+  }
+  wasForwarded(sid: string | null, agentId: string, key: string, eventId?: string) {
+    const receipt = JSON.stringify([this.targetKey(sid, agentId), key]);
+    return Object.hasOwn(this.value.autoForwardedStates, receipt) ||
+      Boolean(eventId && this.value.events.find(e => e.id === eventId)?.forwardDelivered);
+  }
+  rememberForward(sid: string | null, agentId: string, key: string, eventId?: string) {
+    this.commit((s, seq) => {
+      this.writeReceipt(s, this.targetKey(sid, agentId), key, eventId);
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  private writeReceipt(s: State, target: string, key: string, eventId?: string) {
+    const receipt = JSON.stringify([target, key]);
+    const receipts = { ...s.autoForwardedStates, [receipt]: true as const };
+    const oldest = Object.keys(receipts).slice(0, -200);
+    for (const key of oldest) delete receipts[key];
+    s.autoForwardedStates = receipts;
+    if (eventId) s.events = s.events.map(e => e.id === eventId ? { ...e, forwardDelivered: true } : e);
   }
   trackBotTarget(input: Pick<BotTrackedTarget, "agentId" | "agentTitle"> & Partial<BotTrackedTarget> &
     { serverId?: string | null; hostLabel?: string | null }) {
@@ -515,6 +561,16 @@ export class Store {
     for (const pending of this.pendingDispatches.values()) {
       const current = entries.get(pending.dispatchId!);
       entries.set(pending.dispatchId!, { ...pending, ...current, phase: "accepting" });
+    }
+    // A proposal waits on the permission card. It must not replace the conversation's active Bot callback.
+    for (const e of this.value.events) {
+      const proposal = e.permission?.botProposal;
+      if (!proposal || !e.proposalDispatchId || e.handled || e.permission?.resolved) continue;
+      entries.set(e.proposalDispatchId, { dispatchId: e.proposalDispatchId, agentId: e.agentId, agentTitle: e.agentTitle,
+        serverId: this.hostId(e.serverId), hostLabel: e.hostLabel ?? null, workspaceId: e.workspaceId, workspaceName: e.workspaceName,
+        actionKind: "permission", phase: "blocked_permission", blockedReason: "审批提案等待用户在待关注卡片确认",
+        dispatchedAt: proposal.proposedAt, phaseUpdatedAt: proposal.proposedAt, pendingPermissionsCount: 1,
+        awaitingFirstTurn: false, lastForwardedKey: null });
     }
     return [...entries.values()].map(t => {
       const end = (t.phase === "completed" || t.phase === "failed") && t.phaseUpdatedAt ? Date.parse(t.phaseUpdatedAt) : Date.now();
@@ -658,14 +714,15 @@ export class Store {
     }
     this.untrackBotTarget(serverId, agentId);
   }
-  markBotTargetForwarded(serverId: string | null | undefined, agentId: string, forwardKey: string, consume: boolean) {
+  markBotTargetForwarded(serverId: string | null | undefined, agentId: string, forwardKey: string, consume: boolean, eventId?: string) {
     const key = this.targetKey(serverId, agentId);
     const existing = this.value.botTargets[key];
     if (!existing) return false;
     if (existing.lastForwardedKey === forwardKey) return false;
-    if (consume) this.rememberFinished(existing, existing.phase === "failed" ? "failed" : "completed");
+    if (consume) this.rememberFinished({ ...existing, lastForwardedKey: forwardKey }, existing.phase === "failed" ? "failed" : "completed");
     this.commit((s, seq) => {
       const next = { ...s.botTargets };
+      this.writeReceipt(s, key, forwardKey, eventId);
       if (consume) {
         delete next[key];
       } else {

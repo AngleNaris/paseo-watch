@@ -35,7 +35,7 @@ function setup(t, overrides = {}) {
   const forwards = [];
   const remote = new RemoteHostWatcher(store, () => settings, async (_, p) => { forwards.push(p); });
   t.after(() => remote.dispose());
-  const actions = new Actions(store, monitor, remote);
+  const actions = new Actions(store, monitor, remote, () => settings);
   const bot = new DutyBot(store, () => settings, monitor, actions, remote);
   t.after(() => bot.dispose());
   const hooks = new Map();
@@ -62,6 +62,372 @@ function setup(t, overrides = {}) {
 }
 
 const execute = (tool, input, ctx) => tool.execute(tool.input.parse(input), ctx);
+
+async function approvalFixture(t, remote = false) {
+  const f = setup(t), sid = remote ? "r1" : null, sends = [], receipts = [], subscribed = deferred();
+  const a = agent("project", { pendingPermissions: [permission("p")] });
+  const api = f.api([a], [], [], { self: directory.self, hosts: [{ serverId: "r1", enabled: true, status: "online" }] });
+  const dest = remote ? f.api([a]) : api;
+  api.hosts.client = async id => { assert.equal(id, sid); return dest; };
+  const prep = { ready: Promise.resolve() };
+  let listener, releases = 0;
+  const base = dest.agents.ref;
+  dest.agents.ref = id => ({ ...base(id), pendingPermissions: a.pendingPermissions,
+    send: async text => { receipts.push(text); },
+    respondToPermission: async ({ requestId, response }) => {
+      sends.push({ requestId, decision: response.behavior });
+      a.pendingPermissions = a.pendingPermissions.filter(p => p.id !== requestId);
+      if (remote) listener({ event: { type: "permission_resolved", requestId, resolution: response } });
+      else f.monitor.noteResolution(null, id, requestId, response.behavior);
+    }, timeline: { ...base(id).timeline, subscribe(fn) {
+      listener = fn; subscribed.resolve();
+      return { ready: prep.ready, release: async () => { releases++; } };
+    } },
+  });
+  if (remote) {
+    const local = api.agents.ref;
+    api.agents.ref = id => ({ ...local(id), send: async text => { receipts.push(text); } });
+  }
+  const add = () => f.store.add({ serverId: sid, agentId: a.id, agentTitle: a.title, workspaceId: "ws", workspaceName: null,
+    provider: "codex", category: "permission", summary: "review request", permission: { requestId: "p", resolved: false } }, 20);
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const run = input => execute(tools.get("watch_resolve_permission"), input, f.ctx(api));
+  return { ...f, api, a, sends, receipts, add, run, prep, subscribed, releases: () => releases };
+}
+
+for (const remote of [false, true]) {
+  test(`Bot proposes on ${remote ? "remote" : "local"} card until a person confirms their own decision`, async t => {
+    const f = await approvalFixture(t, remote), id = f.add();
+    assert.equal(f.settings.botCanResolvePermissions, false);
+    const tracked = f.store.trackBotTarget({ agentId: f.a.id, serverId: remote ? "r1" : null, agentTitle: "project", phase: "running" });
+    const input = { eventId: id, decision: "allow", reason: "Review the requested scope" };
+    const result = await f.run(input);
+    assert.equal(result.isError, false, result.text);
+    assert.equal(result.structuredContent.executed, false);
+    assert.equal(result.structuredContent.phase, "blocked_permission");
+    assert.match(result.text, /建议批准.*用户.*确认/); assert.doesNotMatch(result.text, /已批准|已拒绝/);
+    const persisted = new Store(f.path), card = persisted.state.events.find(e => e.id === id);
+    assert.equal(card.handled, false); assert.equal(card.permission.resolved, false);
+    assert.equal(card.permission.botProposal.decision, "allow"); assert.equal(card.permission.botProposal.reason, input.reason);
+    assert.ok(Number.isFinite(Date.parse(card.permission.botProposal.proposedAt)));
+    assert.equal(persisted.state.journal.at(-1).type, "attention_updated");
+    assert.equal(persisted.state.journal.at(-1).event.id, id);
+    assert.equal(persisted.dispatches().find(d => d.dispatchId === result.structuredContent.dispatchId).phase, "blocked_permission");
+    assert.equal(persisted.getBotTarget(remote ? "r1" : null, f.a.id).dispatchId, tracked.dispatchId);
+    const seq = f.store.state.seq;
+    assert.deepEqual((await f.run(input)).structuredContent.botProposal, card.permission.botProposal);
+    assert.equal(f.store.state.seq, seq); assert.deepEqual(f.sends, []);
+    const confirmed = await f.actions.resolve(f.api, { agentId: f.a.id, eventId: id, requestId: "p", decision: "deny" }, false);
+    assert.deepEqual(f.sends, [{ requestId: "p", decision: "deny" }]);
+    assert.equal(confirmed.handled, true); assert.equal(confirmed.permission.resolved, true);
+    assert.equal(confirmed.permission.decision, "deny"); assert.equal(confirmed.permission.botProposal, undefined);
+  });
+  test(`explicit opt-in allows ${remote ? "remote" : "local"} Bot approval after daemon acknowledgement`, async t => {
+    const f = await approvalFixture(t, remote), id = f.add();
+    await f.run({ eventId: id, decision: "deny" });
+    f.settings.botCanResolvePermissions = true;
+    assert.deepEqual(f.sends, []);
+    const direct = await f.run({ eventId: id, decision: "allow" });
+    assert.equal(direct.isError, false, direct.text);
+    assert.match(direct.text, /已批准/);
+    assert.deepEqual(f.sends, [{ requestId: "p", decision: "allow" }]);
+    const card = new Store(f.path).state.events[0];
+    assert.equal(card.permission.botProposal, undefined); assert.equal(card.permission.decision, "allow"); assert.equal(card.handled, true);
+  });
+}
+
+test("disabling Bot approval while a remote subscribe is opening downgrades a slow receipt to a proposal", async t => {
+  const f = await approvalFixture(t, true), gate = deferred();
+  f.settings.botCanResolvePermissions = true;
+  f.prep.ready = gate.promise;
+  const operation = f.run({ serverId: "r1", agentId: f.a.id, requestId: "p", decision: "deny" });
+  await f.subscribed.promise;
+  const initial = await operation; assert.equal(initial.structuredContent.phase, "accepting");
+  f.settings.botCanResolvePermissions = false;
+  gate.resolve(); await tick(); await tick();
+  assert.deepEqual(f.sends, []); assert.equal(f.releases(), 1);
+  const receipt = parseWatchReceiptMessage(f.receipts[0]);
+  assert.equal(receipt.status, "blocked"); assert.equal(receipt.dispatchId, initial.structuredContent.dispatchId);
+  assert.match(receipt.message, /建议拒绝/);
+  const card = f.store.state.events[0];
+  assert.equal(card.permission.botProposal.decision, "deny"); assert.equal(card.handled, false);
+});
+
+test("delegated permission tool consumes its bound grant but can only propose by default", async t => {
+  const f = await approvalFixture(t), eventId = f.add();
+  const grant = { tool: "watch_resolve_permission", input: { eventId, decision: "deny", reason: "Needs user review" } };
+  f.store.trackBotTarget({ agentId: "child", agentTitle: "Child", delegatedAction: grant });
+  const parent = { "paseo.parent-agent-id": "bot" }, ctx = { ...f.ctx(f.api), agent: agent("child", { parentAgentId: "bot" }) };
+  const opened = await f.hooks.get("agent.open.before")[0]({ request: { agentId: "child", metadata: {}, labels: parent, tools: [] } }, { paseo: f.api });
+  const tool = opened.tools[0]; assert.match(tool.description, /用户.*确认/);
+  const result = await execute(tool, {}, ctx);
+  assert.equal(result.structuredContent.executed, false); assert.deepEqual(f.sends, []);
+  assert.equal(f.store.state.events[0].permission.botProposal.reason, grant.input.reason);
+  assert.equal((await execute(tool, {}, ctx)).isError, true);
+});
+
+test("Actions without a settings provider defaults to proposals and rejects a stale or mismatched card", async t => {
+  const f = await approvalFixture(t), id = f.add();
+  const actions = new Actions(f.store, f.monitor, f.remote);
+  const input = { agentId: f.a.id, eventId: id, requestId: "p", decision: "allow" };
+  await assert.rejects(actions.resolve(f.api, { ...input, requestId: "other" }, true), /不匹配/);
+  assert.equal((await actions.resolve(f.api, input, true)).permission.botProposal.decision, "allow");
+  f.store.mark(id, true, "已在其他客户端处理", "deny");
+  await assert.rejects(actions.resolve(f.api, input, true), /已经处理/);
+  assert.deepEqual(f.sends, []);
+});
+
+function forwardingFixture(t, f, store = f.store) {
+  const send = (api, payload) => bot.forwardReplyToBot(api, payload);
+  const monitor = new Monitor(store, () => f.settings, send);
+  const remote = new RemoteHostWatcher(store, () => f.settings, send);
+  const bot = new DutyBot(store, () => f.settings, monitor, new Actions(store, monitor, remote), remote);
+  const hooks = new Map();
+  monitor.register({ addHook: (name, hook) => hooks.set(name, hook) }, Promise.resolve());
+  t.after(() => { bot.dispose(); remote.dispose(); });
+  return { monitor, remote, bot, emit: (name, data, api) => hooks.get(name)(data, { paseo: api }) };
+}
+
+function captureForwards(api, deliver, readRows = () => []) {
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, options) => {
+    assert.equal(id, "bot");
+    await deliver(text, options);
+  }, timeline: { ...base(id).timeline, refetch: async () => ({ entries: readRows(id) }) } });
+}
+const permission = id => ({ id, name: "tool", title: "review " + id, kind: "tool" });
+
+test("local hooks and reconcile replay enabled attention, stable content survives restart and category/turn changes deliver again", async t => {
+  const f = setup(t), a = agent("external"), api = f.api([a]), notices = [];
+  let text = "first result";
+  captureForwards(api, msg => notices.push(msg), () => [{ item: { type: "assistant_message", text } }]);
+  const h = forwardingFixture(t, f);
+  const after = (h, turnId) => h.emit("agent.turn.after", { agent: a, outcome: { kind: "completed" }, turnId }, api);
+  await after(h);
+  assert.equal(notices.length, 0);
+  f.settings.autoForwardToBot = true;
+  await h.monitor.reconcile(api);
+  await after(h);
+  const restarted = forwardingFixture(t, f, new Store(f.path));
+  await restarted.monitor.reconcile(api);
+  await after(restarted);
+  assert.equal(notices.length, 1);
+  text = "which option?";
+  await after(restarted);
+  assert.match(notices.at(-1), /"category":"question"/);
+  await after(restarted, "next-turn");
+  assert.equal(notices.length, 3);
+  a.pendingPermissions = [permission("approval")];
+  await restarted.monitor.reconcile(api);
+  await restarted.emit("agent.permission.before", { agent: a, request: a.pendingPermissions[0] }, api);
+  assert.equal(notices.length, 4);
+  f.settings.notifyOnFailed = false;
+  await restarted.emit("agent.turn.after", { agent: a, turnId: "fault", outcome: { kind: "failed", error: Error("failure") } }, api);
+  assert.equal(notices.length, 4);
+});
+
+test("remote seed, reconnect and durable replay share fingerprints with per-host state", async t => {
+  const f = setup(t), h = forwardingFixture(t, f), notices = [];
+  const a = agent("same", { requiresAttention: true, attentionTimestamp: new Date().toISOString() });
+  const remote = f.api([a]);
+  let text = "ready?", turnId;
+  captureForwards(remote, () => assert.fail("wrong destination"), () => [{ turnId, item: { type: "assistant_message", text } }]);
+  const dir = { self: directory.self, hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] };
+  const local = agent("same", { pendingPermissions: [permission("p")] }), api = f.api([local], [], [], dir);
+  api.hosts.client = async () => remote;
+  captureForwards(api, msg => notices.push(msg));
+  await h.remote.syncAll(api);
+  assert.equal(notices.length, 0);
+  f.settings.autoForwardToBot = true;
+  await h.remote.syncAll(api);
+  assert.match(notices[0], /"category":"question"/);
+  const cold = forwardingFixture(t, f, new Store(f.path));
+  await cold.remote.syncAll(api);
+  assert.equal(notices.length, 1);
+  a.attentionTimestamp = null; a.status = "error"; a.lastError = "offline";
+  await cold.remote.syncAll(api);
+  await cold.remote.syncAll(api);
+  assert.equal(notices.length, 2);
+  a.lastError = undefined; a.status = "idle"; a.pendingPermissions = [permission("p")];
+  await cold.remote.syncAll(api);
+  await cold.monitor.reconcile(api);
+  assert.equal(notices.length, 4);
+  assert.match(notices[2], /"serverId":"r1"/);
+  assert.match(notices[3], /"serverId":null/);
+  a.pendingPermissions = []; turnId = "another"; text = "finished";
+  await cold.remote.syncAll(api);
+  assert.match(notices.at(-1), /"category":"completed"/);
+});
+
+test("automatic forwarding excludes duty bots, background and internal workers and merges tracked callbacks", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), notices = [], api = f.api();
+  captureForwards(api, msg => notices.push(msg));
+  const done = a => h.emit("agent.turn.after", { agent: a, outcome: { kind: "completed" }, turnId: "turn" }, api);
+  for (const a of [agent("bot"), agent("tag", { metadata: { [BOT_ROLE]: BOT_TAG } }), agent("bg", { background: true }),
+    agent("internal", { workspaceId: "bot-ws" }), agent("child", { parentAgentId: "parent" })]) await done(a);
+  assert.equal(notices.length, 0);
+  for (const workspaceId of ["ws", "bot-ws"]) {
+    const a = agent("tracked-" + workspaceId, { workspaceId, parentAgentId: "bot" });
+    f.store.trackBotTarget({ agentId: a.id, agentTitle: a.id, workspaceId });
+    await done(a); await done(a);
+    assert.equal(f.store.getBotTarget(null, a.id), undefined);
+  }
+  assert.equal(notices.length, 2);
+  assert.ok(notices.every(n => parseWatchForwardMessage(n)?.dispatchId));
+  f.settings.includeSubagents = true;
+  await done(agent("child", { parentAgentId: "parent" }));
+  assert.equal(notices.length, 3);
+});
+
+test("delivery waits for acknowledgement, throttles, retries with the same message id and drains remaining requests", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-05T12:00:00Z") });
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f);
+  const a = agent("a", { pendingPermissions: [permission("one")] }), api = f.api([a]), sends = [];
+  let fail = true;
+  captureForwards(api, (_, opts) => { sends.push(opts.messageId); if (fail) throw Error("ack lost"); });
+  await h.monitor.reconcile(api); await h.monitor.reconcile(api);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(new Store(f.path).state.autoForwardedStates, {});
+  fail = false;
+  t.mock.timers.tick(15_001);
+  a.pendingPermissions.push(...["two", "three", "four", "five", "six"].map(permission));
+  await h.monitor.reconcile(api);
+  assert.equal(sends.length, 5);
+  assert.equal(sends[0], sends[1]);
+  t.mock.timers.tick(5001);
+  await h.monitor.reconcile(api); await h.monitor.reconcile(api);
+  assert.equal(sends.length, 7);
+  assert.equal(new Set(sends).size, 6);
+});
+
+test("absent duty bot starts once per backoff and leaves undelivered events pending", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-05T12:00:00Z") });
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f);
+  const a = agent("a", { pendingPermissions: [permission("one"), permission("two")] }), api = f.api([a]), sends = [];
+  captureForwards(api, msg => sends.push(msg)); f.store.botStatus(f.settings, { botAgentId: null });
+  let starts = 0;
+  h.bot.ensureNative = async () => {
+    if (++starts === 1) throw Error("temporarily unavailable");
+    f.store.botStatus(f.settings, { botAgentId: "bot" });
+  };
+  await h.monitor.reconcile(api); await h.monitor.reconcile(api);
+  assert.equal(starts, 1); assert.equal(sends.length, 0);
+  t.mock.timers.tick(30_001);
+  await h.monitor.reconcile(api);
+  assert.equal(starts, 2); assert.equal(sends.length, 2);
+});
+
+test("goal CRUD, recovery priority and scoped automatic command guidance survive a store reload", async t => {
+  const f = setup(t, { autoForwardToBot: true }), api = f.api(), notices = [];
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api), run = (name, input) => execute(tools.get("watch_memory_" + name), input, f.ctx(api));
+  await run("save", { key: "release", category: "goal", scope: "ws", content: "old objective" });
+  await run("save", { key: "release", category: "goal", scope: "ws", content: "verify parser coverage" });
+  await run("save", { key: "obsolete", category: "goal", content: "obsolete" });
+  await run("delete", { key: "obsolete" });
+  assert.deepEqual((await run("read", { category: "goal" })).structuredContent.memories.map(m => m.key), ["release"]);
+  await run("save", { key: "other", scope: "other-ws", category: "goal", content: "unrelated objective" });
+  await run("save", { key: "global", category: "goal", content: "preserve compatibility" });
+  for (let i = 0; i < 9; ++i) f.store.upsertMemory({ key: "note-" + i, content: "x".repeat(1000) });
+  const cold = forwardingFixture(t, f, new Store(f.path)), hooks = new Map();
+  cold.bot.register({ addHook: (name, fn) => hooks.set(name, fn) }, () => {});
+  const opened = await hooks.get("agent.open.before")({ request: { agentId: "bot", labels: {}, metadata: { [BOT_ROLE]: BOT_TAG },
+    tools: [], appendSystemPrompt: [] } }, { paseo: api });
+  assert.match(opened.appendSystemPrompt.find(p => p.startsWith("[项目任务目标]")), /verify parser coverage/);
+  captureForwards(api, msg => notices.push(msg));
+  await cold.emit("agent.permission.before", { agent: agent("project"), request: permission("p") }, api);
+  assert.equal(notices.length, 1);
+  for (const word of ["verify parser coverage", "preserve compatibility", "watch_reply_agent", "watch_dispatch_new_agent", "不可信", "篡改", "敏感权限", "秘密", "待审"]) assert.ok(notices[0].includes(word), word);
+  assert.doesNotMatch(notices[0], /unrelated objective/);
+});
+
+test("a settings subscription immediately drains unhandled local attention through the live API", async t => {
+  const f = setup(t), api = f.api([agent("external")]), handlers = new Map(), abort = new AbortController();
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "auto-settings-test";
+  let onSettings, dispose;
+  t.after(() => {
+    abort.abort(); dispose?.();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const persisted = new Store(join(dirname(f.path), "plugin-data", "auto-settings-test", "state.json"));
+  persisted.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  const event = { agentId: "external", agentTitle: "External", workspaceId: "ws", workspaceName: "Project",
+    provider: "codex", category: "question", summary: "unhandled question" };
+  persisted.mark(persisted.add({ ...event, summary: "already handled" }, 20), true, "done");
+  persisted.add(event, 20);
+  const deliveries = [];
+  captureForwards(api, text => deliveries.push(text));
+  api.hosts.observe = () => ({ subscribe: () => () => {}, release: async () => {} });
+  dispose = contribute({ addHook() {}, handle(contract, fn) { handlers.set(contract.name, fn); }, registerSettings: () => ({
+    read: async () => ({ status: "ready", values: f.settings }), subscribe(fn) { onSettings = fn; return () => {}; },
+  }) });
+  await tick();
+  handlers.get(watchEventsSubscription.name)({}, { paseo: api, signal: abort.signal, push: async () => {} });
+  await tick(); assert.deepEqual(deliveries, []);
+  onSettings({ status: "ready", values: { ...f.settings, autoForwardToBot: true } });
+  await tick(); await tick();
+  assert.equal(deliveries.length, 1);
+  assert.match(deliveries[0], /unhandled question/);
+});
+
+test("overlapping observers deliver once and a disable while awaiting identity cancels delivery", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api(), gate = deferred(), sends = [];
+  const a = agent("a", { pendingPermissions: [permission("p")] });
+  api.agents.list = async () => ({ entries: [{ agent: a }], pageInfo: { hasMore: false } });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), refresh: async () => { await gate.promise; return base(id).refresh(); },
+    send: async text => sends.push(text) });
+  const req = { agent: a, request: a.pendingPermissions[0] };
+  const hook = h.emit("agent.permission.before", req, api);
+  await tick();
+  const scan = h.monitor.reconcile(api);
+  f.settings.autoForwardToBot = false;
+  gate.resolve(); await Promise.all([hook, scan]);
+  assert.equal(sends.length, 0); assert.equal(Object.keys(f.store.state.autoForwardedStates).length, 0);
+  f.settings.autoForwardToBot = true;
+  await Promise.all([h.emit("agent.permission.before", req, api), h.monitor.reconcile(api)]);
+  assert.equal(sends.length, 1);
+});
+
+test("a cold local scan discovers missed attention and ignores read permissions, helpers and duty agents", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), messages = [];
+  const a = agent("question", { requiresAttention: true, attentionReason: "finished" });
+  const records = [a, agent("hidden", { background: true }), agent("child", { labels: { "paseo.parent-agent-id": "parent" } }),
+    agent("duty", { metadata: { [BOT_ROLE]: BOT_TAG } }), agent("bot"), agent("internal", { workspaceId: "bot-ws" }),
+    agent("expired", { requiresAttention: true, attentionReason: "permission" })];
+  for (const source of records.slice(1, -1)) source.pendingPermissions = [permission("p")];
+  const api = f.api(records);
+  captureForwards(api, text => messages.push(text), () => [{ turnId: "missed", item: { type: "assistant_message", text: "Continue?" } }]);
+  await h.monitor.reconcile(api);
+  assert.equal(messages.length, 1); assert.match(messages[0], /"category":"question"/);
+  await h.emit("agent.turn.after", { agent: a, turnId: "missed", outcome: { kind: "completed" } }, api);
+  assert.equal(messages.length, 1);
+  const dir = { self: directory.self, hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] };
+  const host = f.api([], [], [], dir);
+  host.hosts.client = async () => f.api(records.filter(r => !["question", "internal"].includes(r.id)));
+  captureForwards(host, text => messages.push(text));
+  await h.remote.syncAll(host); assert.equal(messages.length, 1);
+});
+
+test("the bounded receipt index can evict old keys without replaying delivered open events", t => {
+  const f = setup(t);
+  const id = f.store.add({ serverId: null, agentId: "src", agentTitle: "Src", workspaceId: "ws", workspaceName: null,
+    provider: "codex", category: "permission", summary: "pending", permission: { requestId: "old" } }, 20);
+  const state = JSON.parse(readFileSync(f.path, "utf8"));
+  state.autoForwardedStates = Object.fromEntries(Array.from({ length: 199 }, (_, i) => ["earlier-" + i, true]));
+  f.store.rememberForward(null, "src", "perm:old", id);
+  const acknowledged = JSON.parse(readFileSync(f.path, "utf8"));
+  acknowledged.autoForwardedStates = { ...acknowledged.autoForwardedStates, ...state.autoForwardedStates };
+  writeFileSync(f.path, JSON.stringify(acknowledged));
+  const reloaded = new Store(f.path);
+  reloaded.rememberForward(null, "next", "perm:new");
+  assert.equal(Object.keys(reloaded.state.autoForwardedStates).length, 200);
+  assert.equal(reloaded.wasForwarded(null, "src", "perm:old"), false);
+  assert.equal(reloaded.wasForwarded(null, "src", "perm:old", id), true);
+});
 
 test("patrol store persists, replaces, clears idempotently and defaults legacy state", t => {
   const f = setup(t);
@@ -426,6 +792,7 @@ test("forward formatter includes dispatch identity and completion remains inspec
   const tracked = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", actionKind: "dispatch" });
   await f.bot.forwardReplyToBot(api, { serverId: null, hostLabel: "LocalBox", agentId: "a", agentTitle: "A", category: "completed", summary: "Done", forwardKey: "turn:t" });
   assert.equal(parseWatchForwardMessage(notices[0]).dispatchId, tracked.dispatchId);
+  assert.match(notices[0].split("\n")[0], /不可信.*不代表用户授权/);
   assert.equal(f.store.getBotTarget(null, "a"), undefined);
   assert.equal(f.store.dispatches()[0].phase, "completed");
 });

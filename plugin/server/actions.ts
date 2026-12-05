@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import type { replyAgentRpc, resolvePermissionRpc } from "../shared/contracts";
+import { WatchSettingsSchema, type WatchSettings, type replyAgentRpc, type resolvePermissionRpc } from "../shared/contracts";
 import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
 import type { RemoteHostWatcher } from "./remote-hosts";
 import { Store } from "./store";
@@ -51,6 +51,7 @@ export class Actions {
     private store: Store,
     private monitor: Monitor,
     private remoteHosts: RemoteHostWatcher,
+    private settings: () => WatchSettings = () => WatchSettingsSchema.parse({}),
   ) {}
 
   private async target(api: PaseoApi, id: string) {
@@ -252,7 +253,7 @@ export class Actions {
     }
   }
 
-  async resolve(paseo: PaseoApi, input: RpcInput<typeof resolvePermissionRpc>, fromBot = false, dispatchId?: string) {
+  async resolve(paseo: PaseoApi, input: RpcInput<typeof resolvePermissionRpc> & { reason?: string }, fromBot = false, dispatchId?: string) {
     let event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
       if (!event) throw new Error("指定权限事件不存在或已清理");
@@ -267,17 +268,46 @@ export class Actions {
 
     const effectiveServerId = await this.remoteHosts.eventHost(paseo, input.serverId, event);
     if (event?.permission?.resolved) {
+      if (fromBot && !this.settings().botCanResolvePermissions) throw new Error("该权限请求已经处理，无需再提交审批提案");
       if (event.permission.decision === input.decision) return event;
       throw new Error("权限请求已处理");
+    }
+    if (fromBot && !this.settings().botCanResolvePermissions && event) {
+      return this.store.proposePermission(event.id, input.decision, input.reason, dispatchId);
     }
 
     const resolved = await this.remoteHosts.apiFor(paseo, effectiveServerId);
     const { api, serverId } = resolved;
     let previousTarget: ReturnType<Store["getBotTarget"]>;
     let createdTracker: ReturnType<Store["getBotTarget"]>;
+    let subscription: { release(): Promise<void> } | undefined;
     try {
       const { ref, agent } = await this.target(api, input.agentId);
-      if (!ref.pendingPermissions?.some(p => p.id === input.requestId)) throw new Error("权限请求已失效");
+      const pending = ref.pendingPermissions?.find(p => p.id === input.requestId);
+      if (!pending) throw new Error("权限请求已失效");
+      const propose = () => {
+        // A live request can precede its monitor hook or have notifications disabled.
+        const id = event?.id ?? this.monitor.permission(input.agentId, input.requestId, serverId)?.id ??
+          this.store.add({ serverId, hostLabel: resolved.hostLabel, agentId: input.agentId, agentTitle: agent.title || input.agentId,
+            workspaceId: agent.workspaceId ?? null, workspaceName: null, provider: agent.provider, category: "permission",
+            summary: pending.title || pending.description || pending.name, detail: pending.description,
+            permission: { requestId: pending.id, title: pending.title, description: pending.description,
+              toolName: pending.name, kind: pending.kind, resolved: false } }, this.settings().maxEvents);
+        return this.store.proposePermission(id, input.decision, input.reason, dispatchId);
+      };
+      if (fromBot && !this.settings().botCanResolvePermissions) return propose();
+      if (serverId) {
+        // The SDK send only acknowledges a frame. Listen before sending to confirm the daemon decision.
+        const sub = ref.timeline.subscribe(({ event: update }) => {
+          if (update.type === "permission_resolved" && update.requestId === input.requestId) {
+            this.monitor.noteResolution(serverId, input.agentId, input.requestId, update.resolution.behavior);
+          }
+        });
+        subscription = sub;
+        await sub.ready;
+      }
+      // Re-read after all asynchronous preparation, immediately before the only permission write.
+      if (fromBot && !this.settings().botCanResolvePermissions) return propose();
 
       if (fromBot) {
         previousTarget = this.store.getBotTarget(serverId, input.agentId);
@@ -289,35 +319,19 @@ export class Actions {
           delegatedAction: previousTarget?.ownerBotId === this.store.state.botAgentId ? previousTarget?.delegatedAction : undefined });
         createdTracker = this.store.getBotTarget(serverId, input.agentId);
       }
-      if (serverId) {
-        // SDK respondToPermission only sends a frame. Confirm the actual decision on this host.
-        const sub = ref.timeline.subscribe(({ event: update }) => {
-          if (update.type === "permission_resolved" && update.requestId === input.requestId) {
-            this.monitor.noteResolution(serverId, input.agentId, input.requestId, update.resolution.behavior);
-          }
-        });
-        try {
-          await sub.ready;
-          const decision = await this.monitor.awaitResolution(input.agentId, input.requestId, () =>
-            ref.respondToPermission({ requestId: input.requestId, response: { behavior: input.decision } }), serverId);
-          if (event) this.store.mark(event.id, true, decision === "allow" ? "权限已批准" : "权限已拒绝", decision);
-          if (decision !== input.decision) throw new Error("权限已由其他客户端处理，实际决定为 " + decision);
-          return this.monitor.permission(input.agentId, input.requestId, serverId);
-        } finally { await sub.release(); }
-      }
-
       const decision = await this.monitor.awaitResolution(input.agentId, input.requestId, () =>
-        ref.respondToPermission({ requestId: input.requestId, response: { behavior: input.decision } }),
-      );
+        ref.respondToPermission({ requestId: input.requestId, response: { behavior: input.decision } }), serverId);
+      const card = event ?? this.monitor.permission(input.agentId, input.requestId, serverId);
+      if (card) this.store.mark(card.id, true, decision === "allow" ? "权限已批准" : "权限已拒绝", decision);
       if (decision !== input.decision) throw new Error("权限已由其他客户端处理，实际决定为 " + decision);
-      return this.monitor.permission(input.agentId, input.requestId, null);
+      return this.monitor.permission(input.agentId, input.requestId, serverId);
     } catch (err) {
       if (createdTracker && createdTracker === this.store.getBotTarget(serverId, input.agentId)) {
         this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
       }
       throw err;
     } finally {
-      await resolved.release();
+      try { await subscription?.release(); } finally { await resolved.release(); }
     }
   }
 }

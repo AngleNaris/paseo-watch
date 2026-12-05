@@ -133,6 +133,7 @@ export function EventCard({
     event.category === "permission" && event.permission?.resolved
       ? event.permission.decision
       : undefined;
+  const botProposal = pendingPermission ? event.permission?.botProposal : undefined;
 
   const permissionTag = event.permission?.toolName || event.permission?.kind || null;
 
@@ -276,6 +277,53 @@ export function EventCard({
         </Text>
       ) : null}
 
+      {botProposal ? (
+        <View
+          style={[
+            styles.proposalBox,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor:
+                botProposal.decision === "allow"
+                  ? theme.colors.statusSuccess
+                  : theme.colors.statusDanger,
+            },
+          ]}
+        >
+          <View style={styles.proposalHeader}>
+            <Icon
+              name="Bot"
+              size={13}
+              color={
+                botProposal.decision === "allow"
+                  ? theme.colors.statusSuccess
+                  : theme.colors.statusDanger
+              }
+            />
+            <Text
+              style={[
+                styles.proposalTitle,
+                {
+                  color:
+                    botProposal.decision === "allow"
+                      ? theme.colors.statusSuccess
+                      : theme.colors.statusDanger,
+                },
+              ]}
+            >
+              {botProposal.decision === "allow"
+                ? "Bot 审批提案：建议批准（待你点击确认）"
+                : "Bot 审批提案：建议拒绝（待你点击确认）"}
+            </Text>
+          </View>
+          {botProposal.reason ? (
+            <Text style={[styles.proposalReason, { color: theme.colors.foregroundMuted }]}>
+              {botProposal.reason}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
       {actionError ? (
         <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
           {actionError}
@@ -308,7 +356,7 @@ export function EventCard({
                 <Text
                   style={[styles.actionButtonText, { color: theme.colors.accentForeground }]}
                 >
-                  批准
+                  {botProposal?.decision === "allow" ? "确认批准" : "批准"}
                 </Text>
               </Pressable>
 
@@ -334,7 +382,7 @@ export function EventCard({
                 <Text
                   style={[styles.actionButtonText, { color: theme.colors.statusDanger }]}
                 >
-                  拒绝
+                  {botProposal?.decision === "deny" ? "确认拒绝" : "拒绝"}
                 </Text>
               </Pressable>
             </>
@@ -628,6 +676,25 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   handledNote: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  proposalBox: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  proposalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  proposalTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  proposalReason: {
     fontSize: 12,
     lineHeight: 17,
   },

@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import type { ActiveAgentSummary, ProviderOption, WatchSettings } from "../shared/contracts";
+import { offerAttention, recordAttention, type BotForwardCallback } from "./attention";
 import { Store } from "./store";
 import { HostDiscovery, readWithTimeout } from "./discovery";
 
@@ -89,6 +90,14 @@ export function extractTimelineReply(
   return { text: parts.join("\n\n"), askedUser };
 }
 
+export function replyAttention(rows: Parameters<typeof extractTimelineReply>[0]) {
+  const { text, askedUser } = extractTimelineReply(rows);
+  const last = text.trimEnd().split("\n").at(-1) ?? "";
+  const question = askedUser || /[?？][\s*_"”’）)]*$|请(?:你|您)?(?:选择|确认|决定)|等(?:你|您)确认|(?:please (?:choose|confirm|decide)|let me know (?:if|which))/i.test(last);
+  return { category: question ? "question" as const : "completed" as const,
+    summary: text.slice(0, 600) || (question ? "等待你的答复" : "回合已完成"), detail: text.slice(0, 48000) || undefined };
+}
+
 export class Monitor {
   readonly discovery: HostDiscovery;
   private discoverySync?: Promise<void>;
@@ -98,22 +107,11 @@ export class Monitor {
   private pending = new Map<string, Promise<void>>();
   private resolutions = new Map<string, (decision: "allow" | "deny") => void>();
   private reconciling = false;
+  private attentionSamples = new Map<string, string>();
   constructor(
     private store: Store,
     private settings: () => WatchSettings,
-    private onBotForward?: (
-      paseo: PaseoApi,
-      payload: {
-        serverId: string | null;
-        hostLabel: string | null;
-        agentId: string;
-        agentTitle: string;
-        category: "completed" | "question" | "permission" | "failed";
-        summary: string;
-        detail?: string;
-        forwardKey: string;
-      },
-    ) => Promise<void>,
+    private onBotForward?: BotForwardCallback,
   ) { this.discovery = new HostDiscovery(store); }
 
   get localHostLabel() { return this.localHostInfoCache?.label ?? hostname(); }
@@ -183,9 +181,10 @@ export class Monitor {
     this.pending.set(id, current);
     return current.finally(() => { if (this.pending.get(id) === current) this.pending.delete(id); });
   }
-  register(server: PluginServerContext, ready: Promise<void>) {
+  register(server: PluginServerContext, ready: Promise<void>, rememberApi?: (api: PaseoApi) => void) {
     server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
       await ready;
+      rememberApi?.(paseo);
       if (this.ignore(agent)) return;
       await this.ordered(agent.id, async () => {
         // Track whether this turn belongs to a Bot dispatch or a direct human reply.
@@ -196,6 +195,7 @@ export class Monitor {
     });
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       await ready;
+      rememberApi?.(paseo);
       if (this.ignore(agent) || outcome.kind === "canceled") return;
       await this.ordered(agent.id, async () => {
         const target = this.store.getBotTarget(null, agent.id);
@@ -206,50 +206,28 @@ export class Monitor {
         });
         const settings = this.settings();
         const source = await this.source(paseo, agent);
-        // Keep only the latest turn status per agent so cards never pile up.
-        this.store.resolveAgentEvents(agent.id, ["completed", "question", "failed"], "已被新回合替代", null);
+        const dispatchId = targetTurn ? target?.dispatchId : undefined;
         if (outcome.kind === "failed") {
-          if (settings.notifyOnFailed) this.store.add({ ...source, serverId: null, turnId, category: "failed", summary: outcome.error.message }, settings.maxEvents);
-          else this.store.stale();
-          if (targetTurn) await this.onBotForward?.(paseo, {
-            serverId: null,
-            hostLabel: source.hostLabel,
-            agentId: agent.id,
-            agentTitle: source.agentTitle,
-            category: "failed",
-            summary: outcome.error.message,
-            detail: outcome.error.message,
-            forwardKey: `turn:${turnId ?? Date.now()}`,
-          });
+          if (!settings.notifyOnFailed) this.store.stale();
+          await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, serverId: null,
+            turnId, category: "failed", summary: outcome.error.message, detail: outcome.error.message }, dispatchId, !!agent.parentAgentId);
           return;
         }
-        const timeline = turnId ? await paseo.agents.ref(agent.id).timeline.refetch({
+        const timeline = await paseo.agents.ref(agent.id).timeline.refetch({
           direction: "tail", limit: 1, wholeTurns: true,
-        }).catch(() => null) : null;
-        const rows = timeline?.entries.filter(row => row.turnId === turnId) ?? [];
-        const { text, askedUser: ask } = extractTimelineReply(rows);
-        const last = text.split(/\n/).filter(Boolean).pop() ?? "";
-        const question = ask || /[?？][\s*_"”’）)]*$|请(?:你|您)?(?:选择|确认|决定)|等(?:你|您)确认|(?:please (?:choose|confirm|decide)|let me know (?:if|which))/i.test(last);
-        const category = question ? "question" : "completed";
-        const summary = text.slice(0, 600) || (question ? "等待你的答复" : "回合已完成");
-        const detail = text.slice(0, 48000) || undefined;
-        if (question ? settings.notifyOnQuestion : settings.notifyOnCompleted) {
-          this.store.add({ ...source, serverId: null, turnId, category, summary, detail }, settings.maxEvents);
-        } else this.store.stale();
-        if (targetTurn) await this.onBotForward?.(paseo, {
-          serverId: null,
-          hostLabel: source.hostLabel,
-          agentId: agent.id,
-          agentTitle: source.agentTitle,
-          category,
-          summary,
-          detail,
-          forwardKey: `turn:${turnId ?? Date.now()}`,
-        });
+        }).catch(() => null);
+        const entries = timeline?.entries ?? [];
+        const id = turnId ?? entries.at(-1)?.turnId;
+        const rows = id ? entries.filter(row => row.turnId === id) : entries;
+        const attention = replyAttention(rows);
+        if (!(attention.category === "question" ? settings.notifyOnQuestion : settings.notifyOnCompleted)) this.store.stale();
+        await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, serverId: null,
+          turnId: id, ...attention }, dispatchId, !!agent.parentAgentId);
       });
     });
     server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
       await ready;
+      rememberApi?.(paseo);
       if (isDutyBot(agent, this.store)) {
         if (isVerifiedDutyBotWatchTool(request)) {
           await paseo.agents.ref(agent.id).respondToPermission({
@@ -274,27 +252,12 @@ export class Monitor {
       if (this.ignore(agent) || (!this.settings().notifyOnPermission && !this.store.getBotTarget(null, agent.id))) return;
       this.store.updateTarget(null, agent.id, { phase: "blocked_permission", blockedReason: request.title || request.name,
         pendingPermissionsCount: Math.max(1, this.store.getBotTarget(null, agent.id)?.pendingPermissionsCount ?? 0) }, paseo);
-      if (this.permission(agent.id, request.id, null)) return;
-      const cached = agent.workspaceId ? this.names.get(agent.workspaceId) : undefined;
-      const workspaceName = cached?.name ?? null;
-      const hostLabel = this.localHostInfoCache?.label ?? (await this.getLocalHostLabel(paseo));
-      const id = this.store.add({ agentId: agent.id, agentTitle: readableAgentTitle(agent.title, agent.id, workspaceName, agent.provider), provider: agent.provider,
-          serverId: null, hostLabel, workspaceId: agent.workspaceId, workspaceName,
-          category: "permission", summary: request.title || request.description || request.name,
-          detail: request.description, permission: { requestId: request.id, title: request.title,
-            description: request.description, toolName: request.name, kind: request.kind, resolved: false } }, this.settings().maxEvents);
-      const name = await this.workspace(paseo, agent.workspaceId);
-      if (name) this.store.workspaceName(id, name);
-      await this.onBotForward?.(paseo, {
-        serverId: null,
-        hostLabel,
-        agentId: agent.id,
-        agentTitle: readableAgentTitle(agent.title, agent.id, name ?? workspaceName, agent.provider),
-        category: "permission",
-        summary: request.title || request.description || request.name,
-        detail: request.description,
-        forwardKey: `perm:${request.id}`,
-      });
+      const source = await this.source(paseo, agent);
+      await recordAttention(this.store, this.settings(), this.onBotForward, paseo, {
+        ...source, serverId: null, category: "permission", summary: request.title || request.description || request.name,
+        detail: request.description, permission: { requestId: request.id, title: request.title,
+          description: request.description, toolName: request.name, kind: request.kind, resolved: false },
+      }, this.store.getBotTarget(null, agent.id)?.dispatchId, !!agent.parentAgentId);
     });
     server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
       await ready;
@@ -362,25 +325,46 @@ export class Monitor {
         if (agent) this.store.observeTarget(paseo, null, agent);
         else this.store.stallTarget(null, target.agentId, paseo);
       }
-      if (settings.notifyOnPermission) {
-        for (const agent of snapshot.visible) {
-          for (const perm of agent.pendingPermissions ?? []) {
-            if (this.permission(agent.id, perm.id, null)) continue;
-            const workspaceId = agent.workspaceId ?? null;
-            const wsName = await this.workspace(paseo, workspaceId);
-            const summary = perm.title || perm.description || perm.name || "权限审批请求";
-            this.store.add({
-              serverId: null, hostLabel: localHostInfo.label, agentId: agent.id,
-              agentTitle: readableAgentTitle(agent.title, agent.id, wsName, agent.provider),
-              workspaceId, workspaceName: wsName, provider: agent.provider,
-              category: "permission", summary, detail: perm.description,
-              permission: { requestId: perm.id, title: perm.title, description: perm.description,
-                toolName: perm.name, kind: perm.kind, resolved: false },
-            }, settings.maxEvents);
-          }
+      const samples = new Map<string, string>();
+      for (const agent of snapshot.records) {
+        if (agent.archivedAt || agent.background || agent.metadata?.[BOT_ROLE] === BOT_TAG || agent.id === this.store.state.botAgentId) continue;
+        const target = this.store.getBotTarget(null, agent.id);
+        const subagent = !!agent.labels?.["paseo.parent-agent-id"];
+        if (subagent && !settings.includeSubagents && !target) continue;
+        const workspaceId = agent.workspaceId ?? null;
+        const workspaceName = workspaceId ? this.names.get(workspaceId)?.name ?? null : null;
+        const source = { agentId: agent.id, serverId: null, hostLabel: localHostInfo.label, workspaceId, workspaceName,
+          provider: agent.provider, agentTitle: readableAgentTitle(agent.title, agent.id, workspaceName, agent.provider) };
+        for (const perm of agent.pendingPermissions ?? []) {
+          await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, category: "permission",
+            summary: perm.title || perm.description || perm.name || "权限审批请求", detail: perm.description,
+            permission: { requestId: perm.id, title: perm.title, description: perm.description,
+              toolName: perm.name, kind: perm.kind, resolved: false },
+          }, target?.dispatchId, subagent);
         }
+        if (!settings.autoForwardToBot || agent.activeTurn || agent.status === "running" || agent.pendingPermissions?.length ||
+            (agent.attentionReason === "permission" || (!agent.requiresAttention && agent.status !== "error" && !agent.lastError)) || (workspaceId && workspaceId === this.store.state.botWorkspaceId)) continue;
+        const failed = agent.status === "error" || agent.attentionReason === "error" || !!agent.lastError;
+        const sample = JSON.stringify([agent.updatedAt, agent.attentionTimestamp, agent.attentionReason, agent.status, agent.lastError,
+          settings.notifyOnCompleted, settings.notifyOnQuestion, settings.notifyOnFailed]);
+        samples.set(agent.id, sample);
+        if (sample === this.attentionSamples.get(agent.id)) continue;
+        const timeline = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }).catch(() => null);
+        if (!timeline) {
+          samples.delete(agent.id);
+          if (!failed) continue;
+        }
+        const entries = timeline?.entries ?? [];
+        const turnId = entries.at(-1)?.turnId;
+        const rows = turnId ? entries.filter(row => row.turnId === turnId) : entries;
+        const existing = openEvents.find(e => e.agentId === agent.id && e.category !== "permission");
+        if (!failed && !rows.length && existing && (!agent.attentionTimestamp || existing.turnId === agent.attentionTimestamp)) continue;
+        const attention = failed ? { category: "failed" as const, summary: agent.lastError || "对话执行出错" } : replyAttention(rows);
+        await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, ...attention,
+          turnId: turnId ?? agent.attentionTimestamp ?? undefined }, undefined, subagent);
       }
 
+      this.attentionSamples = samples;
       this.store.setLocalLiveCounts(snapshot.running, snapshot.totalActive, {
         serverId: localHostInfo.serverId, hostLabel: localHostInfo.label, livePermission, liveFailed,
       });
@@ -394,6 +378,7 @@ export class Monitor {
           this.store.mark(ev.id, true, "对话已归档");
           continue;
         }
+        if (live.background || live.id === this.store.state.botAgentId || live.metadata?.[BOT_ROLE] === BOT_TAG) continue;
         if (ev.category === "permission") {
           const reqId = ev.permission?.requestId;
           if (reqId && !live.pendingPermissions?.some(perm => perm.id === reqId)) {
@@ -409,8 +394,11 @@ export class Monitor {
           const ageMs = now - Date.parse(ev.createdAt);
           if (Number.isFinite(ageMs) && ageMs > 90_000) {
             this.store.mark(ev.id, true, "已在原对话查看");
+            continue;
           }
         }
+        if (!this.store.state.events.find(e => e.id === ev.id)?.handled) await offerAttention(this.store, settings, this.onBotForward,
+          paseo, { ...ev, workspaceId: live.workspaceId ?? ev.workspaceId }, ev.id, ev.forwardDispatchId, !!live.labels?.["paseo.parent-agent-id"]);
       }
     } catch {
       // Non-fatal background sync.

@@ -14,6 +14,7 @@ export const MEMORY_CATEGORY_OPTIONS: readonly {
 }[] = [
   { key: "preference", label: "偏好" },
   { key: "project", label: "项目" },
+  { key: "goal", label: "任务目标" },
   { key: "host", label: "主机" },
   { key: "rule", label: "规则" },
   { key: "note", label: "备忘" },
