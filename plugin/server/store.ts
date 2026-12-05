@@ -5,6 +5,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
+import { replaceAtomicFile } from "./atomic-file";
+import { attentionKey, forwardedCompletionNote } from "./attention";
+import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
@@ -61,9 +64,12 @@ export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
-    forwardDelivered: z.boolean().optional(), forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
+    forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
   })),
   autoForwardedStates: z.record(z.string(), z.literal(true)).default({}),
+  monitorCursors: z.record(z.string(), observationSchema).default({}),
+  monitorHosts: z.record(z.string(), z.string()).default({}),
+  lastSeenAt: z.string().nullable().default(null),
   botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
   botWorkspaceId: z.string().nullable().default(null),
   botPersonaOverride: z.string().nullable().default(null),
@@ -110,6 +116,9 @@ function emptyState(): State {
     seq: 0,
     events: [],
     autoForwardedStates: {},
+    monitorCursors: {},
+    monitorHosts: {},
+    lastSeenAt: null,
     botMessages: [],
     botAgentId: null,
     botWorkspaceId: null,
@@ -356,7 +365,7 @@ export class Store {
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
       writeFileSync(tmp, JSON.stringify(draft), { mode: 0o600, flag: "wx" });
-      renameSync(tmp, this.path);
+      replaceAtomicFile(tmp, this.path);
       this.storageError = null;
     } catch (err) {
       const msg = errorText(err);
@@ -506,24 +515,46 @@ export class Store {
   targetKey(serverId: string | null | undefined, agentId: string) {
     return `${this.hostId(serverId) ?? "local"}:${agentId}`;
   }
+  observation(serverId: string | null, agentId: string) {
+    return this.value.monitorCursors[this.targetKey(serverId, agentId)];
+  }
+  hostLastSeen(serverId: string | null) {
+    return this.value.monitorHosts[this.hostId(serverId) ?? "local"];
+  }
+  saveObservation(serverId: string | null, agentId: string, cursor: Observation) {
+    const key = this.targetKey(serverId, agentId);
+    if (JSON.stringify(this.value.monitorCursors[key]) === JSON.stringify(cursor)) return;
+    this.commit((s, seq) => {
+      s.monitorCursors = { ...s.monitorCursors, [key]: cursor };
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  finishObservation(serverId: string | null, seenAt: string) {
+    this.commit((s, seq) => {
+      s.monitorHosts = { ...s.monitorHosts, [this.hostId(serverId) ?? "local"]: seenAt };
+      s.lastSeenAt = seenAt;
+      return { type: "snapshot_stale", seq };
+    });
+  }
   wasForwarded(sid: string | null, agentId: string, key: string, eventId?: string) {
     const receipt = JSON.stringify([this.targetKey(sid, agentId), key]);
     return Object.hasOwn(this.value.autoForwardedStates, receipt) ||
       Boolean(eventId && this.value.events.find(e => e.id === eventId)?.forwardDelivered);
   }
   rememberForward(sid: string | null, agentId: string, key: string, eventId?: string) {
-    this.commit((s, seq) => {
-      this.writeReceipt(s, this.targetKey(sid, agentId), key, eventId);
-      return { type: "snapshot_stale", seq };
-    });
+    this.commit((s, seq) => this.writeReceipt(s, seq, this.targetKey(sid, agentId), key, eventId));
   }
-  private writeReceipt(s: State, target: string, key: string, eventId?: string) {
+  private writeReceipt(s: State, seq: number, target: string, key: string, eventId?: string): WatchStreamEvent {
     const receipt = JSON.stringify([target, key]);
     const receipts = { ...s.autoForwardedStates, [receipt]: true as const };
     const oldest = Object.keys(receipts).slice(0, -200);
     for (const key of oldest) delete receipts[key];
     s.autoForwardedStates = receipts;
-    if (eventId) s.events = s.events.map(e => e.id === eventId ? { ...e, forwardDelivered: true } : e);
+    const previous = eventId && s.events.find(e => e.id === eventId);
+    if (!previous || previous.forwardDelivered) return { type: "snapshot_stale", seq };
+    const event = { ...previous, forwardDelivered: true };
+    s.events = s.events.map(e => e.id === eventId ? event : e);
+    return { type: "attention_updated", seq, event };
   }
   trackBotTarget(input: Pick<BotTrackedTarget, "agentId" | "agentTitle"> & Partial<BotTrackedTarget> &
     { serverId?: string | null; hostLabel?: string | null }) {
@@ -642,6 +673,7 @@ export class Store {
     let target = this.getBotTarget(serverId, agent.id);
     if (!target || target.phase === "completed" || target.phase === "failed") return;
     const turnId = agent.activeTurn?.turnId;
+    const running = !!agent.activeTurn || agent.status === "running";
     if (turnId && (!target.queuedBehindTurn || target.activeTurnId !== turnId) &&
         (!target.activeTurnId || target.activeTurnId !== turnId || !target.startedAt)) {
       this.noteTargetTurnStarted(serverId, agent.id, turnId, paseo);
@@ -652,8 +684,9 @@ export class Store {
     if (count) {
       this.updateTarget(serverId, agent.id, { phase: "blocked_permission", pendingPermissionsCount: count,
         blockedReason: agent.pendingPermissions[0]?.title || "等待权限审批" }, paseo);
-    } else if (target.phase === "blocked_permission" || target.phase === "stalled" && target.startedAt && turnId) {
-      this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : turnId ? "running" : "accepted",
+    } else if (running || target.phase === "blocked_permission") {
+      this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : running ? "running" : "accepted",
+        ...(running && !target.queuedBehindTurn ? { startedAt: target.startedAt ?? new Date().toISOString() } : {}),
         pendingPermissionsCount: 0, blockedReason: undefined }, paseo);
     } else this.updateTarget(serverId, agent.id, { pendingPermissionsCount: 0 }, paseo);
     this.stallTarget(serverId, agent.id, paseo);
@@ -722,14 +755,13 @@ export class Store {
     if (consume) this.rememberFinished({ ...existing, lastForwardedKey: forwardKey }, existing.phase === "failed" ? "failed" : "completed");
     this.commit((s, seq) => {
       const next = { ...s.botTargets };
-      this.writeReceipt(s, key, forwardKey, eventId);
       if (consume) {
         delete next[key];
       } else {
         next[key] = { ...existing, lastForwardedKey: forwardKey };
       }
       s.botTargets = next;
-      return { type: "snapshot_stale", seq };
+      return this.writeReceipt(s, seq, key, forwardKey, eventId);
     });
     return true;
   }
@@ -745,6 +777,19 @@ export class Store {
       this.mark(item.id, true, note);
     }
     return targets.length;
+  }
+  archiveForwardedCompletions() {
+    const delivered = this.value.events.filter(e => !e.handled && e.category === "completed" &&
+      (e.forwardDelivered || this.wasForwarded(this.hostId(e.serverId), e.agentId, attentionKey(e))));
+    if (!delivered.length) return;
+    const ids = new Set(delivered.map(e => e.id));
+    const handledAt = new Date().toISOString();
+    // Migrate an entire existing queue in one disk write and one subscriber refresh.
+    this.commit((s, seq) => {
+      s.events = s.events.map(e => ids.has(e.id) ? { ...e, handled: true, handledAt,
+        handledNote: forwardedCompletionNote, forwardDelivered: true } : e);
+      return { type: "snapshot_stale", seq };
+    });
   }
   expireCompleted(maxAgeMinutes: number) {
     if (maxAgeMinutes <= 0) return 0;

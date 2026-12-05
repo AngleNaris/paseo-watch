@@ -4,7 +4,8 @@ import { basename } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import type { ActiveAgentSummary, ProviderOption, WatchSettings } from "../shared/contracts";
-import { offerAttention, recordAttention, type BotForwardCallback } from "./attention";
+import { attentionKey, offerAttention, recordAttention, type BotForwardCallback } from "./attention";
+import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 import { Store } from "./store";
 import { HostDiscovery, readWithTimeout } from "./discovery";
 
@@ -12,7 +13,7 @@ import { BOT_ROLE, BOT_TAG, listActiveAgents, runningConversationIds } from "./a
 export { BOT_ROLE, BOT_TAG };
 
 const WATCH_TOOL_EXACT_RE =
-  /^(?:(?:mcp__)?(?:paseo(?:[_-]watch)?)(?:__|:|\/|\.))?(watch_list_attention|watch_schedule_patrol|watch_dispatch_status|watch_reply_agent|watch_resolve_permission|watch_dispatch_new_agent|watch_memory_read|watch_memory_save|watch_memory_delete)$/i;
+  /^(?:(?:mcp__)?(?:paseo(?:[_-]watch)?)(?:__|:|\/|\.))?(watch_list_attention|watch_list_media|watch_fetch_media|watch_schedule_patrol|watch_dispatch_status|watch_reply_agent|watch_resolve_permission|watch_dispatch_new_agent|watch_memory_read|watch_memory_save|watch_memory_delete)$/i;
 const NATIVE_DELEGATE = /^(?:(?:mcp__)?paseo(?:__|:|\/|\.))?(?:create_agent|send_agent_prompt|list_hosts|list_workspaces|spawn_agent|send_input|invoke_subagent)$/i;
 const PASSIVE_DETAIL = new Set(["unknown", "plain_text"]);
 
@@ -107,7 +108,6 @@ export class Monitor {
   private pending = new Map<string, Promise<void>>();
   private resolutions = new Map<string, (decision: "allow" | "deny") => void>();
   private reconciling = false;
-  private attentionSamples = new Map<string, string>();
   constructor(
     private store: Store,
     private settings: () => WatchSettings,
@@ -187,6 +187,8 @@ export class Monitor {
       rememberApi?.(paseo);
       if (this.ignore(agent)) return;
       await this.ordered(agent.id, async () => {
+        this.store.saveObservation(null, agent.id, observe({ status: "running", activeTurn: { turnId } },
+          this.store.observation(null, agent.id)));
         // Track whether this turn belongs to a Bot dispatch or a direct human reply.
         this.store.noteTargetTurnStarted(null, agent.id, turnId ?? undefined, paseo);
         const resolved = this.store.resolveAgentEvents(agent.id, ["completed", "question", "failed"], "已在原对话继续", null);
@@ -196,33 +198,52 @@ export class Monitor {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       await ready;
       rememberApi?.(paseo);
-      if (this.ignore(agent) || outcome.kind === "canceled") return;
+      if (this.ignore(agent)) return;
       await this.ordered(agent.id, async () => {
+        if (outcome.kind === "canceled") {
+          this.store.saveObservation(null, agent.id, observe({ status: "idle" }, this.store.observation(null, agent.id)));
+          return;
+        }
         const target = this.store.getBotTarget(null, agent.id);
         // A queued prompt belongs to the next turn, not the turn ahead of it.
         const targetTurn = !target?.queuedBehindTurn && (!target?.activeTurnId || target.activeTurnId === turnId);
-        if (target && targetTurn) this.store.updateTarget(null, agent.id, {
-          phase: outcome.kind === "failed" ? "failed" : "completed", blockedReason: undefined,
-        });
         const settings = this.settings();
         const source = await this.source(paseo, agent);
         const dispatchId = targetTurn ? target?.dispatchId : undefined;
+        const live = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+        const current = observe({ ...live, status: "idle", activeTurn: null }, this.store.observation(null, agent.id));
         if (outcome.kind === "failed") {
+          if (target && targetTurn) this.store.updateTarget(null, agent.id, { phase: "failed", blockedReason: undefined });
           if (!settings.notifyOnFailed) this.store.stale();
+          const identity = completionIdentity(current, turnId, outcome.error.message);
           await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, serverId: null,
-            turnId, category: "failed", summary: outcome.error.message, detail: outcome.error.message }, dispatchId, !!agent.parentAgentId);
+            turnId: identity.turnId, category: "failed", summary: outcome.error.message, detail: outcome.error.message }, dispatchId, !!agent.parentAgentId);
+          this.store.saveObservation(null, agent.id, { ...completedObservation(current, turnId, identity,
+            attentionKey({ turnId: identity.turnId, category: "failed", summary: outcome.error.message })), hookCompletion: true });
           return;
         }
         const timeline = await paseo.agents.ref(agent.id).timeline.refetch({
           direction: "tail", limit: 1, wholeTurns: true,
         }).catch(() => null);
+        if (!timeline?.entries.length) {
+          this.store.saveObservation(null, agent.id, { ...current, pendingCompletion: true, pendingTurnId: turnId ?? undefined });
+          return;
+        }
         const entries = timeline?.entries ?? [];
+        if (turnId && entries.at(-1)?.turnId && entries.at(-1)?.turnId !== turnId) {
+          this.store.saveObservation(null, agent.id, { ...current, pendingCompletion: true, pendingTurnId: turnId });
+          return;
+        }
         const id = turnId ?? entries.at(-1)?.turnId;
-        const rows = id ? entries.filter(row => row.turnId === id) : entries;
+        const rows = entries.at(-1)?.turnId ? entries.filter(row => row.turnId === id) : entries;
         const attention = replyAttention(rows);
+        const identity = completionIdentity(current, id, attention.detail || attention.summary);
+        if (target && targetTurn) this.store.updateTarget(null, agent.id, { phase: "completed", blockedReason: undefined });
         if (!(attention.category === "question" ? settings.notifyOnQuestion : settings.notifyOnCompleted)) this.store.stale();
         await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, serverId: null,
-          turnId: id, ...attention }, dispatchId, !!agent.parentAgentId);
+          turnId: identity.turnId, ...attention }, dispatchId, !!agent.parentAgentId);
+        this.store.saveObservation(null, agent.id, { ...completedObservation(current, id, identity,
+          attentionKey({ ...attention, turnId: identity.turnId })), hookCompletion: true });
       });
     });
     server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
@@ -314,18 +335,22 @@ export class Monitor {
     this.reconciling = true;
     try {
       const settings = this.settings();
+      if (settings.autoForwardToBot) this.store.archiveForwardedCompletions();
       this.store.expireCompleted(settings.completedAutoArchiveMinutes);
       const openEvents = this.store.state.events.filter(e => !e.handled && !this.store.hostId(e.serverId));
 
+      const seenAt = new Date().toISOString();
+      const cursorsAtStart = this.store.state.monitorCursors;
       const snapshot = await this.localActivity(paseo, false);
+      const hostLastSeen = this.store.hostLastSeen(null);
       const { localHostInfo, livePermission, liveFailed } = snapshot;
       for (const target of Object.values(this.store.state.botTargets)) {
         if (this.store.hostId(target.serverId)) continue;
+        if (cursorsAtStart[this.store.targetKey(null, target.agentId)] !== this.store.observation(null, target.agentId)) continue;
         const agent = snapshot.records.find(a => a.id === target.agentId);
         if (agent) this.store.observeTarget(paseo, null, agent);
         else this.store.stallTarget(null, target.agentId, paseo);
       }
-      const samples = new Map<string, string>();
       for (const agent of snapshot.records) {
         if (agent.archivedAt || agent.background || agent.metadata?.[BOT_ROLE] === BOT_TAG || agent.id === this.store.state.botAgentId) continue;
         const target = this.store.getBotTarget(null, agent.id);
@@ -335,36 +360,60 @@ export class Monitor {
         const workspaceName = workspaceId ? this.names.get(workspaceId)?.name ?? null : null;
         const source = { agentId: agent.id, serverId: null, hostLabel: localHostInfo.label, workspaceId, workspaceName,
           provider: agent.provider, agentTitle: readableAgentTitle(agent.title, agent.id, workspaceName, agent.provider) };
-        for (const perm of agent.pendingPermissions ?? []) {
-          await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, category: "permission",
-            summary: perm.title || perm.description || perm.name || "权限审批请求", detail: perm.description,
-            permission: { requestId: perm.id, title: perm.title, description: perm.description,
-              toolName: perm.name, kind: perm.kind, resolved: false },
-          }, target?.dispatchId, subagent);
-        }
-        if (!settings.autoForwardToBot || agent.activeTurn || agent.status === "running" || agent.pendingPermissions?.length ||
-            (agent.attentionReason === "permission" || (!agent.requiresAttention && agent.status !== "error" && !agent.lastError)) || (workspaceId && workspaceId === this.store.state.botWorkspaceId)) continue;
-        const failed = agent.status === "error" || agent.attentionReason === "error" || !!agent.lastError;
-        const sample = JSON.stringify([agent.updatedAt, agent.attentionTimestamp, agent.attentionReason, agent.status, agent.lastError,
-          settings.notifyOnCompleted, settings.notifyOnQuestion, settings.notifyOnFailed]);
-        samples.set(agent.id, sample);
-        if (sample === this.attentionSamples.get(agent.id)) continue;
-        const timeline = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }).catch(() => null);
-        if (!timeline) {
-          samples.delete(agent.id);
-          if (!failed) continue;
-        }
-        const entries = timeline?.entries ?? [];
-        const turnId = entries.at(-1)?.turnId;
-        const rows = turnId ? entries.filter(row => row.turnId === turnId) : entries;
-        const existing = openEvents.find(e => e.agentId === agent.id && e.category !== "permission");
-        if (!failed && !rows.length && existing && (!agent.attentionTimestamp || existing.turnId === agent.attentionTimestamp)) continue;
-        const attention = failed ? { category: "failed" as const, summary: agent.lastError || "对话执行出错" } : replyAttention(rows);
-        await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, ...attention,
-          turnId: turnId ?? agent.attentionTimestamp ?? undefined }, undefined, subagent);
+        await this.ordered(agent.id, async () => {
+          // A hook received during this read is newer than the captured list snapshot.
+          if (cursorsAtStart[this.store.targetKey(null, agent.id)] !== this.store.observation(null, agent.id)) return;
+          const previous = this.store.observation(null, agent.id);
+          const current = { ...observe(agent, previous), hookCompletion: false };
+          for (const perm of agent.pendingPermissions ?? []) {
+            await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, category: "permission",
+              summary: perm.title || perm.description || perm.name || "权限审批请求", detail: perm.description,
+              permission: { requestId: perm.id, title: perm.title, description: perm.description,
+                toolName: perm.name, kind: perm.kind, resolved: false },
+            }, target?.dispatchId, subagent);
+          }
+          const failed = agent.status === "error" || agent.attentionReason === "error" || !!agent.lastError;
+          const changedFailure = failed && (!previous || previous.status !== current.status || previous.updatedAt !== current.updatedAt);
+          const trackedCompletion = target && !target.queuedBehindTurn && target.initialAttention !== undefined &&
+            agent.attentionTimestamp && agent.attentionTimestamp !== target.initialAttention &&
+            (agent.attentionReason === "finished" || (!agent.attentionReason && agent.requiresAttention) || failed);
+          const completion = needsCompletion(agent, previous, hostLastSeen) || trackedCompletion;
+          const baseline = !previous && !completion && !failed && agent.requiresAttention;
+          if (agent.activeTurn || agent.status === "running" || agent.pendingPermissions?.length ||
+              agent.attentionReason === "permission" || (!completion && !changedFailure && !baseline) ||
+              (workspaceId && workspaceId === this.store.state.botWorkspaceId)) {
+            this.store.saveObservation(null, agent.id, current);
+            return;
+          }
+          const timeline = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }).catch(() => null);
+          const expectedTurnId = expectedCompletionTurn(previous);
+          // Preserve a retryable completion; a historical baseline must stay silent.
+          if (!timeline?.entries.length && !failed) {
+            this.store.saveObservation(null, agent.id, { ...current, pendingCompletion: !baseline, pendingTurnId: expectedTurnId });
+            return;
+          }
+          const entries = timeline?.entries ?? [];
+          const tailTurnId = entries.at(-1)?.turnId;
+          if (!failed && expectedTurnId && tailTurnId && expectedTurnId !== tailTurnId) {
+            this.store.saveObservation(null, agent.id, { ...current, pendingCompletion: true, pendingTurnId: expectedTurnId });
+            return;
+          }
+          const turnId = tailTurnId ?? expectedTurnId;
+          const rows = tailTurnId ? entries.filter(row => row.turnId === tailTurnId) : entries;
+          const attention = failed ? { category: "failed" as const, summary: agent.lastError || "对话执行出错", detail: agent.lastError || undefined } : replyAttention(rows);
+          const identity = completionIdentity(current, turnId, attention.detail || attention.summary, previous?.hookCompletion);
+          const dispatchId = !target?.queuedBehindTurn ? target?.dispatchId : undefined;
+          if (!baseline) {
+            if (dispatchId) this.store.updateTarget(null, agent.id, { phase: failed ? "failed" : "completed", blockedReason: undefined });
+            await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, ...attention,
+              turnId: identity.turnId }, dispatchId, subagent);
+          }
+          this.store.saveObservation(null, agent.id, completedObservation(current, turnId, identity,
+            attentionKey({ ...attention, turnId: identity.turnId })));
+        });
       }
 
-      this.attentionSamples = samples;
+      this.store.finishObservation(null, seenAt);
       this.store.setLocalLiveCounts(snapshot.running, snapshot.totalActive, {
         serverId: localHostInfo.serverId, hostLabel: localHostInfo.label, livePermission, liveFailed,
       });

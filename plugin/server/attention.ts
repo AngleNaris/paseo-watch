@@ -3,6 +3,8 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { WatchEventItem, WatchSettings } from "../shared/contracts";
 import type { Store } from "./store";
 
+export const forwardedCompletionNote = "已自动转交 Bot";
+
 type EventInput = Omit<WatchEventItem, "id" | "createdAt" | "seq" | "handled">;
 export interface ForwardPayload {
   serverId: string | null;
@@ -51,14 +53,18 @@ export async function recordAttention(store: Store, settings: WatchSettings, for
   api: PaseoApi, input: EventInput, dispatchId?: string, subagent = false) {
   const sid = store.hostId(input.serverId);
   if (!input.turnId && input.category !== "permission") {
-    // A later snapshot can omit the turn ID that the hook supplied for this still-open event.
-    const known = store.state.events.find(e => !e.handled && e.turnId && e.agentId === input.agentId &&
-      store.hostId(e.serverId) === sid && e.category === input.category && (e.detail || e.summary) === (input.detail || input.summary));
-    if (known) input = { ...input, turnId: known.turnId };
+    // A snapshot can omit the ID even after the hook's delivery archived this turn.
+    const latest = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && e.category !== "permission");
+    if (latest?.turnId && (!latest.handled || latest.handledNote === forwardedCompletionNote) &&
+        latest.category === input.category && (latest.detail || latest.summary) === (input.detail || input.summary)) {
+      input = { ...input, turnId: latest.turnId };
+    }
   }
   const key = attentionKey(input);
   const previous = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && attentionKey(e) === key);
   if (previous?.handled) return;
+  // Event retention and the bounded delivery index may both have been pruned.
+  if (!previous && store.observation(sid, input.agentId)?.lastHandledEventKey === key) return;
   let eventId = previous?.id;
   if (!eventId) {
     if (input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);

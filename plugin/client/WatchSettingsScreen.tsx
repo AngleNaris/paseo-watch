@@ -454,7 +454,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         <SettingsCard>
           <SettingsSwitch
             label="启用自动转发给 Bot"
-            hint="开启后自动将本机与远端主机的所有待关注消息（完成 / 提问 / 审批 / 出错）转发给观星 Bot 处理，并结合「任务目标」记忆自主指挥与汇报（自动去重防循环，保存即生效）"
+            hint="开启后自动将本机与远端主机的待关注消息转发给观星 Bot 处理，并结合「任务目标」记忆自主指挥与汇报；普通「回合完成」转交后将自动归入已处理，审批 / 提问 / 出错仍保留在待处理"
             value={Boolean(currentDraft.autoForwardToBot)}
             disabled={settings.saving}
             onValueChange={(value) => {

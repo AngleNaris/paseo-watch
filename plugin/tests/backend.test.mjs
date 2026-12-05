@@ -54,7 +54,8 @@ function setup(t, overrides = {}) {
     hosts: { list: async () => dir },
     agents: { list: async options => ({ entries: (options.scope ? records : recent).map(agent => ({ agent })), pageInfo: { hasMore: false } }),
       ref: id => ({ id, refresh: async () => ({ agent: id === "bot" ? botAgent : records.find(a => a.id === id) }),
-        send: async () => {}, timeline: { append: async () => {}, refetch: async () => ({ entries: [] }) } }) },
+        send: async () => {}, timeline: { append: async () => {}, refetch: async () => ({ entries: id === "bot" ? [] :
+          [{ item: { type: "assistant_message", text: "回合已完成" } }] }) } }) },
     workspaces: { list: async () => ({ entries: workspaces }), ref: id => ({ refresh: async () => workspaces.find(w => w.id === id) }) },
     dispose: async () => {},
   });
@@ -189,7 +190,7 @@ function forwardingFixture(t, f, store = f.store) {
   return { monitor, remote, bot, emit: (name, data, api) => hooks.get(name)(data, { paseo: api }) };
 }
 
-function captureForwards(api, deliver, readRows = () => []) {
+function captureForwards(api, deliver, readRows = id => id === "bot" ? [] : [{ item: { type: "assistant_message", text: "回合已完成" } }]) {
   const base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), send: async (text, options) => {
     assert.equal(id, "bot");
@@ -197,6 +198,151 @@ function captureForwards(api, deliver, readRows = () => []) {
   }, timeline: { ...base(id).timeline, refetch: async () => ({ entries: readRows(id) }) } });
 }
 const permission = id => ({ id, name: "tool", title: "review " + id, kind: "tool" });
+
+for (const remote of [false, true]) for (const tracked of [false, true]) {
+  test(`acknowledged ${remote ? "remote" : "local"} ${tracked ? "callback" : "automatic forward"} archives the matching completion`, async t => {
+    const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f);
+    const a = agent("worker", { status: "running", activeTurn: { turnId: "turn-1" } });
+    const dir = { self: directory.self, hosts: remote ? [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] : [] };
+    const api = f.api(remote ? [] : [a], [], [], dir), dest = remote ? f.api([a]) : api;
+    const started = deferred(), ack = deferred(), notices = [];
+    const rows = () => [{ turnId: "turn-1", item: { type: "assistant_message", text: "finished" } }];
+    captureForwards(api, async text => { notices.push(text); started.resolve(); await ack.promise; }, rows);
+    if (remote) { api.hosts.client = async () => dest; captureForwards(dest, () => assert.fail("wrong Bot host"), rows); }
+    const sid = remote ? "r1" : null;
+    if (tracked) f.store.trackBotTarget({ serverId: sid, agentId: a.id, agentTitle: a.title });
+    if (remote) await h.remote.syncAll(api);
+    a.status = "idle"; a.activeTurn = null; a.requiresAttention = true;
+    // Exercise both matching a card created by another observer and creating a new card.
+    const existing = tracked && f.store.add({ serverId: sid, agentId: a.id, agentTitle: a.title, workspaceId: "ws",
+      workspaceName: null, provider: "codex", category: "completed", turnId: "turn-1", summary: "finished" }, 20);
+    const send = remote ? h.remote.syncAll(api) : h.emit("agent.turn.after", { agent: a, turnId: "turn-1", outcome: { kind: "completed" } }, api);
+    await started.promise;
+    const pending = f.store.state.events[0];
+    if (tracked) assert.equal(pending.id, existing);
+    assert.equal(pending.handled, false); assert.notEqual(pending.forwardDelivered, true);
+    ack.resolve(); await send;
+    const persisted = new Store(f.path), card = persisted.state.events.find(e => e.id === pending.id);
+    assert.equal(card.forwardDelivered, true); assert.equal(card.handled, true);
+    assert.equal(card.handledNote, "已自动转交 Bot"); assert.ok(card.handledAt);
+    assert.deepEqual(persisted.activeAlertRefs(), []);
+    assert.equal(notices.length, 1);
+    if (tracked) assert.ok(parseWatchForwardMessage(notices[0])?.dispatchId);
+  });
+}
+
+test("permission proposals, questions and failures stream delivery receipts and remain actionable", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api();
+  const frames = [], abort = new AbortController();
+  t.after(() => abort.abort());
+  f.store.subscribe(undefined, async event => frames.push(event), abort.signal);
+  captureForwards(api, () => {}, () => [{ turnId: "t", item: { type: "assistant_message", text: "Continue?" } }]);
+  const p = agent("perm");
+  const eventId = f.store.add({ agentId: p.id, agentTitle: p.title, workspaceId: "ws", workspaceName: null, provider: "codex",
+    category: "permission", summary: "Review", permission: { requestId: "approve", resolved: false } }, 20);
+  f.store.proposePermission(eventId, "deny", "check first");
+  f.store.trackBotTarget({ agentId: p.id, agentTitle: p.title });
+  await h.emit("agent.permission.before", { agent: p, request: permission("approve") }, api);
+  await h.emit("agent.turn.after", { agent: agent("q"), turnId: "t", outcome: { kind: "completed" } }, api);
+  await h.emit("agent.turn.after", { agent: agent("f"), turnId: "t", outcome: { kind: "failed", error: Error("failed") } }, api);
+  await tick();
+  const persisted = new Store(f.path);
+  assert.deepEqual(persisted.state.events.map(e => e.category).sort(), ["failed", "permission", "question"]);
+  for (const card of persisted.state.events) {
+    assert.equal(card.handled, false); assert.equal(card.forwardDelivered, true);
+    const receipt = frames.find(frame => frame.type === "attention_updated" && frame.event.id === card.id && frame.event.forwardDelivered);
+    assert.ok(receipt); assert.equal(WatchStreamEventSchema.parse(receipt).event.forwardDelivered, true);
+  }
+  const request = persisted.state.events.find(e => e.id === eventId).permission;
+  assert.equal(request.resolved, false); assert.equal(request.botProposal.decision, "deny");
+});
+
+test("failed completion delivery and a callback acknowledged with auto forwarding disabled stay pending", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api();
+  const ack = deferred(), started = deferred();
+  captureForwards(api, async text => {
+    if (text.includes("offline-worker")) throw Error("offline");
+    started.resolve(); await ack.promise;
+  });
+  const done = id => h.emit("agent.turn.after", { agent: agent(id), turnId: "t", outcome: { kind: "completed" } }, api);
+  await done("offline-worker");
+  assert.equal(f.store.state.events[0].handled, false);
+  assert.notEqual(f.store.state.events[0].forwardDelivered, true);
+  f.store.trackBotTarget({ agentId: "tracked", agentTitle: "Tracked" });
+  const sending = done("tracked"); await started.promise;
+  f.settings.autoForwardToBot = false;
+  ack.resolve(); await sending;
+  const persisted = new Store(f.path);
+  assert.equal(persisted.state.events[0].forwardDelivered, true);
+  assert.equal(persisted.state.events[0].handled, false);
+  assert.equal(persisted.activeAlertRefs().length, 2);
+});
+
+test("settings load and opt-in archive historical delivered completions without a connected host or a resend", async t => {
+  const f = setup(t);
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "completed-receipts";
+  let dispose, onSettings;
+  t.after(() => {
+    dispose?.();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const path = join(dirname(f.path), "plugin-data", "completed-receipts", "state.json"), store = new Store(path);
+  const add = (serverId, turnId, extra = {}) => store.add({ serverId, agentId: "agent", agentTitle: "Agent", workspaceId: null,
+    workspaceName: null, provider: "codex", category: "completed", summary: "result", turnId, ...extra }, 20);
+  const flagged = add(null, "old", { forwardDelivered: true });
+  const indexed = add("offline", "remote");
+  store.rememberForward("offline", "agent", "turn:remote:completed");
+  const otherHost = add(null, "remote");
+  const question = add(null, "q", { category: "question", forwardDelivered: true });
+  const manual = add(null, "manual", { forwardDelivered: true }); store.mark(manual, true, "手动归档");
+  const settings = { ...f.settings, completedAutoArchiveMinutes: 0 };
+  const start = () => contribute({ addHook() {}, handle() {}, registerSettings: () => ({
+    read: async () => ({ status: "ready", values: { ...settings } }), subscribe(fn) { onSettings = fn; return () => {}; },
+  }) });
+  const read = () => new Store(path).state;
+  dispose = start(); await tick();
+  assert.equal(read().events.find(e => e.id === flagged).handled, false);
+  settings.autoForwardToBot = true;
+  onSettings({ status: "ready", values: { ...settings } });
+  const state = read();
+  for (const id of [flagged, indexed]) {
+    const e = state.events.find(e => e.id === id);
+    assert.equal(e.handled, true); assert.equal(e.forwardDelivered, true); assert.equal(e.handledNote, "已自动转交 Bot");
+  }
+  for (const id of [otherHost, question]) assert.equal(state.events.find(e => e.id === id).handled, false);
+  assert.equal(state.events.find(e => e.id === manual).handledNote, "手动归档");
+  dispose();
+  const migrated = new Store(path);
+  const coldId = migrated.add({ agentId: "agent", agentTitle: "Agent", workspaceId: null, workspaceName: null,
+    provider: "codex", category: "completed", turnId: "cold", summary: "result", forwardDelivered: true }, 20);
+  dispose = start(); await tick();
+  const cold = read();
+  assert.equal(cold.events.find(e => e.id === coldId).handledNote, "已自动转交 Bot");
+  onSettings({ status: "ready", values: { ...settings } });
+  assert.equal(read().seq, cold.seq);
+});
+
+test("cold scans archive outstanding receipts without duplicating a completion whose snapshot lost its turn ID", async t => {
+  const f = setup(t, { autoForwardToBot: true }), a = agent("worker", { requiresAttention: true }), api = f.api([a]);
+  const delivered = [];
+  let turnId = "original";
+  captureForwards(api, text => delivered.push(text), () => [{ turnId, item: { type: "assistant_message", text: "finished" } }]);
+  const first = forwardingFixture(t, f);
+  await first.emit("agent.turn.after", { agent: a, turnId, outcome: { kind: "completed" } }, api);
+  const addOld = sid => f.store.add({ serverId: sid, agentId: "old", agentTitle: "Old", workspaceId: null, workspaceName: null,
+    provider: "codex", category: "completed", turnId: "other", summary: "already delivered", forwardDelivered: true }, 20);
+  const local = addOld(null), remote = addOld("offline");
+  turnId = undefined;
+  const restored = new Store(f.path), cold = forwardingFixture(t, f, restored);
+  await cold.remote.syncAll(api);
+  assert.equal(restored.state.events.find(e => e.id === remote).handledNote, "已自动转交 Bot");
+  await cold.monitor.reconcile(api);
+  assert.equal(restored.state.events.find(e => e.id === local).handledNote, "已自动转交 Bot");
+  assert.equal(restored.state.events.filter(e => e.agentId === a.id).length, 1);
+  assert.equal(delivered.length, 1);
+});
 
 test("local hooks and reconcile replay enabled attention, stable content survives restart and category/turn changes deliver again", async t => {
   const f = setup(t), a = agent("external"), api = f.api([a]), notices = [];
@@ -240,6 +386,8 @@ test("remote seed, reconnect and durable replay share fingerprints with per-host
   await h.remote.syncAll(api);
   assert.equal(notices.length, 0);
   f.settings.autoForwardToBot = true;
+  // Cold historical completions stay silent; a fresh attention timestamp is observable.
+  a.attentionTimestamp = new Date(Date.parse(a.attentionTimestamp) + 1).toISOString();
   await h.remote.syncAll(api);
   assert.match(notices[0], /"category":"question"/);
   const cold = forwardingFixture(t, f, new Store(f.path));
@@ -256,6 +404,7 @@ test("remote seed, reconnect and durable replay share fingerprints with per-host
   assert.match(notices[2], /"serverId":"r1"/);
   assert.match(notices[3], /"serverId":null/);
   a.pendingPermissions = []; turnId = "another"; text = "finished";
+  a.attentionTimestamp = new Date().toISOString();
   await cold.remote.syncAll(api);
   assert.match(notices.at(-1), /"category":"completed"/);
 });
@@ -392,7 +541,7 @@ test("overlapping observers deliver once and a disable while awaiting identity c
   assert.equal(sends.length, 1);
 });
 
-test("a cold local scan discovers missed attention and ignores read permissions, helpers and duty agents", async t => {
+test("a cold local scan seeds history silently and later attention ignores read permissions, helpers and duty agents", async t => {
   const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), messages = [];
   const a = agent("question", { requiresAttention: true, attentionReason: "finished" });
   const records = [a, agent("hidden", { background: true }), agent("child", { labels: { "paseo.parent-agent-id": "parent" } }),
@@ -401,6 +550,9 @@ test("a cold local scan discovers missed attention and ignores read permissions,
   for (const source of records.slice(1, -1)) source.pendingPermissions = [permission("p")];
   const api = f.api(records);
   captureForwards(api, text => messages.push(text), () => [{ turnId: "missed", item: { type: "assistant_message", text: "Continue?" } }]);
+  await h.monitor.reconcile(api);
+  assert.equal(messages.length, 0);
+  a.attentionTimestamp = new Date().toISOString();
   await h.monitor.reconcile(api);
   assert.equal(messages.length, 1); assert.match(messages[0], /"category":"question"/);
   await h.emit("agent.turn.after", { agent: a, turnId: "missed", outcome: { kind: "completed" } }, api);
@@ -1235,7 +1387,7 @@ test("a timed-out active read retains the channel, last good data and seed, and 
   assert.equal(f.remote.isSnapshotFresh(), false);
   assert.deepEqual(f.remote.getCachedRemoteActiveAgents(), previous);
   assert.equal(f.remote.getHosts().find(h => h.serverId === "slow").running, 1);
-  assert.equal(f.remote.seededHosts.has("slow"), true);
+  assert.ok(f.store.hostLastSeen("slow"));
   late.resolve({ entries: [], pageInfo: { hasMore: false } });
   failure = "timeout";
   for (const delay of [15_000, 30_000, 60_000, 60_000]) {
@@ -1309,7 +1461,7 @@ test("only confirmed channel loss, offline directory entries or an aborted owner
   assert.deepEqual([opens, disposals], [2, 2]);
   assert.deepEqual(f.remote.getCachedRemoteActiveAgents(), []);
   assert.deepEqual(f.remote.getWorkspaces(), []);
-  assert.equal(f.remote.seededHosts.has("r1"), false);
+  assert.ok(f.store.hostLastSeen("r1"), "offline cache eviction retains the durable baseline");
   host.status = "online"; await sync();
   assert.deepEqual([opens, disposals], [3, 2]);
   owner.abort();
@@ -1539,11 +1691,30 @@ test("memory tools use bot source, validate access, and append non-waking v1 CRU
   assert.equal(capped.isError, true); assert.match(capped.text, /80 条上限/);
 });
 
+test("media tools are bot-scoped, require an explicit fetch call and return the standard display block", async t => {
+  const f = setup(t), api = f.api(), calls = [];
+  const media = { list: async input => { calls.push(["list", input]); return { references: [{ path: "/work/image.png" }] }; },
+    fetch: async input => { calls.push(["fetch", input]); return { path: "/cache/image.png", block: '```fanframe-media\n{"path":"/cache/image.png","title":"image"}\n```' }; } };
+  const bot = new DutyBot(f.store, () => f.settings, f.monitor, f.actions, f.remote, media);
+  t.after(() => bot.dispose()); bot.register(f.server, () => {});
+  const tools = await f.tools(api), list = tools.get("watch_list_media"), fetch = tools.get("watch_fetch_media");
+  assert.ok(list); assert.ok(fetch);
+  const discovery = await execute(list, { eventId: "event" }, f.ctx(api));
+  assert.equal(discovery.structuredContent.references.length, 1); assert.equal(calls.length, 1); assert.equal(calls[0][0], "list");
+  const result = await execute(fetch, { path: "/work/image.png", serverId: "remote", agentId: "agent" }, f.ctx(api));
+  assert.match(result.text, /^```fanframe-media\n/); assert.equal(calls[1][1].serverId, "remote");
+  const aborted = new AbortController(); aborted.abort();
+  for (const tool of [list, fetch]) for (const ctx of [{ ...f.ctx(api), agent: agent("intruder") }, { ...f.ctx(api), signal: aborted.signal }]) {
+    assert.equal((await execute(tool, { path: "/work/image.png", agentId: "agent" }, ctx)).isError, true);
+  }
+  assert.equal(calls.length, 2);
+});
+
 test("monitor exact watch whitelist includes memory/patrol tools and retains ambiguous-name safeguards", async t => {
   const f = setup(t), api = f.api(), decisions = [], base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
   f.monitor.register(f.server, Promise.resolve());
-  for (const tool of ["watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol"]) {
+  for (const tool of ["watch_list_media", "watch_fetch_media", "watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol"]) {
     for (const prefix of ["", "mcp__paseo__", "mcp__paseo_watch__", "paseo-watch:"]) {
       const name = prefix + tool;
       await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: name, kind: "tool", name, title: "Memory", detail: { type: "plain_text" } } }, api);

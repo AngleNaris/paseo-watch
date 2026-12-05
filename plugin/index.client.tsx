@@ -1,6 +1,7 @@
 import type {
   PluginClientContext,
   PluginSidebarItemProps,
+  PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
 import { STARGAZE_SVG_ICON } from "./client/stargazeIcon";
@@ -109,12 +110,34 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const openWatchSettings = () => {
+    try {
+      client.openSettings("watch-settings");
+    } catch {
+      // Ignore if host settings screen is temporarily unavailable.
+    }
+  };
+
   const webTopTabs = mountWebTopTabs({
+    supportsSplit: true,
     onSelectBot: () => {
       void openWatchWorkspace();
     },
     onSelectQueue: () => {
       openQueueScreen();
+    },
+    onOpenSettings: openWatchSettings,
+    onSplitModeChange: (ctx) => {
+      if (ctx.splitActive && ctx.mode === "bot" && ctx.botWorkspaceId) {
+        try {
+          client.openPanel("watch-queue-dock", {
+            workspaceId: ctx.botWorkspaceId,
+            location: "explorer",
+          });
+        } catch {
+          // Host explorer panel may still be mounting; retry on next layout sync.
+        }
+      }
     },
   });
 
@@ -246,7 +269,22 @@ export default function contribute(client: PluginClientContext) {
     return (
       <WatchQueuePanel
         {...props}
+        onOpenSettings={openWatchSettings}
         onRegisterDirectBotOpener={registerDirectBotOpener}
+      />
+    );
+  }
+
+  function BoundWatchQueueDockPanel(props: PluginWorkspacePanelProps) {
+    return (
+      <WatchQueuePanel
+        theme={props.theme}
+        host={props.host}
+        layout={props.layout}
+        navigation={props.navigation}
+        params={{ workspaceId: props.workspaceId }}
+        dockMode
+        onOpenSettings={openWatchSettings}
       />
     );
   }
@@ -266,6 +304,13 @@ export default function contribute(client: PluginClientContext) {
       id: "watch-queue",
       title: "待关注",
       Component: BoundWatchQueuePanel,
+    }),
+    client.addWorkspacePanel({
+      id: "watch-queue-dock",
+      title: "待关注",
+      icon: STARGAZE_SVG_ICON,
+      locations: ["explorer"],
+      Component: BoundWatchQueueDockPanel,
     }),
     client.addScreen({
       id: "watchtower",

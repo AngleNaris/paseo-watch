@@ -1,6 +1,4 @@
 /// <reference types="node" />
-import { open as openFile, realpath } from "node:fs/promises";
-import { basename, extname, isAbsolute, relative } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -21,6 +19,8 @@ import {
   watchSettings,
   WatchSettingsSchema,
 } from "./shared/contracts";
+import { WatchMedia } from "./server/media";
+import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc } from "./shared/media";
 import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
@@ -93,6 +93,7 @@ export default function contribute(server: PluginServerContext) {
     const previouslyForwarding = values.autoForwardToBot;
     values = state.values;
     store.trim(values.maxEvents);
+    if (values.autoForwardToBot) store.archiveForwardedCompletions();
     store.expireCompleted(values.completedAutoArchiveMinutes);
     if (!previouslyForwarding && values.autoForwardToBot) syncAttention?.();
     const current = store.config(values);
@@ -118,7 +119,8 @@ export default function contribute(server: PluginServerContext) {
   const remoteHosts = new RemoteHostWatcher(store, () => values, forwardToBot);
   const monitor = new Monitor(store, () => values, forwardToBot);
   const actions = new Actions(store, monitor, remoteHosts, () => values);
-  const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts);
+  const media = new WatchMedia(store, () => values, remoteHosts);
+  const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts, media);
   botRef = bot;
 
   // Hooks and agent tools receive the plugin process's API (independent of UI subscriptions).
@@ -274,170 +276,30 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  const MEDIA_MIME_MAP: Record<string, { kind: "image" | "video" | "audio" | "pdf"; mime: string; maxBytes: number }> = {
-    ".png": { kind: "image", mime: "image/png", maxBytes: 12 * 1024 * 1024 },
-    ".jpg": { kind: "image", mime: "image/jpeg", maxBytes: 12 * 1024 * 1024 },
-    ".jpeg": { kind: "image", mime: "image/jpeg", maxBytes: 12 * 1024 * 1024 },
-    ".webp": { kind: "image", mime: "image/webp", maxBytes: 12 * 1024 * 1024 },
-    ".gif": { kind: "image", mime: "image/gif", maxBytes: 12 * 1024 * 1024 },
-    ".bmp": { kind: "image", mime: "image/bmp", maxBytes: 12 * 1024 * 1024 },
-    ".svg": { kind: "image", mime: "image/svg+xml", maxBytes: 4 * 1024 * 1024 },
-    ".avif": { kind: "image", mime: "image/avif", maxBytes: 12 * 1024 * 1024 },
-    ".mp4": { kind: "video", mime: "video/mp4", maxBytes: 20 * 1024 * 1024 },
-    ".webm": { kind: "video", mime: "video/webm", maxBytes: 20 * 1024 * 1024 },
-    ".mov": { kind: "video", mime: "video/quicktime", maxBytes: 20 * 1024 * 1024 },
-    ".m4v": { kind: "video", mime: "video/x-m4v", maxBytes: 20 * 1024 * 1024 },
-    ".mp3": { kind: "audio", mime: "audio/mpeg", maxBytes: 20 * 1024 * 1024 },
-    ".wav": { kind: "audio", mime: "audio/wav", maxBytes: 20 * 1024 * 1024 },
-    ".ogg": { kind: "audio", mime: "audio/ogg", maxBytes: 20 * 1024 * 1024 },
-    ".m4a": { kind: "audio", mime: "audio/mp4", maxBytes: 20 * 1024 * 1024 },
-    ".flac": { kind: "audio", mime: "audio/flac", maxBytes: 20 * 1024 * 1024 },
-    ".pdf": { kind: "pdf", mime: "application/pdf", maxBytes: 20 * 1024 * 1024 },
-  };
-
-  function normalizeMediaFilePath(raw: string): string {
-    let p = raw.trim().split(/[?#]/)[0] ?? "";
-    if (/^file:\/\//i.test(p)) {
-      p = p.replace(/^file:\/\//i, "");
-      if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);
-      try { p = decodeURIComponent(p); } catch { /* ignore */ }
-    }
-    return p;
-  }
-
-  const isWithinCanonicalRoot = (resolvedFile: string, resolvedRoot: string): boolean => {
-    const caseInsensitive = process.platform === "win32";
-    const fileCmp = caseInsensitive ? resolvedFile.toLowerCase() : resolvedFile;
-    const rootCmp = caseInsensitive ? resolvedRoot.toLowerCase() : resolvedRoot;
-    const rel = relative(rootCmp, fileCmp);
-    if (!rel) return false;
-    return rel !== ".." && !rel.startsWith("..\\") && !rel.startsWith("../") && !isAbsolute(rel);
-  };
-
-  // Mirror FanFrame's workspace-root + extraAllowedDirs + opt-in allowAllPaths media access containment.
-  server.handle(readMediaRpc, async ({ path: rawPath, serverId, agentId, eventId }, { paseo }) => {
+  server.handle(fetchMediaRpc, async (input, { paseo }) => {
     await ready;
-    const ev = eventId ? store.state.events.find(e => e.id === eventId) : undefined;
-    if (await remoteHosts.normalizeHost(paseo, serverId) || await remoteHosts.normalizeHost(paseo, ev?.serverId)) {
-      return { ok: false, error: "该媒体文件位于远程主机，请点击“打开原对话”查看" };
-    }
-    const cleanPath = normalizeMediaFilePath(rawPath);
-    if (!isAbsolute(cleanPath)) {
-      return { ok: false, error: "媒体路径必须为绝对路径" };
-    }
-    const ext = extname(cleanPath).toLowerCase();
-    const spec = MEDIA_MIME_MAP[ext];
-    if (!spec) {
-      return { ok: false, error: `暂不支持内嵌预览该文件类型 (${ext || "未知"})` };
-    }
-
-    let resolvedFile: string;
-    if (values.mediaAllowAllPaths === true) {
-      try {
-        resolvedFile = await realpath(cleanPath);
-      } catch {
-        return { ok: false, error: "无法读取媒体文件：文件不存在或无访问权限" };
-      }
-    } else {
-      const targetAgentId = ev?.agentId ?? agentId ?? null;
-      const targetWorkspaceId = ev?.workspaceId ?? null;
-
-      const candidateRoots: string[] = [];
-      if (targetAgentId) {
-        const agentRef = paseo.agents.ref(targetAgentId);
-        let cwd = agentRef.cwd;
-        if (!cwd) {
-          const refreshed = await agentRef.refresh().catch(() => null);
-          cwd = refreshed?.agent.cwd ?? agentRef.cwd;
-        }
-        if (cwd) candidateRoots.push(cwd);
-      }
-      if (candidateRoots.length === 0 && targetWorkspaceId) {
-        const ws = await paseo.workspaces.ref(targetWorkspaceId).refresh().catch(() => null);
-        if (ws?.workspaceDirectory) candidateRoots.push(ws.workspaceDirectory);
-      }
-      for (const dir of values.mediaExtraAllowedDirs ?? []) {
-        const normalized = normalizeMediaFilePath(dir);
-        if (normalized && isAbsolute(normalized)) candidateRoots.push(normalized);
-      }
-
-      if (candidateRoots.length === 0) {
-        return {
-          ok: false,
-          blocked: true,
-          error: "无法校验该对话的工作区目录，请在观星台设置中配置允许的额外目录",
-        };
-      }
-
-      const canonicalRoots: string[] = [];
-      for (const root of candidateRoots) {
-        try {
-          canonicalRoots.push(await realpath(root));
-        } catch {
-          // Ignore inaccessible roots.
-        }
-      }
-      if (canonicalRoots.length === 0) {
-        return { ok: false, blocked: true, error: "无法解析可访问的工作区根目录" };
-      }
-
-      try {
-        resolvedFile = await realpath(cleanPath);
-      } catch {
-        const lexicallyAllowed = candidateRoots.some(root => isWithinCanonicalRoot(cleanPath, root));
-        if (!lexicallyAllowed) {
-          return {
-            ok: false,
-            blocked: true,
-            error: "该文件位于当前工作区外，可在观星台设置中将其目录加入白名单后预览",
-          };
-        }
-        return { ok: false, error: "无法读取媒体文件：文件不存在或无访问权限" };
-      }
-
-      if (!canonicalRoots.some(root => isWithinCanonicalRoot(resolvedFile, root))) {
-        return {
-          ok: false,
-          blocked: true,
-          error: "该文件位于当前工作区外，可在观星台设置中将其目录加入白名单后预览",
-        };
-      }
-    }
-
-    let handle: Awaited<ReturnType<typeof openFile>> | null = null;
+    return media.fetch(input, paseo);
+  });
+  server.handle(inspectMediaRpc, async (input, { paseo }) => {
+    await ready;
+    return media.inspect(input, paseo);
+  });
+  server.handle(readMediaChunkRpc, async (input, { paseo }) => {
+    await ready;
+    return media.chunk(input, paseo);
+  });
+  // Backward-compatible RPC for older clients, sharing the strict file policy.
+  server.handle(readMediaRpc, async (input, { paseo }) => {
+    await ready;
     try {
-      handle = await openFile(resolvedFile, "r");
-      const st = await handle.stat();
-      if (!st.isFile()) return { ok: false, error: "目标不是有效文件" };
-      if (st.size > spec.maxBytes) {
-        return {
-          ok: false,
-          kind: spec.kind,
-          mime: spec.mime,
-          name: basename(resolvedFile),
-          error: `文件较大 (${(st.size / 1024 / 1024).toFixed(1)} MB)，请打开原对话查看`,
-        };
+      const info = await media.inspect(input, paseo);
+      if (info.size > 20 * 1024 * 1024) return { ok: false, error: "请更新客户端以分片加载大文件" };
+      const chunks: Uint8Array[] = [];
+      for (let offset = 0; offset < info.size; offset += 512 * 1024) {
+        chunks.push(await media.chunk({ ...input, version: info.version, offset, length: Math.min(512 * 1024, info.size - offset) }, paseo));
       }
-      const buf = Buffer.alloc(st.size);
-      let offset = 0;
-      while (offset < st.size) {
-        const { bytesRead } = await handle.read(buf, offset, st.size - offset, offset);
-        if (bytesRead <= 0) break;
-        offset += bytesRead;
-      }
-      const exact = offset === st.size ? buf : buf.subarray(0, offset);
-      return {
-        ok: true,
-        kind: spec.kind,
-        mime: spec.mime,
-        name: basename(resolvedFile),
-        dataBase64: exact.toString("base64"),
-      };
-    } catch (err) {
-      return { ok: false, error: `无法读取媒体文件：${errorText(err)}` };
-    } finally {
-      await handle?.close().catch(() => {});
-    }
+      return { ok: true, kind: info.kind, mime: info.mime, name: info.title, dataBase64: Buffer.concat(chunks).toString("base64") };
+    } catch (err) { return { ok: false, blocked: true, error: errorText(err) }; }
   });
 
   server.handle(watchEventsSubscription, ({ sinceSeq }, context) => {
@@ -468,7 +330,7 @@ export default function contribute(server: PluginServerContext) {
     void context.push({ type: "counts", seq: store.state.seq, counts: store.counts(), activeEvents: store.activeAlertRefs() }).catch(() => {});
   });
 
-  return () => {
+  return async () => {
     clearInterval(reconcileTimer);
     bot.dispose();
     dutyApi = null;
@@ -478,5 +340,6 @@ export default function contribute(server: PluginServerContext) {
     liveSessions.clear();
     remoteHosts.dispose();
     cleanupSettings();
+    await media.dispose();
   };
 }

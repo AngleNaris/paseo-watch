@@ -54,6 +54,8 @@ import {
 } from "./web";
 
 export interface WatchQueuePanelProps extends PluginScreenProps {
+  dockMode?: boolean;
+  onOpenSettings?: () => void;
   onRegisterDirectBotOpener?: (fn: ((agentId: string) => void) | null) => void;
 }
 
@@ -77,6 +79,8 @@ export function WatchQueuePanel({
   host,
   layout,
   navigation,
+  dockMode = false,
+  onOpenSettings,
   onRegisterDirectBotOpener,
 }: WatchQueuePanelProps) {
   const toast = useToast();
@@ -206,7 +210,7 @@ export function WatchQueuePanel({
   }, []);
 
   useEffect(() => {
-    if (!onRegisterDirectBotOpener) return;
+    if (!onRegisterDirectBotOpener || dockMode) return;
     if (navigation?.openAgent) {
       onRegisterDirectBotOpener((agentId: string) => {
         navigation.openAgent({ agentId, serverId: host.id, focusHost: true });
@@ -217,7 +221,7 @@ export function WatchQueuePanel({
     return () => {
       onRegisterDirectBotOpener(null);
     };
-  }, [host.id, navigation, onRegisterDirectBotOpener]);
+  }, [dockMode, host.id, navigation, onRegisterDirectBotOpener]);
 
   // Allow pasting screenshots/files directly into the inline card reply composer on web.
   useEffect(() => {
@@ -645,6 +649,15 @@ export function WatchQueuePanel({
         onPress={() => setPersonaOpen(true)}
       />
 
+      {onOpenSettings ? (
+        <IconTooltipButton
+          theme={theme}
+          icon="Settings"
+          tooltip="观星台设置（自动转发 / 代审批 / 记忆 / 媒体目录）"
+          onPress={onOpenSettings}
+        />
+      ) : null}
+
       {handledCount > 0 ? (
         <IconTooltipButton
           theme={theme}
@@ -671,9 +684,48 @@ export function WatchQueuePanel({
     </View>
   );
 
+  const dropdownTop = dockMode ? 79 : webTopTabsActive ? 41 : 83;
+
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-      {!webTopTabsActive ? (
+    <View
+      testID={dockMode ? "paseo-watch-queue-dock" : "paseo-watch-queue-root"}
+      style={[styles.root, { backgroundColor: theme.colors.surface0 }]}
+    >
+      {dockMode ? (
+        <View
+          testID="paseo-watch-dock-header"
+          style={[
+            styles.dockHeader,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.dockHeaderLeft}>
+            <Icon name="Bell" size={14} color={theme.colors.foregroundMuted} />
+            <Text style={[styles.dockHeaderTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
+              待关注
+            </Text>
+            {unreadCount > 0 ? (
+              <View
+                style={[
+                  styles.dockCountBadge,
+                  {
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text style={[styles.dockCountText, { color: theme.colors.foreground }]}>
+                  {unreadCount > 99 ? "99+" : String(unreadCount)}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          {toolbarActionsEl}
+        </View>
+      ) : !webTopTabsActive ? (
         <View
           style={[
             styles.viewTabBar,
@@ -822,11 +874,11 @@ export function WatchQueuePanel({
             : null}
         </View>
 
-        {webTopTabsActive ? toolbarActionsEl : null}
+        {!dockMode && webTopTabsActive ? toolbarActionsEl : null}
       </View>
 
       {openDropdown ? (
-        <View style={[styles.dropdownOverlay, { top: webTopTabsActive ? 41 : 83 }]}>
+        <View style={[styles.dropdownOverlay, { top: dropdownTop }]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭下拉菜单"
@@ -1568,6 +1620,37 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     minWidth: 0,
+  },
+  dockHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    height: 40,
+    paddingHorizontal: 12,
+    borderBottomWidth: 1,
+    gap: 8,
+    zIndex: 30,
+  },
+  dockHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  dockHeaderTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  dockCountBadge: {
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  dockCountText: {
+    fontSize: 11,
+    fontWeight: "600",
   },
   viewTabBar: {
     flexDirection: "row",

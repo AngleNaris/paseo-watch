@@ -1,7 +1,15 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type ViewStyle,
+} from "react-native";
 import type { WatchEventItem } from "../shared/contracts";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { WatchRichContent, buildTailPreview, parseWatchRichContent } from "./WatchMediaBlock";
@@ -9,6 +17,91 @@ import { formatRelativeTime, getCategoryPresentation } from "./watchTypes";
 import { blurActiveWebElement, stabilizeCardToggleScroll } from "./web";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const NO_OUTLINE_WEB =
+  Platform.OS === "web"
+    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
+    : undefined;
+
+function CardActionButton({
+  icon,
+  label,
+  accessibilityLabel,
+  variant = "neutral",
+  muted = false,
+  disabled = false,
+  loading = false,
+  onPress,
+  theme,
+}: {
+  icon: string;
+  label: string;
+  accessibilityLabel: string;
+  variant?: "accent" | "danger" | "neutral";
+  muted?: boolean;
+  disabled?: boolean;
+  loading?: boolean;
+  onPress: () => void;
+  theme: PluginTheme;
+}) {
+  const [active, setActive] = useState(false);
+
+  const bg =
+    variant === "accent"
+      ? theme.colors.accent
+      : active
+        ? theme.colors.surface2
+        : theme.colors.surface0;
+  const borderColor =
+    variant === "accent"
+      ? theme.colors.accent
+      : variant === "danger"
+        ? active
+          ? theme.colors.statusDanger
+          : theme.colors.border
+        : active
+          ? theme.colors.foregroundMuted
+          : theme.colors.border;
+  const ink =
+    variant === "accent"
+      ? theme.colors.accentForeground
+      : variant === "danger"
+        ? theme.colors.statusDanger
+        : muted && !active
+          ? theme.colors.foregroundMuted
+          : theme.colors.foreground;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onHoverIn={() => setActive(true)}
+      onHoverOut={() => setActive(false)}
+      onFocus={() => setActive(true)}
+      onBlur={() => setActive(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.actionButton,
+        NO_OUTLINE_WEB,
+        {
+          backgroundColor: bg,
+          borderColor,
+          opacity: disabled ? 0.52 : pressed ? 0.78 : 1,
+        },
+      ]}
+    >
+      {loading ? (
+        <ActivityIndicator size="small" color={ink} />
+      ) : (
+        <Icon name={icon} size={13} color={ink} />
+      )}
+      <Text style={[styles.actionButtonText, { color: ink }]} numberOfLines={1}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
 
 export interface EventCardProps {
   event: WatchEventItem;
@@ -46,6 +139,7 @@ export function EventCard({
   onOpenAgent,
 }: EventCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const [collapseActive, setCollapseActive] = useState(false);
   const cardRef = useRef<unknown>(null);
 
   const handleToggleExpand = useCallback(() => {
@@ -61,9 +155,10 @@ export function EventCard({
 
   const fullContent = useMemo(() => {
     const parts: string[] = [];
-    const primaryBody = (event.detail && event.detail.trim().length >= event.summary.trim().length
-      ? event.detail
-      : event.summary
+    const primaryBody = (
+      event.detail && event.detail.trim().length >= event.summary.trim().length
+        ? event.detail
+        : event.summary
     ).trim();
     if (event.permission?.title && event.permission.title.trim() !== primaryBody) {
       parts.push(event.permission.title.trim());
@@ -107,24 +202,16 @@ export function EventCard({
     const raw = event.agentTitle.trim();
     const wsFallback = event.workspaceName?.trim() || "";
     if (!raw || UUID_RE.test(raw)) return wsFallback || "未命名对话";
-    // Strip legacy "<workspace> · <provider>" fallback if stored in older events.
     if (event.provider && raw.endsWith(` · ${event.provider}`)) {
-      const stripped = raw.slice(0, -(` · ${event.provider}`).length).trim();
+      const stripped = raw.slice(0, -` · ${event.provider}`.length).trim();
       if (stripped) return stripped;
     }
     return raw;
   }, [event.agentTitle, event.provider, event.workspaceName]);
 
-  const locationLabel = useMemo(() => {
-    const hostText = event.hostLabel?.trim() || defaultHostLabel?.trim() || "";
-    const wsText = event.workspaceName?.trim() || "";
-    // Avoid duplicating identical text on both lines if workspaceName is already the main title.
-    const showWs = Boolean(wsText && wsText !== displayConversationTitle);
-    if (hostText && showWs) return `${hostText} / ${wsText}`;
-    if (hostText) return hostText;
-    if (showWs) return wsText;
-    return "";
-  }, [defaultHostLabel, displayConversationTitle, event.hostLabel, event.workspaceName]);
+  const hostText = event.hostLabel?.trim() || defaultHostLabel?.trim() || "";
+  const wsText = event.workspaceName?.trim() || "";
+  const showWs = Boolean(wsText && wsText !== displayConversationTitle);
 
   const isSelected = isReplySelected || isBotFocused;
   const pendingPermission =
@@ -136,7 +223,6 @@ export function EventCard({
   const botProposal = pendingPermission ? event.permission?.botProposal : undefined;
 
   const permissionTag = event.permission?.toolName || event.permission?.kind || null;
-
   const relativeTime = formatRelativeTime(event.createdAt);
 
   return (
@@ -147,8 +233,8 @@ export function EventCard({
         {
           backgroundColor: isSelected ? theme.colors.surface1 : theme.colors.surface0,
           borderBottomColor: theme.colors.border,
-          paddingHorizontal: compact ? 12 : 16,
-          paddingVertical: compact ? 12 : 14,
+          paddingHorizontal: compact ? 12 : 14,
+          paddingVertical: compact ? 11 : 13,
           opacity: event.handled && !isSelected ? 0.68 : 1,
         },
       ]}
@@ -164,20 +250,20 @@ export function EventCard({
               },
             ]}
           >
-            <Icon name={presentation.icon} size={13} color={presentation.color} />
-            <Text style={[styles.categoryLabel, { color: presentation.color }]}>
+            <Icon name={presentation.icon} size={12} color={presentation.color} />
+            <Text style={[styles.categoryLabel, { color: presentation.color }]} numberOfLines={1}>
               {presentation.label}
             </Text>
           </View>
 
-          {locationLabel ? (
-            <View style={styles.locationRow}>
-              <Icon name="Server" size={12} color={theme.colors.foregroundMuted} />
+          {!event.handled && event.forwardDelivered ? (
+            <View style={styles.forwardedInline}>
+              <Icon name="Bot" size={11} color={theme.colors.foregroundMuted} />
               <Text
-                style={[styles.locationText, { color: theme.colors.foregroundMuted }]}
+                style={[styles.forwardedText, { color: theme.colors.foregroundMuted }]}
                 numberOfLines={1}
               >
-                {locationLabel}
+                已转交
               </Text>
             </View>
           ) : null}
@@ -197,27 +283,59 @@ export function EventCard({
         </View>
       </View>
 
-      <View style={styles.titleRow}>
-        <Text
-          style={[styles.agentTitle, { color: theme.colors.foreground }]}
-          numberOfLines={1}
-        >
-          {displayConversationTitle}
-        </Text>
-        {permissionTag ? (
+      <View style={styles.titleBlock}>
+        <View style={styles.titleRow}>
           <Text
-            style={[
-              styles.permToolTag,
-              {
-                color: theme.colors.foregroundMuted,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-              },
-            ]}
-            numberOfLines={1}
+            style={[styles.agentTitle, { color: theme.colors.foreground }]}
+            numberOfLines={2}
           >
-            {permissionTag}
+            {displayConversationTitle}
           </Text>
+          {permissionTag ? (
+            <Text
+              style={[
+                styles.permToolTag,
+                {
+                  color: theme.colors.foregroundMuted,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                },
+              ]}
+              numberOfLines={1}
+            >
+              {permissionTag}
+            </Text>
+          ) : null}
+        </View>
+
+        {hostText || showWs ? (
+          <View style={styles.locationRow}>
+            {hostText ? (
+              <View style={styles.locationPair}>
+                <Icon name="Server" size={11} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={[styles.locationText, { color: theme.colors.foregroundMuted }]}
+                  numberOfLines={1}
+                >
+                  {hostText}
+                </Text>
+              </View>
+            ) : null}
+            {hostText && showWs ? (
+              <Text style={[styles.locationSep, { color: theme.colors.foregroundMuted }]}>/</Text>
+            ) : null}
+            {showWs ? (
+              <View style={styles.locationPair}>
+                <Icon name="Folder" size={11} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={[styles.locationText, { color: theme.colors.foregroundMuted }]}
+                  numberOfLines={1}
+                >
+                  {wsText}
+                </Text>
+              </View>
+            ) : null}
+          </View>
         ) : null}
       </View>
 
@@ -227,37 +345,66 @@ export function EventCard({
             style={[
               styles.detailContainer,
               {
-                backgroundColor: theme.colors.surface1,
+                backgroundColor: theme.colors.surface0,
                 borderColor: theme.colors.border,
               },
             ]}
           >
-            <View style={[styles.detailTopBar, { borderBottomColor: theme.colors.border }]}>
+            <View
+              style={[
+                styles.detailTopBar,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderBottomColor: theme.colors.border,
+                },
+              ]}
+            >
               <Text style={[styles.detailTopLabel, { color: theme.colors.foregroundMuted }]}>
                 完整回复
               </Text>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="收起完整回复"
+                onHoverIn={() => setCollapseActive(true)}
+                onHoverOut={() => setCollapseActive(false)}
+                onFocus={() => setCollapseActive(true)}
+                onBlur={() => setCollapseActive(false)}
                 onPress={handleToggleExpand}
                 style={({ pressed }) => [
                   styles.detailCollapseBtn,
+                  NO_OUTLINE_WEB,
                   { opacity: pressed ? 0.72 : 1 },
                 ]}
               >
-                <Icon name="ChevronUp" size={13} color={theme.colors.foregroundMuted} />
-                <Text style={[styles.detailCollapseText, { color: theme.colors.foregroundMuted }]}>
+                <Icon
+                  name="ChevronUp"
+                  size={12}
+                  color={collapseActive ? theme.colors.foreground : theme.colors.foregroundMuted}
+                />
+                <Text
+                  style={[
+                    styles.detailCollapseText,
+                    {
+                      color: collapseActive
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
                   收起
                 </Text>
               </Pressable>
             </View>
-            <WatchRichContent
-              content={fullContent || event.summary}
-              serverId={event.serverId}
-              agentId={event.agentId}
-              eventId={event.id}
-              theme={theme}
-            />
+            <View style={styles.detailBody}>
+              <WatchRichContent
+                requireConsent
+                content={fullContent || event.summary}
+                serverId={event.serverId}
+                agentId={event.agentId}
+                eventId={event.id}
+                theme={theme}
+              />
+            </View>
           </View>
         </View>
       ) : (
@@ -282,18 +429,15 @@ export function EventCard({
           style={[
             styles.proposalBox,
             {
-              backgroundColor: theme.colors.surface0,
-              borderColor:
-                botProposal.decision === "allow"
-                  ? theme.colors.statusSuccess
-                  : theme.colors.statusDanger,
+              backgroundColor: isSelected ? theme.colors.surface0 : theme.colors.surface1,
+              borderColor: theme.colors.border,
             },
           ]}
         >
           <View style={styles.proposalHeader}>
             <Icon
               name="Bot"
-              size={13}
+              size={12}
               color={
                 botProposal.decision === "allow"
                   ? theme.colors.statusSuccess
@@ -310,10 +454,11 @@ export function EventCard({
                       : theme.colors.statusDanger,
                 },
               ]}
+              numberOfLines={1}
             >
               {botProposal.decision === "allow"
-                ? "Bot 审批提案：建议批准（待你点击确认）"
-                : "Bot 审批提案：建议拒绝（待你点击确认）"}
+                ? "Bot 建议批准 · 待确认"
+                : "Bot 建议拒绝 · 待确认"}
             </Text>
           </View>
           {botProposal.reason ? (
@@ -334,57 +479,27 @@ export function EventCard({
         <View style={styles.primaryActions}>
           {pendingPermission ? (
             <>
-              <Pressable
-                accessibilityRole="button"
+              <CardActionButton
+                icon="Check"
+                label={botProposal?.decision === "allow" ? "确认批准" : "批准"}
                 accessibilityLabel="批准该权限请求"
+                variant="accent"
                 disabled={resolvingDecision !== null}
+                loading={resolvingDecision === "allow"}
                 onPress={() => onResolvePermission(event, "allow")}
-                style={({ pressed }) => [
-                  styles.actionButton,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderColor: theme.colors.accent,
-                    opacity: resolvingDecision !== null ? 0.55 : pressed ? 0.85 : 1,
-                  },
-                ]}
-              >
-                {resolvingDecision === "allow" ? (
-                  <ActivityIndicator size="small" color={theme.colors.accentForeground} />
-                ) : (
-                  <Icon name="Check" size={14} color={theme.colors.accentForeground} />
-                )}
-                <Text
-                  style={[styles.actionButtonText, { color: theme.colors.accentForeground }]}
-                >
-                  {botProposal?.decision === "allow" ? "确认批准" : "批准"}
-                </Text>
-              </Pressable>
+                theme={theme}
+              />
 
-              <Pressable
-                accessibilityRole="button"
+              <CardActionButton
+                icon="X"
+                label={botProposal?.decision === "deny" ? "确认拒绝" : "拒绝"}
                 accessibilityLabel="拒绝该权限请求"
+                variant="danger"
                 disabled={resolvingDecision !== null}
+                loading={resolvingDecision === "deny"}
                 onPress={() => onResolvePermission(event, "deny")}
-                style={({ pressed }) => [
-                  styles.actionButton,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.statusDanger,
-                    opacity: resolvingDecision !== null ? 0.55 : pressed ? 0.8 : 1,
-                  },
-                ]}
-              >
-                {resolvingDecision === "deny" ? (
-                  <ActivityIndicator size="small" color={theme.colors.statusDanger} />
-                ) : (
-                  <Icon name="X" size={14} color={theme.colors.statusDanger} />
-                )}
-                <Text
-                  style={[styles.actionButtonText, { color: theme.colors.statusDanger }]}
-                >
-                  {botProposal?.decision === "deny" ? "确认拒绝" : "拒绝"}
-                </Text>
-              </Pressable>
+                theme={theme}
+              />
             </>
           ) : resolvedDecision ? (
             <View
@@ -392,13 +507,13 @@ export function EventCard({
                 styles.resolvedPill,
                 {
                   borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface0,
+                  backgroundColor: theme.colors.surface1,
                 },
               ]}
             >
               <Icon
                 name={resolvedDecision === "allow" ? "Check" : "X"}
-                size={13}
+                size={12}
                 color={
                   resolvedDecision === "allow"
                     ? theme.colors.statusSuccess
@@ -421,77 +536,24 @@ export function EventCard({
             </View>
           ) : null}
 
-          <Pressable
-            accessibilityRole="button"
+          <CardActionButton
+            icon="CornerDownLeft"
+            label="回复"
             accessibilityLabel={`直接回复 ${event.agentTitle}`}
+            variant={isReplySelected ? "accent" : "neutral"}
             onPress={() => onReplyTarget(event)}
-            style={({ pressed }) => [
-              styles.actionButton,
-              {
-                backgroundColor: isReplySelected
-                  ? theme.colors.accent
-                  : theme.colors.surface0,
-                borderColor: isReplySelected ? theme.colors.accent : theme.colors.border,
-                opacity: pressed ? 0.8 : 1,
-              },
-            ]}
-          >
-            <Icon
-              name="CornerDownLeft"
-              size={14}
-              color={
-                isReplySelected ? theme.colors.accentForeground : theme.colors.foreground
-              }
-            />
-            <Text
-              style={[
-                styles.actionButtonText,
-                {
-                  color: isReplySelected
-                    ? theme.colors.accentForeground
-                    : theme.colors.foreground,
-                },
-              ]}
-            >
-              回复
-            </Text>
-          </Pressable>
+            theme={theme}
+          />
 
-          <Pressable
-            accessibilityRole="button"
+          <CardActionButton
+            icon="Bot"
+            label={event.forwardDelivered && !isBotFocused ? "再次转交" : "交给 Bot"}
             accessibilityLabel={`交给观星 Bot 处理 ${event.agentTitle}`}
+            variant={isBotFocused ? "accent" : "neutral"}
+            muted={Boolean(event.forwardDelivered && !isBotFocused)}
             onPress={() => onFocusBot(event)}
-            style={({ pressed }) => [
-              styles.actionButton,
-              {
-                backgroundColor: isBotFocused
-                  ? theme.colors.accent
-                  : theme.colors.surface0,
-                borderColor: isBotFocused ? theme.colors.accent : theme.colors.border,
-                opacity: pressed ? 0.8 : 1,
-              },
-            ]}
-          >
-            <Icon
-              name="Bot"
-              size={14}
-              color={
-                isBotFocused ? theme.colors.accentForeground : theme.colors.foreground
-              }
-            />
-            <Text
-              style={[
-                styles.actionButtonText,
-                {
-                  color: isBotFocused
-                    ? theme.colors.accentForeground
-                    : theme.colors.foreground,
-                },
-              ]}
-            >
-              交给 Bot
-            </Text>
-          </Pressable>
+            theme={theme}
+          />
 
           {canExpand ? (
             <IconTooltipButton
@@ -549,12 +611,14 @@ const styles = StyleSheet.create({
   card: {
     borderBottomWidth: 1,
     gap: 8,
+    minWidth: 0,
   },
   headerRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+    minWidth: 0,
   },
   headerLeft: {
     flexDirection: "row",
@@ -574,81 +638,112 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 5,
     paddingHorizontal: 7,
-    paddingVertical: 3,
+    paddingVertical: 2,
     borderWidth: 1,
     flexShrink: 0,
   },
   categoryLabel: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "600",
+    lineHeight: 16,
   },
-  locationRow: {
+  forwardedInline: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    flex: 1,
+    flexShrink: 1,
     minWidth: 0,
   },
-  locationText: {
-    fontSize: 12,
-    fontWeight: "500",
-    flex: 1,
+  forwardedText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  handledText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  timeText: {
+    fontSize: 11,
+    lineHeight: 16,
+    fontVariant: ["tabular-nums"],
+  },
+  titleBlock: {
+    gap: 4,
     minWidth: 0,
   },
   titleRow: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     gap: 8,
+    minWidth: 0,
   },
   agentTitle: {
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: "600",
+    lineHeight: 19,
     flex: 1,
     minWidth: 0,
   },
   permToolTag: {
     fontSize: 11,
+    lineHeight: 15,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderWidth: 1,
     flexShrink: 0,
+    maxWidth: 130,
   },
-  handledText: {
-    fontSize: 12,
-  },
-  timeText: {
-    fontSize: 12,
-  },
-  metaRow: {
+  locationRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
   },
-  metaText: {
-    fontSize: 12,
+  locationPair: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  locationText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  locationSep: {
+    fontSize: 11,
+    lineHeight: 16,
+    opacity: 0.45,
+    flexShrink: 0,
   },
   summaryText: {
-    fontSize: 13.5,
+    fontSize: 13,
     lineHeight: 20,
+    minWidth: 0,
   },
   detailBlock: {
     gap: 6,
+    minWidth: 0,
   },
   detailContainer: {
     borderWidth: 1,
-    padding: 10,
-    gap: 8,
+    overflow: "hidden",
+    minWidth: 0,
   },
   detailTopBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingBottom: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     borderBottomWidth: 1,
   },
   detailTopLabel: {
     fontSize: 11.5,
-    fontWeight: "500",
+    fontWeight: "600",
+    lineHeight: 16,
   },
   detailCollapseBtn: {
     flexDirection: "row",
@@ -660,20 +755,11 @@ const styles = StyleSheet.create({
   detailCollapseText: {
     fontSize: 11.5,
     fontWeight: "500",
+    lineHeight: 16,
   },
-  detailText: {
-    fontSize: 12.5,
-    lineHeight: 18,
-  },
-  expandTrigger: {
-    flexDirection: "row",
-    alignItems: "center",
-    alignSelf: "flex-start",
-    gap: 4,
-    paddingVertical: 2,
-  },
-  expandLabel: {
-    fontSize: 12,
+  detailBody: {
+    padding: 10,
+    minWidth: 0,
   },
   handledNote: {
     fontSize: 12,
@@ -693,10 +779,12 @@ const styles = StyleSheet.create({
   proposalTitle: {
     fontSize: 12,
     fontWeight: "600",
+    lineHeight: 17,
+    flexShrink: 1,
   },
   proposalReason: {
     fontSize: 12,
-    lineHeight: 17,
+    lineHeight: 18,
   },
   errorText: {
     fontSize: 12,
@@ -707,7 +795,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
     width: "100%",
     paddingTop: 10,
     borderTopWidth: 1,
@@ -718,7 +806,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
   },
   utilityActions: {
     flexDirection: "row",
@@ -727,38 +815,32 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   actionButton: {
-    flex: 1,
-    minWidth: 78,
+    flexGrow: 1,
+    flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 5,
-    minHeight: 32,
+    height: 30,
     paddingHorizontal: 10,
-    paddingVertical: 6,
     borderWidth: 1,
   },
   actionButtonText: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: "500",
+    lineHeight: 16,
   },
   resolvedPill: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    height: 30,
     paddingHorizontal: 8,
-    paddingVertical: 5,
     borderWidth: 1,
   },
   resolvedText: {
     fontSize: 12,
     fontWeight: "500",
-  },
-  iconButton: {
-    width: 30,
-    height: 30,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 1,
+    lineHeight: 16,
   },
 });

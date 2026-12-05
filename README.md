@@ -77,3 +77,23 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - 插件事件流、巡检计划与持久化记忆仅保存在本机 `~/.paseo/paseo-watch-state.json`。
 - Android 端通过官方 Relay 连接时遵循 Paseo 端到端加密（`Noise_NK_25519_ChaChaPoly_SHA256` / `crypto_box`），主机密码仅存于本机应用私有存储。
 - Android 通知栏仅输出事件状态、对话标题与主机名，不携带对话或回复正文内容。
+
+## 从其他对话获取媒体与文件
+
+向观星 Bot 请求查看指定对话的文件。Bot 先用 `watch_list_media({agentId, serverId?, eventId?, limit?})` 列出近期媒体块、已知附件或文件工具记录的路径线索，再用 `watch_fetch_media({path, agentId?, serverId?, eventId?})` 获取用户请求或已授权任务所需的具体文件。传 `eventId` 时可继承来源主机与对话；`serverId` 省略或填写本机 ID 表示本机。
+
+获取工具返回本机缓存绝对路径、类型、大小和 `block`。Bot 将 `block` 原样放入回复，即可内联显示：
+
+````text
+```fanframe-media
+{"path":"C:/absolute/path/to/media-cache/example.mp4","title":"任务视频"}
+```
+````
+
+`dsh-media` 使用同一格式。图片支持缩略图与放大；音视频使用原生控件播放、拖动；PDF 使用本地 Blob 嵌入；文本以纯文本显示前 64 KiB，完整文件可下载。zip、docx、xlsx 提供下载。自动转发或事件卡片中的文件必须点按「加载此媒体文件」后才读取。
+
+远端需要安装同版观星台并保持在线，且对端目录权限允许读取目标文件；旧版缺少 `watch.media.inspect` 时会明确报错。文件通过现有 Paseo relay/host route 以 512 KiB 分片传输，不执行远端 shell 命令。SDK 高层 API 暂无服务端跨插件 RPC，因此传输适配器使用 SDK 已导出的 `@getpaseo/client/node` 主机通道；认证凭据仅供内部握手，不进入工具返回值。
+
+缓存位于 `<PASEO_HOME>/paseo-watch-bot/media-cache`，单文件最多 128 MiB（文本 2 MiB）、总容量 512 MiB，24 小时过期，并定期清理过期、最旧及中断文件。服务端提供带随机能力令牌、仅监听 loopback 的 HTTP GET/HEAD/Range 缓存端点；Web 与 Android 经认证 RPC 获取分片后创建 Blob，避免把主机的 localhost 地址当成手机地址。
+
+文件默认限于来源对话工作区或设置中的额外目录。规范化与 `realpath` 检查拦截越界和符号链接，凭据/私密目录拦截始终生效，包括开启全路径访问时。发现路径只提供线索，不构成读取授权。

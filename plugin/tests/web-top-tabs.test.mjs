@@ -145,3 +145,270 @@ test("desktop top tabs remain stable across host updates, safe-area changes and 
   const { stdout } = await browser;
   assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
 });
+
+async function exerciseMobileTabs(api) {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  let frames = [];
+  window.requestAnimationFrame = (fn) => frames.push(fn);
+  const frame = async () => {
+    const pending = frames;
+    frames = [];
+    pending.forEach(fn => fn());
+    await Promise.resolve();
+  };
+
+  let nativeMenuClicks = 0;
+  const header = document.createElement("div");
+  header.className = "mobile-compact-row";
+  header.innerHTML =
+    '<button type="button" data-testid="menu-button">M</button>' +
+    '<div class="title-group"><span data-testid="plugin-surface-title">观星台</span><span>paseo-watch</span></div>' +
+    '<div class="actions"><button type="button">1</button><button type="button">...</button><button type="button">pane</button></div>';
+  header.querySelector('[data-testid="menu-button"]').addEventListener("click", () => { nativeMenuClicks++; });
+  document.body.prepend(header);
+
+  const tabs = api.mountWebTopTabs({ serverId: "local", hostLabel: "local-host", onSelectQueue() {}, onSelectBot() {} });
+  tabs.update({
+    botWorkspaceId: "bot",
+    knownHosts: [
+      { serverId: "local", hostLabel: "local-host", authoritative: true },
+      { serverId: "remote", hostLabel: "remote-host", authoritative: true },
+    ],
+  });
+  await frame();
+
+  const bar = document.querySelector("#paseo-watch-web-top-tabs");
+  check(bar && header.contains(bar), "mobile bar did not mount into CompactHeader");
+  for (const child of header.children) {
+    if (child === bar) continue;
+    check(getComputedStyle(child).display === "none", "native CompactHeader sibling was not hidden on mobile");
+  }
+
+  const visibleButtons = Array.from(header.querySelectorAll("button")).filter(b => getComputedStyle(b).display !== "none" && b.offsetParent !== null);
+  const visibleMenuCount = visibleButtons.filter(b => b.getAttribute("aria-label")?.includes("菜单") || b.dataset.testid === "menu-button").length;
+  check(visibleMenuCount === 1, "expected exactly 1 visible hamburger button on mobile");
+
+  const barRect = bar.getBoundingClientRect();
+  const headerRect = header.getBoundingClientRect();
+  check(barRect.width >= headerRect.width - 24, `mobile bar squeezed: ${barRect.width} vs ${headerRect.width}`);
+
+  const botTab = bar.querySelector('[aria-label="切换到星台对话"]');
+  const queueTab = bar.querySelector('[aria-label="切换到待关注队列"]');
+  check(botTab.getBoundingClientRect().width >= 72, `botTab squeezed too narrow: ${botTab.getBoundingClientRect().width}`);
+  check(queueTab.getBoundingClientRect().width >= 72, `queueTab squeezed too narrow: ${queueTab.getBoundingClientRect().width}`);
+  check(getComputedStyle(botTab).backgroundColor !== "rgb(239, 239, 239)", "botTab fell back to light UA button background");
+  check(getComputedStyle(queueTab).borderTopWidth === "0px", "queueTab still has UA button border");
+  check(getComputedStyle(botTab).height === "26px", `expected 26px mobile tab height, got ${getComputedStyle(botTab).height}`);
+
+  // Even if external stylesheet were removed, inline styles keep native header hidden & buttons dark.
+  document.getElementById("paseo-watch-web-top-tabs-style")?.remove();
+  check(getComputedStyle(header.firstElementChild).display === "none", "native menu reappeared without stylesheet");
+  check(getComputedStyle(botTab).backgroundColor === "rgb(37, 43, 51)" || getComputedStyle(botTab).backgroundColor === "rgba(0, 0, 0, 0)",
+    "inline tab colors missing");
+
+  // Re-heal styleEl on render & verify menu click delegation + clean restore on leaving watch route.
+  tabs.update({ unreadCount: 4 });
+  await frame();
+  check(Boolean(document.getElementById("paseo-watch-web-top-tabs-style")?.isConnected), "styleEl did not self-heal");
+  bar.querySelector("button").click();
+  check(nativeMenuClicks === 1, "mobile menu click did not delegate to hidden native button");
+
+  const mutations = [];
+  const audit = new MutationObserver(rs => mutations.push(...rs));
+  audit.observe(bar, { subtree: true, attributes: true, childList: true });
+  for (let i = 0; i < 4; i++) {
+    document.querySelector("main").append(document.createElement("p"));
+    tabs.update({ unreadCount: 4 });
+    await frame();
+  }
+  check(mutations.length === 0 && frames.length === 0, "mobile tabs kept mutating or scheduling frames");
+  audit.disconnect();
+
+  history.pushState({}, "", "/h/local/workspace/ordinary");
+  await frame();
+  check(!bar.isConnected, "bar stayed mounted on ordinary workspace");
+  check(getComputedStyle(header.querySelector('[data-testid="menu-button"]')).display !== "none", "native menu button was not restored");
+  tabs.destroy();
+}
+
+async function exerciseWideSplit(api) {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  let frames = [];
+  window.requestAnimationFrame = (fn) => frames.push(fn);
+  const frame = async () => {
+    const pending = frames;
+    frames = [];
+    pending.forEach(fn => fn());
+    await Promise.resolve();
+  };
+
+  let splitEvents = [];
+  let botSelectCount = 0;
+  let settingsClickCount = 0;
+
+  const shell = document.createElement("div");
+  shell.className = "app-shell";
+  shell.innerHTML =
+    '<aside data-testid="desktop-sidebar" style="width:240px;flex:0 0 240px"></aside>' +
+    '<div class="workspace-row" style="display:flex;flex:1 1 0%;min-width:0;position:relative">' +
+      '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
+        '<div>' +
+          '<header data-testid="composer-dock-header"><div class="row"><button type="button" data-testid="menu-button">M</button><span data-testid="plugin-surface-title">Bot</span></div></header>' +
+          '<div class="agent-tabs">Tab1</div>' +
+        '</div>' +
+      '</div>' +
+      '<aside id="file-explorer-gesture-host-other" style="width:320px"><div data-testid="workspace-explorer-sidebar"><div>Files</div></div></aside>' +
+      '<aside id="file-explorer-gesture-host-bot" style="width:320px"><div data-testid="workspace-explorer-sidebar">' +
+        '<div class="native-explorer-tabs">Changes | Files | 待关注</div>' +
+        '<div data-testid="paseo-watch-queue-dock" style="display:flex;flex-direction:column;flex:1;min-width:0">' +
+          '<div data-testid="paseo-watch-dock-header" style="height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 12px">' +
+            '<span>待关注</span><button type="button" id="dock-refresh-btn">R</button>' +
+          '</div>' +
+        '</div>' +
+      '</div></aside>' +
+    '</div>' +
+    '<div data-testid="desktop-window-controls" style="position:fixed;top:0;right:0;width:120px;height:36px"></div>';
+  document.body.prepend(shell);
+
+  const tabs = api.mountWebTopTabs({
+    serverId: "local",
+    hostLabel: "dev-pc",
+    supportsSplit: true,
+    onSelectBot() { botSelectCount += 1; },
+    onSelectQueue() {},
+    onOpenSettings() { settingsClickCount += 1; },
+    onSplitModeChange(ctx) { splitEvents.push(ctx); },
+  });
+  tabs.update({ botWorkspaceId: "bot", unreadCount: 3 });
+  await frame();
+
+  check(api.isWebSplitMode(), "expected split mode at 1440px");
+  check(document.documentElement.getAttribute("data-paseo-watch-split") === "1", "missing split attribute");
+
+  const bar = document.querySelector("#paseo-watch-web-top-tabs");
+  const tablist = bar.querySelector('[role="tablist"]');
+  const splitTitle = bar.querySelector('[data-testid="paseo-watch-split-title"]');
+  const settingsBtn = bar.querySelector('[data-testid="paseo-watch-split-settings"]');
+  check(getComputedStyle(tablist).display === "none", "tabs were not hidden in split mode");
+  check(getComputedStyle(splitTitle).display !== "none" && splitTitle.textContent.includes("观星台"), "split title missing");
+  check(getComputedStyle(settingsBtn).display !== "none", "split settings button missing");
+  settingsBtn.focus();
+  check(getComputedStyle(settingsBtn).outlineStyle === "none", "split settings button had focus outline");
+  settingsBtn.click();
+  check(settingsClickCount === 1, "settings click did not fire");
+
+  const botHost = document.querySelector("#file-explorer-gesture-host-bot");
+  const otherHost = document.querySelector("#file-explorer-gesture-host-other");
+  const mainPane = document.querySelector('[data-testid="workspace-pane-main"]');
+  const explorerTabs = botHost.querySelector(".native-explorer-tabs");
+  check(botHost.getBoundingClientRect().width >= 380, `split queue dock too narrow: ${botHost.getBoundingClientRect().width}`);
+  check(mainPane.getBoundingClientRect().width >= 420, `split bot pane too narrow: ${mainPane.getBoundingClientRect().width}`);
+  check(otherHost.getBoundingClientRect().width === 0, "stale explorer frame leaked into split view");
+  check(getComputedStyle(explorerTabs).display === "none", "native Changes/Files explorer tabs were not hidden");
+
+  const dockHeader = document.querySelector('[data-testid="paseo-watch-dock-header"]');
+  const refreshBtn = document.querySelector("#dock-refresh-btn");
+  const controls = document.querySelector('[data-testid="desktop-window-controls"]');
+  check(refreshBtn.getBoundingClientRect().right <= controls.getBoundingClientRect().left - 8,
+    `dock header action overlapped window controls: ${refreshBtn.getBoundingClientRect().right} vs ${controls.getBoundingClientRect().left}`);
+  check(splitEvents.some(e => e.splitActive && e.mode === "bot"), "split mode callback missing");
+
+  // Verify zero mutation/frame churn in split mode
+  const mutations = [];
+  const audit = new MutationObserver(rs => mutations.push(...rs));
+  audit.observe(bar, { subtree: true, attributes: true, childList: true });
+  audit.observe(dockHeader, { attributes: true });
+  for (let i = 0; i < 4; i++) {
+    tabs.update({ unreadCount: 3 });
+    await frame();
+  }
+  check(mutations.length === 0 && frames.length === 0, "split header kept mutating");
+  audit.disconnect();
+
+  // Shrink below 900px workspace container width -> collapses cleanly to single column + restores tabs.
+  const workspaceRow = shell.querySelector(".workspace-row");
+  workspaceRow.style.flex = "0 0 820px";
+  workspaceRow.style.width = "820px";
+  window.dispatchEvent(new Event("resize"));
+  await frame();
+  check(!api.isWebSplitMode(), "split mode stayed active below 900px");
+  check(document.documentElement.getAttribute("data-paseo-watch-split") === null, "split attribute lingered");
+  check(getComputedStyle(tablist).display === "flex", "tabs did not restore on narrow width");
+  check(getComputedStyle(settingsBtn).display === "none", "split settings button lingered on narrow width");
+  check(botHost.getBoundingClientRect().width === 0, "explorer dock stayed visible on narrow width");
+
+  // Re-expand and navigate to /surface/watch-queue (standalone plugin screen has no explorer dock beside it) -> redirects seamlessly into split view.
+  botHost.style.display = "none";
+  otherHost.style.display = "none";
+  workspaceRow.style.flex = "1 1 0%";
+  workspaceRow.style.width = "";
+  history.pushState({}, "", "/h/local/plugin/paseo-watch/surface/watch-queue");
+  await frame();
+  check(botSelectCount === 1, `expected wide queue redirect to call onSelectBot once, got ${botSelectCount}`);
+
+  tabs.destroy();
+}
+
+test("mobile CompactHeader hides native chrome cleanly and styles full-width tabs at 390px", {
+  skip: !chrome && "Set CHROME_BIN to a Chromium executable",
+}, async t => {
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const html = `<!doctype html><meta charset=utf-8><style>
+    *{box-sizing:border-box}html,body{margin:0;width:390px;max-width:390px;overflow-x:hidden;background:#121518}
+    .mobile-compact-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;width:390px;height:48px;padding:0 10px;gap:8px}
+    .title-group{display:flex;flex:1 1 auto;min-width:0;gap:6px;overflow:hidden}
+    .actions{display:flex;flex:0 0 auto;gap:6px}
+  </style><body><main></main><output></output><script>
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    const exports = {}, require = () => ({Platform:{OS:"web"}});
+    ${outputText}
+    (${exerciseMobileTabs})(exports).then(() => document.querySelector("output").textContent = "passed",
+      error => document.querySelector("output").textContent = error.stack);
+    </script>`;
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const profile = await mkdtemp(join(tmpdir(), "paseo-mobile-tabs-test-"));
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
+  const browser = promisify(execFile)(chrome, [
+    "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
+    `--user-data-dir=${profile}`, "--window-size=390,844", "--dump-dom", url,
+  ], { timeout: 15000, windowsHide: true, maxBuffer: 2 ** 20 });
+  const { stdout } = await browser;
+  assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
+});
+
+test("wide desktop activates side-by-side split, hides tabs, keeps settings reachable, and collapses cleanly when narrowed", {
+  skip: !chrome && "Set CHROME_BIN to a Chromium executable",
+}, async t => {
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const html = `<!doctype html><meta charset=utf-8><style>
+    *{box-sizing:border-box}html,body{margin:0;width:1440px;height:900px;background:#121518;color:#edf0f5}
+    .app-shell{display:flex;width:1440px;height:900px}
+    .row{display:flex;height:40px;align-items:center;padding:0 12px}
+  </style><body><main></main><output></output><script>
+    const exports = {}, require = () => ({Platform:{OS:"web"}});
+    ${outputText}
+    (${exerciseWideSplit})(exports).then(() => document.querySelector("output").textContent = "passed",
+      error => document.querySelector("output").textContent = error.stack);
+    </script>`;
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const profile = await mkdtemp(join(tmpdir(), "paseo-split-tabs-test-"));
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
+  const browser = promisify(execFile)(chrome, [
+    "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
+    `--user-data-dir=${profile}`, "--window-size=1440,900", "--dump-dom", url,
+  ], { timeout: 15000, windowsHide: true, maxBuffer: 2 ** 20 });
+  const { stdout } = await browser;
+  assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
+});

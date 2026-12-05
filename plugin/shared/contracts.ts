@@ -49,6 +49,7 @@ export const WatchEventItemSchema = z.object({
   handled: z.boolean(),
   handledAt: z.string().nullable().optional(),
   handledNote: z.string().nullable().optional(),
+  forwardDelivered: z.boolean().optional(),
 });
 export type WatchEventItem = z.infer<typeof WatchEventItemSchema>;
 
@@ -385,7 +386,7 @@ export const readMediaRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     blocked: z.boolean().optional(),
-    kind: z.enum(["image", "video", "audio", "pdf"]).optional(),
+    kind: z.enum(["image", "video", "audio", "pdf", "text", "file"]).optional(),
     mime: z.string().optional(),
     name: z.string().optional(),
     dataBase64: z.string().optional(),

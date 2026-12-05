@@ -3,6 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -10,6 +11,11 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
+
+const NO_OUTLINE_WEB =
+  Platform.OS === "web"
+    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
+    : undefined;
 
 export interface IconTooltipButtonProps {
   theme: PluginTheme;
@@ -69,6 +75,7 @@ export function IconTooltipButton({
         onBlur={() => setFocused(false)}
         style={({ pressed }) => [
           styles.button,
+          NO_OUTLINE_WEB,
           {
             width: size,
             height: size,

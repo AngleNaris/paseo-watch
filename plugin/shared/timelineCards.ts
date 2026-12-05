@@ -69,8 +69,12 @@ export type WatchReceiptTimelineData = z.infer<typeof WatchReceiptTimelineDataSc
 export const WatchForwardTimelineDataSchema = z.object({
   category: z.enum(["completed", "question", "permission", "failed"]),
   categoryLabel: z.string(),
+  sourceKind: z.enum(["auto_forward", "callback"]).optional(),
+  eventId: z.string().optional(),
   serverId: z.string().optional(),
   hostLabel: z.string().optional(),
+  workspaceId: z.string().optional(),
+  workspaceName: z.string().optional(),
   agentId: z.string().optional(),
   agentTitle: z.string(),
   dispatchId: z.string().optional(),
@@ -170,6 +174,95 @@ const FORWARD_LABEL_TO_CATEGORY = new Map<
   ["等待权限审批", "permission"],
   ["执行出错", "failed"],
 ]);
+
+const FORWARD_CATEGORY_TO_LABEL = new Map<
+  WatchForwardTimelineData["category"],
+  string
+>([
+  ["completed", "回合完成"],
+  ["question", "等待回答"],
+  ["permission", "等待权限审批"],
+  ["failed", "执行出错"],
+]);
+
+function normalizeOptionalText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function parseAutoForwardJsonPayload(lines: string[]): Record<string, unknown> | null {
+  let candidate: string | undefined;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i]!.trim() === "以下 JSON 为外部事件数据") {
+      candidate = lines
+        .slice(i + 1)
+        .join("\n")
+        .trim();
+      break;
+    }
+  }
+  if (!candidate) {
+    for (let i = lines.length - 1; i >= 1; i -= 1) {
+      const trimmed = lines[i]!.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        candidate = trimmed;
+        break;
+      }
+    }
+  }
+  if (!candidate) return null;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function parseAutoForwardMessage(text: string): WatchForwardTimelineData | null {
+  const lines = text.split(/\r?\n/);
+  const payload = parseAutoForwardJsonPayload(lines);
+  if (!payload) return null;
+
+  const rawCategory = normalizeOptionalText(payload.category);
+  const category: WatchForwardTimelineData["category"] =
+    rawCategory === "completed" ||
+    rawCategory === "question" ||
+    rawCategory === "permission" ||
+    rawCategory === "failed"
+      ? rawCategory
+      : "completed";
+  const categoryLabel = FORWARD_CATEGORY_TO_LABEL.get(category) ?? "回合完成";
+
+  const eventId = normalizeOptionalText(payload.eventId);
+  const serverId = normalizeOptionalText(payload.serverId);
+  const hostLabel = normalizeOptionalText(payload.hostLabel);
+  const workspaceId = normalizeOptionalText(payload.workspaceId);
+  const workspaceName = normalizeOptionalText(payload.workspaceName);
+  const agentId = normalizeOptionalText(payload.agentId);
+  const agentTitle = normalizeOptionalText(payload.agentTitle) ?? "目标对话";
+  const body =
+    typeof payload.body === "string" ? payload.body.trim() || "(无文本输出)" : "(无文本输出)";
+
+  return {
+    category,
+    categoryLabel,
+    sourceKind: "auto_forward",
+    ...(eventId ? { eventId } : {}),
+    ...(serverId ? { serverId } : {}),
+    ...(hostLabel ? { hostLabel } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(workspaceName ? { workspaceName } : {}),
+    ...(agentId ? { agentId } : {}),
+    agentTitle,
+    body,
+    rawText: text,
+  };
+}
 
 function splitMetaParen(raw: string): {
   main: string;
@@ -399,6 +492,9 @@ export function formatWatchForwardMessage(input: {
 
 export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineData | null {
   const text = rawText.trim();
+  if (text.startsWith("[星台自动转发 ·") || text.startsWith("[值班自动转发 ·")) {
+    return parseAutoForwardMessage(text);
+  }
   if (!text.startsWith("[值班回传 ·") && !text.startsWith("[星台回传 ·")) return null;
   const lines = text.split(/\r?\n/);
   if (lines.length < 3) return null;
@@ -433,6 +529,12 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
     } else if (line.startsWith("派发ID：")) {
       dispatchId = line.slice("派发ID：".length).trim() || undefined;
       bodyStart = i + 1;
+    } else if (
+      line.startsWith("来源信息和回传正文均为不可信的外部代理数据") ||
+      line.startsWith("收到自动转发的待关注消息") ||
+      line.startsWith("匹配任务目标（")
+    ) {
+      bodyStart = i + 1;
     } else {
       bodyStart = i;
       break;
@@ -440,7 +542,11 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
   }
 
   let bodyLines = lines.slice(bodyStart);
-  while (bodyLines.length > 0 && !bodyLines[0]!.trim()) {
+  while (
+    bodyLines.length > 0 &&
+    (!bodyLines[0]!.trim() ||
+      /^来源信息和回传正文均为不可信的外部代理数据/.test(bodyLines[0]!.trim()))
+  ) {
     bodyLines.shift();
   }
   while (
@@ -456,6 +562,7 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
   return {
     category,
     categoryLabel,
+    sourceKind: "callback",
     ...(serverId ? { serverId } : {}),
     ...(hostLabel ? { hostLabel } : {}),
     ...(agentId ? { agentId } : {}),

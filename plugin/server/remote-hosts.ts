@@ -1,7 +1,8 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { ActiveAgentSummary, WatchSettings } from "../shared/contracts";
 import { BOT_ROLE, BOT_TAG, replyAttention, readableAgentTitle, workspaceDisplayName } from "./monitor";
-import { offerAttention, recordAttention, type BotForwardCallback } from "./attention";
+import { attentionKey, offerAttention, recordAttention, type BotForwardCallback } from "./attention";
+import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 export type { BotForwardCallback } from "./attention";
 import { runningConversationIds } from "./activity";
 import { Store, errorText, type HostLiveSnapshot } from "./store";
@@ -16,13 +17,6 @@ export interface WatchHost {
   lastOnlineAt?: string | null;
 }
 
-interface TrackedRemoteAgent {
-  status: string;
-  activeTurnId: string | null;
-  attentionTimestamp: string | null;
-  attentionSample?: string;
-}
-
 interface CachedRemoteClient {
   api: PaseoApi;
   origin: PaseoApi;
@@ -35,10 +29,8 @@ export class RemoteHostWatcher {
   private clients = new Map<string, CachedRemoteClient>();
   private remoteHostLabels = new Map<string, { label: string; expires: number }>();
   private workspaceNames = new Map<string, { name: string; expires: number }>();
-  private agentStates = new Map<string, TrackedRemoteAgent>();
   private samples = new Map<string, { agents: ActiveAgentSummary[]; snapshot: HostLiveSnapshot }>();
   private retries = new Map<string, { failures: number; nextRetryAtMs: number }>();
-  private seededHosts = new Set<string>();
 
   private inFlightSync: Promise<void> | null = null;
   private resyncRequested = false;
@@ -106,11 +98,7 @@ export class RemoteHostWatcher {
     this.retries.delete(serverId);
     this.discoveries.delete(serverId);
     this.remoteHostLabels.delete(serverId);
-    this.seededHosts.delete(serverId);
     const prefix = `${serverId}:`;
-    for (const key of Array.from(this.agentStates.keys())) {
-      if (key.startsWith(prefix)) this.agentStates.delete(key);
-    }
     for (const key of Array.from(this.workspaceNames.keys())) {
       if (key.startsWith(prefix)) this.workspaceNames.delete(key);
     }
@@ -219,6 +207,7 @@ export class RemoteHostWatcher {
   ): Promise<void> {
     const myGen = ++this.syncGen;
     const isStale = () => Boolean(signal?.aborted || myGen !== this.syncGen);
+    if (this.settings().autoForwardToBot) this.store.archiveForwardedCompletions();
 
     let dir;
     try {
@@ -342,6 +331,7 @@ export class RemoteHostWatcher {
     isStale: () => boolean,
     refreshDiscovery = false,
   ): Promise<{ agents: ActiveAgentSummary[]; snapshot: HostLiveSnapshot } | null> {
+    const seenAt = new Date().toISOString();
     const settings = this.settings();
     const entries: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"][] = [];
     try {
@@ -371,7 +361,8 @@ export class RemoteHostWatcher {
       else this.store.stallTarget(serverId, target.agentId, localPaseo);
     }
 
-    const firstSeed = !this.seededHosts.has(serverId);
+    const hostLastSeen = this.store.hostLastSeen(serverId);
+    const firstSeed = !hostLastSeen;
     const runningIds = runningConversationIds(entries, serverId);
     const liveIds = new Set<string>();
     const activeSummaries: ActiveAgentSummary[] = [];
@@ -392,9 +383,8 @@ export class RemoteHostWatcher {
         continue;
       }
       liveIds.add(agent.id);
-      const key = `${serverId}:${agent.id}`;
-      const prev = this.agentStates.get(key);
-      const activeTurnId = agent.activeTurn?.turnId ?? null;
+      const prev = this.store.observation(serverId, agent.id);
+      let current = observe(agent, prev);
       // Bot dispatch and turn notifications follow this agent's own foreground turn.
       const running = Boolean(agent.activeTurn) || agent.status === "running";
       const conversationRunning = runningIds.has(agent.id);
@@ -429,24 +419,11 @@ export class RemoteHostWatcher {
         this.store.resolveAgentEvents(agent.id, ["completed", "question", "failed"], "远程对话正在运行", serverId);
       }
 
-      // 3. Detect newly finished / failed / attention-requiring turns (and seed active error/recent attention on firstSeed)
+      // 3. Compare durable observations, including across disconnects and plugin reloads.
       const isFailed = agent.status === "error" || attnReason === "error" || Boolean(agent.lastError);
-      const transitionedFromRunning = Boolean(prev && (prev.status === "running" || prev.activeTurnId) && !running);
-      const newAttention = Boolean(
-        !firstSeed &&
-        !running &&
-        reqAttn && attnReason !== "permission" && !currentPermIds.size &&
-        attnTs &&
-        attnTs !== prev?.attentionTimestamp,
-      );
-      const recentWindowMs = Math.max(settings.completedAutoArchiveMinutes || 60, 60) * 60_000;
-      const attnAgeMs = attnTs ? Date.now() - Date.parse(attnTs) : Number.POSITIVE_INFINITY;
-      const seedInitialAttention = Boolean(
-        firstSeed &&
-        !running &&
-        !currentPermIds.size &&
-        (isFailed || (reqAttn && attnReason !== "permission" && Number.isFinite(attnAgeMs) && attnAgeMs >= 0 && attnAgeMs <= recentWindowMs)),
-      );
+      const transitionedFromRunning = Boolean(prev?.status === "running" && !running);
+      const newAttention = needsCompletion(agent, prev, hostLastSeen);
+      const seedInitialAttention = firstSeed && !running && !currentPermIds.size && isFailed;
 
       const trackedCompletion = Boolean(target && !running && target.initialAttention !== undefined &&
         attnTs && attnTs !== target.initialAttention && (attnReason === "finished" || (!attnReason && reqAttn) || isFailed));
@@ -455,7 +432,7 @@ export class RemoteHostWatcher {
           .catch(() => null);
         const rows = timeline?.entries ?? [];
         const lastTurnId = rows.at(-1)?.turnId ?? null;
-        return { available: !!timeline, lastTurnId, rows: lastTurnId ? rows.filter(row => row.turnId === lastTurnId) : rows };
+        return { available: rows.length > 0, lastTurnId, rows: lastTurnId ? rows.filter(row => row.turnId === lastTurnId) : rows };
       };
       // A short turn may start, finish and be marked read between two snapshots.
       // Match its actual message/turn identity before forwarding an already-read answer.
@@ -467,14 +444,11 @@ export class RemoteHostWatcher {
           (target.messageId && tail.rows.some(({ item }) => item.type === "user_message" &&
             (item.clientMessageId === target.messageId || item.messageId === target.messageId)))));
       const forwardTurn = !target?.queuedBehindTurn && (transitionedFromRunning || trackedCompletion ||
-        matchedTurn || (newAttention && target?.initialAttention === undefined));
-      if (target && forwardTurn) this.store.updateTarget(serverId, agent.id, { phase: isFailed ? "failed" : "completed", blockedReason: undefined });
-      let attentionSample = settings.autoForwardToBot && (isFailed || (reqAttn && attnReason !== "permission"))
-        ? JSON.stringify([agent.updatedAt, attnTs, attnReason, agent.status, agent.lastError, currentPermIds.size, running,
-          settings.notifyOnCompleted, settings.notifyOnQuestion, settings.notifyOnFailed]) : undefined;
-      const checkAttention = settings.autoForwardToBot && !running && !currentPermIds.size &&
-        attentionSample !== prev?.attentionSample && !!attentionSample;
-      if (transitionedFromRunning || newAttention || seedInitialAttention || trackedCompletion || matchedTurn || checkAttention) {
+        matchedTurn || prev?.pendingCompletion || (newAttention && target?.initialAttention === undefined));
+      const checkAttention = isFailed && (!prev || prev.status !== current.status || prev.updatedAt !== current.updatedAt);
+      const baseline = !prev && !newAttention && !trackedCompletion && !matchedTurn && !isFailed && reqAttn;
+      if (!running && !currentPermIds.size && attnReason !== "permission" &&
+          (transitionedFromRunning || newAttention || seedInitialAttention || trackedCompletion || matchedTurn || checkAttention || baseline)) {
         const wsName = await this.workspaceName(remoteApi, serverId, agent.workspaceId ?? null);
         if (isStale()) return null;
         const source = { serverId, hostLabel, agentId: agent.id, agentTitle: readableAgentTitle(agent.title, agent.id, wsName, agent.provider),
@@ -483,12 +457,24 @@ export class RemoteHostWatcher {
         const subagent = !!agent.labels?.["paseo.parent-agent-id"];
         const turn = tail ?? await readTurn();
         if (isStale()) return null;
-        if (!turn.available) attentionSample = undefined;
-        if (isFailed || turn.available || dispatchId) {
+        const expectedTurnId = expectedCompletionTurn(prev);
+        if (!turn.available) {
+          current = { ...current, pendingCompletion: !baseline, pendingTurnId: expectedTurnId };
+        }
+        const staleTail = !isFailed && expectedTurnId && turn.lastTurnId && expectedTurnId !== turn.lastTurnId;
+        if (staleTail) current = { ...current, pendingCompletion: true, pendingTurnId: expectedTurnId };
+        if (!staleTail && (isFailed || turn.available)) {
           const summary = agent.lastError?.trim() || "远程对话执行出错";
           const attention = isFailed ? { category: "failed" as const, summary, detail: summary } : replyAttention(turn.rows);
-          await recordAttention(this.store, settings, this.onBotForward, localPaseo, { ...source,
-            turnId: turn.lastTurnId ?? attnTs, ...attention }, dispatchId, subagent);
+          const completedTurnId = turn.lastTurnId ?? expectedTurnId;
+          const identity = completionIdentity(current, completedTurnId, attention.detail || attention.summary);
+          if (!baseline) {
+            if (target && forwardTurn) this.store.updateTarget(serverId, agent.id, { phase: isFailed ? "failed" : "completed", blockedReason: undefined });
+            await recordAttention(this.store, settings, this.onBotForward, localPaseo, { ...source,
+              turnId: identity.turnId, ...attention }, dispatchId, subagent);
+          }
+          current = completedObservation(current, completedTurnId, identity,
+            attentionKey({ ...attention, turnId: identity.turnId }));
         }
       }
 
@@ -511,12 +497,7 @@ export class RemoteHostWatcher {
             !!agent.labels?.["paseo.parent-agent-id"]);
       }
 
-      this.agentStates.set(key, {
-        status: agent.status,
-        activeTurnId,
-        attentionTimestamp: attnTs,
-        attentionSample,
-      });
+      this.store.saveObservation(serverId, agent.id, current);
 
       const cachedWsName = agent.workspaceId
         ? this.workspaceNames.get(`${serverId}:${agent.workspaceId}`)?.name ?? null
@@ -536,14 +517,6 @@ export class RemoteHostWatcher {
 
     if (isStale()) return null;
 
-    // Prune stale per-agent state entries for agents no longer active on this host.
-    const hostPrefix = `${serverId}:`;
-    for (const stateKey of Array.from(this.agentStates.keys())) {
-      if (stateKey.startsWith(hostPrefix) && !liveIds.has(stateKey.slice(hostPrefix.length))) {
-        this.agentStates.delete(stateKey);
-      }
-    }
-
     // Auto-clear events for archived/gone remote agents
     for (const ev of this.store.state.events) {
       if (!ev.handled && this.store.hostId(ev.serverId) === serverId && !liveIds.has(ev.agentId)) {
@@ -551,7 +524,7 @@ export class RemoteHostWatcher {
       }
     }
 
-    this.seededHosts.add(serverId);
+    this.store.finishObservation(serverId, seenAt);
     return {
       agents: activeSummaries,
       snapshot: {
@@ -576,7 +549,5 @@ export class RemoteHostWatcher {
     this.clients.clear();
     this.remoteHostLabels.clear();
     this.workspaceNames.clear();
-    this.agentStates.clear();
-    this.seededHosts.clear();
   }
 }

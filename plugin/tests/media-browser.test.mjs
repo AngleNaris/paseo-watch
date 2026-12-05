@@ -1,0 +1,162 @@
+import "./backend-loader.mjs";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { build } from "esbuild";
+import { chromium } from "playwright";
+const { WatchMedia } = await import("../server/media.ts");
+const { Store } = await import("../server/store.ts");
+const { WatchSettingsSchema } = await import("../shared/contracts.ts");
+const chrome = process.env.CHROME_BIN || [join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
+  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe")].find(existsSync);
+const ffmpeg = process.env.FFMPEG_BIN || join(process.env.USERPROFILE || "", "AppData/Local/hermes/bin/ffmpeg.exe");
+
+test("real React media cards at 390px/1200px: consent, binary RPC, image lightbox, playback/seek, PDF and escaped text", {
+  skip: (!chrome || !existsSync(ffmpeg)) && "Set CHROME_BIN and FFMPEG_BIN for browser media verification",
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "watch-render-test-"));
+  const root = join(dir, "workspace"); await mkdir(root);
+  let browserServer, browser, http, media;
+  const ports = [];
+  const ownedBrowserPids = new Set();
+  const processSnapshot = async () => {
+    if (process.platform !== "win32") return [];
+    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 });
+    return JSON.parse(stdout);
+  };
+  const captureOwnedTree = async () => {
+    if (!browserServer) return;
+    ownedBrowserPids.add(browserServer.process().pid);
+    const processes = await processSnapshot();
+    for (let previous = -1; previous !== ownedBrowserPids.size;) {
+      previous = ownedBrowserPids.size;
+      for (const p of processes) if (ownedBrowserPids.has(p.ParentProcessId)) ownedBrowserPids.add(p.ProcessId);
+    }
+  };
+  t.after(async () => {
+    const cleanupErrors = [];
+    const clean = async fn => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+    await clean(captureOwnedTree);
+    await clean(() => browser?.close()); await clean(() => browserServer?.close());
+    await clean(async () => { if (http) { http.closeAllConnections(); await new Promise(ok => http.close(ok)); } });
+    await clean(() => media?.dispose());
+    await clean(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    for (const port of ports) await assert.rejects(fetch(`http://127.0.0.1:${port}`));
+    if (browserServer) assert.notEqual(browserServer.process().exitCode, null, "Chromium still running");
+    const survivors = (await processSnapshot()).filter(p => ownedBrowserPids.has(p.ProcessId));
+    assert.deepEqual(survivors, [], "owned Chromium descendant survived teardown");
+    assert.deepEqual(cleanupErrors, []);
+    t.diagnostic("Test HTTP listener released; Chromium/FFmpeg exited; samples/cache/profile removed");
+  });
+  const run = async args => {
+    const p = spawn(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", ...args], { windowsHide: true, timeout: 15000, stdio: ["ignore", "ignore", "pipe"] });
+    t.diagnostic(`FFmpeg PID ${p.pid}, bounded media fixture generator`);
+    let error = ""; p.stderr.on("data", c => { error += c; });
+    await new Promise((ok, fail) => { p.on("error", fail); p.on("exit", code => code === 0 ? ok() : fail(Error(error))); });
+  };
+  await run(["-f", "lavfi", "-i", "color=c=0x334d68:s=640x360:d=2", "-vf", "drawbox=x=80:y=70:w=180:h=180:color=0xe8c89a:t=fill", "-frames:v", "1", join(root, "picture.png")]);
+  await run(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=3", "-c:v", "libvpx-vp9", "-an", join(root, "clip.webm")]);
+  await run(["-f", "lavfi", "-i", "sine=frequency=440:duration=3", join(root, "tone.wav")]);
+  await writeFile(join(root, "report.txt"), '繁星的文件预览\n<img src=x onerror="window.injected=true">\n' + "长行内容".repeat(120));
+  // Small, valid one-page PDF fixture with no scripts or external resources.
+  const pdfParts = ["%PDF-1.4\n"], offsets = [0];
+  for (const object of ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"]) {
+    offsets.push(Buffer.byteLength(pdfParts.join(""))); pdfParts.push(`${offsets.length - 1} 0 obj\n${object}\nendobj\n`);
+  }
+  const xref = Buffer.byteLength(pdfParts.join("")); pdfParts.push(`xref\n0 4\n0000000000 65535 f \n${offsets.slice(1).map(n => String(n).padStart(10, "0") + " 00000 n \n").join("")}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+  await writeFile(join(root, "page.pdf"), pdfParts.join(""));
+  const settings = WatchSettingsSchema.parse({});
+  const api = { agents: { ref: () => ({ cwd: root, refresh: async () => ({ agent: { cwd: root } }) }) } };
+  const remote = { normalizeHost: async () => null };
+  media = new WatchMedia(new Store(join(dir, "state.json")), () => settings, remote, join(dir, "media-cache"));
+  const requests = [];
+  const shim = `import React from 'react';
+export const Platform={OS:'web'}, Linking={openURL:async()=>{}};
+function flatten(s){return Array.isArray(s)?Object.assign({},...s.filter(Boolean).map(flatten)):s||{};}
+function nativeStyle(raw){const s={borderWidth:0,...flatten(raw)};if(typeof s.lineHeight==='number')s.lineHeight=s.lineHeight+'px';for(const [key,sides] of Object.entries({paddingHorizontal:['paddingLeft','paddingRight'],paddingVertical:['paddingTop','paddingBottom'],marginHorizontal:['marginLeft','marginRight'],marginVertical:['marginTop','marginBottom']})){if(s[key]!==undefined){for(const side of sides)s[side]=s[key];delete s[key]}}if(Object.keys(s).some(k=>/^border.*Width$/.test(k)&&s[k]>0))s.borderStyle='solid';return s;}
+function node(tag){return React.forwardRef(({children,style,testID,accessibilityLabel,accessibilityRole,onPress,numberOfLines,...p},ref)=>React.createElement(tag,{...p,ref,'data-testid':testID,'aria-label':accessibilityLabel,role:accessibilityRole,onClick:onPress,style:{...(tag==='div'?{display:'flex',flexDirection:'column',minWidth:0}:{}),...(numberOfLines===1?{whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}:{}),...nativeStyle(typeof style==='function'?style({pressed:false}):style)}},children));}
+export const View=node('div'), Text=node('span'), Pressable=node('button'),ScrollView=node('div'),Image=node('img'),ActivityIndicator=node('span');
+export const Modal=({visible,children})=>visible?children:null;
+export const StyleSheet={create:x=>x,hairlineWidth:1};
+export const Icon=({name})=>React.createElement('span',{'aria-hidden':true},name==='Download'?'↓':name==='Maximize2'?'⛶':'');
+export const Markdown=({children})=>React.createElement('div',null,children);
+export const useToast=()=>({show(){}}),copyText=()=>{};
+const hooks=new Map();
+export function useRpc(contract){if(!hooks.has(contract.name))hooks.set(contract.name,async input=>{const r=await fetch('/rpc/'+contract.name,{method:'POST',body:JSON.stringify(input)});if(!r.ok)throw Error(await r.text());return contract.name.endsWith('.chunk')?new Uint8Array(await r.arrayBuffer()):r.json()});return hooks.get(contract.name)}
+export const defineRpc=x=>x,defineSettings=x=>x;`;
+  const content = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf"].map(name => '```fanframe-media\n' + JSON.stringify({ path: join(root, name), title: name }) + '\n```').join("\n");
+  const entry = `import React from 'react';import{createRoot}from'react-dom/client';
+import{WatchRichContent}from'./client/WatchMediaBlock';import{contributeWatchTimelineCards}from'./client/WatchTimelineCards';
+const theme={colors:{surface0:'#121518',surface1:'#191d22',surface2:'#252b33',border:'#303740',foreground:'#e6e9ef',foregroundMuted:'#a0a9b7',accent:'#bb98e8',statusWarning:'#e6b96f',statusDanger:'#e87980'}};
+const transforms=[],renderers=[];const cleanup=contributeWatchTimelineCards({addTimelineTransformer:x=>(transforms.push(x),()=>{}),addTimelineRenderer:x=>(renderers.push(x),()=>{})});
+const input={type:'assistant_message',text:${JSON.stringify(content)}};const transformed=transforms.find(x=>x.query.itemType==='assistant_message').transform({item:input,phase:'complete'}).items[0];
+const Renderer=renderers.find(r=>r.kind===transformed.kind).Component;
+function App(){return <main><h1>观星台</h1><Renderer item={transformed} agentId="source" theme={theme} layout={{compact:innerWidth<600}}/><h2>自动转发媒体 · 点按后加载</h2><WatchRichContent content={${JSON.stringify(content.split("\n").slice(0, 3).join("\n"))}} agentId="other" requireConsent theme={theme}/><WatchRichContent content={'![external]('+location.origin+'/external.png)'} requireConsent theme={theme}/></main>}
+createRoot(document.getElementById('root')).render(<App/>);window.fixtureCleanup=cleanup;`;
+  const bundled = await build({ stdin: { contents: entry, loader: "tsx", resolveDir: fileURLToPath(new URL("../", import.meta.url)) }, bundle: true, write: false, format: "iife", define: { "process.env.NODE_ENV": '"production"' }, plugins: [{ name: "host-adapters", setup(build) {
+    build.onResolve({ filter: /^(?:react-native|@getpaseo\/plugin(?:\/client(?:\/ui)?)?)$/ }, args => ({ path: args.path, namespace: "host-adapters" }));
+    build.onLoad({ filter: /.*/, namespace: "host-adapters" }, () => ({ contents: shim, loader: "js", resolveDir: fileURLToPath(new URL("../", import.meta.url)) }));
+  } }] });
+  const bundle = bundled.outputFiles[0].text;
+  http = createServer(async (req, res) => {
+    try {
+      if (req.url?.startsWith("/rpc/")) {
+        let body = ""; for await (const part of req) body += part; const input = JSON.parse(body); requests.push({ method: req.url, ...input });
+        const value = req.url.endsWith(".inspect") ? await media.inspect(input, api) : req.url.endsWith(".chunk") ? await media.chunk(input, api) : await media.fetch(input, api);
+        res.writeHead(200, { "Content-Type": value instanceof Uint8Array ? "application/octet-stream" : "application/json" }).end(value instanceof Uint8Array ? value : JSON.stringify(value)); return;
+      }
+      if (req.url === "/app.js") { res.writeHead(200, { "Content-Type": "text/javascript" }).end(bundle); return; }
+      if (req.url === "/external.png") { requests.push({ external: true }); res.writeHead(200, { "Content-Type": "image/png" }).end(await readFile(join(root, "picture.png"))); return; }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;background:#121518;color:#e6e9ef;font:14px system-ui}main{max-width:850px;margin:auto;padding:16px}button{color:inherit;background:transparent;border:0;cursor:pointer;outline:none}button:focus-visible{color:#bb98e8}h1{font-size:18px}h2{font-size:14px}</style><div id="root"></div><script src="/app.js"></script>');
+    } catch (err) { res.writeHead(403).end(err.message); }
+  });
+  await new Promise(ok => http.listen(0, "127.0.0.1", ok)); ports.push(http.address().port);
+  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true, args: ["--autoplay-policy=no-user-gesture-required"] });
+  t.diagnostic(`Chromium PID ${browserServer.process().pid}; HTTP PID ${process.pid}, port ${ports[0]}, started ${new Date().toISOString()}`);
+  browser = await chromium.connect(browserServer.wsEndpoint());
+  for (const width of [390, 1200]) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, ...(width === 390 ? { isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/145.0.0.0 Mobile Safari/537.36" } : {}) });
+    const page = await context.newPage(); const errors = []; page.on("pageerror", e => errors.push(e.message));
+    const before = requests.length;
+    await page.goto(`http://127.0.0.1:${ports[0]}/`);
+    try { await page.waitForSelector("pre", { timeout: 8000 }); await page.waitForSelector("iframe"); }
+    catch (err) { t.diagnostic(JSON.stringify({ errors, text: await page.locator("body").innerText(), requests: requests.slice(before).map(r => ({ method: r.method, path: r.path })) })); throw err; }
+    await page.waitForFunction(() => [...document.querySelectorAll('video,audio')].every(e => e.readyState >= 1));
+    assert.equal(await page.locator("img").count(), 1, "forwarded file loaded before consent");
+    assert.ok(!requests.slice(before).some(r => r.agentId === "other"));
+    assert.ok(!requests.slice(before).some(r => r.external));
+    const dimensions = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, width: innerWidth, injected: window.injected, raw: document.querySelector('pre').textContent }));
+    assert.ok(dimensions.scroll <= dimensions.width, JSON.stringify(dimensions)); assert.equal(dimensions.injected, undefined); assert.match(dimensions.raw, /<img src=x/);
+    const headerHeight = await page.locator('[data-testid="paseo-watch-media-card"]').first().evaluate(e => e.firstElementChild.getBoundingClientRect().height);
+    assert.ok(headerHeight <= 44, `media header unexpectedly stretched to ${headerHeight}px`);
+    await page.locator('img').click(); await page.waitForSelector('#paseo-watch-image-lightbox'); await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('paseo-watch-image-lightbox'));
+    const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "下载媒体文件" }).first().click()]);
+    assert.equal(download.suggestedFilename(), "picture.png"); await download.delete();
+    const playback = await page.evaluate(async () => {
+      const results = [];
+      for (const element of document.querySelectorAll('video,audio')) {
+        await element.play(); const duration = element.duration;
+        await new Promise((ok, fail) => { element.addEventListener('seeked', ok, { once: true }); element.addEventListener('error', fail, { once: true }); element.currentTime = Math.min(1.5, duration / 2); });
+        results.push({ kind: element.tagName, duration, time: element.currentTime, playing: !element.paused, controls: element.controls, outline: getComputedStyle(element).outlineStyle, scheme: getComputedStyle(element).colorScheme }); element.pause();
+      }
+      return results;
+    });
+    assert.equal(playback.length, 2); for (const state of playback) { assert.ok(state.duration >= 2.9); assert.ok(state.time >= 1); assert.equal(state.playing, true); assert.equal(state.controls, true); assert.equal(state.outline, 'none'); assert.equal(state.scheme, 'dark'); }
+    await page.getByRole('button', { name: '加载此媒体文件' }).first().click(); await page.waitForFunction(() => document.querySelectorAll('img').length === 2);
+    assert.ok(requests.slice(before).some(r => r.agentId === "other")); assert.deepEqual(errors, []);
+    await page.getByRole('button', { name: '加载此媒体文件' }).click(); await page.waitForFunction(() => document.querySelectorAll('img').length === 3);
+    assert.ok(requests.slice(before).some(r => r.external));
+    await captureOwnedTree();
+    if (process.env.WATCH_MEDIA_QA_DIR) { await mkdir(process.env.WATCH_MEDIA_QA_DIR, { recursive: true }); await page.screenshot({ path: join(process.env.WATCH_MEDIA_QA_DIR, `media-${width}.png`), fullPage: true }); }
+    t.diagnostic(`${width}px (${width === 390 ? "Android WebView viewport emulation" : "desktop"}): no overflow, image/Escape, video+audio play/seek, PDF Blob, plain text and explicit consent passed`);
+    await context.close();
+  }
+});

@@ -2,10 +2,20 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Image, Modal as RNModal, Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import { readMediaRpc } from "../shared/contracts";
 import {
-  base64ToWebBlobUrl,
+  Image,
+  Modal as RNModal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type ViewStyle,
+} from "react-native";
+import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc } from "../shared/media";
+import {
+  createWebMediaUrl,
+  decodeMediaText,
   mountWatchWebMedia,
   openExternal,
   openWatchImageLightbox,
@@ -13,204 +23,138 @@ import {
   triggerWebDownload,
 } from "./web";
 
-export type WatchMediaKind = "image" | "video" | "audio" | "pdf";
+import { parseWatchRichContent, type WatchMediaKind } from "../shared/richContent";
+export { parseWatchRichContent, buildTailPreview, inferMediaKind } from "../shared/richContent";
+export type { WatchMediaKind, WatchRichSegment } from "../shared/richContent";
 
-export type WatchRichSegment =
-  | { kind: "markdown"; text: string }
-  | {
-      kind: "media";
-      src: string;
-      title?: string;
-      mediaKind: WatchMediaKind;
-      isLocal: boolean;
-    };
+const NO_OUTLINE_WEB =
+  Platform.OS === "web"
+    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
+    : undefined;
 
-const RICH_BLOCK_RE =
-  /```(?:fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*|!\[([^\]]*)\]\(([^)\r\n]+)\)/gi;
+function shortFileName(raw: string) { return raw.split(/[\\/]/).pop() || raw; }
 
-export function inferMediaKind(rawPath: string): WatchMediaKind | null {
-  const trimmed = rawPath.trim();
-  if (/^data:image\//i.test(trimmed)) return "image";
-  if (/^data:video\//i.test(trimmed)) return "video";
-  if (/^data:audio\//i.test(trimmed)) return "audio";
-  if (/^data:application\/pdf/i.test(trimmed)) return "pdf";
-  const clean = trimmed.split(/[?#]/)[0] ?? "";
-  const dot = clean.lastIndexOf(".");
-  if (dot < 0) return null;
-  const ext = clean.slice(dot).toLowerCase();
-  if ([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"].includes(ext)) {
-    return "image";
+function getMediaKindLabel(kind: WatchMediaKind): string {
+  switch (kind) {
+    case "image":
+      return "图片";
+    case "video":
+      return "视频";
+    case "audio":
+      return "音频";
+    case "pdf":
+      return "PDF";
+    case "text":
+      return "文本";
+    case "file":
+      return "文件";
   }
-  if ([".mp4", ".webm", ".mov", ".m4v"].includes(ext)) return "video";
-  if ([".mp3", ".wav", ".ogg", ".m4a", ".flac"].includes(ext)) return "audio";
-  if (ext === ".pdf") return "pdf";
-  return null;
 }
 
-function isRemoteOrDataUrl(src: string): boolean {
-  return /^(?:https?:|data:|blob:)/i.test(src.trim());
+function getMediaKindIcon(kind: WatchMediaKind): string {
+  switch (kind) {
+    case "video":
+      return "Film";
+    case "audio":
+      return "Volume2";
+    case "pdf":
+    case "text":
+    case "file":
+      return "FileText";
+    case "image":
+      return "Image";
+  }
 }
 
-function isLocalPath(src: string): boolean {
-  const s = src.trim();
-  return /^file:\/\//i.test(s) || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("/");
+function MediaIconAction({
+  icon,
+  label,
+  onPress,
+  theme,
+}: {
+  icon: string;
+  label: string;
+  onPress: () => void;
+  theme: PluginTheme;
+}) {
+  const [active, setActive] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      onHoverIn={() => setActive(true)}
+      onHoverOut={() => setActive(false)}
+      onFocus={() => setActive(true)}
+      onBlur={() => setActive(false)}
+      style={({ pressed }) => [
+        styles.mediaOpenBtn,
+        NO_OUTLINE_WEB,
+        {
+          borderColor: active ? theme.colors.border : "transparent",
+          backgroundColor: active ? theme.colors.surface1 : "transparent",
+          opacity: pressed ? 0.72 : 1,
+        },
+      ]}
+    >
+      <Icon
+        name={icon}
+        size={13}
+        color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
 }
 
-function cleanMarkdownImageTarget(rawTarget: string): string {
-  const trimmed = rawTarget.trim();
-  if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
-    return trimmed.slice(1, -1).trim();
-  }
-  // Strip optional markdown title: `url "title"`
-  const titleMatch = trimmed.match(/^(\S+)\s+["'][\s\S]*["']$/);
-  return titleMatch?.[1] ?? trimmed;
-}
-
-function shortFileName(raw: string): string {
-  const clean = raw.trim().split(/[?#]/)[0] ?? raw;
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? clean;
-}
-
-export function parseWatchRichContent(text: string): {
-  segments: WatchRichSegment[];
-  hasMedia: boolean;
-} {
-  if (!text) return { segments: [], hasMedia: false };
-  RICH_BLOCK_RE.lastIndex = 0;
-  const segments: WatchRichSegment[] = [];
-  let cursor = 0;
-  let hasMedia = false;
-  let match: RegExpExecArray | null;
-
-  while ((match = RICH_BLOCK_RE.exec(text)) !== null) {
-    const full = match[0] ?? "";
-    const mediaBlockBody = match[1];
-    const imgAlt = match[2];
-    const imgRawTarget = match[3];
-    let parsedMedia: WatchRichSegment | null = null;
-
-    if (typeof mediaBlockBody === "string") {
-      try {
-        const json = JSON.parse(mediaBlockBody.trim()) as { path?: unknown; title?: unknown };
-        if (typeof json.path === "string" && json.path.trim()) {
-          const src = json.path.trim();
-          const mediaKind = inferMediaKind(src) ?? "image";
-          const title =
-            typeof json.title === "string" && json.title.trim()
-              ? json.title.trim()
-              : shortFileName(src);
-          parsedMedia = {
-            kind: "media",
-            src,
-            title,
-            mediaKind,
-            isLocal: !isRemoteOrDataUrl(src),
-          };
-        }
-      } catch {
-        // Keep malformed block as plain markdown.
-      }
-    } else if (typeof imgRawTarget === "string") {
-      const src = cleanMarkdownImageTarget(imgRawTarget);
-      if (src && (isRemoteOrDataUrl(src) || isLocalPath(src))) {
-        const mediaKind = inferMediaKind(src) ?? "image";
-        parsedMedia = {
-          kind: "media",
-          src,
-          title: imgAlt?.trim() || shortFileName(src),
-          mediaKind,
-          isLocal: !isRemoteOrDataUrl(src),
-        };
-      }
-    }
-
-    if (!parsedMedia) continue;
-
-    const before = text.slice(cursor, match.index).trim();
-    if (before) {
-      segments.push({ kind: "markdown", text: before });
-    }
-    segments.push(parsedMedia);
-    hasMedia = true;
-    cursor = match.index + full.length;
-  }
-
-  const tail = text.slice(cursor).trim();
-  if (tail) {
-    segments.push({ kind: "markdown", text: tail });
-  }
-  if (segments.length === 0 && text.trim()) {
-    segments.push({ kind: "markdown", text: text.trim() });
-  }
-  return { segments, hasMedia };
-}
-
-/**
- * Produces a concise tail preview for collapsed event cards so the user immediately sees
- * the final conclusion / question at the bottom of the reply.
- */
-export function buildTailPreview(text: string, maxChars = 190): {
-  preview: string;
-  truncated: boolean;
-} {
-  if (!text.trim()) return { preview: "", truncated: false };
-  const normalized = text
-    .replace(/```(?:fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*/gi, (_m, body: string) => {
-      try {
-        const parsed = JSON.parse(body.trim()) as { path?: unknown; title?: unknown };
-        const label =
-          typeof parsed.title === "string" && parsed.title.trim()
-            ? parsed.title.trim()
-            : typeof parsed.path === "string"
-              ? shortFileName(parsed.path)
-              : "媒体";
-        return `[媒体：${label}]`;
-      } catch {
-        return "[媒体]";
-      }
-    })
-    .replace(/!\[([^\]]*)\]\([^)\r\n]+\)/g, (_m, alt: string) =>
-      alt.trim() ? `[图片：${alt.trim()}]` : "[图片]",
-    )
-    .replace(/```[a-zA-Z0-9_-]*\r?\n?/g, "")
-    .replace(/\r/g, "");
-
-  const lines = normalized
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  if (lines.length === 0) return { preview: "", truncated: false };
-
-  const picked: string[] = [];
-  let charTotal = 0;
-  let truncated = false;
-
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i]!;
-    if (picked.length >= 3) {
-      truncated = true;
-      break;
-    }
-    if (charTotal + line.length > maxChars && picked.length > 0) {
-      truncated = true;
-      break;
-    }
-    picked.unshift(line);
-    charTotal += line.length;
-  }
-
-  let joined = picked.join("\n");
-  if (joined.length > maxChars) {
-    joined = joined.slice(joined.length - maxChars).trimStart();
-    truncated = true;
-  }
-
-  return {
-    preview: truncated ? `… ${joined}` : joined,
-    truncated,
-  };
+function MediaInlineButton({
+  icon,
+  label,
+  accessibilityLabel,
+  onPress,
+  theme,
+}: {
+  icon: string;
+  label: string;
+  accessibilityLabel: string;
+  onPress: () => void;
+  theme: PluginTheme;
+}) {
+  const [active, setActive] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      onHoverIn={() => setActive(true)}
+      onHoverOut={() => setActive(false)}
+      onFocus={() => setActive(true)}
+      onBlur={() => setActive(false)}
+      style={({ pressed }) => [
+        styles.inlineActionBtn,
+        NO_OUTLINE_WEB,
+        {
+          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+          borderColor: active ? theme.colors.accent : theme.colors.border,
+          opacity: pressed ? 0.78 : 1,
+        },
+      ]}
+    >
+      <Icon
+        name={icon}
+        size={12}
+        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        style={[
+          styles.inlineActionText,
+          { color: active ? theme.colors.foreground : theme.colors.foreground },
+        ]}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
 }
 
 function InlineWatchMedia({
@@ -222,7 +166,9 @@ function InlineWatchMedia({
   agentId,
   eventId,
   theme,
+  requireConsent = false,
 }: {
+  requireConsent?: boolean;
   src: string;
   title?: string;
   mediaKind: WatchMediaKind;
@@ -232,7 +178,13 @@ function InlineWatchMedia({
   eventId?: string;
   theme: PluginTheme;
 }) {
-  const readMedia = useRpc(readMediaRpc);
+  const inspectMedia = useRpc(inspectMediaRpc);
+  const fetchMedia = useRpc(fetchMediaRpc);
+  const readChunk = useRpc(readMediaChunkRpc);
+  const [consented, setConsented] = useState(!requireConsent);
+  const [progress, setProgress] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const [textPreview, setTextPreview] = useState<string>();
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(isLocal ? null : src);
   const [resolvedKind, setResolvedKind] = useState<WatchMediaKind>(mediaKind);
   const [resolvedName, setResolvedName] = useState<string>(title || shortFileName(src));
@@ -258,6 +210,7 @@ function InlineWatchMedia({
   };
 
   useEffect(() => {
+    if (!consented) return;
     if (!isLocal) {
       setResolvedUrl(src);
       setResolvedKind(mediaKind);
@@ -271,35 +224,42 @@ function InlineWatchMedia({
     setLoading(true);
     setError(null);
     setResolvedUrl(null);
+    setTextPreview(undefined);
 
-    void readMedia({
-      path: src,
-      serverId: serverId ?? null,
-      ...(agentId ? { agentId } : {}),
-      ...(eventId ? { eventId } : {}),
-    })
-      .then((res) => {
+    const target = { path: src, serverId: serverId ?? null, ...(agentId ? { agentId } : {}), ...(eventId ? { eventId } : {}) };
+    setProgress(0);
+    void (async () => {
+      const info = serverId ? await fetchMedia(target) : await inspectMedia(target);
+      const readTarget = serverId ? { path: info.path } : target;
+      if (info.size > 128 * 1024 * 1024) throw Error("文件超过预览上限");
+      const parts: Uint8Array[] = [];
+      for (let offset = 0; offset < info.size; offset += 512 * 1024) {
         if (cancelled) return;
-        if (!res.ok || !res.dataBase64 || !res.mime) {
-          setError(res.error ?? "无法加载本地媒体");
-          setLoading(false);
-          return;
-        }
-        const nextKind = res.kind ?? mediaKind;
-        setResolvedKind(nextKind);
-        if (res.name && !title) setResolvedName(res.name);
-        if (Platform.OS === "web") {
-          createdBlobUrl = base64ToWebBlobUrl(res.dataBase64, res.mime);
-          if (createdBlobUrl) {
-            setResolvedUrl(createdBlobUrl);
-          } else {
-            setResolvedUrl(`data:${res.mime};base64,${res.dataBase64}`);
-          }
-        } else {
-          setResolvedUrl(`data:${res.mime};base64,${res.dataBase64}`);
-        }
-        setLoading(false);
-      })
+        const length = Math.min(512 * 1024, info.size - offset);
+        const bytes = await readChunk({ ...readTarget, offset, length, version: info.version });
+        if (bytes.length !== length) throw Error("媒体分片不完整，请重试");
+        parts.push(bytes);
+        if (!cancelled) setProgress(Math.round((offset + bytes.length) / info.size * 100));
+      }
+      if (cancelled) return;
+      setResolvedKind(info.kind);
+      if (!title) setResolvedName(info.title);
+      if (info.kind === "text") {
+        const buffer = new Uint8Array(Math.min(info.size, 64 * 1024));
+        let offset = 0;
+        for (const part of parts) { const count = Math.min(part.length, buffer.length - offset); buffer.set(part.subarray(0, count), offset); offset += count; if (offset >= buffer.length) break; }
+        // Decode as plain text in the web bridge, never interpret HTML/Markdown from files.
+        setTextPreview(decodeMediaText(buffer) + (info.size > buffer.length ? "\n… 预览截取前 64 KiB，请下载完整文件" : ""));
+      }
+      if (Platform.OS === "web") {
+        createdBlobUrl = createWebMediaUrl(parts, info.mime);
+        if (!createdBlobUrl) throw Error("此客户端不支持媒体 Blob，请使用 Paseo Web 客户端");
+        setResolvedUrl(createdBlobUrl);
+      } else {
+        setError("请在 Paseo 桌面、Web 或观星台 Android WebView 中预览此文件");
+      }
+      setLoading(false);
+    })()
       .catch((err) => {
         if (cancelled) return;
         setError(err instanceof Error ? err.message : "读取媒体失败");
@@ -312,10 +272,10 @@ function InlineWatchMedia({
         revokeWebBlobUrl(createdBlobUrl);
       }
     };
-  }, [agentId, eventId, isLocal, mediaKind, readMedia, serverId, src, title]);
+  }, [agentId, eventId, isLocal, mediaKind, inspectMedia, fetchMedia, readChunk, serverId, src, title, consented, attempt]);
 
   useEffect(() => {
-    if (Platform.OS !== "web" || !resolvedUrl) return;
+    if (Platform.OS !== "web" || !resolvedUrl || !consented) return;
     if (resolvedKind === "pdf" && !safeInlinePdf) return;
     return mountWatchWebMedia(webHostRef.current, {
       kind: resolvedKind,
@@ -324,101 +284,179 @@ function InlineWatchMedia({
       borderColor: theme.colors.border,
       bgColor: theme.colors.surface0,
       textColor: theme.colors.foreground,
+      text: textPreview,
       onOpenLightbox: resolvedKind === "image" ? openLightbox : undefined,
     });
-  }, [resolvedKind, resolvedName, resolvedUrl, safeInlinePdf, theme.colors.border, theme.colors.foreground, theme.colors.surface0]);
+  }, [resolvedKind, resolvedName, resolvedUrl, safeInlinePdf, textPreview, consented, theme.colors.border, theme.colors.foreground, theme.colors.surface0]);
+
+  const kindIcon = getMediaKindIcon(resolvedKind);
+  const kindLabel = getMediaKindLabel(resolvedKind);
+  const clampedProgress = Math.max(0, Math.min(100, progress));
 
   return (
     <View
+      testID="paseo-watch-media-card"
       style={[
         styles.mediaCard,
         {
-          backgroundColor: theme.colors.surface0,
+          backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
         },
       ]}
     >
-      <View style={[styles.mediaHeader, { borderBottomColor: theme.colors.border }]}>
-        <Icon
-          name={
-            resolvedKind === "video"
-              ? "Film"
-              : resolvedKind === "audio"
-                ? "Volume2"
-                : resolvedKind === "pdf"
-                  ? "FileText"
-                  : "Image"
-          }
-          size={13}
-          color={theme.colors.foregroundMuted}
-        />
-        <Text
-          style={[styles.mediaTitle, { color: theme.colors.foregroundMuted }]}
-          numberOfLines={1}
-        >
-          {resolvedName}
-        </Text>
-        {resolvedUrl ? (
-          <View style={styles.mediaActions}>
-            {resolvedKind === "image" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="放大查看图片"
-                onPress={openLightbox}
-                style={styles.mediaOpenBtn}
-              >
-                <Icon name="Maximize2" size={12} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="下载媒体文件"
-              onPress={() => {
-                if (Platform.OS === "web") {
-                  triggerWebDownload(resolvedUrl, resolvedName);
-                } else {
-                  void openExternal(resolvedUrl);
-                }
-              }}
-              style={styles.mediaOpenBtn}
-            >
-              <Icon name="Download" size={12} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        ) : null}
-      </View>
-
-      {loading ? (
-        <View style={[styles.mediaStatus, mediaKind === "image" ? styles.mediaStatusImage : null]}>
-          <ActivityIndicator size="small" color={theme.colors.accent} />
-          <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
-            正在加载媒体…
+      <View
+        style={[
+          styles.mediaHeader,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderBottomColor: theme.colors.border,
+          },
+        ]}
+      >
+        <View style={styles.mediaHeaderMain}>
+          <Icon name={kindIcon} size={13} color={theme.colors.foregroundMuted} />
+          <Text
+            style={[styles.mediaTitle, { color: theme.colors.foreground }]}
+            numberOfLines={1}
+          >
+            {resolvedName}
           </Text>
         </View>
+        <View style={styles.mediaHeaderRight}>
+          <Text
+            style={[styles.mediaKindTag, { color: theme.colors.foregroundMuted }]}
+            numberOfLines={1}
+          >
+            {kindLabel}
+          </Text>
+          {resolvedUrl ? (
+            <View style={styles.mediaActions}>
+              {resolvedKind === "image" ? (
+                <MediaIconAction
+                  icon="Maximize2"
+                  label="放大查看图片"
+                  onPress={openLightbox}
+                  theme={theme}
+                />
+              ) : null}
+              <MediaIconAction
+                icon="Download"
+                label="下载媒体文件"
+                onPress={() => {
+                  if (Platform.OS === "web") {
+                    triggerWebDownload(resolvedUrl, resolvedName);
+                  } else {
+                    void openExternal(resolvedUrl);
+                  }
+                }}
+                theme={theme}
+              />
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {!consented ? (
+        <View
+          style={[
+            styles.mediaConsentBar,
+            { backgroundColor: theme.colors.surface0 },
+          ]}
+        >
+          <Text
+            style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}
+            numberOfLines={2}
+          >
+            转发内容中的媒体默认不自动拉取
+          </Text>
+          <MediaInlineButton
+            icon={kindIcon}
+            label="加载此媒体文件"
+            accessibilityLabel="加载此媒体文件"
+            onPress={() => setConsented(true)}
+            theme={theme}
+          />
+        </View>
+      ) : loading ? (
+        <View
+          style={[
+            styles.mediaLoadingBox,
+            mediaKind === "image" ? styles.mediaStatusImage : null,
+            { backgroundColor: theme.colors.surface0 },
+          ]}
+        >
+          <View style={styles.mediaLoadingTop}>
+            <Icon name={kindIcon} size={13} color={theme.colors.foregroundMuted} />
+            <Text style={[styles.mediaLoadingText, { color: theme.colors.foregroundMuted }]}>
+              {`正在加载媒体… ${clampedProgress}%`}
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.progressTrack,
+              { backgroundColor: theme.colors.surface2 },
+            ]}
+          >
+            <View
+              style={[
+                styles.progressFill,
+                {
+                  backgroundColor: theme.colors.accent,
+                  width: `${clampedProgress}%` as `${number}%`,
+                },
+              ]}
+            />
+          </View>
+        </View>
       ) : error ? (
-        <View style={styles.mediaStatus}>
+        <View
+          style={[
+            styles.mediaStatus,
+            { backgroundColor: theme.colors.surface0 },
+          ]}
+        >
           <Icon name="AlertCircle" size={14} color={theme.colors.statusWarning} />
           <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
             {error}
           </Text>
+          <MediaInlineButton
+            icon="RotateCcw"
+            label="重试"
+            accessibilityLabel="重试加载媒体"
+            onPress={() => setAttempt((n) => n + 1)}
+            theme={theme}
+          />
         </View>
       ) : resolvedUrl ? (
         resolvedKind === "pdf" && !safeInlinePdf ? (
-          <View style={styles.mediaStatus}>
+          <View
+            style={[
+              styles.mediaStatus,
+              { backgroundColor: theme.colors.surface0 },
+            ]}
+          >
             <Icon name="FileText" size={14} color={theme.colors.foregroundMuted} />
             <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
               外部 PDF 为避免内嵌网页风险，请点右上角下载或在新窗口打开
             </Text>
           </View>
         ) : Platform.OS === "web" ? (
-          <View ref={webHostRef as never} style={styles.webMediaHost} />
+          <View
+            ref={webHostRef as never}
+            style={[styles.webMediaHost, { backgroundColor: theme.colors.surface0 }]}
+          />
         ) : resolvedKind === "image" ? (
           <>
-            <Pressable accessibilityRole="button" accessibilityLabel="放大查看图片" onPress={openLightbox}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="放大查看图片"
+              onPress={openLightbox}
+              style={NO_OUTLINE_WEB}
+            >
               <Image
                 source={{ uri: resolvedUrl }}
                 resizeMode="contain"
-                style={styles.nativeImage}
+                style={[styles.nativeImage, { backgroundColor: theme.colors.surface0 }]}
               />
             </Pressable>
             <RNModal
@@ -428,7 +466,7 @@ function InlineWatchMedia({
               onRequestClose={() => setNativeLightboxOpen(false)}
             >
               <Pressable
-                style={styles.nativeLightboxBackdrop}
+                style={[styles.nativeLightboxBackdrop, NO_OUTLINE_WEB]}
                 onPress={() => setNativeLightboxOpen(false)}
               >
                 <Image
@@ -440,7 +478,12 @@ function InlineWatchMedia({
             </RNModal>
           </>
         ) : (
-          <View style={styles.mediaStatus}>
+          <View
+            style={[
+              styles.mediaStatus,
+              { backgroundColor: theme.colors.surface0 },
+            ]}
+          >
             <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
               请点击右上角下载或打开 {resolvedName}
             </Text>
@@ -453,12 +496,14 @@ function InlineWatchMedia({
 
 export function WatchRichContent({
   content,
+  requireConsent = false,
   serverId,
   agentId,
   eventId,
   theme,
 }: {
   content: string;
+  requireConsent?: boolean;
   serverId?: string | null;
   agentId?: string;
   eventId?: string;
@@ -473,12 +518,13 @@ export function WatchRichContent({
           <Markdown key={`md-${idx}`}>{seg.text}</Markdown>
         ) : (
           <InlineWatchMedia
-            key={`media-${idx}-${seg.src}`}
+            key={JSON.stringify([idx, seg.src, seg.serverId ?? serverId, agentId, eventId])}
             src={seg.src}
             title={seg.title}
             mediaKind={seg.mediaKind}
             isLocal={seg.isLocal}
-            serverId={serverId}
+            requireConsent={requireConsent}
+            serverId={seg.serverId ?? serverId}
             agentId={agentId}
             eventId={eventId}
             theme={theme}
@@ -492,31 +538,112 @@ export function WatchRichContent({
 const styles = StyleSheet.create({
   richRoot: {
     gap: 10,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   mediaCard: {
     borderWidth: 1,
+    minWidth: 0,
+    maxWidth: "100%",
     overflow: "hidden",
   },
   mediaHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    justifyContent: "space-between",
+    gap: 8,
+    minHeight: 34,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderBottomWidth: 1,
   },
-  mediaTitle: {
-    fontSize: 12,
+  mediaHeaderMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     flex: 1,
     minWidth: 0,
+  },
+  mediaHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  mediaTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 17,
+    flex: 1,
+    minWidth: 0,
+  },
+  mediaKindTag: {
+    fontSize: 11,
+    fontWeight: "500",
+    lineHeight: 15,
+    flexShrink: 0,
   },
   mediaActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 4,
+    flexShrink: 0,
   },
   mediaOpenBtn: {
-    padding: 2,
+    width: 24,
+    height: 24,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  mediaConsentBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  inlineActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    flexShrink: 0,
+  },
+  inlineActionText: {
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 16,
+  },
+  mediaLoadingBox: {
+    paddingHorizontal: 12,
+    paddingVertical: 14,
+    gap: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  mediaLoadingTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  mediaLoadingText: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontVariant: ["tabular-nums"],
+  },
+  progressTrack: {
+    width: "100%",
+    maxWidth: 220,
+    height: 2,
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: "100%",
   },
   nativeLightboxBackdrop: {
     flex: 1,
@@ -532,19 +659,23 @@ const styles = StyleSheet.create({
   mediaStatus: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 8,
-    padding: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
   },
   mediaStatusImage: {
     minHeight: 140,
-    justifyContent: "center",
   },
   mediaStatusText: {
     fontSize: 12,
+    lineHeight: 18,
     flex: 1,
+    minWidth: 120,
   },
   webMediaHost: {
     width: "100%",
+    minWidth: 0,
   },
   nativeImage: {
     width: "100%",

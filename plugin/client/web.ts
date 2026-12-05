@@ -8,13 +8,17 @@ import type {
 
 // Minimal DOM declarations so this plugin typechecks cleanly without the DOM lib.
 interface DomStyle {
-  [key: string]: string;
+  [key: string]: any;
+  setProperty?(name: string, value: string, priority?: string): void;
+  removeProperty?(name: string): string;
+  getPropertyValue?(name: string): string;
+  getPropertyPriority?(name: string): string;
 }
 interface DomElement {
   id: string;
   textContent: string | null;
   innerHTML?: string;
-  style: DomStyle & { setProperty(name: string, value: string): void };
+  style: DomStyle;
   readonly isConnected: boolean;
   parentElement: DomElement | null;
   children?: DomNodeList;
@@ -22,6 +26,7 @@ interface DomElement {
   scrollHeight?: number;
   clientHeight?: number;
   setAttribute(name: string, value: string): void;
+  getAttribute?(name: string): string | null;
   removeAttribute(name: string): void;
   appendChild(child: DomElement): DomElement;
   remove(): void;
@@ -146,6 +151,13 @@ export interface WebTopTabsController {
   destroy(): void;
 }
 
+export interface WebSplitModeContext {
+  splitActive: boolean;
+  mode: "bot" | "queue";
+  botWorkspaceId: string | null;
+  serverId: string | null;
+}
+
 interface HostTabRegistration {
   key: string;
   serverId: string | null;
@@ -153,8 +165,11 @@ interface HostTabRegistration {
   botWorkspaceId: string | null;
   unreadCount: number;
   knownHosts: WebTopTabsKnownHost[];
+  supportsSplit: boolean;
   onSelectBot: () => void;
   onSelectQueue: () => void;
+  onOpenSettings?: () => void;
+  onSplitModeChange?: (ctx: WebSplitModeContext) => void;
 }
 
 interface SharedWebTopTabsManager {
@@ -162,15 +177,17 @@ interface SharedWebTopTabsManager {
   entries: Map<string, HostTabRegistration>;
   theme: WebTopTabsTheme;
   isMounted(): boolean;
+  isSplitActive(): boolean;
   render(): void;
   unregister(key: string): void;
   dispose(): void;
 }
 
+export const WATCH_SPLIT_MIN_WIDTH = 900;
 const BAR_ID = "paseo-watch-web-top-tabs";
 const STYLE_ID = "paseo-watch-web-top-tabs-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
-const SHARED_MANAGER_VERSION = 7;
+const SHARED_MANAGER_VERSION = 9;
 let lastTheme: WebTopTabsTheme = {
   surface0: "#121518",
   surface1: "#181C20",
@@ -192,6 +209,11 @@ export async function openExternal(url: string): Promise<void> {
 export function isWebTopTabsMounted(): boolean {
   const mgr = Platform.OS === "web" ? window.__paseoWatchSharedTabs : undefined;
   return Boolean(mgr && typeof mgr.isMounted === "function" && mgr.isMounted());
+}
+
+export function isWebSplitMode(): boolean {
+  const mgr = Platform.OS === "web" ? window.__paseoWatchSharedTabs : undefined;
+  return Boolean(mgr && typeof mgr.isSplitActive === "function" && mgr.isSplitActive());
 }
 
 export function navigateWatchHostSurface(
@@ -986,16 +1008,27 @@ export function openWatchImageLightbox(options: {
   document.body.appendChild(overlay);
 }
 
+export function createWebMediaUrl(parts: Uint8Array[], mime: string): string | null {
+  if (Platform.OS !== "web" || typeof window === "undefined" || !window.URL || !window.Blob) return null;
+  return window.URL.createObjectURL(new window.Blob(parts, { type: mime }));
+}
+
+export function decodeMediaText(bytes: Uint8Array): string {
+  const Decoder = (globalThis as unknown as { TextDecoder: new () => { decode(bytes: Uint8Array): string } }).TextDecoder;
+  return new Decoder().decode(bytes);
+}
+
 export function mountWatchWebMedia(
   hostNode: unknown,
   options: {
-    kind: "image" | "video" | "audio" | "pdf";
+    kind: "image" | "video" | "audio" | "pdf" | "text" | "file";
     url: string;
     title: string;
     borderColor: string;
     bgColor: string;
     textColor: string;
     onOpenLightbox?: () => void;
+    text?: string;
   },
 ): () => void {
   if (
@@ -1008,6 +1041,23 @@ export function mountWatchWebMedia(
   }
   const container = hostNode as DomElement;
   container.innerHTML = "";
+  Object.assign(container.style, { minWidth: "0", maxWidth: "100%" });
+  const hex = /^#([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(options.bgColor);
+  const colorScheme = hex ? (parseInt(hex[1]!, 16) * 0.2126 + parseInt(hex[2]!, 16) * 0.7152 + parseInt(hex[3]!, 16) * 0.0722 < 128 ? "dark" : "light") : "light dark";
+  const styleId = "paseo-watch-media-focus";
+  if (!document.getElementById(styleId) && document.head) {
+    const style = document.createElement("style"); style.id = styleId;
+    style.textContent = '[data-testid="paseo-watch-media-card"] :focus{outline:none!important;box-shadow:none!important}[data-testid="paseo-watch-media-card"] [role="button"]:focus-visible{opacity:.7}';
+    document.head.appendChild(style);
+  }
+
+  if (options.kind === "text" || options.kind === "file") {
+    const text = document.createElement(options.kind === "text" ? "pre" : "div");
+    text.textContent = options.kind === "text" ? options.text ?? "" : "此文件可通过右上角下载";
+    Object.assign(text.style, { margin: "0", padding: "12px", maxHeight: "360px", overflowY: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", minWidth: "0", maxWidth: "100%", fontSize: "12px", lineHeight: "1.6", color: options.textColor, backgroundColor: options.bgColor, outline: "none" });
+    container.appendChild(text);
+    return () => text.remove();
+  }
 
   let mediaEl: DomElement;
   if (options.kind === "image") {
@@ -1025,6 +1075,7 @@ export function mountWatchWebMedia(
       objectFit: "contain",
       cursor: "zoom-in",
       backgroundColor: options.bgColor,
+      outline: "none",
     });
     const onOpen = () => {
       if (options.onOpenLightbox) {
@@ -1050,8 +1101,12 @@ export function mountWatchWebMedia(
     Object.assign(mediaEl.style, {
       display: "block",
       width: "100%",
+      minWidth: "0",
+      maxWidth: "100%",
+      outline: "none",
       maxHeight: "360px",
       backgroundColor: "#000000",
+      colorScheme,
     });
     container.appendChild(mediaEl);
     return () => mediaEl.remove();
@@ -1065,8 +1120,12 @@ export function mountWatchWebMedia(
     Object.assign(mediaEl.style, {
       display: "block",
       width: "100%",
+      minWidth: "0",
+      maxWidth: "100%",
+      outline: "none",
       padding: "8px",
       boxSizing: "border-box",
+      colorScheme,
     });
     container.appendChild(mediaEl);
     return () => mediaEl.remove();
@@ -1093,6 +1152,7 @@ export function mountWatchWebMedia(
     width: "100%",
     height: "360px",
     border: "none",
+    outline: "none",
     backgroundColor: options.bgColor,
   });
   container.appendChild(mediaEl);
@@ -1100,6 +1160,8 @@ export function mountWatchWebMedia(
 }
 
 const ATTR_MODE = "data-paseo-watch-mode";
+const ATTR_SPLIT = "data-paseo-watch-split";
+const ATTR_HEADER = "data-paseo-watch-header";
 const ATTR_HIDDEN_WS = "data-paseo-watch-hidden-ws";
 
 function isVisibleOnScreen(el: DomElement): boolean {
@@ -1228,6 +1290,11 @@ function setAttrIfChanged(el: DomElement, name: string, value: string): void {
   el.setAttribute(name, value);
 }
 
+function setStyleIfChanged(el: DomElement, prop: string, value: string): void {
+  if (el.style[prop] === value) return;
+  el.style[prop] = value;
+}
+
 function hideBotWorkspacesFromSidebar(botWorkspaceIds: Set<string>): void {
   // Hide dedicated Duty Bot workspace rows and their "paseo-watch-bot" project headers in Paseo's left sidebar.
   const projectRows = document.querySelectorAll('[data-testid^="sidebar-project-row-"]');
@@ -1318,6 +1385,62 @@ function calcDesktopWindowControlsClearance(headerRow: DomElement, controls: Dom
   return Math.max(0, desiredRightSpace - Math.ceil(currentPadRight));
 }
 
+function calcPaddingRightForControls(
+  el: DomElement,
+  controls: DomElement | null,
+  basePadPx: number,
+): number {
+  if (!controls) return basePadPx;
+  const ctrlRect = controls.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  const overlapsVert = ctrlRect.bottom > elRect.top + 1 && ctrlRect.top < elRect.bottom - 1;
+  const overlapsHoriz = ctrlRect.left < elRect.right - 1 && ctrlRect.right > elRect.left + 1;
+  if (!overlapsVert || !overlapsHoriz) return basePadPx;
+  return Math.max(basePadPx, Math.ceil(elRect.right - ctrlRect.left) + 10);
+}
+
+function measureSplitContainer(
+  mode: "bot" | "queue",
+  headerRow: DomElement | null,
+): { containerEl: DomElement | null; width: number } {
+  if (mode === "bot") {
+    const mains = document.querySelectorAll('[data-testid="workspace-pane-main"]');
+    for (let i = mains.length - 1; i >= 0; i -= 1) {
+      const main = mains[i];
+      if (!main || !isVisibleOnScreen(main)) continue;
+      let cur: DomElement | null = main.parentElement;
+      for (let depth = 0; depth < 4 && cur; depth += 1) {
+        if (cur.querySelector?.('[id^="file-explorer-gesture-host-"],[data-testid="workspace-explorer-sidebar"]')) {
+          const w = cur.getBoundingClientRect().width;
+          if (w > 0) return { containerEl: cur, width: w };
+        }
+        cur = cur.parentElement;
+      }
+      const parent = main.parentElement;
+      if (parent) {
+        const w = parent.getBoundingClientRect().width;
+        if (w > 0) return { containerEl: parent, width: w };
+      }
+      const mw = main.getBoundingClientRect().width;
+      if (mw > 0) return { containerEl: main, width: mw };
+    }
+  }
+  if (headerRow) {
+    const hw = headerRow.getBoundingClientRect().width;
+    if (hw > 0) return { containerEl: headerRow, width: hw };
+  }
+  const vw = window.innerWidth || 1024;
+  const sidebars = document.querySelectorAll('[data-testid="desktop-sidebar"]');
+  for (let i = 0; i < sidebars.length; i += 1) {
+    const sb = sidebars[i];
+    if (sb && isVisibleOnScreen(sb)) {
+      const sw = sb.getBoundingClientRect().width;
+      if (sw > 0 && sw < vw) return { containerEl: null, width: vw - sw };
+    }
+  }
+  return { containerEl: null, width: vw };
+}
+
 function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const existing = window.__paseoWatchSharedTabs;
   if (existing && existing.version === SHARED_MANAGER_VERSION) {
@@ -1349,6 +1472,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Hide the internal Duty Bot workspace & paseo-watch-bot project rows from Paseo's left sidebar list.
     `[${ATTR_HIDDEN_WS}="1"] { display: none !important; }`,
     // Replace the entire headerRow content uniformly on BOTH Duty Bot & Watch Queue pages so switching tabs causes zero visual shift.
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}),`,
     `html[${ATTR_MODE}] :has(> #${BAR_ID}) > :not(#${BAR_ID}) { display: none !important; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; }`,
     `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; } }`,
@@ -1360,11 +1484,22 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none; }`,
     // Ensure WatchSidebarItem keeps room for its unread badge inside FanFrame's 3-column nav grid.
     `[data-ff-sidebar-nav-cell="true"] [data-ff-sidebar-nav-row="true"]:has([data-testid^="plugin-sidebar-item-watchtower-nav"]) [data-ff-sidebar-nav-btn="true"] { width: auto !important; flex: 1 1 0% !important; min-width: 0 !important; }`,
-    // On Duty Bot page, hide redundant Paseo workspace chrome (agent tab row & right explorer pane) so only native chat remains.
+    // In wide split mode, hide the top view-switcher tabs cleanly while preserving title + settings button; restore automatically when single-column.
+    `html[${ATTR_SPLIT}="1"] #${BAR_ID} [role="tablist"] { display: none !important; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-split-title"] { flex: 1 1 0%; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height); display: none; align-items: center; justify-content: center; border-width: 1px; border-style: solid; padding: 0; margin: 0; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-split-settings"]:hover { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; }`,
+    // On Duty Bot page: hide redundant agent tab row always, and hide right explorer pane unless split mode is active & hosting watch-queue-dock.
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] > div:first-child > :not([data-testid="composer-dock-header"]) { display: none !important; }`,
-    `html[${ATTR_MODE}="bot"] [data-testid="workspace-explorer-sidebar"],`,
-    `html[${ATTR_MODE}="bot"] [data-testid="file-explorer-backdrop"],`,
-    `html[${ATTR_MODE}="bot"] [id^="file-explorer-gesture-host-"] { display: none !important; }`,
+    `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="workspace-explorer-sidebar"],`,
+    `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="file-explorer-backdrop"],`,
+    `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [id^="file-explorer-gesture-host-"],`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:not(:has([data-testid="paseo-watch-queue-dock"])),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:not(:has([data-testid="paseo-watch-queue-dock"])),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="file-explorer-backdrop"] { display: none !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) > div:first-child:not(:has([data-testid="paseo-watch-queue-dock"])) { display: none !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-pane-main"] { min-width: 420px !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) { min-width: clamp(380px, 38%, 520px) !important; max-width: 52% !important; }`,
   ].join("\n");
   (document.head ?? document.body)!.appendChild(styleEl);
 
@@ -1390,11 +1525,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   menuBtn.setAttribute("title", "菜单");
   Object.assign(menuBtn.style, {
     flex: "0 0 auto",
+    width: "26px",
+    height: "26px",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: "transparent",
+    border: "none",
+    outline: "none",
+    margin: "0",
     padding: "0",
+    cursor: "pointer",
   });
   menuBtn.innerHTML =
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>';
@@ -1405,6 +1546,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   Object.assign(group.style, {
     flex: "1 1 0%",
     minWidth: "0",
+    height: "26px",
     display: "flex",
     alignItems: "center",
     padding: "2px",
@@ -1421,8 +1563,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   Object.assign(botBtn.style, {
     flex: "1 1 0%",
     minWidth: "0",
+    height: "20px",
+    lineHeight: "20px",
     padding: "0 8px",
     fontSize: "12px",
+    border: "none",
+    outline: "none",
+    margin: "0",
+    backgroundColor: "transparent",
+    cursor: "pointer",
     whiteSpace: "nowrap",
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -1437,8 +1586,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   Object.assign(queueBtn.style, {
     flex: "1 1 0%",
     minWidth: "0",
+    height: "20px",
+    lineHeight: "20px",
     padding: "0 8px",
     fontSize: "12px",
+    border: "none",
+    outline: "none",
+    margin: "0",
+    backgroundColor: "transparent",
+    cursor: "pointer",
     whiteSpace: "nowrap",
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -1454,13 +1610,19 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   Object.assign(hostSwitchBtn.style, {
     flex: "0 1 auto",
     minWidth: "0",
+    maxWidth: "150px",
+    height: "26px",
     padding: "0 7px",
+    display: "none",
     alignItems: "center",
     justifyContent: "center",
     gap: "4px",
     borderWidth: "1px",
     borderStyle: "solid",
+    outline: "none",
+    margin: "0",
     fontSize: "11.5px",
+    cursor: "pointer",
     whiteSpace: "nowrap",
   });
   const hostSwitchLabel = document.createElement("span");
@@ -1481,20 +1643,115 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   hostSwitchBtn.appendChild(hostSwitchLabel);
   hostSwitchBtn.appendChild(hostSwitchChevron);
 
+  const splitTitleEl = document.createElement("div");
+  splitTitleEl.setAttribute("data-testid", "paseo-watch-split-title");
+  splitTitleEl.textContent = "观星台";
+  Object.assign(splitTitleEl.style, {
+    flex: "1 1 0%",
+    minWidth: "0",
+    display: "none",
+    fontSize: "13px",
+    fontWeight: "600",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+  });
+
+  const settingsBtn = document.createElement("button");
+  settingsBtn.setAttribute("type", "button");
+  settingsBtn.setAttribute("data-testid", "paseo-watch-split-settings");
+  settingsBtn.setAttribute("aria-label", "打开观星台设置");
+  settingsBtn.setAttribute("title", "观星台设置");
+  Object.assign(settingsBtn.style, {
+    flex: "0 0 auto",
+    width: "26px",
+    height: "26px",
+    display: "none",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: "1px",
+    borderStyle: "solid",
+    outline: "none",
+    margin: "0",
+    padding: "0",
+    cursor: "pointer",
+  });
+  settingsBtn.innerHTML =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+
   group.appendChild(botBtn);
   group.appendChild(queueBtn);
   bar.appendChild(menuBtn);
+  bar.appendChild(splitTitleEl);
   bar.appendChild(group);
   bar.appendChild(hostSwitchBtn);
+  bar.appendChild(settingsBtn);
 
   const entries = new Map<string, HostTabRegistration>();
   let activeEntry: HostTabRegistration | null = null;
   let activeMode: "bot" | "queue" | null = null;
+  let activeSplit = false;
   let mountedRow: DomElement | null = null;
+  let taggedHeaderRow: DomElement | null = null;
+  const hiddenHeaderChildren = new Map<DomElement, { display: string; priority: string }>();
   let headerNeedsLookup = true;
   let appliedTheme: WebTopTabsTheme | undefined;
   let hostMenuEl: DomElement | null = null;
   let isRendering = false;
+  let mutatingHeaderGuard = false;
+
+  const restoreHeaderSiblings = () => {
+    mutatingHeaderGuard = true;
+    try {
+      for (const [child, prev] of hiddenHeaderChildren) {
+        if (prev.display) {
+          child.style.setProperty?.("display", prev.display, prev.priority);
+          if (!child.style.setProperty) child.style.display = prev.display;
+        } else if (child.style.removeProperty) {
+          child.style.removeProperty("display");
+        } else {
+          child.style.display = "";
+        }
+      }
+      hiddenHeaderChildren.clear();
+      taggedHeaderRow?.removeAttribute(ATTR_HEADER);
+      taggedHeaderRow = null;
+    } finally {
+      mutatingHeaderGuard = false;
+    }
+  };
+
+  const syncHeaderSiblings = (headerRow: DomElement | null) => {
+    if (taggedHeaderRow && taggedHeaderRow !== headerRow) {
+      restoreHeaderSiblings();
+    }
+    if (!headerRow) return;
+    mutatingHeaderGuard = true;
+    try {
+      setAttrIfChanged(headerRow, ATTR_HEADER, "1");
+      taggedHeaderRow = headerRow;
+      const kids = headerRow.children;
+      if (!kids) return;
+      for (let i = 0; i < kids.length; i += 1) {
+        const child = kids[i];
+        if (!child || child === bar) continue;
+        const curVal = child.style.getPropertyValue?.("display") ?? child.style.display ?? "";
+        const curPrio = child.style.getPropertyPriority?.("display") ?? "";
+        if (!hiddenHeaderChildren.has(child)) {
+          hiddenHeaderChildren.set(child, { display: curVal, priority: curPrio });
+        }
+        if (curVal !== "none" || curPrio !== "important") {
+          if (child.style.setProperty) {
+            child.style.setProperty("display", "none", "important");
+          } else {
+            child.style.display = "none";
+          }
+        }
+      }
+    } finally {
+      mutatingHeaderGuard = false;
+    }
+  };
 
   const closeHostMenu = () => {
     if (hostMenuEl) {
@@ -1753,10 +2010,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       openHostMenu();
     }
   };
+  const handleSettingsClick = () => {
+    closeHostMenu();
+    activeEntry?.onOpenSettings?.();
+  };
   menuBtn.addEventListener("click", handleMenuClick);
   botBtn.addEventListener("click", handleBotClick);
   queueBtn.addEventListener("click", handleQueueClick);
   hostSwitchBtn.addEventListener("click", handleHostSwitchClick);
+  settingsBtn.addEventListener("click", handleSettingsClick);
   window.addEventListener("pointerdown", handleDocumentPointerDown);
   window.addEventListener("keydown", handleWindowKeyDown);
 
@@ -1798,15 +2060,37 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let resizeObserver: { observe: (t: DomElement) => void; disconnect: () => void } | null = null;
   let observedResizeHeader: DomElement | null = null;
   let observedControls: DomElement | null = null;
+  let observedSplitContainer: DomElement | null = null;
+  let observedDockHeader: DomElement | null = null;
+  let lastNotifiedSplitKey = "";
+  let lastRedirectedQueuePath = "";
+  let lastDockEnsureAt = 0;
 
-  const observeLayout = (row: DomElement | null, controls: DomElement | null) => {
-    if (!resizeObserver || (row === observedResizeHeader && controls === observedControls)) return;
+  const observeLayout = (
+    row: DomElement | null,
+    controls: DomElement | null,
+    splitContainer: DomElement | null,
+    dockHeader: DomElement | null,
+  ) => {
+    if (
+      !resizeObserver ||
+      (row === observedResizeHeader &&
+        controls === observedControls &&
+        splitContainer === observedSplitContainer &&
+        dockHeader === observedDockHeader)
+    ) {
+      return;
+    }
     resizeObserver.disconnect();
     if (document.documentElement) resizeObserver.observe(document.documentElement);
     if (row) resizeObserver.observe(row);
     if (controls) resizeObserver.observe(controls);
+    if (splitContainer) resizeObserver.observe(splitContainer);
+    if (dockHeader) resizeObserver.observe(dockHeader);
     observedResizeHeader = row;
     observedControls = controls;
+    observedSplitContainer = splitContainer;
+    observedDockHeader = dockHeader;
   };
 
   const disposeManager = () => {
@@ -1820,6 +2104,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     observer?.disconnect();
     resizeObserver?.disconnect();
     observedResizeHeader = null;
+    observedControls = null;
+    observedSplitContainer = null;
+    observedDockHeader = null;
     window.clearInterval(pollId);
     window.removeEventListener("popstate", onRouteOrResize);
     window.removeEventListener("resize", onRouteOrResize);
@@ -1830,7 +2117,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     botBtn.removeEventListener("click", handleBotClick);
     queueBtn.removeEventListener("click", handleQueueClick);
     hostSwitchBtn.removeEventListener("click", handleHostSwitchClick);
+    settingsBtn.removeEventListener("click", handleSettingsClick);
     document.documentElement?.removeAttribute(ATTR_MODE);
+    document.documentElement?.removeAttribute(ATTR_SPLIT);
+    restoreHeaderSiblings();
     mountedRow = null;
     bar.remove();
     styleEl.remove();
@@ -1842,7 +2132,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const renderNow = () => {
     if (isRendering || disposedManager) return;
     isRendering = true;
+    let deferredCallback: (() => void) | null = null;
     try {
+      if (!styleEl.isConnected) {
+        (document.head ?? document.body)?.appendChild(styleEl);
+      }
       const rootEl = document.documentElement;
       const wsIds = new Set<string>();
       for (const entry of entries.values()) {
@@ -1855,12 +2149,28 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       lastWatchedPath = path;
       const matched = resolveActiveEntry(path);
       if (!matched) {
+        if (activeSplit && activeEntry) {
+          const prevEntry = activeEntry;
+          const prevMode = activeMode ?? "bot";
+          deferredCallback = () =>
+            prevEntry.onSplitModeChange?.({
+              splitActive: false,
+              mode: prevMode,
+              botWorkspaceId: prevEntry.botWorkspaceId,
+              serverId: prevEntry.serverId,
+            });
+        }
         activeEntry = null;
         activeMode = null;
+        activeSplit = false;
+        lastNotifiedSplitKey = "";
+        lastRedirectedQueuePath = "";
         closeHostMenu();
         rootEl?.removeAttribute(ATTR_MODE);
+        rootEl?.removeAttribute(ATTR_SPLIT);
+        restoreHeaderSiblings();
         mountedRow = null;
-        observeLayout(null, null);
+        observeLayout(null, null, null, null);
         if (bar.parentElement) {
           bar.remove();
         }
@@ -1880,17 +2190,52 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       headerNeedsLookup = false;
       mountedRow = headerRow;
       const controls = headerRow ? visibleWindowControls() : null;
-      observeLayout(headerRow, controls);
+      const splitInfo = measureSplitContainer(mode, headerRow);
+      const dockHeaderEl = document.querySelectorAll('[data-testid="paseo-watch-dock-header"]')[0] ?? null;
+      const hasDockMounted = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]').length > 0;
+      observeLayout(headerRow, controls, splitInfo.containerEl, dockHeaderEl);
+
+      const splitActive =
+        Boolean(entry.supportsSplit && entry.botWorkspaceId) &&
+        splitInfo.width >= WATCH_SPLIT_MIN_WIDTH;
+      activeSplit = splitActive;
+      if (rootEl) {
+        if (splitActive) {
+          setAttrIfChanged(rootEl, ATTR_SPLIT, "1");
+        } else {
+          rootEl.removeAttribute(ATTR_SPLIT);
+        }
+      }
+
       if (headerRow) {
         if (bar.parentElement !== headerRow) {
           headerRow.appendChild(bar);
         }
+        syncHeaderSiblings(headerRow);
         // ScreenHeader already pads its safe area. Only reserve uncovered pixels on our own flex item.
         const margin = `${calcDesktopWindowControlsClearance(headerRow, controls)}px`;
         if (bar.style.marginRight !== margin) bar.style.marginRight = margin;
-      } else if (bar.parentElement) {
-        bar.remove();
+      } else {
+        restoreHeaderSiblings();
+        if (bar.parentElement) {
+          bar.remove();
+        }
       }
+
+      if (splitActive && dockHeaderEl && isVisibleOnScreen(dockHeaderEl)) {
+        const dockPadRight = `${calcPaddingRightForControls(dockHeaderEl, controls, 12)}px`;
+        mutatingHeaderGuard = true;
+        try {
+          setStyleIfChanged(dockHeaderEl, "paddingRight", dockPadRight);
+        } finally {
+          mutatingHeaderGuard = false;
+        }
+      }
+
+      const isNarrow = (window.innerWidth || 1024) < 640;
+      const controlPx = isNarrow ? "32px" : "26px";
+      const tabPx = isNarrow ? "26px" : "20px";
+      const hostMaxPx = isNarrow ? "108px" : "150px";
 
       const currentTheme = manager.theme;
       const hostName = entry.hostLabel?.trim() || "";
@@ -1898,26 +2243,76 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const multiHost = availableHosts.length > 1;
 
       if (!appliedTheme || !isSameWebTopTabsTheme(appliedTheme, currentTheme)) {
-        bar.style.setProperty("--pw-surface", currentTheme.surface1);
-        bar.style.setProperty("--pw-focus-bg", currentTheme.surface2);
-        bar.style.setProperty("--pw-border", currentTheme.border);
-        bar.style.setProperty("--pw-fg", currentTheme.foreground);
-        bar.style.setProperty("--pw-muted", currentTheme.foregroundMuted);
-        bar.style.setProperty("--pw-accent", currentTheme.accent);
+        bar.style.setProperty?.("--pw-surface", currentTheme.surface1);
+        bar.style.setProperty?.("--pw-focus-bg", currentTheme.surface2);
+        bar.style.setProperty?.("--pw-border", currentTheme.border);
+        bar.style.setProperty?.("--pw-fg", currentTheme.foreground);
+        bar.style.setProperty?.("--pw-muted", currentTheme.foregroundMuted);
+        bar.style.setProperty?.("--pw-accent", currentTheme.accent);
         appliedTheme = currentTheme;
       }
+      setStyleIfChanged(menuBtn, "width", controlPx);
+      setStyleIfChanged(menuBtn, "height", controlPx);
+      setStyleIfChanged(menuBtn, "color", currentTheme.foregroundMuted);
+
+      if (splitActive) {
+        setAttrIfChanged(group, "hidden", "");
+        setStyleIfChanged(group, "display", "none");
+        const titleText = !multiHost && hostName ? `观星台 · ${hostName}` : "观星台";
+        if (splitTitleEl.textContent !== titleText) splitTitleEl.textContent = titleText;
+        setStyleIfChanged(splitTitleEl, "display", "block");
+        setStyleIfChanged(splitTitleEl, "color", currentTheme.foreground);
+        if (entry.onOpenSettings) {
+          settingsBtn.removeAttribute("hidden");
+          setStyleIfChanged(settingsBtn, "display", "flex");
+          setStyleIfChanged(settingsBtn, "width", controlPx);
+          setStyleIfChanged(settingsBtn, "height", controlPx);
+          setStyleIfChanged(settingsBtn, "backgroundColor", currentTheme.surface1);
+          setStyleIfChanged(settingsBtn, "borderColor", currentTheme.border);
+          setStyleIfChanged(settingsBtn, "color", currentTheme.foregroundMuted);
+        } else {
+          setAttrIfChanged(settingsBtn, "hidden", "");
+          setStyleIfChanged(settingsBtn, "display", "none");
+        }
+      } else {
+        group.removeAttribute("hidden");
+        setStyleIfChanged(group, "display", "flex");
+        setStyleIfChanged(splitTitleEl, "display", "none");
+        setAttrIfChanged(settingsBtn, "hidden", "");
+        setStyleIfChanged(settingsBtn, "display", "none");
+        setStyleIfChanged(group, "height", controlPx);
+        setStyleIfChanged(group, "backgroundColor", currentTheme.surface1);
+        setStyleIfChanged(group, "borderColor", currentTheme.border);
+      }
+
       const botLabel = !multiHost && hostName ? `星台对话 · ${hostName}` : "星台对话";
       if (botBtn.textContent !== botLabel) botBtn.textContent = botLabel;
       setAttrIfChanged(botBtn, "title", hostName ? `星台对话（运行于主机 ${hostName}）` : "星台对话");
       setAttrIfChanged(botBtn, "aria-selected", onBot ? "true" : "false");
+      setStyleIfChanged(botBtn, "height", tabPx);
+      setStyleIfChanged(botBtn, "lineHeight", tabPx);
+      setStyleIfChanged(botBtn, "backgroundColor", onBot ? currentTheme.surface2 : "transparent");
+      setStyleIfChanged(botBtn, "color", onBot ? currentTheme.foreground : currentTheme.foregroundMuted);
+      setStyleIfChanged(botBtn, "fontWeight", onBot ? "600" : "400");
 
       const badgeText = entry.unreadCount > 99 ? "99+" : String(entry.unreadCount);
       const queueLabel = entry.unreadCount > 0 ? `待关注 ${badgeText}` : "待关注";
       if (queueBtn.textContent !== queueLabel) queueBtn.textContent = queueLabel;
       setAttrIfChanged(queueBtn, "aria-selected", onQueue ? "true" : "false");
+      setStyleIfChanged(queueBtn, "height", tabPx);
+      setStyleIfChanged(queueBtn, "lineHeight", tabPx);
+      setStyleIfChanged(queueBtn, "backgroundColor", onQueue ? currentTheme.surface2 : "transparent");
+      setStyleIfChanged(queueBtn, "color", onQueue ? currentTheme.foreground : currentTheme.foregroundMuted);
+      setStyleIfChanged(queueBtn, "fontWeight", onQueue ? "600" : "400");
 
       if (multiHost) {
         hostSwitchBtn.removeAttribute("hidden");
+        setStyleIfChanged(hostSwitchBtn, "display", "flex");
+        setStyleIfChanged(hostSwitchBtn, "height", controlPx);
+        setStyleIfChanged(hostSwitchBtn, "maxWidth", hostMaxPx);
+        setStyleIfChanged(hostSwitchBtn, "backgroundColor", currentTheme.surface1);
+        setStyleIfChanged(hostSwitchBtn, "borderColor", currentTheme.border);
+        setStyleIfChanged(hostSwitchBtn, "color", currentTheme.foreground);
         const switchText = hostName || entry.serverId || `${availableHosts.length}主机`;
         if (hostSwitchLabel.textContent !== switchText) hostSwitchLabel.textContent = switchText;
         if (hostMenuEl) {
@@ -1925,11 +2320,42 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         }
       } else {
         setAttrIfChanged(hostSwitchBtn, "hidden", "");
+        setStyleIfChanged(hostSwitchBtn, "display", "none");
         closeHostMenu();
+      }
+
+      if (splitActive && onQueue && entry.botWorkspaceId) {
+        if (lastRedirectedQueuePath !== path) {
+          lastRedirectedQueuePath = path;
+          deferredCallback = () => entry.onSelectBot();
+        }
+      } else {
+        lastRedirectedQueuePath = "";
+      }
+
+      const splitKey = `${entry.key}|${mode}|${splitActive ? "1" : "0"}|${entry.botWorkspaceId ?? ""}`;
+      const now = Date.now();
+      const needsDockEnsure =
+        splitActive && onBot && !hasDockMounted && now - lastDockEnsureAt >= 600;
+      if (splitKey !== lastNotifiedSplitKey || needsDockEnsure) {
+        lastNotifiedSplitKey = splitKey;
+        if (needsDockEnsure) lastDockEnsureAt = now;
+        const payload: WebSplitModeContext = {
+          splitActive,
+          mode,
+          botWorkspaceId: entry.botWorkspaceId,
+          serverId: entry.serverId,
+        };
+        const prevDeferred = deferredCallback;
+        deferredCallback = () => {
+          prevDeferred?.();
+          entry.onSplitModeChange?.(payload);
+        };
       }
     } finally {
       isRendering = false;
     }
+    deferredCallback?.();
   };
 
   const scheduleRender = () => {
@@ -1951,6 +2377,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     theme: lastTheme,
     isMounted() {
       return !disposedManager && Boolean(bar.isConnected && activeEntry);
+    },
+    isSplitActive() {
+      return !disposedManager && Boolean(bar.isConnected && activeEntry && activeSplit);
     },
     render() {
       scheduleRender();
@@ -2003,13 +2432,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   // A retained screen can disappear with its entire header still parented inside it.
   // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
-  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="plugin-surface-title"],[data-testid="menu-button"],[data-testid="desktop-window-controls"]';
+  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="plugin-surface-title"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
   const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"]';
   const anchors = `${headerAnchors},${sidebarRows}`;
   const containsAnchor = (node: DomElement) => node.matches?.(anchors) || Boolean(node.querySelector?.(anchors));
   let observer: { observe: (t: DomElement, o: { childList?: boolean; subtree?: boolean }) => void; disconnect: () => void } | null = null;
   if (window.MutationObserver && document.body) {
     observer = new window.MutationObserver((records?: DomMutationRecord[]) => {
+      if (mutatingHeaderGuard) return;
       const path = window.location.pathname || "";
       if (path !== lastWatchedPath || (mountedRow && !bar.isConnected)) {
         headerNeedsLookup = true;
@@ -2020,6 +2450,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID}`)) return false;
         if (type === "attributes") {
           if (!activeEntry) return false;
+          if (target === mountedRow && target.getAttribute?.(ATTR_HEADER) === "1" && !Array.from(mountedRow.children ?? []).some(c => c !== bar && c.style.display !== "none")) return false;
+          if (hiddenHeaderChildren.has(target) && (target.style.getPropertyValue?.("display") ?? target.style.display) === "none") return false;
+          if (target.getAttribute?.("data-testid") === "paseo-watch-dock-header" && target.style.paddingRight === `${calcPaddingRightForControls(target, visibleWindowControls(), 12)}px`) return false;
           if (target.contains?.(bar) || target.matches?.(headerAnchors)) return true;
           return !!target.querySelector?.(headerAnchors);
         }
@@ -2054,8 +2487,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 export function mountWebTopTabs(options: {
   serverId?: string | null;
   hostLabel?: string | null;
+  supportsSplit?: boolean;
   onSelectBot: () => void;
   onSelectQueue: () => void;
+  onOpenSettings?: () => void;
+  onSplitModeChange?: (ctx: WebSplitModeContext) => void;
 }): WebTopTabsController {
   if (Platform.OS !== "web" || typeof document === "undefined" || !document.body) {
     return { update() {}, destroy() {} };
@@ -2070,8 +2506,11 @@ export function mountWebTopTabs(options: {
     botWorkspaceId: null,
     unreadCount: 0,
     knownHosts: [],
+    supportsSplit: Boolean(options.supportsSplit ?? (options.onSplitModeChange || options.onOpenSettings)),
     onSelectBot: options.onSelectBot,
     onSelectQueue: options.onSelectQueue,
+    onOpenSettings: options.onOpenSettings,
+    onSplitModeChange: options.onSplitModeChange,
   };
   manager.entries.set(key, entry);
   manager.render();
