@@ -1,20 +1,52 @@
 import { deadline, timeoutError } from "../shared/network";
 
-// SDK list/refetch methods have no AbortSignal. Never release their slot on a synthetic timeout.
-const reads = new WeakMap<object, Map<string, { promise: Promise<unknown>; expired: boolean }>>();
-export function hasExpiredRead(owner: object, keys?: readonly string[]) {
-  return [...(reads.get(owner)?.entries() ?? [])].some(([key, entry]) => entry.expired && (!keys || keys.includes(key)));
+// SDK list/refetch methods have no AbortSignal. Hold expired slots briefly to prevent duplicate storms,
+// then evict past grace TTL so a permanently hung SDK promise can never wedge or leak slots forever.
+export const EXPIRED_READ_GRACE_MS = 60_000;
+type ReadSlot = { promise: Promise<unknown>; expired: boolean; expiredAt?: number };
+const reads = new WeakMap<object, Map<string, ReadSlot>>();
+
+function pruneExpiredSlots(slots: Map<string, ReadSlot>, now: number, graceMs: number) {
+  for (const [k, slot] of slots.entries()) {
+    if (slot.expired && slot.expiredAt !== undefined && now - slot.expiredAt >= graceMs) {
+      slots.delete(k);
+    }
+  }
 }
-export function guardedRead<T>(owner: object, key: string, read: (signal: AbortSignal) => Promise<T>, ms = 4000, signal?: AbortSignal): Promise<T> {
+
+export function hasExpiredRead(owner: object, keys?: readonly string[], graceMs = EXPIRED_READ_GRACE_MS) {
+  const slots = reads.get(owner);
+  if (!slots) return false;
+  pruneExpiredSlots(slots, Date.now(), graceMs);
+  return [...slots.entries()].some(([key, entry]) => entry.expired && (!keys || keys.includes(key)));
+}
+
+export function guardedRead<T>(
+  owner: object,
+  key: string,
+  read: (signal: AbortSignal) => Promise<T>,
+  ms = 4000,
+  signal?: AbortSignal,
+  graceMs = EXPIRED_READ_GRACE_MS,
+): Promise<T> {
   let slots = reads.get(owner);
   if (!slots) { slots = new Map(); reads.set(owner, slots); }
+  const now = Date.now();
   const existing = slots.get(key);
-  if (existing) return existing.expired ? Promise.reject(timeoutError("上次读取仍未结束")) : deadline(existing.promise as Promise<T>, ms, signal);
+  if (existing) {
+    if (!existing.expired) return deadline(existing.promise as Promise<T>, ms, signal);
+    if (existing.expiredAt === undefined || now - existing.expiredAt < graceMs) {
+      return Promise.reject(timeoutError("上次读取仍未结束"));
+    }
+    slots.delete(key);
+  }
+  if (slots.size >= 64) pruneExpiredSlots(slots, now, graceMs);
   const controller = new AbortController();
-  const entry = { promise: Promise.resolve().then(() => { controller.signal.throwIfAborted(); return read(controller.signal); }), expired: false };
+  const promise = Promise.resolve().then(() => { controller.signal.throwIfAborted(); return read(controller.signal); });
+  const entry: ReadSlot = { promise, expired: false };
   slots.set(key, entry);
-  void entry.promise.finally(() => { if (slots!.get(key) === entry) slots!.delete(key); }).catch(() => {});
-  return deadline(entry.promise, ms, signal, () => { entry.expired = true; controller.abort(timeoutError()); });
+  void promise.finally(() => { if (slots!.get(key) === entry) slots!.delete(key); }).catch(() => {});
+  return deadline(promise, ms, signal, () => { entry.expired = true; entry.expiredAt = Date.now(); controller.abort(timeoutError()); });
 }
 
 export class NetworkBudget {

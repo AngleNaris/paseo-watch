@@ -250,6 +250,59 @@ export class DutyBot {
     }
   }
 
+  async notifyDispatchStalled(localPaseo: PaseoApi, target: BotTrackedTarget) {
+    const sid = this.store.hostId(target.serverId);
+    const dispatchId = target.dispatchId;
+    if (!dispatchId || this.stopped || this.resetting || target.notifyBot === false) return;
+    if (target.agentId === this.store.state.botAgentId) return;
+    if (target.blockedReason?.includes("确认不明")) return;
+    const stallKey = `stall:${dispatchId}`;
+    const eligible = () => {
+      if (this.stopped || this.resetting || this.store.wasForwarded(sid, target.agentId, stallKey)) return false;
+      const liveTarget = this.store.getBotTarget(sid, target.agentId);
+      if (!liveTarget || liveTarget.dispatchId !== dispatchId || liveTarget.phase !== "stalled") return false;
+      return this.store.shouldForwardBotTarget(sid, target.agentId, stallKey);
+    };
+    if (!eligible()) return;
+    const key = JSON.stringify([this.store.targetKey(sid, target.agentId), stallKey]);
+    if (this.inFlightForwards.has(key)) return;
+    this.inFlightForwards.add(key);
+    const actionLabel = target.actionKind === "dispatch" ? "派发" : target.actionKind === "permission" ? "审批" : "传话";
+    const elapsedSec = Math.max(0, Math.round((Date.now() - Date.parse(target.dispatchedAt)) / 1000));
+    const body = `${actionLabel}暂未启动：${target.blockedReason || "目标长时间未启动"}（已等待 ${elapsedSec} 秒）。`;
+    const notice = (formatWatchForwardMessage({
+      hostLabel: target.hostLabel,
+      agentTitle: target.agentTitle,
+      agentId: target.agentId,
+      serverId: sid,
+      category: "failed",
+      categoryLabel: "派发暂未启动",
+      dispatchId,
+      body,
+    }) + "\n请先用 watch_dispatch_status 或 watch_list_attention 核实目标状态后再决定是否汇报用户。")
+      .replace("\n", " " + forwardBoundary + "\n");
+    try {
+      const botAgentId = this.store.state.botAgentId;
+      if (!botAgentId || !eligible()) return;
+      const ref = localPaseo.agents.ref(botAgentId);
+      const snap = (await guardedRead(localPaseo, `agent:${ref.id}`, () => ref.refresh()).catch(() => null))?.agent;
+      if (!snap || snap.archivedAt || snap.background || snap.metadata?.[BOT_ROLE] !== BOT_TAG || botAgentId !== this.store.state.botAgentId) {
+        return;
+      }
+      if (!eligible()) return;
+      const hash = createHash("sha256").update(JSON.stringify([botAgentId, key])).digest();
+      hash[6] = (hash[6]! & 0x0f) | 0x80;
+      hash[8] = (hash[8]! & 0x3f) | 0x80;
+      const messageId = hash.subarray(0, 16).toString("hex").replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
+      await guardedRead(localPaseo, `forward:${messageId}`, () => ref.send(notice, { messageId, activeTurnBehavior: snap.activeTurn ? "steer" : undefined }), 8000);
+      this.store.markBotTargetForwarded(sid, target.agentId, stallKey, false);
+    } catch (err) {
+      console.error("Watch bot stall notice failed:", errorText(err));
+    } finally {
+      this.inFlightForwards.delete(key);
+    }
+  }
+
   private clearPatrolTimer() {
     clearTimeout(this.patrolTimer);
     this.patrolTimer = undefined;
@@ -381,6 +434,7 @@ export class DutyBot {
         }
         this.store.rememberFinished(current && current.dispatchId === tracked.dispatchId ? current : tracked, "failed", errorText(err));
         if (current?.dispatchId === tracked.dispatchId) this.store.untrackBotTarget(sid, ref.id);
+        await ref.archive?.().catch(() => {});
         throw new Error((isBotSubagent ? "子代理 " : "项目对话 ") + ref.id + " 已创建，首条消息未获确认（权限 " + resolved.modeId + "）：" + errorText(err));
       }
       return { agentId: ref.id, note: "已派发给 " + input.title + "（" + ref.id + "），派发权限 " + resolved.modeId,
@@ -515,7 +569,7 @@ export class DutyBot {
       ...this.remoteHosts.getAgents(input.includeRecent)].filter(a => hostMatches(a.serverId, a.hostLabel) &&
       (matches(a.hostLabel, a.workspaceName, a.title, a.id) || workspaceMatches(a.serverId, a.workspaceId)));
     const dispatches = this.store.dispatches().filter(d => hostMatches(d.serverId, d.hostLabel) &&
-      (matches(d.hostLabel, d.workspaceName, d.agentTitle, d.agentId) || workspaceMatches(d.serverId, d.workspaceId)));
+      (matches(d.hostLabel, d.workspaceName, d.agentTitle, d.agentId, d.blockedReason) || workspaceMatches(d.serverId, d.workspaceId)));
     const hosts = this.remoteHosts.getHosts().filter(h => hostMatches(h.serverId, h.label) &&
       (matches(h.label, h.serverId) || matchedWorkspaces.some(ws => this.store.hostId(ws.serverId) === this.store.hostId(h.serverId)) ||
         agents.some(a => this.store.hostId(a.serverId) === this.store.hostId(h.serverId)) || events.some(e => this.store.hostId(e.serverId) === this.store.hostId(h.serverId))));
@@ -524,10 +578,17 @@ export class DutyBot {
         isLocal: true, serverId: localServerId, label: localHostLabel, enabled: true, status: "online", discoveryFreshness: this.monitor.discovery.freshness });
     }
     const activeDispatches = dispatches.filter(d => d.phase !== "completed" && d.phase !== "failed").length;
+    const queuedDispatches = dispatches.filter(d => d.phase === "queued");
+    const stalledDispatches = dispatches.filter(d => d.phase === "stalled");
+    const stallSummary = stalledDispatches.length
+      ? `；暂未启动派发 ${stalledDispatches.length}（${stalledDispatches.slice(0, 5).map(d => `${d.agentTitle}[${d.agentId}]: ${d.blockedReason || "暂未启动"}`).join("；")}）`
+      : "";
+    const queueNote = queuedDispatches.length ? `（含排队等待 ${queuedDispatches.length}）` : "";
     const end = input.offset + input.limit;
-    return { text: `待处理事件 ${events.length}；主机：${hosts.map(h => `${h.serverId ?? "未识别"} / ${h.label} (${h.status})`).join("、") || "无匹配"}；工作区 ${workspaces.length}；会话 ${agents.length}；进行中派发 ${activeDispatches}`,
+    return { text: `待处理事件 ${events.length}；主机：${hosts.map(h => `${h.serverId ?? "未识别"} / ${h.label} (${h.status})`).join("、") || "无匹配"}；工作区 ${workspaces.length}；会话 ${agents.length}；进行中派发 ${activeDispatches}${queueNote}${stallSummary}`,
       structuredContent: { localServerId, localHostLabel, hosts, nextPatrol: this.store.getNextPatrol(), events: events.slice(input.offset, end),
         workspaces: workspaces.slice(input.offset, end), agents: agents.slice(input.offset, end), dispatches: dispatches.slice(input.offset, end),
+        stalledDispatches: stalledDispatches.slice(input.offset, end),
         nextOffset: Math.max(events.length, workspaces.length, agents.length, dispatches.length) > end ? end : null,
         remoteSnapshotFresh: this.remoteHosts.isSnapshotFresh() } };
   }
@@ -859,9 +920,9 @@ export class DutyBot {
     this.openingBot = agentId;
     let agentRef;
     try {
-      agentRef = await paseo.workspaces.ref(workspaceId).agents.create({
+      agentRef = await deadline(paseo.workspaces.ref(workspaceId).agents.create({
         agentId, config, title: "观星 Bot", metadata: { [BOT_ROLE]: BOT_TAG },
-      });
+      }), 20_000);
     } finally { this.openingBot = undefined; }
     const configHealed =
       resolved.provider !== desired.provider ||

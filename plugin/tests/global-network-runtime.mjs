@@ -7,4 +7,5 @@ export function mountWebTopTabs(){return {update:value=>surface.updates.push(val
 export function notifyAndroidWatchCounts(counts,meta){surface.counts.push(counts);return meta.serverId;}
 export function notifyAndroidWatchRoute(...args){surface.routes.push(args);}
 export function clearAndroidWatchCounts(){}
+export function disposeWatchImageLightbox(){}
 export function updateWebTopTabsTheme(){}

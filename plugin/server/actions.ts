@@ -243,6 +243,8 @@ export class Actions {
           activeTurnId: agent.activeTurn?.turnId,
           startedAt: agent.activeTurn && input.activeTurnBehavior !== "queue" ? new Date().toISOString() : undefined,
           queuedBehindTurn: Boolean(agent.activeTurn && input.activeTurnBehavior === "queue"),
+          queuedBehindRunning: Boolean(agent.activeTurn && input.activeTurnBehavior === "queue"),
+          queuedIdleSince: undefined,
           pendingPermissionsCount: agent.pendingPermissions.length,
           blockedReason: phase === "blocked_permission" ? "等待权限审批" : undefined,
           initialAttention: agent.attentionTimestamp ?? null,

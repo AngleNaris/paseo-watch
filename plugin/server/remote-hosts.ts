@@ -153,6 +153,7 @@ export class RemoteHostWatcher {
     this.operationGenerations.delete(serverId);
     this.discoveries.delete(serverId);
     this.remoteHostLabels.delete(serverId);
+    this.hostBudgets.delete(serverId);
     const prefix = `${serverId}:`;
     for (const key of Array.from(this.workspaceNames.keys())) {
       if (key.startsWith(prefix)) this.workspaceNames.delete(key);
@@ -227,6 +228,17 @@ export class RemoteHostWatcher {
     };
   }
 
+  private setWorkspaceName(key: string, name: string, ttlMs = 60_000) {
+    const now = Date.now();
+    this.workspaceNames.set(key, { name, expires: now + ttlMs });
+    if (this.workspaceNames.size > 512) {
+      for (const [k, v] of this.workspaceNames.entries()) {
+        if (v.expires <= now || this.workspaceNames.size > 512) this.workspaceNames.delete(k);
+        if (this.workspaceNames.size <= 512) break;
+      }
+    }
+  }
+
   private async workspaceName(api: PaseoApi, serverId: string, workspaceId: string | null): Promise<string | null> {
     if (!workspaceId) return null;
     const key = `${serverId}:${workspaceId}`;
@@ -235,9 +247,10 @@ export class RemoteHostWatcher {
     const ws = await guardedRead(api, `workspace:${workspaceId}`, () => api.workspaces.ref(workspaceId).refresh(), 1500).catch(() => null);
     const label = workspaceDisplayName(ws);
     if (label) {
-      this.workspaceNames.set(key, { name: label, expires: Date.now() + 60_000 });
+      this.setWorkspaceName(key, label);
       return label;
     }
+    if (hit) this.workspaceNames.delete(key);
     return hit?.name ?? null;
   }
 
@@ -490,7 +503,11 @@ export class RemoteHostWatcher {
   private deferAuxiliary(sid: string, api: PaseoApi, error: unknown) {
     const failures = (this.auxiliaryRetries.get(sid)?.failures ?? 0) + 1;
     this.auxiliaryRetries.set(sid, { failures, nextRetryAtMs: Date.now() + backoff(failures, 15_000, 60_000) });
-    if (new HostReadError(error).kind === "closed" && this.clients.get(sid)?.api === api) this.dropClient(sid);
+    const kind = new HostReadError(error).kind;
+    // Recreate the cached remote client if transport closed OR auxiliary reads timed out consecutively (e.g. wedged stream).
+    if ((kind === "closed" || (kind === "timeout" && failures >= 3)) && this.clients.get(sid)?.api === api) {
+      this.dropClient(sid);
+    }
     console.warn("[paseo-watch] remote enrichment deferred (host remains reachable):", sid, errorText(error));
   }
 
@@ -509,7 +526,7 @@ export class RemoteHostWatcher {
       await discovery.refresh(remoteApi, serverId, hostLabel, entries, refreshDiscovery, DISCOVERY_READ_MS, signal).catch(error => { auxiliaryError = error; });
     }
     if (isStale()) return null;
-    for (const ws of discovery.workspaces) this.workspaceNames.set(`${serverId}:${ws.id}`, { name: ws.name, expires: Date.now() + 60_000 });
+    for (const ws of discovery.workspaces) this.setWorkspaceName(`${serverId}:${ws.id}`, ws.name);
     // Discovery pages can still publish, but pre-operation agent snapshots cannot.
     if (!isCurrent()) {
       if (auxiliaryError) this.deferAuxiliary(serverId, remoteApi, auxiliaryError);
@@ -522,7 +539,7 @@ export class RemoteHostWatcher {
       if (this.store.hostId(target.serverId) !== serverId) continue;
       const agent = entries.find(a => a.id === target.agentId);
       if (agent) this.store.observeTarget(localPaseo, serverId, agent);
-      else this.store.stallTarget(serverId, target.agentId, localPaseo);
+      else this.store.stallTarget(serverId, target.agentId, localPaseo, false, true);
     }
 
     const hostLastSeen = this.store.hostLastSeen(serverId);
@@ -717,6 +734,7 @@ export class RemoteHostWatcher {
       void entry.api.dispose().catch(() => {});
     }
     this.clients.clear();
+    this.hostBudgets.clear();
     this.remoteHostLabels.clear();
     this.workspaceNames.clear();
   }

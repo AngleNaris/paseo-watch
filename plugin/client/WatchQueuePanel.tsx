@@ -34,10 +34,12 @@ import { WatchMemoryPanel } from "./WatchMemoryPanel";
 import { useWatchStore } from "./useWatchStore";
 import {
   type ActiveTurnBehavior,
+  countWatchEventsForFilter,
   EVENT_FILTER_TABS,
   type EventFilterKey,
   extractErrorMessage,
   filterWatchEvents,
+  formatWatchSubscriptionNotice,
 } from "./watchTypes";
 import {
   bindWebPasteFiles,
@@ -160,7 +162,23 @@ export function WatchQueuePanel({
     setInlineReplyEventId(null);
     setInlineDraft("");
     setInlineAttachments([]);
+    setCardErrors({});
   }, [host.id]);
+
+  useEffect(() => {
+    const events = state?.events;
+    if (!events) return;
+    setCardErrors((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      const liveIds = new Set(events.map((e) => e.id));
+      const kept = keys.filter((id) => liveIds.has(id)).slice(-64);
+      if (kept.length === keys.length) return prev;
+      const next: Record<string, string> = {};
+      for (const id of kept) next[id] = prev[id]!;
+      return next;
+    });
+  }, [state?.events]);
 
   useEffect(() => {
     if (!personaOpen) return;
@@ -783,15 +801,7 @@ export function WatchQueuePanel({
         <View style={styles.dropdownTriggers}>
           {(() => {
             const activeTab = EVENT_FILTER_TABS.find((t) => t.key === filter) ?? EVENT_FILTER_TABS[0]!;
-            const activeCount =
-              filter === "pending"
-                ? hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0)
-                : filter === "all"
-                  ? hostScopedEvents.length
-                  : hostScopedEvents.reduce(
-                      (acc, item) => acc + (!item.handled && item.category === filter ? 1 : 0),
-                      0,
-                    );
+            const activeCount = countWatchEventsForFilter(hostScopedEvents, filter).total;
             const isOpen = openDropdown === "status";
             return (
                 <Pressable
@@ -886,15 +896,15 @@ export function WatchQueuePanel({
             {openDropdown === "status"
               ? EVENT_FILTER_TABS.map((tab, idx) => {
                   const active = filter === tab.key;
-                  const count =
-                    tab.key === "pending"
-                      ? hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0)
-                      : tab.key === "all"
-                        ? hostScopedEvents.length
-                        : hostScopedEvents.reduce(
-                            (acc, item) => acc + (!item.handled && item.category === tab.key ? 1 : 0),
-                            0,
-                          );
+                  const { total, pending } = countWatchEventsForFilter(hostScopedEvents, tab.key);
+                  const countText =
+                    tab.key === "pending" || tab.key === "all"
+                      ? String(total)
+                      : pending > 0 && pending < total
+                        ? `待处理 ${pending} · ${total}`
+                        : String(total);
+                  const highlightCount =
+                    tab.key === "all" ? total > 0 : pending > 0;
                   return (
                     <Pressable
                       key={tab.key}
@@ -930,10 +940,18 @@ export function WatchQueuePanel({
                       <Text
                         style={[
                           styles.dropdownItemMeta,
-                          { color: count > 0 ? theme.colors.foreground : theme.colors.foregroundMuted },
+                          {
+                            color: highlightCount
+                              ? tab.key === "failed" && pending > 0
+                                ? theme.colors.statusDanger
+                                : theme.colors.accent
+                              : total > 0
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                          },
                         ]}
                       >
-                        {String(count)}
+                        {countText}
                       </Text>
                     </Pressable>
                   );
@@ -1050,12 +1068,13 @@ export function WatchQueuePanel({
             {state.storageError}
           </Text>
         </View>
-      ) : subscription.status === "closed" || subscription.status === "error" ? (
+      ) : formatWatchSubscriptionNotice(subscription.status, subscription.status === "error" ? subscription.error : null) ? (
         <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
           <Text style={[styles.noticeText, { color: theme.colors.statusWarning }]}>
-            {subscription.status === "error"
-              ? `实时订阅异常：${subscription.error.message}`
-              : "实时订阅已断开，重连中"}
+            {formatWatchSubscriptionNotice(
+              subscription.status,
+              subscription.status === "error" ? subscription.error : null,
+            )}
           </Text>
         </View>
       ) : null}

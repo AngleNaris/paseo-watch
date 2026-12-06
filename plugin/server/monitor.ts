@@ -165,13 +165,25 @@ export class Monitor {
     return (await this.getLocalHostInfo(paseo)).label;
   }
 
+  private setCachedName(id: string, name: string, ttlMs = 60_000) {
+    const now = Date.now();
+    this.names.set(id, { name, expires: now + ttlMs });
+    if (this.names.size > 256) {
+      for (const [k, v] of this.names.entries()) {
+        if (v.expires <= now || this.names.size > 256) this.names.delete(k);
+        if (this.names.size <= 256) break;
+      }
+    }
+  }
+
   private async workspace(paseo: PaseoApi, id: string | null) {
     if (!id) return null;
     const hit = this.names.get(id);
     if (hit && hit.expires > Date.now()) return hit.name;
     const workspace = await guardedRead(paseo, `workspace:${id}`, () => paseo.workspaces.ref(id).refresh(), 1500).catch(() => null);
     const label = workspaceDisplayName(workspace);
-    if (label) this.names.set(id, { name: label, expires: Date.now() + 60_000 });
+    if (label) this.setCachedName(id, label);
+    else if (hit) this.names.delete(id);
     return label ?? hit?.name ?? null;
   }
   private ignore(agent: PluginHookAgent) {
@@ -213,6 +225,13 @@ export class Monitor {
       if (this.ignore(agent)) return;
       await this.ordered(agent.id, async () => {
         if (outcome.kind === "canceled") {
+          const canceledTarget = this.store.getBotTarget(null, agent.id);
+          if (canceledTarget?.queuedBehindTurn) {
+            this.store.updateTarget(null, agent.id, {
+              queuedBehindRunning: false,
+              queuedIdleSince: canceledTarget.queuedIdleSince ?? new Date().toISOString(),
+            });
+          }
           this.store.saveObservation(null, agent.id, observe({ status: "idle" }, this.store.observation(null, agent.id)));
           return;
         }
@@ -223,6 +242,12 @@ export class Monitor {
         const source = await this.source(paseo, agent);
         const dispatchId = targetTurn ? target?.dispatchId : undefined;
         const live = (await guardedRead(paseo, `agent:${agent.id}`, () => paseo.agents.ref(agent.id).refresh()).catch(() => null))?.agent;
+        if (target?.queuedBehindTurn && !live?.activeTurn && live?.status !== "running") {
+          this.store.updateTarget(null, agent.id, {
+            queuedBehindRunning: false,
+            queuedIdleSince: target.queuedIdleSince ?? new Date().toISOString(),
+          });
+        }
         if (outcome.kind === "completed" && live?.pendingPermissions.some(isQuestionRequest)) {
           for (const request of live.pendingPermissions.filter(isQuestionRequest)) {
             await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, serverId: null,
@@ -321,6 +346,7 @@ export class Monitor {
             this.store.mark(e.id, true, "对话已归档");
           }
         }
+        this.store.untrackBotTarget(null, agent.id);
         this.store.stale();
       });
     });
@@ -369,7 +395,7 @@ export class Monitor {
         if (cursorsAtStart[this.store.targetKey(null, target.agentId)] !== this.store.observation(null, target.agentId)) continue;
         const agent = snapshot.records.find(a => a.id === target.agentId);
         if (agent) this.store.observeTarget(paseo, null, agent);
-        else this.store.stallTarget(null, target.agentId, paseo);
+        else this.store.stallTarget(null, target.agentId, paseo, false, true);
       }
       for (const agent of snapshot.records) {
         if (agent.archivedAt || agent.background || agent.metadata?.[BOT_ROLE] === BOT_TAG || agent.id === this.store.state.botAgentId) continue;
@@ -479,7 +505,7 @@ export class Monitor {
     const localHostInfo = await this.getLocalHostInfo(paseo);
     const records = await guardedRead(paseo, "active", signal => listActiveAgents(paseo, signal), 4000);
     await this.discovery.refresh(paseo, null, localHostInfo.label, records, forceDiscovery);
-    for (const ws of this.discovery.workspaces) this.names.set(ws.id, { name: ws.name, expires: Date.now() + 60_000 });
+    for (const ws of this.discovery.workspaces) this.setCachedName(ws.id, ws.name);
     const botId = this.store.state.botAgentId;
     const runningIds = runningConversationIds(records, localHostInfo.serverId, botId);
     const { includeSubagents } = this.settings();

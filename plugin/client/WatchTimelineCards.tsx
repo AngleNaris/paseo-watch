@@ -218,7 +218,7 @@ function getDispatchPhasePresentation(
     case "accepted":
       return { label: "已受理", icon: "Send", color: theme.colors.accent };
     case "queued":
-      return { label: "排队等待", icon: "Clock", color: theme.colors.statusWarning };
+      return { label: "排队等待", icon: "Clock", color: theme.colors.accent };
     case "running":
       return { label: "已开始运行", icon: "Play", color: theme.colors.statusSuccess };
     case "blocked_permission":
@@ -274,7 +274,7 @@ function getDefaultPhaseSummary(phase: WatchDispatchPhase): string {
     case "accepted":
       return "主机已受理，等待启动回合";
     case "queued":
-      return "前方有运行中回合，已进入队列";
+      return "前方回合运行中，已进入队列等待结束";
     case "running":
       return "目标对话已开始运行";
     case "blocked_permission":

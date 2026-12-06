@@ -113,20 +113,26 @@ export class WatchMedia {
     const job = this.serial.then(() => { if (this.stopped) throw Error("媒体服务已关闭"); return fn(); });
     this.serial = job.catch(() => {}); return job;
   }
-  private init() { return this.initialized ??= (async () => {
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    for (const name of await readdir(this.directory)) {
-      if (!/^[a-f0-9-]{36}\.[a-z0-9]+\.json$/.test(name)) continue;
-      try {
-        const entry = JSON.parse(await readFile(join(this.directory, name), "utf8")) as Entry;
-        mediaInfo.parse(entry);
-        if (entry.path !== join(this.directory, name.slice(0, -5)) || !Number.isFinite(entry.created)) continue;
-        const s = await stat(entry.path);
-        if (s.isFile() && s.size === entry.size && Date.now() - entry.created < this.limits.ttl) this.entries.set(entry.path, entry);
-      } catch { /* An incomplete cache entry never grants access. */ }
-    }
-    await this.prune();
-  })(); }
+  private init() {
+    if (this.initialized) return this.initialized;
+    const run = (async () => {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      for (const name of await readdir(this.directory)) {
+        if (!/^[a-f0-9-]{36}\.[a-z0-9]+\.json$/.test(name)) continue;
+        try {
+          const entry = JSON.parse(await readFile(join(this.directory, name), "utf8")) as Entry;
+          mediaInfo.parse(entry);
+          if (entry.path !== join(this.directory, name.slice(0, -5)) || !Number.isFinite(entry.created)) continue;
+          const s = await stat(entry.path);
+          if (s.isFile() && s.size === entry.size && Date.now() - entry.created < this.limits.ttl) this.entries.set(entry.path, entry);
+        } catch { /* An incomplete cache entry never grants access. */ }
+      }
+      await this.prune();
+    })();
+    this.initialized = run;
+    void run.catch(() => { if (this.initialized === run) this.initialized = undefined; });
+    return run;
+  }
   async prune(now = Date.now(), reserve = 0) {
     let total = [...this.entries.values()].reduce((n, e) => n + e.size, 0);
     for (const e of [...this.entries.values()].sort((a, b) => a.created - b.created)) {
@@ -413,7 +419,10 @@ export class WatchMedia {
     if (this.http) await new Promise<void>(ok => this.http!.close(() => ok()));
     await this.serial;
     await Promise.allSettled([...this.jobs.values()].map(job => job.promise));
-    if (this.initialized) { await this.initialized; await this.prune(); }
+    if (this.initialized) {
+      await this.initialized.catch(() => {});
+      await this.prune().catch(() => {});
+    }
   }
 }
 export function parseRange(header: string | undefined, size: number): { start: number; end: number } | null {

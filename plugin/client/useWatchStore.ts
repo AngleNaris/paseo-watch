@@ -19,17 +19,32 @@ import {
 } from "../shared/contracts";
 import { applyWatchStreamEvent, upsertEventInList, WatchCacheGate } from "./watchTypes";
 import { backoff, deadline } from "../shared/network";
-const pendingSnapshots = new Map<string, Promise<WatchState>>();
+const PENDING_SNAPSHOT_GRACE_MS = 60_000;
+const pendingSnapshots = new Map<string, { promise: Promise<WatchState>; expiredAt?: number }>();
 export function loadWatchSnapshot(hostId: string, full: boolean, read: () => Promise<WatchState>, signal?: AbortSignal) {
   const key = JSON.stringify([hostId, full]);
-  let pending = pendingSnapshots.get(key);
-  if (!pending) {
-    if (pendingSnapshots.size >= 128) return Promise.reject(new Error("状态读取队列已满"));
-    pending = Promise.resolve().then(read); const current = pending;
-    pendingSnapshots.set(key, current);
-    void current.finally(() => { if (pendingSnapshots.get(key) === current) pendingSnapshots.delete(key); }).catch(() => {});
+  const now = Date.now();
+  let slot = pendingSnapshots.get(key);
+  if (slot?.expiredAt !== undefined && now - slot.expiredAt >= PENDING_SNAPSHOT_GRACE_MS) {
+    pendingSnapshots.delete(key);
+    slot = undefined;
   }
-  return deadline(pending, 15_000, signal);
+  if (!slot) {
+    if (pendingSnapshots.size >= 128) {
+      for (const [k, s] of pendingSnapshots.entries()) {
+        if (s.expiredAt !== undefined && now - s.expiredAt >= PENDING_SNAPSHOT_GRACE_MS) pendingSnapshots.delete(k);
+      }
+    }
+    if (pendingSnapshots.size >= 128) return Promise.reject(new Error("状态读取队列已满"));
+    const current: { promise: Promise<WatchState>; expiredAt?: number } = { promise: Promise.resolve().then(read) };
+    pendingSnapshots.set(key, current);
+    void current.promise.finally(() => { if (pendingSnapshots.get(key) === current) pendingSnapshots.delete(key); }).catch(() => {});
+    slot = current;
+  }
+  const activeSlot = slot;
+  return deadline(activeSlot.promise, 15_000, signal, () => {
+    if (activeSlot.expiredAt === undefined) activeSlot.expiredAt = Date.now();
+  });
 }
 
 const cacheGates = new Map<string, WatchCacheGate>();
@@ -188,10 +203,17 @@ export function useWatchStreamSync(hostId: string) {
   useEffect(() => {
     if (subscription.status === "live") { recoveryAttempts.current = 0; return; }
     if (subscription.status !== "closed" && subscription.status !== "error") return;
-    if (recoveryAttempts.current >= 6) return;
-    const timer = setTimeout(() => setRecoveryEpoch(epoch => epoch + 1), backoff(++recoveryAttempts.current, 500, 15_000));
+    const attempt = ++recoveryAttempts.current;
+    const delay = attempt <= 6 ? backoff(attempt, 500, 15_000) : 15_000;
+    const timer = setTimeout(() => setRecoveryEpoch(epoch => epoch + 1), delay);
     return () => clearTimeout(timer);
   }, [hostId, recoveryEpoch, subscription.status]);
+  const reconnect = useCallback((options?: { resetBackoff?: boolean }) => {
+    if (options?.resetBackoff !== false) {
+      recoveryAttempts.current = 0;
+    }
+    setRecoveryEpoch(epoch => epoch + 1);
+  }, []);
   useEffect(() => {
     // Also compensates SDK-transparent reconnects which leave status permanently "live".
     const timer = setInterval(() => {
@@ -213,7 +235,7 @@ export function useWatchStreamSync(hostId: string) {
     }
   }, [fullKey, liteKey, queryClient, subscription.status]);
 
-  return subscription;
+  return useMemo(() => ({ ...subscription, reconnect }), [subscription, reconnect]);
 }
 
 export function useWatchStore(hostId: string) {
@@ -260,6 +282,17 @@ export function useWatchStore(hostId: string) {
   );
 
   const subscription = useWatchStreamSync(hostId);
+  const lastRecoveredAtRef = useRef(0);
+  useEffect(() => {
+    if (
+      stateQuery.dataUpdatedAt > lastRecoveredAtRef.current &&
+      (subscription.status === "error" || subscription.status === "closed")
+    ) {
+      lastRecoveredAtRef.current = stateQuery.dataUpdatedAt;
+      // Preserve existing backoff saturation so 15s snapshot polls never trigger rapid reconnect bursts.
+      subscription.reconnect({ resetBackoff: false });
+    }
+  }, [stateQuery.dataUpdatedAt, subscription]);
 
   const replyMutation = useMutation({
     mutationFn: replyAgent,
@@ -384,8 +417,11 @@ export function useWatchStore(hostId: string) {
   });
 
   const refetch = useCallback(() => {
+    if (subscription.status === "error" || subscription.status === "closed") {
+      subscription.reconnect();
+    }
     return stateQuery.refetch();
-  }, [stateQuery]);
+  }, [stateQuery, subscription]);
 
   return {
     state: stateQuery.data,

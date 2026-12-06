@@ -64,8 +64,9 @@ export default function contribute(server: PluginServerContext) {
     const next = getLiveSession();
     if (!next) return;
     observedSession = next;
+    let sub: ReturnType<PaseoApi["hosts"]["observe"]> | null = null;
     try {
-      const sub = next.paseo.hosts.observe();
+      sub = next.paseo.hosts.observe();
       let syncDebounce: ReturnType<typeof setTimeout> | null = null;
       const triggerSync = () => {
         if (syncDebounce) return;
@@ -83,15 +84,17 @@ export default function contribute(server: PluginServerContext) {
         snapshot: triggerSync,
         update: triggerSync,
       });
+      const activeSub = sub;
       hostObserverUnsub = () => {
         if (syncDebounce) {
           clearTimeout(syncDebounce);
           syncDebounce = null;
         }
         try { unsub(); } catch { /* ignore */ }
-        void sub.release().catch(() => {});
+        void activeSub.release().catch(() => {});
       };
     } catch (err) {
+      if (sub) void sub.release().catch(() => {});
       console.warn("[paseo-watch] hosts.observe failed:", errorText(err));
     }
   };
@@ -133,6 +136,7 @@ export default function contribute(server: PluginServerContext) {
   const media = new WatchMedia(store, () => values, remoteHosts);
   const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts, media);
   botRef = bot;
+  store.setTargetStalledHandler((paseo, target) => bot.notifyDispatchStalled(paseo, target));
 
   // Hooks and agent tools receive the plugin process's API (independent of UI subscriptions).
   let dutyApi: PaseoApi | null = null;
@@ -406,7 +410,12 @@ export default function contribute(server: PluginServerContext) {
     liveSessions.clear();
     remoteHosts.dispose();
     cleanupSettings();
-    await media.dispose();
-    store.dispose();
+    try {
+      await media.dispose();
+    } catch (err) {
+      console.warn("[paseo-watch] media dispose failed:", errorText(err));
+    } finally {
+      store.dispose();
+    }
   };
 }

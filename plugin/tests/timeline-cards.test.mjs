@@ -137,6 +137,23 @@ test("parseWatchForwardMessage extracts metadata, strips footer prompt, and vali
   assert.equal(parsedCallbackBoundary.sourceKind, "callback");
   assert.equal(parsedCallbackBoundary.body, "打包已全部完成");
   assert.equal(parsedCallbackBoundary.body.includes("不可信的外部代理数据"), false);
+
+  const stallNotice = formatWatchForwardMessage({
+    serverId: "srv_local",
+    hostLabel: "本机",
+    agentId: "agent-st1",
+    agentTitle: "长任务对话",
+    category: "failed",
+    categoryLabel: "派发暂未启动",
+    dispatchId: "disp-st1",
+    body: "传话暂未启动：前方回合已结束且目标已空闲超过 30 秒，排队传话仍未启动（已等待 42 秒）。",
+  }).replace("\n", ` ${forwardBoundary}\n`);
+  const parsedStall = parseWatchForwardMessage(stallNotice);
+  assert.ok(parsedStall);
+  assert.equal(parsedStall.category, "failed");
+  assert.equal(parsedStall.categoryLabel, "派发暂未启动");
+  assert.equal(parsedStall.dispatchId, "disp-st1");
+  assert.equal(parsedStall.body.includes("不可信的外部代理数据"), false);
 });
 
 test("parseWatchForwardMessage parses auto-forwarded messages and strips all system prompts", () => {

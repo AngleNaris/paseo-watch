@@ -40,6 +40,8 @@ const botTargetSchema = z.object({
   startedAt: z.string().optional(),
   activeTurnId: z.string().optional(),
   queuedBehindTurn: z.boolean().optional(),
+  queuedBehindRunning: z.boolean().optional(),
+  queuedIdleSince: z.string().optional(),
   blockedReason: z.string().optional(),
   lastStatusTimelinePhase: WatchDispatchPhaseSchema.optional(),
   workspaceId: z.string().nullable().optional(),
@@ -169,6 +171,11 @@ export class Store {
   readonly recentDispatches: BotTrackedTarget[] = [];
   readonly pendingDispatches = new Map<string, BotTrackedTarget>();
   private milestones = new Map<string, Set<string>>();
+  private targetStalledHandler?: (paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>;
+
+  setTargetStalledHandler(handler: ((paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>) | undefined) {
+    this.targetStalledHandler = handler;
+  }
 
   constructor(private readonly path = defaultStatePath()) {
     try {
@@ -254,7 +261,8 @@ export class Store {
     }
 
     const localPermFinal = Math.max(localPermission, this.liveLocalPermission);
-    const localFailedFinal = Math.max(localFailed, this.liveLocalFailed);
+    // Keep failed count strictly aligned with open (unhandled) failed queue cards so handled/historical errors never leave a phantom red warning badge.
+    const localFailedFinal = localFailed;
     const hosts: HostWatchCounts[] = [];
     if (this.liveLocalServerId) {
       hosts.push({
@@ -287,7 +295,7 @@ export class Store {
       const rRunning = Math.max(0, remote.running);
       const rQuestion = evBucket?.question ?? 0;
       const rPermission = Math.max(evBucket?.permission ?? 0, Math.max(0, remote.livePermission ?? 0));
-      const rFailed = Math.max(evBucket?.failed ?? 0, Math.max(0, remote.liveFailed ?? 0));
+      const rFailed = evBucket?.failed ?? 0;
       const rCompleted = evBucket?.completed ?? 0;
       const rActive = Math.max(0, remote.totalActive);
 
@@ -443,6 +451,10 @@ export class Store {
         while ((queue.length || replayIndex < replay.length) && !closed) {
           // Pull historical frames directly from the bounded retained journal before newer live frames.
           const historic = replayIndex < replay.length ? replay[replayIndex++] : undefined;
+          if (replay.length && replayIndex >= replay.length) {
+            replay = [];
+            replayIndex = 0;
+          }
           const item = historic ? { event: historic, bytes: Buffer.byteLength(JSON.stringify(historic)) } : queue.shift()!;
           if (!historic) queuedBytes -= item.bytes;
           if (item.bytes > limits.bytes) { close(new Error("订阅事件超过字节上限，请重新获取快照")); return; }
@@ -657,16 +669,60 @@ export class Store {
       lastSeenAt: seenAt,
     };
     this.value = next;
+    this.pruneBotTargets();
     this.pruneCursors();
     if (this.observationDirty || !hadSeen || Date.now() - this.lastObservationFlushAt >= 30_000) {
       this.writeDisk(this.value);
     }
+  }
+  pruneBotTargets(now = Date.now(), ttlMs = 24 * 60 * 60_000, maxTargets = 200) {
+    const entries = Object.entries(this.value.botTargets);
+    if (!entries.length) return 0;
+    const isTerminalOrStalled = (t: BotTrackedTarget) =>
+      t.phase === "completed" || t.phase === "failed" || t.phase === "stalled";
+    const stamp = (t: BotTrackedTarget) => Date.parse(t.phaseUpdatedAt ?? t.startedAt ?? t.dispatchedAt) || 0;
+    const removed: Array<[string, BotTrackedTarget]> = [];
+    const surviving: Array<[string, BotTrackedTarget]> = [];
+    for (const entry of entries) {
+      const [, target] = entry;
+      if (isTerminalOrStalled(target) && now - stamp(target) >= ttlMs) {
+        removed.push(entry);
+      } else {
+        surviving.push(entry);
+      }
+    }
+    if (surviving.length > maxTargets) {
+      // Evict oldest terminal/stalled entries first, then oldest overall to enforce the hard cap.
+      surviving.sort((a, b) => {
+        const ta = isTerminalOrStalled(a[1]) ? 1 : 0;
+        const tb = isTerminalOrStalled(b[1]) ? 1 : 0;
+        if (ta !== tb) return ta - tb;
+        return stamp(b[1]) - stamp(a[1]);
+      });
+      removed.push(...surviving.splice(maxTargets));
+    }
+    if (!removed.length) return 0;
+    for (const [key, target] of removed) {
+      this.milestones.delete(key);
+      if (target.dispatchId) this.milestones.delete(target.dispatchId);
+    }
+    this.value = { ...this.value, botTargets: Object.fromEntries(surviving) };
+    this.observationDirty = true;
+    return removed.length;
   }
   private pruneCursors(now = Date.now()) {
     const entries = Object.entries(this.value.monitorCursors).sort((a, b) => (Date.parse(b[1].observedAt ?? "") || 0) - (Date.parse(a[1].observedAt ?? "") || 0));
     const kept = entries.filter(([key, value], i) => this.value.botTargets[key] ||
       (i < 10_000 && (!value.observedAt || now - Date.parse(value.observedAt) < 30 * 86400_000)));
     if (kept.length !== entries.length) { this.value = { ...this.value, monitorCursors: Object.fromEntries(kept) }; this.observationDirty = true; }
+    const hosts = Object.entries(this.value.monitorHosts);
+    if (hosts.length > 128) {
+      const keptHosts = hosts
+        .sort((a, b) => (a[0] === "local" ? -1 : b[0] === "local" ? 1 : (Date.parse(b[1]) || 0) - (Date.parse(a[1]) || 0)))
+        .slice(0, 128);
+      this.value = { ...this.value, monitorHosts: Object.fromEntries(keptHosts) };
+      this.observationDirty = true;
+    }
   }
   enqueueReceipt(id: string, botId: string, text: string) {
     if (this.value.receiptOutbox.some(item => item.id === id)) return;
@@ -694,6 +750,8 @@ export class Store {
     clearTimeout(this.observationTimer); this.observationTimer = undefined;
     if (this.observationDirty) this.writeDisk(this.value);
     this.disposed = true;
+    this.milestones.clear();
+    this.pendingDispatches.clear();
     for (const close of this.subscriberClosers) close();
   }
   wasForwarded(sid: string | null, agentId: string, key: string, eventId?: string) {
@@ -741,6 +799,7 @@ export class Store {
       s.botTargets = { ...s.botTargets, [key]: entry };
       return { type: "snapshot_stale", seq };
     });
+    this.pruneBotTargets();
     return entry;
   }
 
@@ -826,6 +885,16 @@ export class Store {
             summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })) });
       } catch { /* Observability must never fail or wake a dispatch. */ }
     })();
+    if (
+      paseo &&
+      next.phase === "stalled" &&
+      old.phase !== "stalled" &&
+      next.notifyBot !== false &&
+      !next.blockedReason?.includes("确认不明") &&
+      this.targetStalledHandler
+    ) {
+      void Promise.resolve(this.targetStalledHandler(paseo, next)).catch(() => {});
+    }
     return next;
   }
 
@@ -843,23 +912,63 @@ export class Store {
     const count = agent.pendingPermissions?.length ?? 0;
     if (count) {
       this.updateTarget(serverId, agent.id, { phase: "blocked_permission", pendingPermissionsCount: count,
-        blockedReason: agent.pendingPermissions[0]?.title || "等待权限审批" }, paseo);
+        queuedIdleSince: undefined, blockedReason: agent.pendingPermissions[0]?.title || "等待权限审批" }, paseo);
+    } else if (!running && (agent.archivedAt || agent.status === "closed" || agent.status === "error") &&
+        (target.queuedBehindTurn || ((target.phase ?? "accepted") === "accepted" && !target.startedAt))) {
+      const actionLabel = target.queuedBehindTurn ? "排队传话" : "传话";
+      const blockedReason = agent.archivedAt
+        ? `目标对话已归档，${actionLabel}未能启动`
+        : agent.status === "closed"
+          ? `目标对话已关闭，${actionLabel}未能启动`
+          : `目标对话执行出错，${actionLabel}未能启动`;
+      this.updateTarget(serverId, agent.id, { phase: "stalled", pendingPermissionsCount: 0,
+        queuedBehindRunning: false, queuedIdleSince: target.queuedIdleSince ?? new Date().toISOString(), blockedReason }, paseo);
+      return;
     } else if (running || target.phase === "blocked_permission") {
       this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : running ? "running" : "accepted",
         ...(running && !target.queuedBehindTurn ? { startedAt: target.startedAt ?? new Date().toISOString() } : {}),
+        ...(target.queuedBehindTurn ? { queuedBehindRunning: running, queuedIdleSince: running ? undefined : target.queuedIdleSince ?? new Date().toISOString() } : {}),
         pendingPermissionsCount: 0, blockedReason: undefined }, paseo);
+    } else if (target.queuedBehindTurn) {
+      this.updateTarget(serverId, agent.id, { pendingPermissionsCount: 0, queuedBehindRunning: false,
+        queuedIdleSince: target.queuedIdleSince ?? new Date().toISOString() }, paseo);
     } else this.updateTarget(serverId, agent.id, { pendingPermissionsCount: 0 }, paseo);
     this.stallTarget(serverId, agent.id, paseo);
   }
 
-  stallTarget(serverId: string | null, agentId: string, paseo: PaseoApi, offline = false) {
+  stallTarget(serverId: string | null, agentId: string, paseo: PaseoApi, offline = false, missing = false) {
     const target = this.getBotTarget(serverId, agentId);
     if (!target || target.phase === "completed" || target.phase === "failed") return;
     const age = Date.now() - Date.parse(target.phaseUpdatedAt ?? target.dispatchedAt);
-    if (offline || ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age > 30_000) ||
-        (target.phase === "queued" && age > 120_000)) {
-      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: offline ? "目标主机离线或不可用" :
-        target.queuedBehindTurn ? "排队超过 120 秒" : "受理超过 30 秒，尚未开始回合" }, paseo);
+    if (offline) {
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用" }, paseo);
+      return;
+    }
+    if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age > 30_000) {
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 30 秒，尚未开始回合" }, paseo);
+      return;
+    }
+    if (target.phase === "queued") {
+      if (missing) {
+        if (age > 30_000) {
+          this.updateTarget(serverId, agentId, { phase: "stalled", queuedBehindRunning: false,
+            blockedReason: "目标对话未在活跃列表中，排队传话未启动" }, paseo);
+        }
+        return;
+      }
+      if (target.queuedBehindRunning === true) return;
+      if (target.queuedIdleSince) {
+        const idleAge = Date.now() - Date.parse(target.queuedIdleSince);
+        if (Number.isFinite(idleAge) && idleAge > 30_000) {
+          this.updateTarget(serverId, agentId, { phase: "stalled",
+            blockedReason: "前方回合已结束且目标已空闲超过 30 秒，排队传话仍未启动" }, paseo);
+        }
+        return;
+      }
+      if (age > 120_000) {
+        this.updateTarget(serverId, agentId, { phase: "stalled",
+          blockedReason: "排队超过 120 秒且未观测到运行中回合" }, paseo);
+      }
     }
   }
   degradeTargets(serverId: string | null, reason: string) {
@@ -870,7 +979,10 @@ export class Store {
   }
   untrackBotTarget(serverId: string | null | undefined, agentId: string) {
     const key = this.targetKey(serverId, agentId);
-    if (!this.value.botTargets[key]) return;
+    const existing = this.value.botTargets[key];
+    this.milestones.delete(key);
+    if (existing?.dispatchId) this.milestones.delete(existing.dispatchId);
+    if (!existing) return;
     this.commit((s, seq) => {
       const next = { ...s.botTargets };
       delete next[key];
@@ -910,7 +1022,7 @@ export class Store {
     if (existing.awaitingFirstTurn || turnId && existing.activeTurnId === turnId) {
       this.updateTarget(serverId, agentId, { phase: "running", awaitingFirstTurn: false,
         startedAt: existing.startedAt ?? new Date().toISOString(), activeTurnId: turnId,
-        queuedBehindTurn: false, blockedReason: undefined }, paseo);
+        queuedBehindTurn: false, queuedBehindRunning: false, queuedIdleSince: undefined, blockedReason: undefined }, paseo);
       return;
     }
     this.untrackBotTarget(serverId, agentId);

@@ -18,6 +18,12 @@
 - **隐私安全的后台推送**：Android 前台常驻服务实时接收事件并弹出通知；**通知仅显示状态、对话标题与主机名称**，不暴露回复正文。
 - **顶部多主机实时状态栏 & 主题继承**：完整加载 Paseo Web UI 与已安装的主题插件（如 FanFrame），顶部实时显示各主机运行/提问/审批/出错计数。
 
+## 界面预览
+
+![观星台桌面分栏工作区 — 原生星台对话与待关注侧栏协同](plugin/assets/preview-queue.png)
+
+![定时巡检与跨主机待回答问题卡片](plugin/assets/preview-patrol.png)
+
 ## 目录结构
 
 - `plugin/` — Paseo 插件（`paseo-watch`），含服务端钩子、Bot 工具、React Native UI 与 Logo 资源（`assets/icon.png`）。
