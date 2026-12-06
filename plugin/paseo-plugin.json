@@ -11,7 +11,7 @@
   "icon": "assets/icon.png",
   "media": [
     "assets/preview-queue.png",
-    "assets/preview-settings.png"
+    "assets/preview-patrol.png"
   ],
   "requirements": {
     "paseo": ">=0.18.1"

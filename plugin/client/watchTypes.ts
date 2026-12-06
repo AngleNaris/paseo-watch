@@ -114,17 +114,64 @@ export function formatRelativeTime(isoString: string, nowMs: number = Date.now()
   return `${month}-${day} ${hours}:${minutes}`;
 }
 
+export function countWatchEventsForFilter(
+  events: readonly WatchEventItem[],
+  filter: EventFilterKey,
+): { total: number; pending: number } {
+  if (filter === "pending") {
+    const pending = events.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0);
+    return { total: pending, pending };
+  }
+  if (filter === "all") {
+    const pending = events.reduce((acc, item) => acc + (item.handled ? 0 : 1), 0);
+    return { total: events.length, pending };
+  }
+  let total = 0;
+  let pending = 0;
+  for (const item of events) {
+    if (item.category !== filter) continue;
+    total++;
+    if (!item.handled) pending++;
+  }
+  return { total, pending };
+}
+
 export function filterWatchEvents(
   events: readonly WatchEventItem[],
   filter: EventFilterKey,
 ): WatchEventItem[] {
-  if (filter === "all") {
-    return [...events];
-  }
   if (filter === "pending") {
     return events.filter((item) => !item.handled);
   }
-  return events.filter((item) => !item.handled && item.category === filter);
+  const matched = filter === "all" ? [...events] : events.filter((item) => item.category === filter);
+  return matched.sort((a, b) => {
+    if (a.handled !== b.handled) return a.handled ? 1 : -1;
+    if (b.seq !== a.seq) return b.seq - a.seq;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+}
+
+export function formatWatchSubscriptionNotice(
+  status: string,
+  error?: { message?: string } | Error | null,
+): string | null {
+  if (status === "closed") {
+    return "实时连接已断开，正在自动重连…";
+  }
+  if (status !== "error") {
+    return null;
+  }
+  const raw = (error?.message ?? "").trim();
+  if (/not available|not found|unregistered|paseo-watch\.|unknown method|no handler/i.test(raw)) {
+    return "观星台插件重载中，正在自动重连…";
+  }
+  if (/timeout|timed out|abort/i.test(raw)) {
+    return "实时连接超时，正在自动重连…";
+  }
+  if (/offline|disconnect|network|closed|socket|eof|reset/i.test(raw)) {
+    return "网络连接波动，正在自动重连…";
+  }
+  return "实时连接暂不可用，正在自动重连…";
 }
 
 export function upsertEventInList(

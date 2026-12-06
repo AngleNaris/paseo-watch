@@ -10,10 +10,18 @@ const { Monitor } = await import("../server/monitor.ts");
 const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
 const { Actions } = await import("../server/actions.ts");
 const { DutyBot } = await import("../server/bot.ts");
+const { WatchMedia } = await import("../server/media.ts");
 const { WatchSettingsSchema, WatchCountsSchema, WatchStreamEventSchema } = await import("../shared/contracts.ts");
 const { listActiveAgents } = await import("../server/activity.ts");
 const { retryRead } = await import("../shared/network.ts");
-const { WatchCacheGate, mergeWatchSnapshot, applyWatchStreamEvent } = await import("../client/watchTypes.ts");
+const {
+  WatchCacheGate,
+  mergeWatchSnapshot,
+  applyWatchStreamEvent,
+  countWatchEventsForFilter,
+  filterWatchEvents,
+  formatWatchSubscriptionNotice,
+} = await import("../client/watchTypes.ts");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return { promise, resolve, reject }; };
 const agent = (id, extra = {}) => ({ id, title: id, workspaceId: null, provider: "codex", status: "idle", labels: {}, metadata: {},
@@ -393,4 +401,133 @@ test("client idempotent retry reuses a pending timed-out RPC; transient rejectio
   await assert.rejects(retryRead(()=>{calls++;return pending.promise;},controller.signal,{attempts:2,timeoutMs:5,baseMs:1}),/超时/);
   assert.equal(calls,1);pending.resolve(3);
   controller.abort();await assert.rejects(retryRead(async()=>{throw Error("should never run");},controller.signal));
+});
+
+test("category filter counts add up to All, keep handled history visible with pending first, and format subscription errors cleanly", () => {
+  const mk = (id, category, handled, seq) => ({
+    id, seq, agentId: `a-${id}`, agentTitle: `Agent ${id}`, provider: "codex",
+    category, summary: `msg-${id}`, createdAt: `2026-12-06T00:00:0${seq}.000Z`, handled,
+  });
+  const events = [
+    mk("1", "completed", true, 1),
+    mk("2", "failed", true, 2),
+    mk("3", "permission", true, 3),
+    mk("4", "question", true, 4),
+    mk("5", "failed", false, 5),
+  ];
+  assert.deepEqual(countWatchEventsForFilter(events, "pending"), { total: 1, pending: 1 });
+  assert.deepEqual(countWatchEventsForFilter(events, "all"), { total: 5, pending: 1 });
+  const perm = countWatchEventsForFilter(events, "permission");
+  const ques = countWatchEventsForFilter(events, "question");
+  const fail = countWatchEventsForFilter(events, "failed");
+  const comp = countWatchEventsForFilter(events, "completed");
+  assert.equal(perm.total + ques.total + fail.total + comp.total, countWatchEventsForFilter(events, "all").total);
+  assert.deepEqual(fail, { total: 2, pending: 1 });
+  assert.deepEqual(filterWatchEvents(events, "failed").map(e => e.id), ["5", "2"]);
+  assert.deepEqual(filterWatchEvents(events, "completed").map(e => e.id), ["1"]);
+  assert.deepEqual(filterWatchEvents(events, "pending").map(e => e.id), ["5"]);
+
+  assert.equal(formatWatchSubscriptionNotice("live", null), null);
+  assert.equal(formatWatchSubscriptionNotice("closed", null), "实时连接已断开，正在自动重连…");
+  const reloadMsg = formatWatchSubscriptionNotice("error", new Error("Subscription is not available: paseo-watch.watch-events.subscribe.request"));
+  assert.equal(reloadMsg, "观星台插件重载中，正在自动重连…");
+  assert.doesNotMatch(reloadMsg, /paseo-watch|subscribe\.request|is not available/i);
+  assert.equal(formatWatchSubscriptionNotice("error", new Error("request timed out")), "实时连接超时，正在自动重连…");
+  assert.equal(formatWatchSubscriptionNotice("error", new Error("websocket disconnected")), "网络连接波动，正在自动重连…");
+});
+
+test("memory & handle hardening: botTargets TTL/cap, archive untrack, guardedRead grace eviction, media init recovery, and dispatch failure archive", async t => {
+  const { store, dir } = fixture(t);
+  const oldIso = new Date(Date.now() - 26 * 60 * 60_000).toISOString();
+  const freshIso = new Date().toISOString();
+
+  // 1. botTargets TTL (24h for terminal/stalled) + hard cap + milestones cleanup
+  store.trackBotTarget({ serverId: null, agentId: "old-stalled", agentTitle: "Old", dispatchId: "d-old", phase: "stalled", dispatchedAt: freshIso, phaseUpdatedAt: freshIso });
+  store.trackBotTarget({ serverId: null, agentId: "fresh-running", agentTitle: "Fresh", dispatchId: "d-fresh", phase: "running", dispatchedAt: freshIso, phaseUpdatedAt: freshIso });
+  store.updateTarget(null, "old-stalled", { phase: "stalled", blockedReason: "timeout" });
+  const pruned = store.pruneBotTargets(Date.now() + 25 * 60 * 60_000, 24 * 60 * 60_000, 200);
+  assert.equal(pruned, 1);
+  assert.equal(store.getBotTarget(null, "old-stalled"), undefined);
+  assert.ok(store.getBotTarget(null, "fresh-running"));
+
+  // Hard cap evicts oldest entries
+  for (let i = 0; i < 6; i++) {
+    const ts = new Date(Date.now() - (10 - i) * 60_000).toISOString();
+    store.trackBotTarget({ serverId: null, agentId: `cap-${i}`, agentTitle: `Cap ${i}`, dispatchId: `d-cap-${i}`, phase: "completed", dispatchedAt: ts, phaseUpdatedAt: ts });
+  }
+  store.pruneBotTargets(Date.now(), 24 * 60 * 60_000, 4);
+  assert.equal(Object.keys(store.state.botTargets).length, 4);
+  assert.ok(store.getBotTarget(null, "fresh-running"), "active running target should be retained ahead of completed ones");
+
+  // 2. agent.archive.after untracks botTargets
+  const hooks = new Map();
+  const monitor = new Monitor(store, () => WatchSettingsSchema.parse({}));
+  monitor.register({ addHook: (name, fn) => hooks.set(name, fn) }, Promise.resolve());
+  await hooks.get("agent.archive.after")({ agent: agent("fresh-running") }, { paseo: api() });
+  assert.equal(store.getBotTarget(null, "fresh-running"), undefined);
+
+  // 3. guardedRead evicts hung expired slot after grace TTL instead of wedging permanently
+  const owner = {};
+  await assert.rejects(guardedRead(owner, "hung-key", () => new Promise(() => {}), 10, undefined, 25), /超时/);
+  await assert.rejects(guardedRead(owner, "hung-key", async () => "ok", 50, undefined, 25), /上次读取仍未结束/);
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.equal(await guardedRead(owner, "hung-key", async () => "recovered", 50, undefined, 25), "recovered");
+
+  // 4. RemoteHostWatcher drops cached client after 3 consecutive auxiliary timeouts
+  let disposedRemote = 0;
+  const watcher = new RemoteHostWatcher(store, () => WatchSettingsSchema.parse({}), async () => {});
+  const fakeRemoteApi = { dispose: async () => { disposedRemote += 1; } };
+  watcher.clients.set("remote-1", { api: fakeRemoteApi, origin: {}, signal: undefined });
+  watcher.deferAuxiliary("remote-1", fakeRemoteApi, new Error("request timed out"));
+  watcher.deferAuxiliary("remote-1", fakeRemoteApi, new Error("request timed out"));
+  assert.equal(disposedRemote, 0);
+  watcher.deferAuxiliary("remote-1", fakeRemoteApi, new Error("request timed out"));
+  assert.equal(disposedRemote, 1);
+  assert.equal(watcher.clients.has("remote-1"), false);
+  watcher.dispose();
+
+  // 5. WatchMedia clears rejected init promise and dispose never throws
+  const blockedDir = join(dir, "media-file-blocker");
+  writeFileSync(blockedDir, "not-a-dir");
+  const media = new WatchMedia(store, () => WatchSettingsSchema.parse({}), watcher, blockedDir);
+  await assert.rejects(media.init());
+  assert.equal(media.initialized, undefined);
+  await media.dispose();
+
+  // 6. DutyBot.dispatch archives newly created worker when first send fails with a definite error
+  let archivedCount = 0;
+  store.botStatus(WatchSettingsSchema.parse({}), { botAgentId: "bot-1", botWorkspaceId: "ws-bot" });
+  const bot = new DutyBot(store, () => WatchSettingsSchema.parse({}), monitor, new Actions(store, monitor, watcher, () => WatchSettingsSchema.parse({})), watcher, media);
+  const dispatchApi = {
+    hosts: { list: async () => ({ self: { serverId: "self", label: "self" }, hosts: [] }) },
+    providers: {
+      waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready", modes: [{ id: "read-only" }] }] }),
+      listModels: async () => ({ models: [{ id: "gpt-5.4", isDefault: true }] }),
+    },
+    workspaces: {
+      list: async () => ({ entries: [{ id: "ws-1", name: "Proj" }] }),
+      ref: () => ({
+        refresh: async () => ({ id: "ws-1", name: "Proj" }),
+        agents: {
+          create: async ({ agentId }) => ({
+            id: agentId,
+            refresh: async () => ({ agent: agent(agentId, { modeId: "read-only" }) }),
+            send: async () => { throw new Error("invalid prompt payload"); },
+            archive: async () => { archivedCount += 1; },
+          }),
+        },
+      }),
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      ref: id => ({ id, address: { agentId: id }, refresh: async () => ({ agent: agent(id) }) }),
+    },
+  };
+  await assert.rejects(
+    bot.dispatch(dispatchApi, "bot-1", { workspaceId: "ws-1", title: "Worker", prompt: "hi", provider: "codex" }),
+    /首条消息未获确认/,
+  );
+  assert.equal(archivedCount, 1);
+  bot.dispose();
+  store.dispose();
 });

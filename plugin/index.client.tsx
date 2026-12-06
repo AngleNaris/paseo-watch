@@ -13,6 +13,7 @@ import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
 import { WatchtowerScreen } from "./client/WatchtowerScreen";
 import {
   clearAndroidWatchCounts,
+  disposeWatchImageLightbox,
   mountWebTopTabs,
   notifyAndroidWatchCounts,
   notifyAndroidWatchRoute,
@@ -207,7 +208,11 @@ export default function contribute(client: PluginClientContext) {
   let summaryTimer: ReturnType<typeof setTimeout> | null = null;
   let lastSummaryAt = 0;
   let summaryFailures = 0;
-  let pendingSummaryRpc: ReturnType<typeof client.rpc<typeof getWatchStateRpc.input, typeof getWatchStateRpc.output>> | null = null;
+  type PendingSummarySlot = {
+    promise: ReturnType<typeof client.rpc<typeof getWatchStateRpc.input, typeof getWatchStateRpc.output>>;
+    expiredAt?: number;
+  };
+  let pendingSummaryRpc: PendingSummarySlot | null = null;
 
   const refreshStateSummary = () => {
     if (disposed) return;
@@ -232,16 +237,28 @@ export default function contribute(client: PluginClientContext) {
     const generation = summaryGeneration;
     const run = (async () => {
       try {
-        if (!pendingSummaryRpc) {
-          const pending = client.rpc(getWatchStateRpc, { includeProviders: false });
-          pendingSummaryRpc = pending;
-          void pending.finally(() => { if (pendingSummaryRpc === pending) pendingSummaryRpc = null; }).catch(() => {});
+        if (pendingSummaryRpc?.expiredAt !== undefined && Date.now() - pendingSummaryRpc.expiredAt >= 60_000) {
+          pendingSummaryRpc = null;
         }
-        const state = await deadline(pendingSummaryRpc, 12_000, lifetime.signal);
+        if (!pendingSummaryRpc) {
+          const slot: PendingSummarySlot = {
+            promise: client.rpc(getWatchStateRpc, { includeProviders: false }),
+          };
+          pendingSummaryRpc = slot;
+          void slot.promise.finally(() => { if (pendingSummaryRpc === slot) pendingSummaryRpc = null; }).catch(() => {});
+        }
+        const activeSlot = pendingSummaryRpc;
+        const state = await deadline(activeSlot.promise, 12_000, lifetime.signal, () => {
+          if (activeSlot.expiredAt === undefined) activeSlot.expiredAt = Date.now();
+        });
         if (disposed) return;
         if (generation !== summaryGeneration && state.latestSeq < latestObservedSeq) { summaryPending = true; return; }
         lastSummaryAt = Date.now();
         summaryFailures = 0;
+        if (subscriptionFailures >= 6 && !subscriptionTimer) {
+          subscriptionFailures = 0;
+          subscribe();
+        }
         summaryHealth.lastSuccessfulSummaryAt = lastSummaryAt;
         summaryHealth.stale = state.stale ?? false;
         latestAppliedSeq = Math.max(latestAppliedSeq, state.latestSeq);
@@ -465,6 +482,7 @@ export default function contribute(client: PluginClientContext) {
     }
     clearAndroidWatchCounts(registeredAndroidCountsKey ?? selfServerId);
     registeredAndroidCountsKey = null;
+    disposeWatchImageLightbox();
     webTopTabs.destroy();
     subHandle?.();
     for (const cleanup of cleanups) {

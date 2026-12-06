@@ -175,10 +175,13 @@ interface HostTabRegistration {
 
 interface SharedWebTopTabsManager {
   readonly version: number;
+  readonly revision?: number;
   entries: Map<string, HostTabRegistration>;
   theme: WebTopTabsTheme;
   isMounted(): boolean;
   isSplitActive(): boolean;
+  isDockCollapsed?(): boolean;
+  setDockCollapsed?(collapsed: boolean): void;
   render(): void;
   unregister(key: string): void;
   dispose(): void;
@@ -189,7 +192,28 @@ const BAR_ID = "paseo-watch-web-top-tabs";
 const STYLE_ID = "paseo-watch-web-top-tabs-style";
 const CARD_STYLE_ID = "paseo-watch-card-motion-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
+// Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
+const SHARED_MANAGER_REVISION = 14;
+const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
+
+function readDockCollapsedPref(): boolean {
+  try {
+    const ls = (globalThis as unknown as { localStorage?: { getItem?(k: string): string | null } }).localStorage;
+    return ls?.getItem?.(DOCK_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeDockCollapsedPref(collapsed: boolean): void {
+  try {
+    const ls = (globalThis as unknown as { localStorage?: { setItem?(k: string, v: string): void } }).localStorage;
+    ls?.setItem?.(DOCK_COLLAPSED_STORAGE_KEY, collapsed ? "1" : "0");
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
 let lastTheme: WebTopTabsTheme = {
   surface0: "#121518",
   surface1: "#181C20",
@@ -245,6 +269,21 @@ export function subscribeWebTopTabs(listener: () => void): () => void {
 export function isWebSplitMode(): boolean {
   const mgr = Platform.OS === "web" ? window.__paseoWatchSharedTabs : undefined;
   return Boolean(mgr && typeof mgr.isSplitActive === "function" && mgr.isSplitActive());
+}
+
+export function isWebDockCollapsed(): boolean {
+  const mgr = Platform.OS === "web" ? window.__paseoWatchSharedTabs : undefined;
+  if (mgr && typeof mgr.isDockCollapsed === "function") return mgr.isDockCollapsed();
+  return readDockCollapsedPref();
+}
+
+export function setWebDockCollapsed(collapsed: boolean): void {
+  if (Platform.OS !== "web") return;
+  writeDockCollapsedPref(collapsed);
+  const mgr = window.__paseoWatchSharedTabs;
+  if (mgr && typeof mgr.setDockCollapsed === "function") {
+    mgr.setDockCollapsed(collapsed);
+  }
 }
 
 export function navigateWatchHostSurface(
@@ -783,6 +822,18 @@ export function triggerWebDownload(url: string, fileName: string): void {
 
 const LIGHTBOX_ID = "paseo-watch-image-lightbox";
 
+export function disposeWatchImageLightbox(): void {
+  if (Platform.OS !== "web" || typeof window === "undefined") return;
+  try {
+    window.__paseoWatchLightboxDispose?.();
+  } catch {
+    // Ignore cleanup errors during teardown.
+  }
+  if (typeof document !== "undefined") {
+    document.getElementById(LIGHTBOX_ID)?.remove();
+  }
+}
+
 export function openWatchImageLightbox(options: {
   url: string;
   title?: string;
@@ -1192,8 +1243,25 @@ export function mountWatchWebMedia(
 
 const ATTR_MODE = "data-paseo-watch-mode";
 const ATTR_SPLIT = "data-paseo-watch-split";
+const ATTR_WIDE = "data-paseo-watch-wide";
+const ATTR_DOCK_HIDDEN = "data-paseo-watch-dock-hidden";
 const ATTR_HEADER = "data-paseo-watch-header";
 const ATTR_HIDDEN_WS = "data-paseo-watch-hidden-ws";
+
+function isInsideInactiveRoute(el: DomElement | null | undefined): boolean {
+  if (!el) return true;
+  if (el.closest?.('[aria-hidden="true"], [inert]')) return true;
+  return false;
+}
+
+function isDescendantOf(el: DomElement | null | undefined, ancestor: DomElement): boolean {
+  let cur: DomElement | null | undefined = el;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
 
 function isVisibleOnScreen(el: DomElement): boolean {
   if (el.closest?.('[aria-hidden="true"]')) return false;
@@ -1268,41 +1336,43 @@ function findVisibleHeaderRow(mode: "bot" | "queue"): DomElement | null {
   const headers = document.querySelectorAll('[data-testid="composer-dock-header"]');
   for (let i = headers.length - 1; i >= 0; i -= 1) {
     const shell = headers[i];
-    if (!shell || !isVisibleOnScreen(shell)) continue;
+    if (!shell || isInsideInactiveRoute(shell) || !isVisibleOnScreen(shell)) continue;
     const row = findRowInsideHeaderShell(shell);
     if (row) return row;
   }
 
-  // 2. Mobile CompactHeader (no composer-dock-header!):
+  // 2. Mobile / CompactHeader (no composer-dock-header!):
+  //    - FloatingHeaderLayout wraps the loaded mobile header inside [data-testid="floating-header"], so prefer it over a detaching pre-load header.
   //    - On watch-queue/watchtower: CompactHeader renders [island(back), titleGroup(plugin-surface-title), island(actions)] inside S.row.
-  //    - On workspace: CompactHeader renders [island(menu-button), titleGroup, island(actions)] inside S.row.
-  const titles = document.querySelectorAll('[data-testid="plugin-surface-title"]');
+  //    - On workspace: CompactWorkspaceHeader renders [island(menu-button), titleGroup(workspace-header-title), island(actions)] inside S.row.
+  const findFromSelector = (selector: string): DomElement | null => {
+    const list = document.querySelectorAll(selector);
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const el = list[i];
+      if (!el || isInsideInactiveRoute(el)) continue;
+      const row = findHeaderRowFromAnchor(el, vw);
+      if (row) return row;
+    }
+    return null;
+  };
+
   if (mode === "queue") {
-    for (let i = titles.length - 1; i >= 0; i -= 1) {
-      const titleEl = titles[i];
-      if (!titleEl) continue;
-      const row = findHeaderRowFromAnchor(titleEl, vw);
-      if (row) return row;
-    }
+    return (
+      findFromSelector('[data-testid="floating-header"] [data-testid="plugin-surface-title"]') ??
+      findFromSelector('[data-testid="plugin-surface-title"]') ??
+      findFromSelector('[data-testid="floating-header"] [data-testid="header-back-button"]') ??
+      findFromSelector('[data-testid="header-back-button"]') ??
+      findFromSelector('[data-testid="menu-button"]')
+    );
   }
 
-  const menus = document.querySelectorAll('[data-testid="menu-button"]');
-  for (let i = menus.length - 1; i >= 0; i -= 1) {
-    const menuEl = menus[i];
-    if (!menuEl) continue;
-    const row = findHeaderRowFromAnchor(menuEl, vw);
-    if (row) return row;
-  }
-
-  if (mode === "bot") {
-    for (let i = titles.length - 1; i >= 0; i -= 1) {
-      const titleEl = titles[i];
-      if (!titleEl) continue;
-      const row = findHeaderRowFromAnchor(titleEl, vw);
-      if (row) return row;
-    }
-  }
-  return null;
+  return (
+    findFromSelector('[data-testid="floating-header"] [data-testid="workspace-header-title"]') ??
+    findFromSelector('[data-testid="floating-header"] [data-testid="menu-button"]') ??
+    findFromSelector('[data-testid="workspace-header-title"]') ??
+    findFromSelector('[data-testid="menu-button"]') ??
+    findFromSelector('[data-testid="plugin-surface-title"]')
+  );
 }
 
 function parsePathServerId(pathname: string): string | null {
@@ -1451,11 +1521,25 @@ function measureSplitContainer(): { containerEl: DomElement | null; width: numbe
 
 function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const existing = window.__paseoWatchSharedTabs;
-  if (existing && existing.version === SHARED_MANAGER_VERSION) {
+  if (
+    existing &&
+    (existing.version > SHARED_MANAGER_VERSION ||
+      (existing.version === SHARED_MANAGER_VERSION && (existing.revision ?? 0) >= SHARED_MANAGER_REVISION))
+  ) {
     return existing;
   }
+  const migratedEntries: Array<[string, HostTabRegistration]> = [];
+  let migratedTheme: WebTopTabsTheme | null = null;
   if (existing) {
-    // Cleanly tear down older manager version (listeners, observer, interval, DOM) before upgrading.
+    // Snapshot registered hosts from older manager before upgrading so multi-host tabs are never dropped.
+    try {
+      if (existing.entries instanceof Map) {
+        for (const [k, v] of existing.entries.entries()) migratedEntries.push([k, v]);
+      }
+      if (existing.theme) migratedTheme = { ...existing.theme };
+    } catch {
+      // Ignore malformed legacy manager state.
+    }
     try {
       existing.dispose?.();
     } catch {
@@ -1498,18 +1582,24 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none !important; }`,
     // Ensure WatchSidebarItem keeps room for its unread badge inside FanFrame's 3-column nav grid.
     `[data-ff-sidebar-nav-cell="true"] [data-ff-sidebar-nav-row="true"]:has([data-testid^="plugin-sidebar-item-watchtower-nav"]) [data-ff-sidebar-nav-btn="true"] { width: auto !important; flex: 1 1 0% !important; min-width: 0 !important; }`,
-    // In wide split mode, hide the top view-switcher tabs cleanly while preserving title + settings button; restore automatically when single-column.
-    `html[${ATTR_SPLIT}="1"] #${BAR_ID} [role="tablist"] { display: none !important; }`,
+    // In wide layout (split expanded OR dock collapsed by user), hide top view-switcher tabs cleanly while preserving title + dock toggle + settings button; restore tabs automatically when narrow.
+    `html[${ATTR_WIDE}="1"] #${BAR_ID} [role="tablist"] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { flex: 1 1 0%; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"] { flex: 0 0 auto; min-width: var(--pw-control-height); height: var(--pw-control-height) !important; display: none; align-items: center; justify-content: center; gap: 4px; border-width: 1px; border-style: solid; padding: 0 6px; margin: 0; background-color: var(--pw-surface); border-color: var(--pw-border); color: var(--pw-muted); font-size: 11.5px; font-weight: 600; line-height: 1; white-space: nowrap; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"]:hover { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"][data-collapsed="1"] { color: var(--pw-fg); border-color: var(--pw-border); }`,
+    `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"] [data-testid="paseo-watch-dock-toggle-badge"] { font-size: 11px; font-weight: 600; color: var(--pw-accent); }`,
+    `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"] [data-testid="paseo-watch-dock-toggle-badge"][hidden] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height); display: none; align-items: center; justify-content: center; border-width: 1px; border-style: solid; padding: 0; margin: 0; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"]:hover { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { color: var(--pw-fg); }`,
-    `html[${ATTR_SPLIT}="1"] #${BAR_ID} [data-testid="paseo-watch-split-title"] { display: block !important; }`,
+    `html[${ATTR_WIDE}="1"] #${BAR_ID} [data-testid="paseo-watch-split-title"] { display: block !important; }`,
+    `html[${ATTR_WIDE}="1"] #${BAR_ID} [data-testid="paseo-watch-dock-toggle"]:not([hidden]) { display: flex !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); color: var(--pw-muted); }`,
-    `html[${ATTR_SPLIT}="1"] #${BAR_ID} [data-testid="paseo-watch-split-settings"]:not([hidden]) { display: flex !important; }`,
+    `html[${ATTR_WIDE}="1"] #${BAR_ID} [data-testid="paseo-watch-split-settings"]:not([hidden]) { display: flex !important; }`,
     `html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { padding-right: var(--pw-dock-padding-right, 12px) !important; }`,
-    // On Duty Bot page: hide redundant agent tab row always, and hide right explorer pane unless split mode is active & hosting watch-queue-dock.
-    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] > div:first-child > :not([data-testid="composer-dock-header"]) { display: none !important; }`,
+    // On Duty Bot page: hide redundant desktop agent tab row without hiding CompactWorkspaceHeader on narrow windows, and hide right explorer pane unless split mode is active & hosting watch-queue-dock.
+    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] > div:first-child > :not([data-testid="composer-dock-header"]):not(:has(#${BAR_ID})):not(:has([data-testid="menu-button"])):not(:has([data-testid="workspace-header-title"])) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="workspace-explorer-sidebar"],`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="file-explorer-backdrop"],`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [id^="file-explorer-gesture-host-"],`,
@@ -1676,6 +1766,44 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     textOverflow: "ellipsis",
   });
 
+  const dockToggleBtn = document.createElement("button");
+  dockToggleBtn.setAttribute("type", "button");
+  dockToggleBtn.setAttribute("data-testid", "paseo-watch-dock-toggle");
+  dockToggleBtn.setAttribute("aria-label", "隐藏待关注侧栏");
+  dockToggleBtn.setAttribute("title", "隐藏待关注侧栏");
+  dockToggleBtn.setAttribute("aria-pressed", "true");
+  Object.assign(dockToggleBtn.style, {
+    flex: "0 0 auto",
+    height: "26px",
+    display: "none",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "4px",
+    borderWidth: "1px",
+    borderStyle: "solid",
+    outline: "none",
+    margin: "0",
+    padding: "0 6px",
+    cursor: "pointer",
+  });
+  const dockToggleIcon = document.createElement("span");
+  Object.assign(dockToggleIcon.style, {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    flex: "0 0 auto",
+  });
+  const DOCK_HIDE_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="0"/><line x1="15" y1="3" x2="15" y2="21"/><path d="m8 9 3 3-3 3"/></svg>';
+  const DOCK_SHOW_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="0"/><line x1="15" y1="3" x2="15" y2="21"/><path d="m11 9-3 3 3 3"/></svg>';
+  dockToggleIcon.innerHTML = DOCK_HIDE_SVG;
+  const dockToggleBadge = document.createElement("span");
+  dockToggleBadge.setAttribute("data-testid", "paseo-watch-dock-toggle-badge");
+  dockToggleBadge.setAttribute("hidden", "");
+  dockToggleBtn.appendChild(dockToggleIcon);
+  dockToggleBtn.appendChild(dockToggleBadge);
+
   const settingsBtn = document.createElement("button");
   settingsBtn.setAttribute("type", "button");
   settingsBtn.setAttribute("data-testid", "paseo-watch-split-settings");
@@ -1704,12 +1832,16 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   bar.appendChild(splitTitleEl);
   bar.appendChild(group);
   bar.appendChild(hostSwitchBtn);
+  bar.appendChild(dockToggleBtn);
   bar.appendChild(settingsBtn);
 
-  const entries = new Map<string, HostTabRegistration>();
+  const entries = new Map<string, HostTabRegistration>(migratedEntries);
   let activeEntry: HostTabRegistration | null = null;
   let activeMode: "bot" | "queue" | null = null;
   let activeSplit = false;
+  let dockCollapsed = readDockCollapsedPref();
+  let lastExplorerCloseAt = 0;
+  let lastAppliedDockIcon: "hide" | "show" = "hide";
   let mountedRow: DomElement | null = null;
   let taggedHeaderRow: DomElement | null = null;
   let headerNeedsLookup = true;
@@ -1960,27 +2092,86 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (ev.key === "Escape" && hostMenuEl) closeHostMenu();
   };
 
+  const closeNativeExplorerIfExpanded = (force = false): boolean => {
+    const now = Date.now();
+    if (!force && now - lastExplorerCloseAt < 400) return false;
+    const findExpandedToggle = (root: { querySelectorAll?: (s: string) => DomNodeList } | null | undefined): DomElement | null => {
+      if (!root?.querySelectorAll) return null;
+      const list = root.querySelectorAll('[data-testid="workspace-explorer-toggle"][aria-expanded="true"]');
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const el = list[i];
+        if (el && !isInsideInactiveRoute(el) && !isDescendantOf(el, bar) && el.click) return el;
+      }
+      return null;
+    };
+    const shell = mountedRow?.closest?.('[data-testid="composer-dock-header"]') ?? null;
+    const mainPane = document.querySelectorAll('[data-testid="workspace-pane-main"]')[0] ?? null;
+    const toggle =
+      findExpandedToggle(mountedRow as unknown as { querySelectorAll?: (s: string) => DomNodeList }) ??
+      findExpandedToggle(shell as unknown as { querySelectorAll?: (s: string) => DomNodeList }) ??
+      findExpandedToggle(mainPane as unknown as { querySelectorAll?: (s: string) => DomNodeList }) ??
+      findExpandedToggle(document);
+    if (!toggle?.click) return false;
+    lastExplorerCloseAt = now;
+    toggle.click();
+    return true;
+  };
+
   const handleMenuClick = () => {
     closeHostMenu();
-    const inHeader = (mountedRow as unknown as { querySelector?: (s: string) => DomElement | null } | null)
-      ?.querySelector?.('[data-testid="menu-button"]');
-    if (inHeader?.click) {
-      inHeader.click();
+    // On narrow PC windows (e.g. 768-899px), Paseo blocks the left conversation sidebar if its internal explorer pane is still marked open (EXPLORER_WORKSPACE_MIN_WIDTH=600). Close explorer first when split dock is inactive.
+    if (activeMode === "bot" && !activeSplit) {
+      closeNativeExplorerIfExpanded(true);
+    }
+    const pickMenuButton = (root: { querySelectorAll?: (s: string) => DomNodeList } | null | undefined, requireVisible = false): DomElement | null => {
+      if (!root?.querySelectorAll) return null;
+      const list = root.querySelectorAll('[data-testid="menu-button"]');
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m || m === menuBtn || isDescendantOf(m, bar) || isInsideInactiveRoute(m) || !m.click) continue;
+        if (requireVisible && !isVisibleOnScreen(m)) continue;
+        return m;
+      }
+      return null;
+    };
+    const shell = mountedRow?.closest?.('[data-testid="composer-dock-header"]') ?? null;
+    const mainPane = activeMode === "bot" ? (document.querySelectorAll('[data-testid="workspace-pane-main"]')[0] ?? null) : null;
+    const target =
+      pickMenuButton(mountedRow as unknown as { querySelectorAll?: (s: string) => DomNodeList }) ??
+      pickMenuButton(shell as unknown as { querySelectorAll?: (s: string) => DomNodeList }) ??
+      pickMenuButton(mainPane as unknown as { querySelectorAll?: (s: string) => DomNodeList }) ??
+      pickMenuButton(document, true);
+    if (target?.click) {
+      target.click();
       return;
     }
-    const allMenus = document.querySelectorAll('[data-testid="menu-button"]');
-    for (let i = allMenus.length - 1; i >= 0; i -= 1) {
-      const m = allMenus[i];
-      if (m && m !== menuBtn && m.click) {
-        m.click();
+    const rowButtons = (mountedRow as unknown as { querySelectorAll?: (s: string) => DomNodeList } | null)
+      ?.querySelectorAll?.('button, [role="button"]');
+    if (rowButtons) {
+      for (let i = 0; i < rowButtons.length; i += 1) {
+        const btn = rowButtons[i];
+        if (!btn || btn === menuBtn || isDescendantOf(btn, bar) || !btn.click) continue;
+        if (btn.getAttribute?.("data-testid") === "workspace-explorer-toggle") continue;
+        btn.click();
         return;
       }
     }
-    const fallbackBtn = (mountedRow as unknown as { querySelector?: (s: string) => DomElement | null } | null)
-      ?.querySelector?.('button:not(#paseo-watch-web-top-tabs button), [role="button"]');
-    if (fallbackBtn && fallbackBtn !== menuBtn && fallbackBtn.click) {
-      fallbackBtn.click();
+    const fallbackMenu = pickMenuButton(document, false);
+    if (fallbackMenu?.click) {
+      fallbackMenu.click();
     }
+  };
+
+  const handleDockToggleClick = () => {
+    closeHostMenu();
+    dockCollapsed = !dockCollapsed;
+    writeDockCollapsedPref(dockCollapsed);
+    if (dockCollapsed) {
+      closeNativeExplorerIfExpanded(true);
+    } else if (activeMode === "queue" && activeEntry?.botWorkspaceId) {
+      activeEntry.onSelectBot();
+    }
+    renderNow();
   };
 
   const handleBotClick = () => {
@@ -2009,6 +2200,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   botBtn.addEventListener("click", handleBotClick);
   queueBtn.addEventListener("click", handleQueueClick);
   hostSwitchBtn.addEventListener("click", handleHostSwitchClick);
+  dockToggleBtn.addEventListener("click", handleDockToggleClick);
   settingsBtn.addEventListener("click", handleSettingsClick);
   window.addEventListener("pointerdown", handleDocumentPointerDown);
   window.addEventListener("keydown", handleWindowKeyDown);
@@ -2047,6 +2239,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   let disposedManager = false;
   let scheduledRafId = 0;
+  let headerRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  let headerRecoveryAttempts = 0;
   let lastWatchedPath = "";
   let resizeObserver: { observe: (t: DomElement) => void; disconnect: () => void } | null = null;
   let observedResizeHeader: DomElement | null = null;
@@ -2084,13 +2278,35 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     observedDockHeader = dockHeader;
   };
 
+  const clearHeaderRecovery = () => {
+    if (headerRecoveryTimer !== null) {
+      clearTimeout(headerRecoveryTimer);
+      headerRecoveryTimer = null;
+    }
+    headerRecoveryAttempts = 0;
+  };
+
+  const scheduleHeaderRecovery = () => {
+    if (disposedManager || headerRecoveryTimer !== null || headerRecoveryAttempts >= 8) return;
+    const delay = headerRecoveryAttempts === 0 ? 32 : Math.min(250, 60 * headerRecoveryAttempts);
+    headerRecoveryAttempts += 1;
+    headerRecoveryTimer = setTimeout(() => {
+      headerRecoveryTimer = null;
+      if (disposedManager) return;
+      headerNeedsLookup = true;
+      renderNow();
+    }, delay);
+  };
+
   const disposeManager = () => {
     if (disposedManager) return;
     disposedManager = true;
+    clearHeaderRecovery();
     if (scheduledRafId && window.cancelAnimationFrame) {
       window.cancelAnimationFrame(scheduledRafId);
       scheduledRafId = 0;
     }
+    disposeWatchImageLightbox();
     closeHostMenu();
     observer?.disconnect();
     resizeObserver?.disconnect();
@@ -2108,9 +2324,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     botBtn.removeEventListener("click", handleBotClick);
     queueBtn.removeEventListener("click", handleQueueClick);
     hostSwitchBtn.removeEventListener("click", handleHostSwitchClick);
+    dockToggleBtn.removeEventListener("click", handleDockToggleClick);
     settingsBtn.removeEventListener("click", handleSettingsClick);
     removeAttrIfPresent(document.documentElement, ATTR_MODE);
     removeAttrIfPresent(document.documentElement, ATTR_SPLIT);
+    removeAttrIfPresent(document.documentElement, ATTR_WIDE);
+    removeAttrIfPresent(document.documentElement, ATTR_DOCK_HIDDEN);
     const rootStyle = document.documentElement?.style;
     for (const name of ["surface", "focus-bg", "border", "fg", "muted", "accent", "dock-padding-right"]) {
       if (rootStyle?.getPropertyValue?.(`--pw-${name}`)) rootStyle.removeProperty?.(`--pw-${name}`);
@@ -2161,9 +2380,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         activeSplit = false;
         lastNotifiedSplitKey = "";
         lastRedirectedQueuePath = "";
+        clearHeaderRecovery();
         closeHostMenu();
         removeAttrIfPresent(rootEl, ATTR_MODE);
         removeAttrIfPresent(rootEl, ATTR_SPLIT);
+        removeAttrIfPresent(rootEl, ATTR_WIDE);
+        removeAttrIfPresent(rootEl, ATTR_DOCK_HIDDEN);
         restoreHeaderSiblings();
         mountedRow = null;
         observeLayout(null, null, null, null);
@@ -2180,9 +2402,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const onQueue = mode === "queue";
       if (rootEl) setAttrIfChanged(rootEl, ATTR_MODE, mode);
 
-      const headerRow = samePath && !headerNeedsLookup && mountedRow?.isConnected && isVisibleOnScreen(mountedRow)
-        ? mountedRow
-        : findVisibleHeaderRow(mode);
+      const headerRow =
+        samePath &&
+        !headerNeedsLookup &&
+        mountedRow?.isConnected &&
+        bar.parentElement === mountedRow &&
+        isVisibleOnScreen(mountedRow)
+          ? mountedRow
+          : findVisibleHeaderRow(mode);
       headerNeedsLookup = false;
       mountedRow = headerRow;
       const controls = headerRow ? visibleWindowControls() : null;
@@ -2191,19 +2418,29 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const hasDockMounted = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]').length > 0;
       observeLayout(headerRow, controls, splitInfo.containerEl, dockHeaderEl);
 
-      const splitActive =
+      const splitCapable =
         Boolean(entry.supportsSplit && entry.botWorkspaceId) &&
         splitInfo.width >= WATCH_SPLIT_MIN_WIDTH;
+      const splitActive = splitCapable && !dockCollapsed;
+      const dockHiddenInWide = splitCapable && dockCollapsed;
       activeSplit = splitActive;
       if (rootEl) {
+        if (splitCapable) setAttrIfChanged(rootEl, ATTR_WIDE, "1");
+        else removeAttrIfPresent(rootEl, ATTR_WIDE);
         if (splitActive) {
           setAttrIfChanged(rootEl, ATTR_SPLIT, "1");
         } else {
           removeAttrIfPresent(rootEl, ATTR_SPLIT);
         }
+        if (dockHiddenInWide) setAttrIfChanged(rootEl, ATTR_DOCK_HIDDEN, "1");
+        else removeAttrIfPresent(rootEl, ATTR_DOCK_HIDDEN);
+      }
+      if (onBot && !splitActive) {
+        closeNativeExplorerIfExpanded(false);
       }
 
       if (headerRow) {
+        clearHeaderRecovery();
         if (bar.parentElement !== headerRow) {
           headerRow.appendChild(bar);
         }
@@ -2216,6 +2453,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (bar.parentElement) {
           bar.remove();
         }
+        // Mobile FloatingHeaderLayout can detach & remount CompactHeader while layout/opacity settles; retry boundedly until mounted.
+        scheduleHeaderRecovery();
       }
 
       if (rootEl) {
@@ -2252,6 +2491,29 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const queueLabel = entry.unreadCount > 0 ? `待关注 ${badgeText}` : "待关注";
       if (queueBtn.textContent !== queueLabel) queueBtn.textContent = queueLabel;
       setAttrIfChanged(queueBtn, "aria-selected", onQueue ? "true" : "false");
+
+      if (splitCapable) {
+        removeAttrIfPresent(dockToggleBtn, "hidden");
+        const nextIcon: "hide" | "show" = dockCollapsed ? "show" : "hide";
+        if (lastAppliedDockIcon !== nextIcon) {
+          dockToggleIcon.innerHTML = nextIcon === "show" ? DOCK_SHOW_SVG : DOCK_HIDE_SVG;
+          lastAppliedDockIcon = nextIcon;
+        }
+        const dockToggleLabel = dockCollapsed ? "显示待关注侧栏" : "隐藏待关注侧栏";
+        setAttrIfChanged(dockToggleBtn, "aria-label", dockToggleLabel);
+        setAttrIfChanged(dockToggleBtn, "title", dockToggleLabel);
+        setAttrIfChanged(dockToggleBtn, "aria-pressed", dockCollapsed ? "false" : "true");
+        setAttrIfChanged(dockToggleBtn, "data-collapsed", dockCollapsed ? "1" : "0");
+        if (dockCollapsed && entry.unreadCount > 0) {
+          removeAttrIfPresent(dockToggleBadge, "hidden");
+          if (dockToggleBadge.textContent !== badgeText) dockToggleBadge.textContent = badgeText;
+        } else {
+          setAttrIfChanged(dockToggleBadge, "hidden", "");
+          if (dockToggleBadge.textContent) dockToggleBadge.textContent = "";
+        }
+      } else {
+        setAttrIfChanged(dockToggleBtn, "hidden", "");
+      }
 
       if (multiHost) {
         removeAttrIfPresent(hostSwitchBtn, "hidden");
@@ -2315,13 +2577,24 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const manager: SharedWebTopTabsManager = {
     version: SHARED_MANAGER_VERSION,
+    revision: SHARED_MANAGER_REVISION,
     entries,
-    theme: lastTheme,
+    theme: migratedTheme ?? lastTheme,
     isMounted() {
       return !disposedManager && Boolean(bar.isConnected && activeEntry);
     },
     isSplitActive() {
       return !disposedManager && Boolean(bar.isConnected && activeEntry && activeSplit);
+    },
+    isDockCollapsed() {
+      return dockCollapsed;
+    },
+    setDockCollapsed(collapsed: boolean) {
+      if (dockCollapsed === collapsed) return;
+      dockCollapsed = collapsed;
+      writeDockCollapsedPref(collapsed);
+      if (collapsed) closeNativeExplorerIfExpanded(true);
+      scheduleRender();
     },
     render() {
       scheduleRender();
@@ -2372,9 +2645,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   }
 
-  // A retained screen can disappear with its entire header still parented inside it.
+  // A retained screen can disappear with its entire header still parented inside it,
+  // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
   // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
-  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="plugin-surface-title"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
+  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
+  const attrHeaderAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"]';
   const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"]';
   const anchors = `${headerAnchors},${sidebarRows}`;
   const containsAnchor = (node: DomElement) => node.matches?.(anchors) || Boolean(node.querySelector?.(anchors));
@@ -2386,7 +2661,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         return;
       }
       const path = window.location.pathname || "";
-      if (path !== lastWatchedPath || (mountedRow && !bar.isConnected)) {
+      if (path !== lastWatchedPath || ((mountedRow || activeEntry) && !bar.isConnected)) {
         headerNeedsLookup = true;
         renderNow();
         return;
@@ -2398,9 +2673,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           // Visibility and safe-area changes matter; native sibling styles do not:
           // CSS owns their hiding, even when React replaces an entire style/class.
           return target === mountedRow ||
-            target.matches?.('[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="composer-dock-header"]') ||
+            target.matches?.('[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="composer-dock-header"],[data-testid="floating-header"]') ||
             Boolean(target.contains?.(bar) && !isVisibleOnScreen(bar)) ||
-            Boolean(target.querySelector?.('[data-testid="composer-dock-header"],[data-testid="plugin-surface-title"]'));
+            Boolean(target.querySelector?.(attrHeaderAnchors));
         }
         // Inspect the changed nodes, never their workspace ancestor. Timeline/card
         // childList updates are content updates, not a request to redo the layout.
@@ -2411,7 +2686,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (activeEntry && (!bar.isConnected || !mountedRow || !isVisibleOnScreen(mountedRow))) renderNow();
       else scheduleRender();
     });
-    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "hidden", "style", "class"] };
+    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "inert", "hidden", "style", "class"] };
     observer.observe(document.body, options);
     if (document.head) observer.observe(document.head, { childList: true });
   }
@@ -2424,6 +2699,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       scheduleRender();
     }
   }, 1200);
+
+  if (existing) {
+    // Forward legacy host closures (which still hold a reference to the superseded manager) to the live upgraded manager.
+    existing.entries = entries;
+    existing.render = () => window.__paseoWatchSharedTabs?.render();
+    existing.unregister = (k: string) => window.__paseoWatchSharedTabs?.unregister(k);
+  }
 
   window.__paseoWatchSharedTabs = manager;
   return manager;
@@ -2447,7 +2729,7 @@ export function mountWebTopTabs(options: {
     return { update() {}, destroy() {} };
   }
 
-  const manager = getOrCreateSharedManager();
+  const initialManager = getOrCreateSharedManager();
   const key = options.serverId || `host-${Math.random().toString(36).slice(2, 10)}`;
   const entry: HostTabRegistration = {
     key,
@@ -2462,11 +2744,12 @@ export function mountWebTopTabs(options: {
     onOpenSettings: options.onOpenSettings,
     onSplitModeChange: options.onSplitModeChange,
   };
-  manager.entries.set(key, entry);
-  manager.render();
+  initialManager.entries.set(key, entry);
+  initialManager.render();
 
   return {
     update(patch) {
+      const live = window.__paseoWatchSharedTabs ?? initialManager;
       let changed = false;
       for (const field of ["serverId", "hostLabel", "botWorkspaceId", "unreadCount"] as const) {
         const value = patch[field];
@@ -2479,14 +2762,15 @@ export function mountWebTopTabs(options: {
         entry.knownHosts = patch.knownHosts;
         changed = true;
       }
-      if (patch.theme && !isSameWebTopTabsTheme(manager.theme, patch.theme)) {
-        manager.theme = patch.theme;
+      if (patch.theme && !isSameWebTopTabsTheme(live.theme, patch.theme)) {
+        live.theme = patch.theme;
         changed = true;
       }
-      if (changed) manager.render();
+      if (changed) live.render();
     },
     destroy() {
-      manager.unregister(key);
+      const live = window.__paseoWatchSharedTabs ?? initialManager;
+      live.unregister(key);
     },
   };
 }

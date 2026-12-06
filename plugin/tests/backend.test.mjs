@@ -903,6 +903,105 @@ test("queued turns, permissions, stalls and timeline milestones are observable a
   await tick();
 });
 
+test("queued reply behind an actively running turn never stalls after 120s, while idle/error targets truly stall and alert Bot once", async t => {
+  const f = setup(t);
+  const botAgent = agent("bot", { workspaceId: "bot-ws", metadata: { [BOT_ROLE]: BOT_TAG } });
+  const runningTarget = agent("run-a", { status: "running", activeTurn: { turnId: "turn-prev" } });
+  const idleTarget = agent("idle-b", { status: "running", activeTurn: { turnId: "turn-prev-b" } });
+  const erroredTarget = agent("err-c", { status: "error", activeTurn: null });
+  const sentToBot = [], timelineRows = [];
+  const api = f.api([botAgent, runningTarget, idleTarget, erroredTarget]);
+  const baseRef = api.agents.ref;
+  api.agents.ref = id => ({
+    ...baseRef(id),
+    send: async (text, opts) => { if (id === "bot") sentToBot.push({ text, opts }); },
+    timeline: { ...baseRef(id).timeline, append: async row => { timelineRows.push(row); } },
+  });
+  f.store.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  f.store.setTargetStalledHandler((paseo, target) => f.bot.notifyDispatchStalled(paseo, target));
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api), listAttention = tools.get("watch_list_attention");
+
+  // 1. Target actively running a long turn (> 10 minutes): must remain queued, never stall, never alert Bot.
+  const tenMinAgo = new Date(Date.now() - 600_000).toISOString();
+  f.store.trackBotTarget({
+    agentId: "run-a", agentTitle: "ShadowLongTurn", hostLabel: "LocalBox",
+    phase: "queued", actionKind: "reply", queuedBehindTurn: true, queuedBehindRunning: true,
+    activeTurnId: "turn-prev", dispatchedAt: tenMinAgo, phaseUpdatedAt: tenMinAgo,
+  });
+  f.store.observeTarget(api, null, runningTarget);
+  f.store.stallTarget(null, "run-a", api);
+  assert.equal(f.store.getBotTarget(null, "run-a").phase, "queued");
+  assert.equal(f.store.getBotTarget(null, "run-a").queuedBehindRunning, true);
+  assert.equal(f.store.getBotTarget(null, "run-a").queuedIdleSince, undefined);
+  assert.equal(sentToBot.length, 0);
+  const calmAttention = await execute(listAttention, {}, f.ctx(api));
+  assert.equal(calmAttention.structuredContent.stalledDispatches.length, 0);
+  assert.match(calmAttention.text, /排队等待 1/);
+  assert.doesNotMatch(calmAttention.text, /暂未启动派发/);
+
+  // 2. Target finishes preceding turn and becomes idle without starting queued turn: grace window (<30s) stays queued, >30s stalls + alerts Bot ONCE.
+  f.store.trackBotTarget({
+    agentId: "idle-b", agentTitle: "IdleStuck", hostLabel: "LocalBox",
+    phase: "queued", actionKind: "reply", queuedBehindTurn: true, queuedBehindRunning: true,
+    activeTurnId: "turn-prev-b", dispatchedAt: tenMinAgo, phaseUpdatedAt: tenMinAgo,
+  });
+  idleTarget.status = "idle";
+  idleTarget.activeTurn = null;
+  f.store.observeTarget(api, null, idleTarget);
+  assert.equal(f.store.getBotTarget(null, "idle-b").phase, "queued");
+  assert.equal(f.store.getBotTarget(null, "idle-b").queuedBehindRunning, false);
+  assert.ok(f.store.getBotTarget(null, "idle-b").queuedIdleSince);
+  assert.equal(sentToBot.length, 0);
+
+  // Backdate queuedIdleSince past 30s grace window -> real stall triggers timeline milestone + one-shot Bot notice + watch_list_attention visibility.
+  f.store.updateTarget(null, "idle-b", { queuedIdleSince: new Date(Date.now() - 35_000).toISOString() });
+  f.store.observeTarget(api, null, idleTarget);
+  await tick(); await tick();
+  const stalledB = f.store.getBotTarget(null, "idle-b");
+  assert.equal(stalledB.phase, "stalled");
+  assert.match(stalledB.blockedReason, /空闲超过 30 秒/);
+  assert.equal(sentToBot.length, 1);
+  assert.ok(sentToBot[0].opts.messageId);
+  const parsedStallCard = parseWatchForwardMessage(sentToBot[0].text);
+  assert.ok(parsedStallCard);
+  assert.equal(parsedStallCard.category, "failed");
+  assert.equal(parsedStallCard.categoryLabel, "派发暂未启动");
+  assert.equal(parsedStallCard.agentTitle, "IdleStuck");
+  assert.equal(parsedStallCard.body.includes("不可信的外部代理数据"), false);
+  assert.equal(parsedStallCard.body.includes("watch_dispatch_status"), false);
+
+  // Repeated ticks / re-calling notifyDispatchStalled must NEVER resend (persisted receipt dedup), and target remains tracked.
+  f.store.stallTarget(null, "idle-b", api);
+  await f.bot.notifyDispatchStalled(api, stalledB);
+  assert.equal(sentToBot.length, 1);
+  assert.ok(f.store.getBotTarget(null, "idle-b"));
+
+  // 3. Target errored while queued: stalls immediately + surfaces in watch_list_attention alongside idle-b.
+  f.store.trackBotTarget({
+    agentId: "err-c", agentTitle: "ErroredTarget", hostLabel: "LocalBox",
+    phase: "queued", actionKind: "reply", queuedBehindTurn: true, queuedBehindRunning: true,
+    activeTurnId: "turn-err",
+  });
+  f.store.observeTarget(api, null, erroredTarget);
+  await tick(); await tick();
+  assert.equal(f.store.getBotTarget(null, "err-c").phase, "stalled");
+  assert.match(f.store.getBotTarget(null, "err-c").blockedReason, /出错/);
+  assert.equal(sentToBot.length, 2);
+
+  // watch_list_attention explicitly reports stalled dispatches in both text and structuredContent.
+  const alertAttention = await execute(listAttention, {}, f.ctx(api));
+  assert.equal(alertAttention.structuredContent.stalledDispatches.length, 2);
+  assert.match(alertAttention.text, /暂未启动派发 2/);
+  assert.match(alertAttention.text, /IdleStuck\[idle-b\]/);
+  assert.match(alertAttention.text, /ErroredTarget\[err-c\]/);
+
+  // 4. Transient host degradeTargets must NOT send Bot stall spam.
+  f.store.degradeTargets(null, "本机业务读取超时，运行状态待核对");
+  await tick();
+  assert.equal(sentToBot.length, 2);
+});
+
 test("dispatch status filters current/recent records, accepting wins until ack, and finished ring is capped", async t => {
   const f = setup(t), api = f.api();
   f.bot.register(f.server, () => {});
@@ -1335,6 +1434,40 @@ test("counts include active refs, replace equal-count sets and remove handled ev
   assert.deepEqual(f.store.activeAlertRefs(), []);
   const completed = f.store.add({ ...input, category: "completed", permission: undefined }, 1);
   assert.deepEqual(f.store.activeAlertRefs(), [{ id: completed, agentId: "a", category: "completed" }]);
+});
+
+test("counts.failed strictly matches unhandled failed queue events without phantom liveFailed residue", async t => {
+  const f = setup(t);
+  f.store.setLocalLiveCounts(1, 2, { serverId: "local-1", hostLabel: "LocalHost", liveFailed: 2 });
+  f.store.setRemoteHostSnapshots([
+    { serverId: "remote-1", hostLabel: "RemoteHost", running: 1, totalActive: 1, liveFailed: 3, status: "online", enabled: true },
+  ]);
+  // Without open failed queue cards, both local and remote counts.failed must stay 0 (no phantom red warning badge).
+  const emptyCounts = f.store.counts();
+  assert.equal(emptyCounts.failed, 0);
+  assert.equal(emptyCounts.hosts.find(h => h.serverId === "local-1").failed, 0);
+  assert.equal(emptyCounts.hosts.find(h => h.serverId === "remote-1").failed, 0);
+
+  // Adding an open failed event raises counts.failed to 1; handling it drops counts.failed right back to 0.
+  const localErr = f.store.add({
+    agentId: "a1", agentTitle: "LocalErr", workspaceId: "ws", workspaceName: "ws", provider: "codex",
+    category: "failed", summary: "local crash",
+  }, 20);
+  const remoteErr = f.store.add({
+    serverId: "remote-1", hostLabel: "RemoteHost", agentId: "a2", agentTitle: "RemoteErr",
+    workspaceId: "ws2", workspaceName: "ws2", provider: "codex", category: "failed", summary: "remote crash",
+  }, 20);
+  const openCounts = f.store.counts();
+  assert.equal(openCounts.failed, 2);
+  assert.equal(openCounts.hosts.find(h => h.serverId === "local-1").failed, 1);
+  assert.equal(openCounts.hosts.find(h => h.serverId === "remote-1").failed, 1);
+
+  f.store.mark(localErr, true, "已处理");
+  f.store.mark(remoteErr, true, "已处理");
+  const clearedCounts = f.store.counts();
+  assert.equal(clearedCounts.failed, 0);
+  assert.equal(clearedCounts.hosts.find(h => h.serverId === "local-1").failed, 0);
+  assert.equal(clearedCounts.hosts.find(h => h.serverId === "remote-1").failed, 0);
 });
 
 test("watch.events initial counts carry the current unhandled alert refs", async t => {

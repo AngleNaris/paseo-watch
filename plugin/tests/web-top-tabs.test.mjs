@@ -255,11 +255,75 @@ async function exerciseMobileTabs(api) {
   check(mutations.length === 0 && frames.length === 0, "mobile tabs kept mutating or scheduling frames");
   audit.disconnect();
 
-  history.pushState({}, "", "/h/local/workspace/ordinary");
+  // Simulate mobile FloatingHeaderLayout swap on load completion:
+  // 1) Inline header unmounts and a brand-new [data-testid="floating-header"] mounts initially at opacity: 0
+  // 2) Layout/opacity settles to 1 shortly afterward -> Stargaze top bar must reattach into the new floating header (never replaced by Paseo's native header).
+  header.remove();
+  await Promise.resolve();
+  const floatingHost = document.createElement("div");
+  floatingHost.setAttribute("data-testid", "floating-header");
+  floatingHost.style.opacity = "0";
+  floatingHost.innerHTML =
+    '<div class="mobile-compact-row">' +
+      '<button type="button" data-testid="menu-button" id="floating-menu">≡</button>' +
+      '<div class="title-group"><span data-testid="workspace-header-title">观星台</span></div>' +
+      '<div class="actions"><button type="button">⋮</button></div>' +
+    '</div>';
+  document.body.prepend(floatingHost);
+  await Promise.resolve();
+  floatingHost.style.opacity = "1";
+  await Promise.resolve();
   await frame();
-  check(!bar.isConnected, "bar stayed mounted on ordinary workspace");
-  check(getComputedStyle(header.querySelector('[data-testid="menu-button"]')).display !== "none", "native menu button was not restored");
-  tabs.destroy();
+  const floatingRow = floatingHost.querySelector(".mobile-compact-row");
+  check(bar.isConnected && bar.parentElement === floatingRow,
+    "mobile top bar was replaced by Paseo native header after FloatingHeaderLayout swap");
+  check(
+    getComputedStyle(floatingHost.querySelector(".title-group")).display === "none" &&
+    floatingHost.querySelector('[data-testid="workspace-header-title"]').getBoundingClientRect().width === 0,
+    "native workspace-header-title leaked through after FloatingHeaderLayout swap",
+  );
+
+  // Simulate legacy v0.1.5 remote host compatibility: version stays 12 so older remote hosts share instead of disposing;
+  // upgrading an older manager without revision migrates its entries cleanly and preserves the top bar.
+  check(window.__paseoWatchSharedTabs.version === 12 && window.__paseoWatchSharedTabs.revision >= 14,
+    "shared manager must keep version 12 for v0.1.5 cross-host compatibility while bumping revision");
+  let legacyDisposed = 0;
+  const legacyRemoteEntry = {
+    key: "remote-a", serverId: "remote-a", hostLabel: "Remote A", botWorkspaceId: "bot-r", unreadCount: 1,
+    knownHosts: [], supportsSplit: true, onSelectBot() {}, onSelectQueue() {},
+  };
+  window.__paseoWatchSharedTabs.dispose();
+  window.__paseoWatchSharedTabs = {
+    version: 12,
+    entries: new Map([["remote-a", legacyRemoteEntry]]),
+    theme: { surface0: "#121518", surface1: "#181C20", surface2: "#20262C", border: "#2B323A", foreground: "#EDF0F5", foregroundMuted: "#9BA3AF", accent: "#916DB0" },
+    isMounted: () => false,
+    isSplitActive: () => false,
+    render() {},
+    unregister() {},
+    dispose() { legacyDisposed += 1; },
+  };
+  const upgraded = api.mountWebTopTabs({
+    serverId: "local",
+    hostLabel: "本机",
+    onSelectBot() {},
+    onSelectQueue() {},
+  });
+  upgraded.update({ botWorkspaceId: "bot", unreadCount: 2 });
+  await frame();
+  check(legacyDisposed === 1, "legacy manager without revision was not upgraded cleanly");
+  check(window.__paseoWatchSharedTabs.entries.has("remote-a") && window.__paseoWatchSharedTabs.entries.has("local"),
+    "migrated legacy remote entry was lost on manager upgrade");
+  check(document.querySelector("#paseo-watch-web-top-tabs")?.parentElement === floatingRow,
+    "upgraded bar did not re-mount into mobile floating header");
+
+  // Open lightbox then tear down manager -> lightbox DOM & listener must be cleaned up automatically.
+  api.openWatchImageLightbox({ url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", title: "test" });
+  check(Boolean(document.getElementById("paseo-watch-image-lightbox")), "lightbox did not open");
+  upgraded.destroy();
+  window.__paseoWatchSharedTabs.unregister("remote-a");
+  check(!document.getElementById("paseo-watch-image-lightbox"), "lightbox leaked after manager dispose");
+  check(getComputedStyle(floatingHost.querySelector('[data-testid="menu-button"]')).display !== "none", "native menu button was not restored");
 }
 
 async function exerciseWideSplit(api) {
@@ -276,6 +340,16 @@ async function exerciseWideSplit(api) {
   let splitEvents = [];
   let botSelectCount = 0;
   let settingsClickCount = 0;
+  let activeMenuClicks = 0;
+  let staleMenuClicks = 0;
+  let explorerCloseClicks = 0;
+  try { localStorage.removeItem("paseo-watch:dock-collapsed"); } catch {}
+
+  const staleRoute = document.createElement("div");
+  staleRoute.setAttribute("aria-hidden", "true");
+  staleRoute.innerHTML = '<button type="button" data-testid="menu-button" id="stale-menu-btn">Stale</button>';
+  document.body.prepend(staleRoute);
+  staleRoute.querySelector("#stale-menu-btn").addEventListener("click", () => { staleMenuClicks += 1; });
 
   const shell = document.createElement("div");
   shell.className = "app-shell";
@@ -284,7 +358,7 @@ async function exerciseWideSplit(api) {
     '<div class="workspace-row" style="display:flex;flex:1 1 0%;min-width:0;position:relative">' +
       '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
         '<div>' +
-          '<header data-testid="composer-dock-header"><div class="row"><button type="button" data-testid="menu-button">M</button><span data-testid="plugin-surface-title">Bot</span></div></header>' +
+          '<header data-testid="composer-dock-header"><div class="row"><button type="button" data-testid="menu-button" id="active-menu-btn">M</button><span data-testid="plugin-surface-title">Bot</span><button type="button" data-testid="workspace-explorer-toggle" aria-expanded="true" id="native-explorer-toggle">E</button></div></header>' +
           '<div class="agent-tabs">Tab1</div>' +
         '</div>' +
       '</div>' +
@@ -300,6 +374,12 @@ async function exerciseWideSplit(api) {
     '</div>' +
     '<div data-testid="desktop-window-controls" style="position:fixed;top:0;right:0;width:120px;height:36px"></div>';
   document.body.prepend(shell);
+  shell.querySelector("#active-menu-btn").addEventListener("click", () => { activeMenuClicks += 1; });
+  const nativeExplorerToggle = shell.querySelector("#native-explorer-toggle");
+  nativeExplorerToggle.addEventListener("click", () => {
+    explorerCloseClicks += 1;
+    nativeExplorerToggle.setAttribute("aria-expanded", "false");
+  });
 
   const tabs = api.mountWebTopTabs({
     serverId: "local",
@@ -387,6 +467,39 @@ async function exerciseWideSplit(api) {
   check(mutations.length === 0 && frames.length === 0, "split header kept mutating");
   audit.disconnect();
 
+  // Verify hide/show queue dock toggle in wide PC layout + localStorage persistence + window-control clearance
+  const dockToggleBtn = bar.querySelector('[data-testid="paseo-watch-dock-toggle"]');
+  const dockToggleBadge = bar.querySelector('[data-testid="paseo-watch-dock-toggle-badge"]');
+  check(getComputedStyle(dockToggleBtn).display === "flex", "dock toggle button missing in wide mode");
+  check(appRegionOf(dockToggleBtn) === "no-drag", "dock toggle button must be no-drag");
+  dockToggleBtn.focus();
+  check(getComputedStyle(dockToggleBtn).outlineStyle === "none", "dock toggle button had focus outline");
+  const mainWidthSplit = mainPane.getBoundingClientRect().width;
+  dockToggleBtn.click();
+  await frame();
+  check(api.isWebDockCollapsed(), "expected dock collapsed after toggle click");
+  check(!api.isWebSplitMode(), "expected split inactive when dock hidden");
+  check(document.documentElement.getAttribute("data-paseo-watch-wide") === "1", "wide attribute dropped when dock hidden");
+  check(document.documentElement.getAttribute("data-paseo-watch-dock-hidden") === "1", "dock-hidden attribute missing");
+  check(botHost.getBoundingClientRect().width === 0, "dock remained visible after hiding");
+  check(mainPane.getBoundingClientRect().width > mainWidthSplit + 200,
+    `mainPane did not expand when dock hidden: ${mainPane.getBoundingClientRect().width} vs ${mainWidthSplit}`);
+  check(getComputedStyle(tablist).display === "none", "tabs should remain hidden in wide dock-hidden mode");
+  check(getComputedStyle(dockToggleBadge).display !== "none" && dockToggleBadge.textContent === "3",
+    "unread badge missing on collapsed dock toggle");
+  check(settingsBtn.getBoundingClientRect().right <= controls.getBoundingClientRect().left - 8,
+    `settings button overlapped window controls when dock hidden: ${settingsBtn.getBoundingClientRect().right} vs ${controls.getBoundingClientRect().left}`);
+  check(explorerCloseClicks === 1, "hiding dock did not close expanded native explorer toggle");
+  try { check(localStorage.getItem("paseo-watch:dock-collapsed") === "1", "dock collapsed pref not persisted"); } catch {}
+
+  // Re-open dock cleanly
+  nativeExplorerToggle.setAttribute("aria-expanded", "true");
+  dockToggleBtn.click();
+  await frame();
+  check(!api.isWebDockCollapsed() && api.isWebSplitMode(), "dock did not reopen on second toggle click");
+  check(botHost.getBoundingClientRect().width >= 380, "reopened dock did not restore width");
+  check(getComputedStyle(dockToggleBadge).display === "none", "unread badge lingered after reopening dock");
+
   // Change the outer usable area via the app sidebar, never the self-shrinking conversation column.
   const workspaceRow = shell.querySelector(".workspace-row");
   const appSidebar = shell.querySelector('[data-testid="desktop-sidebar"]');
@@ -396,11 +509,35 @@ async function exerciseWideSplit(api) {
   await frame();
   check(!api.isWebSplitMode(), "split mode stayed active below 900px");
   check(document.documentElement.getAttribute("data-paseo-watch-split") === null, "split attribute lingered");
+  check(document.documentElement.getAttribute("data-paseo-watch-wide") === null, "wide attribute lingered on narrow width");
   check(getComputedStyle(tablist).display === "flex", "tabs did not restore on narrow width");
   check(getComputedStyle(settingsBtn).display === "none", "split settings button lingered on narrow width");
+  check(getComputedStyle(dockToggleBtn).display === "none", "dock toggle lingered on narrow width");
   check(botHost.getBoundingClientRect().width === 0, "explorer dock stayed visible on narrow width");
 
+  // Narrow PC on Bot page: clicking left menu button must close any expanded explorer AND invoke the active screen's menu-button (never stale aria-hidden route).
+  nativeExplorerToggle.setAttribute("aria-expanded", "true");
+  bar.querySelector("button").click();
+  check(activeMenuClicks === 1 && staleMenuClicks === 0,
+    `narrow bot menu click failed: active=${activeMenuClicks}, stale=${staleMenuClicks}`);
+  check(nativeExplorerToggle.getAttribute("aria-expanded") === "false",
+    "narrow bot menu click did not close expanded explorer");
+
+  // CompactWorkspaceHeader (no composer-dock-header, anchored by workspace-header-title) must stay visible on narrow Bot page.
+  const headerWrap = mainPane.querySelector("div");
+  headerWrap.innerHTML = '<div class="compact-ws-header"><div class="row"><button type="button" data-testid="menu-button" id="compact-bot-menu">M</button><span data-testid="workspace-header-title">观星台</span></div></div><div class="agent-tabs">Tab1</div>';
+  let compactMenuClicks = 0;
+  headerWrap.querySelector("#compact-bot-menu").addEventListener("click", () => { compactMenuClicks += 1; });
+  tabs.update({ unreadCount: 2 });
+  await frame();
+  check(getComputedStyle(headerWrap.querySelector(".compact-ws-header")).display !== "none",
+    "CompactWorkspaceHeader was hidden by bot agent-tabs CSS rule");
+  bar.querySelector("button").click();
+  check(compactMenuClicks === 1, "narrow CompactWorkspaceHeader menu button did not trigger");
+
   // Re-expand and navigate to /surface/watch-queue (standalone plugin screen has no explorer dock beside it) -> redirects seamlessly into split view.
+  try { localStorage.removeItem("paseo-watch:dock-collapsed"); } catch {}
+  staleRoute.remove();
   botHost.style.display = "none";
   otherHost.style.display = "none";
   appSidebar.style.flex = "0 0 240px";

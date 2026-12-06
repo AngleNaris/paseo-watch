@@ -173,6 +173,7 @@ const FORWARD_LABEL_TO_CATEGORY = new Map<
   ["等待回答", "question"],
   ["等待权限审批", "permission"],
   ["执行出错", "failed"],
+  ["派发暂未启动", "failed"],
 ]);
 
 const FORWARD_CATEGORY_TO_LABEL = new Map<
@@ -555,7 +556,7 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
   }
   while (
     bodyLines.length > 0 &&
-    /^请简明向用户转达结果/.test(bodyLines[bodyLines.length - 1]!.trim())
+    /^(?:请简明向用户转达结果|请先用 watch_dispatch_status)/.test(bodyLines[bodyLines.length - 1]!.trim())
   ) {
     bodyLines.pop();
   }

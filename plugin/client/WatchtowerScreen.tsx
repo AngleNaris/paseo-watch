@@ -1,8 +1,10 @@
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { useWatchStore } from "./useWatchStore";
+import { ensureNativeBotRpc, type WatchState } from "../shared/contracts";
+import { watchStateQueryKey } from "./useWatchStore";
 import { extractErrorMessage } from "./watchTypes";
 
 export interface WatchtowerScreenProps extends PluginScreenProps {
@@ -11,7 +13,8 @@ export interface WatchtowerScreenProps extends PluginScreenProps {
 
 /**
  * Pure redirector screen into Paseo's native Duty Bot workspace for `host.id`.
- * Never renders a custom fake chat UI; triggers on every mount or new `nonce` param.
+ * Uses lightweight ensureNativeBotRpc directly instead of opening a full useWatchStore
+ * subscription/polling cycle on a transient redirect screen.
  */
 export function WatchtowerScreen({
   theme,
@@ -19,7 +22,8 @@ export function WatchtowerScreen({
   navigation,
   params,
 }: WatchtowerScreenProps) {
-  const { ensureNativeBotMutation } = useWatchStore(host.id);
+  const ensureNativeBot = useRpc(ensureNativeBotRpc);
+  const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const lastHandledKeyRef = useRef<string>("");
 
@@ -35,8 +39,15 @@ export function WatchtowerScreen({
       return;
     }
     try {
-      const res = await ensureNativeBotMutation.mutateAsync({});
+      const res = await ensureNativeBot({});
       if (res.ok && res.botAgentId) {
+        if (res.botStatus) {
+          for (const full of [true, false]) {
+            queryClient.setQueryData<WatchState>(watchStateQueryKey(host.id, full), (prev) =>
+              prev ? { ...prev, botStatus: res.botStatus } : prev,
+            );
+          }
+        }
         navigation.openAgent({ agentId: res.botAgentId });
         return;
       }
@@ -44,7 +55,7 @@ export function WatchtowerScreen({
     } catch (err) {
       setError(extractErrorMessage(err, "打开观星台原生对话失败"));
     }
-  }, [ensureNativeBotMutation, navigation, params.agentId]);
+  }, [ensureNativeBot, host.id, navigation, params.agentId, queryClient]);
 
   useEffect(() => {
     const triggerKey = `${host.id}|${params.workspaceId ?? ""}|${params.agentId ?? ""}|${params.nonce ?? "init"}`;

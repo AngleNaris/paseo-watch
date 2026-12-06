@@ -6,6 +6,8 @@ import { ensureWatchCardStyles } from "./web";
  * Shared reversible vertical expand/collapse region (KFL MOT-1/MOT-2/MOT-5).
  * Uses CSS grid-template-rows (0fr -> 1fr) + opacity on web with prefers-reduced-motion support.
  */
+const COLLAPSE_UNMOUNT_MS = 220;
+
 export function WatchCollapsible({
   open,
   keepMounted = false,
@@ -15,7 +17,7 @@ export function WatchCollapsible({
   keepMounted?: boolean;
   children: ReactNode;
 }) {
-  const [everOpened, setEverOpened] = useState(open || keepMounted);
+  const [mounted, setMounted] = useState(open || keepMounted);
   const [visualOpen, setVisualOpen] = useState(open);
 
   useEffect(() => {
@@ -23,10 +25,10 @@ export function WatchCollapsible({
   }, []);
 
   useEffect(() => {
-    if (open && !everOpened) {
-      setEverOpened(true);
+    if (open || keepMounted) {
+      setMounted(true);
     }
-  }, [open, everOpened]);
+  }, [open, keepMounted]);
 
   useEffect(() => {
     if (Platform.OS !== "web") {
@@ -35,9 +37,14 @@ export function WatchCollapsible({
     }
     if (!open) {
       setVisualOpen(false);
-      return;
+      if (keepMounted || !mounted) return;
+      // Unmount collapsed subtrees after the 200ms CSS transition so heavy media Blobs/URLs are revoked.
+      const timer = setTimeout(() => {
+        setMounted(false);
+      }, COLLAPSE_UNMOUNT_MS);
+      return () => clearTimeout(timer);
     }
-    if (!everOpened) return;
+    if (!mounted) return;
     if (typeof requestAnimationFrame !== "function") {
       setVisualOpen(true);
       return;
@@ -50,13 +57,13 @@ export function WatchCollapsible({
       cancelled = true;
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
     };
-  }, [open, everOpened]);
+  }, [open, keepMounted, mounted]);
 
   if (Platform.OS !== "web") {
     return open ? <View style={styles.nativeWrap}>{children}</View> : null;
   }
 
-  if (!everOpened && !open) return null;
+  if (!mounted && !open) return null;
 
   return (
     <View

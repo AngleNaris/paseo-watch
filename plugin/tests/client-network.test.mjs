@@ -95,3 +95,21 @@ test("global early events buffer until host identity resolves and replay into th
   f.directory.resolve({self:{serverId:"early-source",label:"source"},hosts:[]});await tick();
   const result=watchSnapshotSharing("early-source")(undefined,snapshot(0,0));assert.equal(result.events[0].id,"early");f.dispose();
 });
+
+test("background reconnect preserves backoff saturation instead of resetting to rapid bursts",async t=>{
+  t.mock.timers.enable({apis:["setTimeout","setInterval"]});
+  const runtime=createRuntime();t.after(()=>runtime.dispose());
+  const sub=runtime.render(()=>useWatchStreamSync("backoff-preserve"));
+  runtime.status="error";runtime.render();
+  // Advance through 6 attempts so backoff saturates at 15_000ms.
+  for(const delay of [501,1001,2001,4001,8001,15001]){t.mock.timers.tick(delay);runtime.render();}
+  const epochAfterSaturation=runtime.subscription.input.recoveryEpoch;
+  // Background poll reconnect with resetBackoff:false bumps epoch once, and next retry must STILL wait 15s (not 500ms!).
+  sub.reconnect({resetBackoff:false});runtime.render();
+  const epochAfterBg=runtime.subscription.input.recoveryEpoch;
+  assert.equal(epochAfterBg,epochAfterSaturation+1);
+  t.mock.timers.tick(2000);runtime.render();
+  assert.equal(runtime.subscription.input.recoveryEpoch,epochAfterBg,"backoff must not reset to 500ms burst");
+  t.mock.timers.tick(13005);runtime.render();
+  assert.equal(runtime.subscription.input.recoveryEpoch,epochAfterBg+1,"next retry should fire after saturated 15s delay");
+});
