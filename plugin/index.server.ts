@@ -220,7 +220,9 @@ export default function contribute(server: PluginServerContext) {
     } else if (!remoteHosts.isSnapshotFresh()) {
       // No active subscriber or stale snapshot: await an ephemeral remote sync before this RPC's PaseoApi is disposed.
       const controller = new AbortController();
-      try { await deadline(remoteHosts.syncAll(paseo, controller.signal, { cacheClients: false }), 4500, undefined, () => controller.abort()); }
+      // An ephemeral scope must stay alive for relay core reads and optional discovery.
+      // Live subscribers keep the usual cached, non-blocking path above.
+      try { await deadline(remoteHosts.syncAll(paseo, controller.signal, { cacheClients: false }), 65_000, undefined, () => controller.abort()); }
       catch { /* Return the latest per-host caches; cancellation prevents further pages. */ }
     }
     if (!live && values.autoForwardToBot) await deadline(monitor.reconcile(paseo), 1000).catch(() => {});

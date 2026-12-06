@@ -139,7 +139,7 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
                         if (envelope.optString("type") == "counts") {
                             val countsObj = envelope.optJSONObject("counts")
                             if (countsObj != null) {
-                                val parsedHosts = parseCountsHosts(countsObj, host, serverLabel)
+                                val parsedHosts = HostCountsParser.counts(countsObj, host, serverLabel)
                                 coordinator.updateHostCounts("ws:$host", parsedHosts)
                             }
                             val activeEvents = envelope.optJSONArray("activeEvents")
@@ -222,52 +222,6 @@ internal class PaseoWsClient(context: Context, private val coordinator: DefaultW
         }
     }
 
-    private fun parseCountsHosts(countsObj: JSONObject, reporterServerId: String, reporterLabel: String): List<HostLiveCounts> {
-        val hostsArr = countsObj.optJSONArray("hosts")
-        val list = mutableListOf<HostLiveCounts>()
-        if (hostsArr != null && hostsArr.length() > 0) {
-            for (i in 0 until hostsArr.length()) {
-                val item = hostsArr.optJSONObject(i) ?: continue
-                val sid = item.optString("serverId").trim()
-                if (sid.isEmpty()) continue
-                val authoritative = item.optBoolean("authoritative", sid == reporterServerId)
-                val label = item.optString("hostLabel").trim().ifBlank {
-                    if (sid == reporterServerId) reporterLabel.ifBlank { sid } else sid
-                }
-                list.add(
-                    HostLiveCounts(
-                        serverId = sid,
-                        hostLabel = label,
-                        running = item.optInt("running", 0).coerceAtLeast(0),
-                        question = item.optInt("question", 0).coerceAtLeast(0),
-                        permission = item.optInt("permission", 0).coerceAtLeast(0),
-                        failed = item.optInt("failed", 0).coerceAtLeast(0),
-                        completed = item.optInt("completed", 0).coerceAtLeast(0),
-                        totalActive = item.optInt("totalActive", 0).coerceAtLeast(0),
-                        authoritative = authoritative,
-                        reporterServerId = if (authoritative) sid else reporterServerId
-                    )
-                )
-            }
-        }
-        if (list.isEmpty()) {
-            list.add(
-                HostLiveCounts(
-                    serverId = reporterServerId,
-                    hostLabel = reporterLabel.ifBlank { reporterServerId },
-                    running = countsObj.optInt("running", 0).coerceAtLeast(0),
-                    question = countsObj.optInt("question", 0).coerceAtLeast(0),
-                    permission = countsObj.optInt("permission", 0).coerceAtLeast(0),
-                    failed = countsObj.optInt("failed", 0).coerceAtLeast(0),
-                    completed = countsObj.optInt("completed", 0).coerceAtLeast(0),
-                    totalActive = countsObj.optInt("totalActive", 0).coerceAtLeast(0),
-                    authoritative = true,
-                    reporterServerId = reporterServerId
-                )
-            )
-        }
-        return list
-    }
     private fun timestamp(s: String) = runCatching { Instant.parse(s).toEpochMilli() }.getOrElse { System.currentTimeMillis() }
     fun close() {
         http.dispatcher.cancelAll()

@@ -1009,6 +1009,27 @@ async function permissionDispatchFixture(t, { provider = "codex", modes, remote 
   return { ...f, target, dispatch, created, sent };
 }
 
+test("watch_dispatch_new_agent recovers through a half-open probe without waiting for heavy discovery", async t => {
+  const f = await permissionDispatchFixture(t, { remote: true, modes: ["default"] });
+  t.mock.method(Math, "random", () => 1);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  f.remote.reportFailure("r1", Object.assign(Error("relay timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }));
+  t.mock.timers.tick(15_000);
+  const probe = deferred(); let probes = 0;
+  f.target.hosts.list = async () => { probes++; return probe.promise; };
+  f.target.agents.list = async () => assert.fail("dispatch recovery must not request a full agent list");
+  const pending = f.dispatch("default"); await tick();
+  assert.equal(probes, 1); assert.equal(f.created.length, 0);
+  t.mock.timers.tick(20_000); probe.resolve({ self: { serverId: "r1" }, hosts: [] });
+  const result = await pending;
+  assert.equal(result.structuredContent.phase, "accepting", "slow probes keep the existing asynchronous dispatch receipt");
+  await tick(); await tick();
+  assert.equal(f.remote.retries.has("r1"), false);
+  assert.equal(f.created.length, 1); assert.equal(f.sent.length, 1);
+  const finished = f.store.dispatches().find(d => d.dispatchId === result.structuredContent.dispatchId);
+  assert.equal(finished.phase, "accepted"); assert.equal(finished.serverId, "r1");
+});
+
 test("local dispatch reads each saved permission preset immediately without changing the duty bot or accepting a tool override", async t => {
   const modes = ["default", "accept-edits", "plan", "full-access"];
   const f = await permissionDispatchFixture(t, { modes });
@@ -1386,7 +1407,7 @@ test("a timed-out active read retains the channel, last good data and seed, and 
   const previous = f.remote.getCachedRemoteActiveAgents();
   failure = "hang";
   const timedOut = sync();
-  await tick(); t.mock.timers.tick(10_000); await timedOut;
+  await tick(); t.mock.timers.tick(30_000); await timedOut;
   assert.equal(opens, 1);
   assert.equal(disposals, 0);
   assert.equal(f.remote.isSnapshotFresh(), false);
@@ -1439,7 +1460,7 @@ test("a timed-out auxiliary page preserves its cache while successful workspaces
   assert.deepEqual(f.remote.getAgents(true).map(a => a.id), ["before", "after"]);
   assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["after"]);
   assert.equal(f.remote.getHosts().find(h => h.serverId === "r1").running, 0);
-  assert.equal(f.remote.isSnapshotFresh(), false);
+  assert.equal(f.remote.isSnapshotFresh(), true, "optional discovery cannot reopen the host breaker");
   remote.agents.list = recent;
   await f.remote.syncAll(api);
   assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["second"]);
@@ -1465,7 +1486,12 @@ test("only confirmed channel loss, offline directory entries or an aborted owner
   await sync();
   error = Error("unsupported list filter"); await sync();
   assert.deepEqual([opens, disposals], [1, 0]);
+  // Expire the independent auxiliary cooldown; closed optional channels are replaced
+  // on the next core read without marking a successfully sampled host unreachable.
+  f.remote.auxiliaryRetries.get("r1").nextRetryAtMs = 0;
   error = Object.assign(new Error("Transport closed"), { code: "DAEMON_CONNECTION_LOST" }); await sync();
+  assert.equal(f.remote.retries.has("r1"), false);
+  await sync();
   assert.deepEqual([opens, disposals], [2, 1]);
   assert.deepEqual(f.remote.getCachedRemoteActiveAgents().map(a => a.id), ["generation-2"]);
   host.status = "connecting"; await sync();
@@ -2078,6 +2104,38 @@ test("internal observations never emit snapshot_stale, reconnect replay coalesce
   await f.remote.syncAll(failingApi, undefined, { queueIfBusy: true });
   await f.remote.syncAll(failingApi, undefined, { queueIfBusy: true });
   assert.equal(listCalls, 1, "failed hosts.list must back off and not spin");
+});
+
+test("watch.get-state summary includes registered cold, backoff and offline hosts", async t => {
+  const f = setup(t), handlers = new Map();
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "host-membership-test";
+  const dispose = contribute({ addHook() {}, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }) });
+  t.after(async () => {
+    await dispose();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const hosts = [
+    { serverId: "srv_remote_host", label: "弱网远端", enabled: true, status: "online" },
+    { serverId: "offline-peer", label: "离线远端", enabled: true, status: "offline" },
+    { serverId: "connecting-peer", label: "连接中", enabled: true, status: "connecting" },
+  ];
+  const api = f.api([], [], [], { self: directory.self, hosts });
+  let opens = 0;
+  api.hosts.client = async () => { opens++; throw Error("network unavailable"); };
+  const getState = handlers.get(getWatchStateRpc.name);
+  for (let i = 0; i < 2; i++) {
+    const summary = await getState({ includeProviders: false }, { paseo: api });
+    for (const host of hosts) {
+      const row = summary.counts.hosts.find(h => h.serverId === host.serverId);
+      assert.ok(row, `${host.serverId} must survive summary serialization`);
+      assert.equal(row.stale, true); assert.equal(row.status, host.status); assert.equal(row.running, 0);
+      assert.equal(row.businessHealth, host.status === "offline" ? "unreachable" : "degraded");
+    }
+  }
+  assert.equal(opens, 1, "summary refresh respects backoff without dropping registration");
 });
 
 test("concurrent getWatchStateRpc calls coalesce daemon reads and never trigger a snapshot_stale feedback loop", async t => {

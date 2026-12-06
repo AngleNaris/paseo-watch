@@ -90,6 +90,8 @@ type Change = (draft: State, seq: number) => WatchStreamEvent;
 export function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
 
 export interface HostLiveSnapshot {
+  status?: string;
+  enabled?: boolean;
   businessHealth?: "healthy" | "degraded" | "unreachable";
   lastSuccessAt?: string | null;
   stale?: boolean;
@@ -299,6 +301,8 @@ export class Store {
         completed: rCompleted,
         totalActive: rActive,
         authoritative: false,
+        status: remote.status,
+        enabled: remote.enabled,
         lastSuccessAt: remote.lastSuccessAt,
         stale: remote.stale,
         businessHealth: remote.businessHealth ?? (remote.stale ? "degraded" : "healthy"),
@@ -370,6 +374,8 @@ export class Store {
     for (const snap of snapshots) {
       if (!snap.serverId) continue;
       this.liveRemoteHosts.set(snap.serverId, {
+        status: snap.status,
+        enabled: snap.enabled,
         lastSuccessAt: snap.lastSuccessAt,
         stale: snap.stale,
         businessHealth: snap.businessHealth,
@@ -586,6 +592,20 @@ export class Store {
       return { type: "attention_updated", seq, event };
     });
     return event;
+  }
+  updateQuestion(id: string, input: Pick<WatchEventItem, "category" | "summary" | "detail" | "permission">) {
+    const old = this.value.events.find(e => e.id === id);
+    if (!old || old.handled || input.category !== "question" || !input.permission ||
+        old.permission?.requestId !== input.permission.requestId) return;
+    if (old.category === input.category && old.summary === input.summary && old.detail === input.detail &&
+        JSON.stringify(old.permission) === JSON.stringify(input.permission)) return;
+    this.commit((s, seq) => {
+      const event = { ...old, ...input, forwardDelivered: false, seq };
+      s.autoForwardedStates = { ...s.autoForwardedStates };
+      delete s.autoForwardedStates[JSON.stringify([this.targetKey(old.serverId, old.agentId), attentionKey(old)])];
+      s.events = s.events.map(e => e.id === id ? event : e);
+      return { type: "attention_updated", seq, event };
+    });
   }
   mark(id: string, handled: boolean, note: string, decision?: "allow"|"deny") {
     const old = this.value.events.find(e => e.id === id);
@@ -919,6 +939,7 @@ export class Store {
       !e.handled &&
       e.agentId === agentId &&
       allowed.has(e.category) &&
+      !(e.category === "question" && e.permission && !e.permission.resolved) &&
       (serverId === undefined || this.hostId(e.serverId) === this.hostId(serverId)),
     );
     for (const item of targets) {

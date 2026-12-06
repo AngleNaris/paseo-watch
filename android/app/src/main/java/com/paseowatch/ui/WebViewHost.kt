@@ -24,6 +24,7 @@ import androidx.webkit.WebViewFeature
 import com.paseowatch.R
 import com.paseowatch.core.ActiveWatchAlertRef
 import com.paseowatch.core.HostLiveCounts
+import com.paseowatch.core.HostCountsParser
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -646,30 +647,7 @@ class WebViewHost(
 
         private fun parseHostCountsJson(reporterKey: String, hostsJson: String): List<HostLiveCounts> {
             return try {
-                val arr = JSONArray(hostsJson)
-                val out = mutableListOf<HostLiveCounts>()
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val sid = item.optString("serverId").trim()
-                    if (sid.isEmpty()) continue
-                    val authoritative = item.optBoolean("authoritative", sid == reporterKey)
-                    val label = item.optString("hostLabel").trim().ifBlank { sid }
-                    out.add(
-                        HostLiveCounts(
-                            serverId = sid,
-                            hostLabel = label,
-                            running = item.optInt("running", 0).coerceAtLeast(0),
-                            question = item.optInt("question", 0).coerceAtLeast(0),
-                            permission = item.optInt("permission", 0).coerceAtLeast(0),
-                            failed = item.optInt("failed", 0).coerceAtLeast(0),
-                            completed = item.optInt("completed", 0).coerceAtLeast(0),
-                            totalActive = item.optInt("totalActive", 0).coerceAtLeast(0),
-                            authoritative = authoritative,
-                            reporterServerId = if (authoritative) sid else reporterKey
-                        )
-                    )
-                }
-                out
+                HostCountsParser.hosts(JSONArray(hostsJson), reporterKey)
             } catch (_: Throwable) {
                 emptyList()
             }

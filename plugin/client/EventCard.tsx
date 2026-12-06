@@ -7,10 +7,12 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  TextInput,
   View,
   type ViewStyle,
 } from "react-native";
 import type { WatchEventItem } from "../shared/contracts";
+import { mapQuestionAnswers } from "../shared/questions";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { WatchRichContent, buildTailPreview, parseWatchRichContent } from "./WatchMediaBlock";
 import { formatRelativeTime, getCategoryPresentation } from "./watchTypes";
@@ -115,6 +117,7 @@ export interface EventCardProps {
   dismissing: boolean;
   actionError?: string | null;
   onResolvePermission: (event: WatchEventItem, decision: "allow" | "deny") => void;
+  onAnswerQuestion?: (event: WatchEventItem, answers: Record<string, string>) => Promise<void>;
   onReplyTarget: (event: WatchEventItem) => void;
   onFocusBot: (event: WatchEventItem) => void;
   onToggleHandled: (event: WatchEventItem) => void;
@@ -133,6 +136,7 @@ export function EventCard({
   dismissing,
   actionError,
   onResolvePermission,
+  onAnswerQuestion,
   onReplyTarget,
   onFocusBot,
   onToggleHandled,
@@ -140,6 +144,11 @@ export function EventCard({
 }: EventCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [collapseActive, setCollapseActive] = useState(false);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answering, setAnswering] = useState(false);
+  const answerLock = useRef(false);
+  const [answerError, setAnswerError] = useState<string | null>(null);
+  const [focusedQuestion, setFocusedQuestion] = useState<string | null>(null);
   const cardRef = useRef<unknown>(null);
 
   const handleToggleExpand = useCallback(() => {
@@ -214,6 +223,22 @@ export function EventCard({
   const showWs = Boolean(wsText && wsText !== displayConversationTitle);
 
   const isSelected = isReplySelected || isBotFocused;
+  const questions = event.permission?.questions;
+  const pendingQuestion = event.category === "question" && event.permission && !event.permission.resolved && !event.handled;
+  const submitAnswer = async () => {
+    if (answerLock.current || !onAnswerQuestion) return;
+    answerLock.current = true;
+    setAnswerError(null);
+    setAnswering(true);
+    try {
+      await onAnswerQuestion(event, mapQuestionAnswers(questions ?? [], answers));
+    } catch (error) {
+      setAnswerError(error instanceof Error ? error.message : "回答提交失败，请重试");
+    } finally {
+      answerLock.current = false;
+      setAnswering(false);
+    }
+  };
   const pendingPermission =
     event.category === "permission" && event.permission && !event.permission.resolved;
   const resolvedDecision =
@@ -222,7 +247,7 @@ export function EventCard({
       : undefined;
   const botProposal = pendingPermission ? event.permission?.botProposal : undefined;
 
-  const permissionTag = event.permission?.toolName || event.permission?.kind || null;
+  const permissionTag = event.category === "question" ? null : event.permission?.toolName || event.permission?.kind || null;
   const relativeTime = formatRelativeTime(event.createdAt);
 
   return (
@@ -339,7 +364,48 @@ export function EventCard({
         ) : null}
       </View>
 
-      {expanded ? (
+      {event.category === "question" && questions?.length ? (
+        <View style={styles.questionList}>
+          {questions.map(q => (
+            <View key={q.id} style={styles.questionBlock}>
+              <Text style={[styles.questionHeader, { color: theme.colors.foregroundMuted }]}>{q.header}</Text>
+              <Text style={[styles.summaryText, { color: theme.colors.foreground }]}>{q.question}</Text>
+              {pendingQuestion ? (
+                <>
+                  {q.options.map((option, index) => {
+                    const selected = q.multiSelect ? (answers[q.id] ?? "").split(", ").includes(option.label) : answers[q.id] === option.label;
+                    return (
+                      <Pressable key={`${index}:${option.label}`} accessibilityRole={q.multiSelect ? "checkbox" : "radio"}
+                        accessibilityState={{ checked: selected, disabled: answering }} accessibilityLabel={option.label}
+                        disabled={answering} onPress={() => { setAnswerError(null); setAnswers(prev => {
+                          const values = (prev[q.id] ?? "").split(", ").filter(Boolean);
+                          return { ...prev, [q.id]: q.multiSelect
+                            ? (selected ? values.filter(v => v !== option.label) : [...values, option.label]).join(", ") : option.label };
+                        }); }}
+                        style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [styles.questionOption, NO_OUTLINE_WEB,
+                          { borderColor: selected || focused || hovered ? theme.colors.accent : theme.colors.border,
+                            backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0, opacity: pressed ? 0.78 : 1 }]}>
+                        <Icon name={selected ? "CircleCheck" : "Circle"} size={14} color={selected ? theme.colors.accent : theme.colors.foregroundMuted} />
+                        <View style={styles.optionCopy}>
+                          <Text style={[styles.summaryText, { color: theme.colors.foreground }]}>{option.label}</Text>
+                          {option.description ? <Text style={[styles.questionHeader, { color: theme.colors.foregroundMuted }]}>{option.description}</Text> : null}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                  <Text style={[styles.questionHeader, { color: theme.colors.foregroundMuted }]}>回答</Text>
+                  <TextInput accessibilityLabel={`回答 ${q.header || q.question}`} multiline editable={!answering}
+                    value={answers[q.id] ?? ""} onChangeText={text => { setAnswerError(null); setAnswers(prev => ({ ...prev, [q.id]: text })); }}
+                    onFocus={() => setFocusedQuestion(q.id)} onBlur={() => setFocusedQuestion(null)}
+                    placeholder="选择选项或输入答案" placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[styles.answerInput, NO_OUTLINE_WEB, { color: theme.colors.foreground, backgroundColor: theme.colors.surface1,
+                      borderColor: focusedQuestion === q.id ? theme.colors.accent : theme.colors.border }]} />
+                </>
+              ) : q.options.map((option, index) => <Text key={index} style={[styles.summaryText, { color: theme.colors.foregroundMuted }]}>{option.label}</Text>)}
+            </View>
+          ))}
+        </View>
+      ) : expanded ? (
         <View style={styles.detailBlock}>
           <View
             style={[
@@ -469,14 +535,18 @@ export function EventCard({
         </View>
       ) : null}
 
-      {actionError ? (
+      {actionError || answerError ? (
         <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-          {actionError}
+          {answerError || actionError}
         </Text>
       ) : null}
 
       <View style={[styles.actionBar, { borderTopColor: theme.colors.border }]}>
         <View style={styles.primaryActions}>
+          {pendingQuestion && questions?.length ? (
+            <CardActionButton icon="Send" label="提交回答" accessibilityLabel="提交问题回答" variant="accent"
+              loading={answering} disabled={answering || !onAnswerQuestion} onPress={() => { void submitAnswer(); }} theme={theme} />
+          ) : null}
           {pendingPermission ? (
             <>
               <CardActionButton
@@ -536,14 +606,14 @@ export function EventCard({
             </View>
           ) : null}
 
-          <CardActionButton
+          {!pendingQuestion ? <CardActionButton
             icon="CornerDownLeft"
             label="回复"
             accessibilityLabel={`直接回复 ${event.agentTitle}`}
             variant={isReplySelected ? "accent" : "neutral"}
             onPress={() => onReplyTarget(event)}
             theme={theme}
-          />
+          /> : null}
 
           <CardActionButton
             icon="Bot"
@@ -555,7 +625,7 @@ export function EventCard({
             theme={theme}
           />
 
-          {canExpand ? (
+          {canExpand && !questions?.length ? (
             <IconTooltipButton
               theme={theme}
               icon={expanded ? "ChevronUp" : "ChevronDown"}
@@ -608,6 +678,12 @@ export function EventCard({
 }
 
 const styles = StyleSheet.create({
+  questionList: { gap: 16, minWidth: 0 },
+  questionBlock: { gap: 6, minWidth: 0 },
+  questionHeader: { fontSize: 12, lineHeight: 18 },
+  questionOption: { flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 8, minWidth: 0 },
+  optionCopy: { flex: 1, minWidth: 0, gap: 2 },
+  answerInput: { borderWidth: 1, paddingHorizontal: 10, paddingVertical: 8, fontSize: 13, lineHeight: 20, minHeight: 64, minWidth: 0, textAlignVertical: "top" },
   card: {
     borderBottomWidth: 1,
     gap: 8,

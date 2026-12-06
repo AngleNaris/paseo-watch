@@ -14,6 +14,7 @@ export interface ForwardPayload {
   category: WatchEventItem["category"];
   summary: string;
   detail?: string;
+  permission?: WatchEventItem["permission"];
   forwardKey: string;
   eventId?: string;
   workspaceId?: string | null;
@@ -25,7 +26,7 @@ export interface ForwardPayload {
 export type BotForwardCallback = (api: PaseoApi, payload: ForwardPayload) => Promise<void>;
 
 export function attentionKey(e: Pick<EventInput, "category" | "turnId" | "permission" | "summary" | "detail">) {
-  if (e.category === "permission" && e.permission?.requestId) return `perm:${e.permission.requestId}`;
+  if (e.permission?.requestId) return `perm:${e.permission.requestId}`;
   const identity = e.turnId || createHash("sha256").update(e.detail || e.summary).digest("hex");
   return `turn:${identity}:${e.category}`;
 }
@@ -53,7 +54,7 @@ export async function offerAttention(store: Store, settings: WatchSettings, forw
 export async function recordAttention(store: Store, settings: WatchSettings, forward: BotForwardCallback | undefined,
   api: PaseoApi, input: EventInput, dispatchId?: string, subagent = false) {
   const sid = store.hostId(input.serverId);
-  if (!input.turnId && input.category !== "permission") {
+  if (!input.turnId && !input.permission && input.category !== "permission") {
     // A snapshot can omit the ID even after the hook's delivery archived this turn.
     const latest = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && e.category !== "permission");
     if (latest?.turnId && (!latest.handled || latest.handledNote === forwardedCompletionNote) &&
@@ -64,12 +65,13 @@ export async function recordAttention(store: Store, settings: WatchSettings, for
   const key = attentionKey(input);
   const previous = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && attentionKey(e) === key);
   if (previous?.handled) return;
+  if (previous && input.category === "question" && input.permission) store.updateQuestion(previous.id, input);
   // Event retention and the bounded delivery index may both have been pruned.
   if (!previous && store.observation(sid, input.agentId)?.lastHandledEventKey === key) return;
   let eventId = previous?.id;
   if (!eventId) {
-    if (input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);
-    if (notificationEnabled(settings, input.category) || (dispatchId && input.category === "permission")) {
+    if (!input.permission && input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);
+    if (notificationEnabled(settings, input.category) || (dispatchId && input.permission)) {
       eventId = store.add(input, settings.maxEvents, dispatchId);
     }
   }

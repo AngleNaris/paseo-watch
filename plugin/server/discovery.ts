@@ -50,9 +50,11 @@ export class HostDiscovery {
 
   get cold() { return !this.workspaceAt || !this.recentAt; }
 
+  updateActive(active: PaseoAgent[]) { this.active = active; }
+
   async refresh(api: PaseoApi, serverId: string | null, hostLabel: string, active: PaseoAgent[], force = false, timeoutMs = 1500, signal?: AbortSignal) {
     if (signal?.aborted) return;
-    this.active = active;
+    this.updateActive(active);
     if (this.inFlight) return this.inFlight;
     const run = Promise.allSettled([
       (async () => {

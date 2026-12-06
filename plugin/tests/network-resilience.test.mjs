@@ -10,7 +10,7 @@ const { Monitor } = await import("../server/monitor.ts");
 const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
 const { Actions } = await import("../server/actions.ts");
 const { DutyBot } = await import("../server/bot.ts");
-const { WatchSettingsSchema } = await import("../shared/contracts.ts");
+const { WatchSettingsSchema, WatchCountsSchema, WatchStreamEventSchema } = await import("../shared/contracts.ts");
 const { listActiveAgents } = await import("../server/activity.ts");
 const { retryRead } = await import("../shared/network.ts");
 const { WatchCacheGate, mergeWatchSnapshot, applyWatchStreamEvent } = await import("../client/watchTypes.ts");
@@ -36,6 +36,54 @@ function fixture(t) {
 }
 const host = serverId => ({ serverId, label: serverId, enabled: true, status: "online" });
 
+test("registered host survives first RPC failure, backoff, offline and recovery in counts and stream", async t => {
+  const f = fixture(t), sid = "srv_remote_host", remote = api([agent("working", { status: "running" })]);
+  const hosts = [{ ...host(sid), label: "远端主机" }], local = api([], hosts);
+  let opens = 0;
+  local.hosts.client = async () => { opens++; throw Error("network unavailable"); };
+  const controller = new AbortController(), frames = [];
+  t.after(() => controller.abort());
+  f.store.subscribe(undefined, async e => frames.push(WatchStreamEventSchema.parse(e)), controller.signal);
+  const row = () => WatchCountsSchema.parse(f.store.counts()).hosts.find(h => h.serverId === sid);
+  await f.remote.syncAll(local); await tick();
+  assert.equal(row().hostLabel, "远端主机");
+  assert.equal(row().stale, true); assert.equal(row().businessHealth, "degraded");
+  assert.equal(row().lastSuccessAt, null); assert.equal(row().running, 0);
+  assert.ok(frames.some(e => e.type === "counts" && e.counts.hosts.some(h => h.serverId === sid)));
+  await f.remote.syncAll(local); assert.equal(opens, 1); assert.ok(row(), "backoff keeps membership");
+  local.hosts.client = async () => remote;
+  f.remote.retries.get(sid).nextRetryAtMs = 0;
+  await f.remote.syncAll(local);
+  const success = row().lastSuccessAt;
+  assert.ok(success); assert.equal(row().running, 1); assert.equal(row().stale, false);
+  hosts[0].status = "offline";
+  await f.remote.syncAll(local); await tick();
+  assert.equal(row().status, "offline"); assert.equal(row().businessHealth, "unreachable");
+  assert.equal(row().stale, true); assert.equal(row().running, 0); assert.equal(row().lastSuccessAt, success);
+  assert.equal(f.remote.getHosts().find(h => h.serverId === sid).businessHealth, "unreachable");
+  assert.ok(frames.some(e => e.type === "counts" && e.counts.hosts.some(h => h.serverId === sid && h.status === "offline")));
+  hosts[0].status = "online";
+  await f.remote.syncAll(local); assert.equal(row().running, 1); assert.equal(row().businessHealth, "healthy");
+  hosts.splice(0);
+  await f.remote.syncAll(local); assert.equal(row(), undefined, "only unregistering removes the host");
+});
+
+test("cold offline/connecting/disabled hosts and failed first business read remain in snapshots", async t => {
+  const f = fixture(t), hosts = ["offline", "connecting", "online"].map(status => ({ ...host(status), status }));
+  hosts.push({ ...host("disabled"), enabled: false });
+  const peer = api(); peer.agents.list = async () => { throw Error("business RPC failed"); };
+  const local = api([], hosts); local.hosts.client = async () => peer;
+  await f.remote.syncAll(local);
+  const rows = WatchCountsSchema.parse(f.store.counts()).hosts.filter(h => h.serverId !== "self");
+  assert.deepEqual(rows.map(h => h.serverId).sort(), hosts.map(h => h.serverId).sort());
+  for (const h of rows) { assert.equal(h.stale, true); assert.equal(h.running, 0); }
+  assert.equal(rows.find(h => h.serverId === "offline").businessHealth, "unreachable");
+  assert.equal(rows.find(h => h.serverId === "disabled").enabled, false);
+  local.hosts.list = async () => { throw Error("directory offline"); };
+  await f.remote.syncAll(local); await f.remote.syncAll(local);
+  assert.equal(f.store.counts().hosts.filter(h => h.serverId !== "self").length, hosts.length, "directory failure/backoff preserves registration");
+});
+
 test("slow host publishes healthy peers before its deadline; timeout aging runs even while reads fail", async t => {
   const f = fixture(t); t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
   const stalled = deferred(), slow = api(), healthy = api([agent("working", { status: "running" })]);
@@ -49,7 +97,7 @@ test("slow host publishes healthy peers before its deadline; timeout aging runs 
   assert.equal(f.remote.getHosts().find(h=>h.serverId==="healthy").totalActive,2,"a second healthy refresh proceeds while the first host is still stuck");
   assert.equal(f.store.getBotTarget("slow","old").phase, "stalled");
   assert.equal(f.store.getBotTarget("slow","old").dispatchId, target.dispatchId);
-  t.mock.timers.tick(10_000); await Promise.all([sync,nextCycle]);
+  t.mock.timers.tick(30_000); await Promise.all([sync,nextCycle]);
   assert.equal(f.remote.getHosts().find(h => h.serverId === "healthy").businessHealth, "healthy");
   stalled.resolve({ entries: [], pageInfo: { hasMore: false } }); await tick();
 });
@@ -99,6 +147,131 @@ test("refresh and write admission cannot bypass host backoff or the half-open si
   const lease = await f.remote.apiFor(local,"peer"); let secondOpened = false;
   const waiting = f.remote.apiFor(local,"peer").then(value => { secondOpened=true; return value; });
   await tick(); assert.equal(secondOpened,false); await lease.release(); const second = await waiting; await second.release();
+});
+
+test("20s relay core and discovery reads recover after backoff without an aggregate sync timeout", async t => {
+  const f = fixture(t); t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  t.mock.method(Math, "random", () => 1);
+  const sid = "peer", peer = api([agent("working", { status: "running" })]);
+  const local = api([], [{ ...host(sid), label: "Peer" }]); local.hosts.client = async () => peer;
+  const originalList = peer.agents.list;
+  peer.agents.list = async () => { throw Object.assign(Error("timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }); };
+  await f.remote.syncAll(local);
+  t.mock.timers.tick(15_000);
+  const active = deferred(), workspaces = deferred(), recent = deferred();
+  peer.agents.list = opts => opts.scope ? active.promise : recent.promise;
+  peer.workspaces.list = () => workspaces.promise;
+  const recovering = f.remote.syncAll(local, undefined, { refreshDiscovery: true }); await tick();
+  t.mock.timers.tick(20_000); active.resolve(await originalList()); await tick();
+  assert.equal(f.remote.retries.has(sid), false, "core success closes the breaker before heavy pages finish");
+  assert.equal(f.store.counts().hosts.find(h => h.serverId === sid).running, 1);
+  let sends = 0; const ref = peer.agents.ref;
+  peer.agents.ref = id => ({ ...ref(id), send: async () => { sends++; } });
+  await f.actions.reply(local, { serverId: sid, agentId: "working", message: "continue" });
+  assert.equal(sends, 1, "discovery does not hold write admission");
+  t.mock.timers.tick(20_000);
+  workspaces.resolve({ entries: [{ id: "project", name: "Project" }] }); recent.resolve(await originalList());
+  await recovering;
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["project"]);
+  assert.equal(f.remote.retries.has(sid), false); assert.equal(f.remote.isSnapshotFresh(), true);
+});
+
+test("explicit replies share one lightweight half-open probe and need no full list to recover", async t => {
+  const f = fixture(t); t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  t.mock.method(Math, "random", () => 1);
+  const peer = api([agent("a"), agent("b")]), local = api([], [host("peer")]);
+  let opens = 0, probes = 0, lists = 0, sends = 0;
+  local.hosts.client = async () => { opens++; return peer; };
+  const probe = deferred(), ref = peer.agents.ref;
+  peer.hosts.list = async () => { probes++; return probe.promise; };
+  peer.agents.list = async () => { lists++; throw Error("full lists are unnecessary for a write probe"); };
+  peer.agents.ref = id => ({ ...ref(id), send: async () => { sends++; } });
+  f.remote.reportFailure("peer", Object.assign(Error("timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }));
+  await assert.rejects(f.remote.apiFor(local, "peer"), /退避/); assert.equal(opens, 0);
+  t.mock.timers.tick(15_000);
+  const first = f.actions.reply(local, { serverId: "peer", agentId: "a", message: "continue" });
+  const second = f.actions.reply(local, { serverId: "peer", agentId: "b", message: "continue" });
+  await tick(); assert.equal(probes, 1); assert.equal(opens, 1); assert.equal(sends, 0);
+  t.mock.timers.tick(750); probe.resolve({ self: { serverId: "peer" }, hosts: [] });
+  await Promise.all([first, second]);
+  assert.equal(probes, 1); assert.equal(lists, 0); assert.equal(sends, 2);
+  assert.equal(f.remote.retries.has("peer"), false);
+});
+
+test("a failed half-open probe backs off once and never sends or opens a queued second probe", async t => {
+  const f = fixture(t); t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  t.mock.method(Math, "random", () => 1);
+  const peer = api(), local = api([], [host("peer")]), probe = deferred(); let probes = 0, opens = 0;
+  local.hosts.client = async () => { opens++; return peer; };
+  peer.hosts.list = async () => { probes++; return probe.promise; };
+  f.remote.reportFailure("peer", Object.assign(Error("timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }));
+  t.mock.timers.tick(15_000);
+  const first = assert.rejects(f.remote.apiFor(local, "peer"), /超时/);
+  const second = assert.rejects(f.remote.apiFor(local, "peer"), /退避/);
+  await tick(); t.mock.timers.tick(30_000); await Promise.all([first, second]);
+  assert.equal(probes, 1); assert.equal(opens, 1);
+  assert.equal(f.remote.retries.get("peer").failures, 2);
+  assert.equal(f.remote.retries.get("peer").nextRetryAtMs, Date.now() + 30_000);
+  probe.resolve({ self: { serverId: "peer" }, hosts: [] }); await tick();
+  assert.equal(f.remote.retries.has("peer"), true, "late probe cannot close a failed breaker");
+});
+
+test("hung auxiliary pages cool down independently and never lock writes or core refresh", async t => {
+  const f = fixture(t); t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  t.mock.method(Math, "random", () => 1);
+  const records = [agent("a")], peer = api(records), local = api([], [{ ...host("peer"), label: "Peer" }]);
+  let opens = 0, workspaceReads = 0, sends = 0; const held = deferred(), ref = peer.agents.ref;
+  local.hosts.client = async () => { opens++; return peer; };
+  peer.workspaces.list = () => { workspaceReads++; return held.promise; };
+  peer.agents.ref = id => ({ ...ref(id), send: async () => { sends++; } });
+  const sync = f.remote.syncAll(local); await tick();
+  await f.actions.reply(local, { serverId: "peer", agentId: "a", message: "continue" });
+  t.mock.timers.tick(25_000); await sync;
+  assert.equal(f.remote.retries.has("peer"), false);
+  assert.equal(f.remote.auxiliaryRetries.has("peer"), true);
+  records.push(agent("b", { status: "running" }));
+  await f.remote.syncAll(local, undefined, { refreshDiscovery: true });
+  assert.equal(f.remote.getHosts().find(h => h.serverId === "peer").running, 1);
+  assert.ok(f.remote.getAgents().some(a => a.id === "b"), "core discovery stays current during auxiliary cooldown");
+  await f.actions.reply(local, { serverId: "peer", agentId: "a", message: "next" });
+  assert.equal(sends, 2); assert.equal(workspaceReads, 1); assert.equal(opens, 3, "one monitor and two owned write clients");
+  t.mock.timers.tick(15_000); await f.remote.syncAll(local);
+  assert.equal(workspaceReads, 1, "pending SDK read retains its slot even after auxiliary cooldown");
+  assert.equal(f.remote.retries.has("peer"), false);
+  held.resolve({ entries: [{ id: "late" }] }); await tick();
+  assert.deepEqual(f.remote.getWorkspaces(), [], "late page cannot overwrite the cache");
+  peer.workspaces.list = async () => ({ entries: [{ id: "recovered" }] });
+  t.mock.timers.tick(30_000); await f.remote.syncAll(local);
+  assert.deepEqual(f.remote.getWorkspaces().map(w => w.id), ["recovered"]);
+  assert.equal(f.remote.auxiliaryRetries.has("peer"), false);
+});
+
+test("late enrichment cannot clear a newer uncertain-write breaker or republish healthy counts", async t => {
+  const f = fixture(t), held = deferred(), peer = api([agent("a", { status: "running" })]);
+  const local = api([], [{ ...host("peer"), label: "Peer" }]); local.hosts.client = async () => peer;
+  peer.workspaces.list = () => held.promise;
+  const sync = f.remote.syncAll(local); await tick();
+  f.remote.reportFailure("peer", Object.assign(Error("ack timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }));
+  held.resolve({ entries: [] }); await sync;
+  assert.equal(f.remote.retries.has("peer"), true);
+  const row = f.store.counts().hosts.find(h => h.serverId === "peer");
+  assert.equal(row.stale, true); assert.equal(row.running, 0);
+  await assert.rejects(f.remote.apiFor(local, "peer"), /退避/);
+});
+
+test("pre-reply enrichment cannot complete a dispatch using the old idle agent snapshot", async t => {
+  const f = fixture(t), held = deferred(), peer = api([agent("a")]);
+  const local = api([], [{ ...host("peer"), label: "Peer" }]); local.hosts.client = async () => peer;
+  peer.workspaces.list = () => held.promise;
+  const ref = peer.agents.ref;
+  peer.agents.ref = id => ({ ...ref(id), send: async () => {} });
+  const sync = f.remote.syncAll(local); await tick();
+  await f.actions.reply(local, { serverId: "peer", agentId: "a", message: "continue" }, "bot");
+  const before = f.store.getBotTarget("peer", "a");
+  assert.equal(before.phase, "accepted");
+  held.resolve({ entries: [] }); await sync;
+  assert.equal(f.store.getBotTarget("peer", "a").phase, "accepted");
+  assert.equal(f.store.getBotTarget("peer", "a").dispatchId, before.dispatchId);
 });
 
 test("slow subscribers have bounded item/byte queues and a send deadline; critical events replay", async t => {

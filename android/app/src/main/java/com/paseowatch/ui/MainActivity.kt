@@ -598,6 +598,16 @@ class MainActivity : AppCompatActivity() {
             tvLabel.text = host.hostLabel.ifBlank { host.serverId }
             tvLabel.setTextColor(if (isCurrent) primaryColor else secondaryColor)
             tvLabel.setTypeface(null, if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
+            val healthText = getString(when (host.health) {
+                com.paseowatch.core.HostMonitorHealth.ONLINE -> R.string.host_health_online
+                com.paseowatch.core.HostMonitorHealth.DEGRADED -> R.string.host_health_degraded
+                com.paseowatch.core.HostMonitorHealth.OFFLINE -> R.string.host_health_offline
+                com.paseowatch.core.HostMonitorHealth.UNREACHABLE -> R.string.host_health_unreachable
+                com.paseowatch.core.HostMonitorHealth.UNKNOWN -> R.string.host_health_unknown
+                com.paseowatch.core.HostMonitorHealth.DISABLED -> R.string.host_health_disabled
+            })
+            row.findViewById<TextView>(R.id.tvHostRowStatus).text = healthText
+            row.contentDescription = "${tvLabel.text}，$healthText"
 
             applyMiniCounter(
                 row.findViewById(R.id.ivHostRunning),

@@ -1,5 +1,6 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { QuestionAnswersSchema, WatchQuestionSchema } from "./questions";
 
 export const WATCH_PLUGIN_ID = "paseo-watch";
 
@@ -27,6 +28,7 @@ export const WatchPermissionSchema = z.object({
   resolved: z.boolean().default(false),
   decision: z.enum(["allow", "deny"]).optional(),
   botProposal: BotPermissionProposalSchema.optional(),
+  questions: z.array(WatchQuestionSchema).optional(),
 });
 export type WatchPermission = z.infer<typeof WatchPermissionSchema>;
 
@@ -159,6 +161,8 @@ export const watchSettings = defineSettings({
 });
 
 export const HostWatchCountsSchema = z.object({
+  status: z.string().optional(),
+  enabled: z.boolean().optional(),
   lastSuccessAt: z.string().nullable().optional(),
   stale: z.boolean().optional(),
   businessHealth: z.enum(["healthy", "degraded", "unreachable"]).optional(),
@@ -257,6 +261,8 @@ export const replyAgentRpc = defineRpc({
     serverId: z.string().nullable().optional(),
     message: z.string(),
     eventId: z.string().optional(),
+    questionRequestId: z.string().min(1).optional(),
+    answers: QuestionAnswersSchema.optional(),
     activeTurnBehavior: z.enum(["queue", "steer", "interrupt"]).optional(),
     images: z.array(ReplyImageAttachmentSchema).max(8).optional(),
     files: z.array(ReplyFileAttachmentSchema).max(8).optional(),

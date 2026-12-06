@@ -471,6 +471,8 @@ export function formatWatchForwardMessage(input: {
   categoryLabel: string;
   dispatchId?: string | null;
   body: string;
+  questionRequestId?: string;
+  questions?: unknown;
 }): string {
   const origin = input.hostLabel ? `${input.hostLabel} / ${input.agentTitle}` : input.agentTitle;
   const lines = [
@@ -481,6 +483,8 @@ export function formatWatchForwardMessage(input: {
   if (input.dispatchId) {
     lines.push(`派发ID：${input.dispatchId}`);
   }
+  if (input.questionRequestId) lines.push(`提问请求ID：${input.questionRequestId}`,
+    `提问数据：${JSON.stringify({ questionRequestId: input.questionRequestId, questions: input.questions })}`);
   lines.push(
     ``,
     input.body.trim() || "(无文本输出)",

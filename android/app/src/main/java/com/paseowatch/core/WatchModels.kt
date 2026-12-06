@@ -97,8 +97,24 @@ data class HostLiveCounts(
     val completed: Int = 0,
     val totalActive: Int = 0,
     val authoritative: Boolean = true,
-    val reporterServerId: String = serverId
-)
+    val reporterServerId: String = serverId,
+    val stale: Boolean = false,
+    val businessHealth: String = "healthy",
+    val status: String = "online",
+    val enabled: Boolean = true,
+    val lastSuccessAt: String? = null
+) {
+    val health: HostMonitorHealth get() = when {
+        !enabled -> HostMonitorHealth.DISABLED
+        status == "offline" -> HostMonitorHealth.OFFLINE
+        status == "unknown" -> HostMonitorHealth.UNKNOWN
+        businessHealth == "unreachable" -> HostMonitorHealth.UNREACHABLE
+        stale || businessHealth != "healthy" || status != "online" -> HostMonitorHealth.DEGRADED
+        else -> HostMonitorHealth.ONLINE
+    }
+}
+
+enum class HostMonitorHealth { ONLINE, DEGRADED, OFFLINE, UNREACHABLE, UNKNOWN, DISABLED }
 
 data class WatchLiveCounts(
     val running: Int = 0,

@@ -11,6 +11,7 @@ import { Store } from "./store";
 import { guardedRead } from "./network";
 import { HostReadError } from "./discovery";
 import { deadline } from "../shared/network";
+import { extractQuestions, isQuestionRequest, mapQuestionAnswers } from "../shared/questions";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
@@ -96,6 +97,9 @@ export class Actions {
     if (input.eventId) {
       if (!event) throw new Error("指定事件不存在或已清理");
       if (event.agentId !== input.agentId) throw new Error("事件与目标对话不匹配");
+    }
+    if (input.questionRequestId || input.answers || (event?.category === "question" && event.permission)) {
+      return this.answerQuestion(paseo, input);
     }
     const trimmedMessage = input.message.trim();
     const rawImages = input.images ?? [];
@@ -290,6 +294,49 @@ export class Actions {
     }
   }
 
+  private async answerQuestion(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>) {
+    const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
+    const requestId = input.questionRequestId ?? (event?.category === "question" ? event.permission?.requestId : undefined);
+    if (!requestId) throw new Error("请指定 questionRequestId 或提问 eventId");
+    if (event && (event.agentId !== input.agentId || event.permission?.requestId !== requestId)) throw new Error("事件与提问请求不匹配");
+    if (input.images?.length || input.files?.length) throw new Error("提问回答暂不支持附件，请输入文字答案");
+    const sid = await this.remoteHosts.eventHost(paseo, input.serverId, event);
+    const resolved = await this.remoteHosts.apiFor(paseo, sid);
+    let subscription: { release(): Promise<void> } | undefined;
+    try {
+      const { ref, agent } = await this.target(resolved.api, input.agentId);
+      const pending = (ref.pendingPermissions ?? agent.pendingPermissions).find(p => p.id === requestId);
+      if (!pending) throw new Error("提问已回答或已失效，请刷新后确认");
+      if (!isQuestionRequest(pending)) throw new Error("目标不是提问请求，不能通过回答路径审批权限");
+      const questions = extractQuestions(pending);
+      const answers = mapQuestionAnswers(questions, input.answers, input.message);
+      if (resolved.serverId) {
+        const sub = ref.timeline.subscribe(({ event: update }) => {
+          if (update.type === "permission_resolved" && update.requestId === requestId) {
+            this.monitor.noteResolution(resolved.serverId, input.agentId, requestId, update.resolution.behavior);
+          }
+        });
+        subscription = sub;
+        await deadline(sub.ready, 5000);
+      }
+      // Refresh after asynchronous preparation; a stale card must never answer a changed live request.
+      const fresh = await guardedRead(resolved.api, `question:${input.agentId}`, () => ref.refresh());
+      const live = fresh?.agent.pendingPermissions.find(p => p.id === requestId);
+      if (!live || !isQuestionRequest(live) || JSON.stringify(extractQuestions(live)) !== JSON.stringify(questions)) {
+        throw new Error("提问已变更或已处理，请刷新后重新回答");
+      }
+      const decision = await this.monitor.awaitResolution(input.agentId, requestId, () =>
+        ref.respondToPermission({ requestId, response: { behavior: "allow", updatedInput: { answers } } }), resolved.serverId);
+      const cards = this.store.state.events.filter(e => this.store.hostId(e.serverId) === this.store.hostId(resolved.serverId) &&
+        e.agentId === input.agentId && e.permission?.requestId === requestId);
+      for (const card of cards) this.store.mark(card.id, true, decision === "allow" ? "已回答问题" : "问题已取消", decision);
+      if (decision !== "allow") throw new Error("问题已由其他客户端取消");
+      return this.monitor.permission(input.agentId, requestId, resolved.serverId);
+    } finally {
+      try { await subscription?.release(); } finally { await resolved.release(); }
+    }
+  }
+
   async resolve(paseo: PaseoApi, input: RpcInput<typeof resolvePermissionRpc> & { reason?: string }, fromBot = false, dispatchId?: string) {
     let event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
@@ -322,6 +369,7 @@ export class Actions {
       const { ref, agent } = await this.target(api, input.agentId);
       const pending = ref.pendingPermissions?.find(p => p.id === input.requestId);
       if (!pending) throw new Error("权限请求已失效");
+      if (isQuestionRequest(pending)) throw new Error("这是提问请求，请填写答案后提交回答");
       const propose = () => {
         // A live request can precede its monitor hook or have notifications disabled.
         const id = event?.id ?? this.monitor.permission(input.agentId, input.requestId, serverId)?.id ??

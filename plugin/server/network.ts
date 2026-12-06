@@ -2,7 +2,9 @@ import { deadline, timeoutError } from "../shared/network";
 
 // SDK list/refetch methods have no AbortSignal. Never release their slot on a synthetic timeout.
 const reads = new WeakMap<object, Map<string, { promise: Promise<unknown>; expired: boolean }>>();
-export function hasExpiredRead(owner: object) { return [...(reads.get(owner)?.values() ?? [])].some(entry => entry.expired); }
+export function hasExpiredRead(owner: object, keys?: readonly string[]) {
+  return [...(reads.get(owner)?.entries() ?? [])].some(([key, entry]) => entry.expired && (!keys || keys.includes(key)));
+}
 export function guardedRead<T>(owner: object, key: string, read: (signal: AbortSignal) => Promise<T>, ms = 4000, signal?: AbortSignal): Promise<T> {
   let slots = reads.get(owner);
   if (!slots) { slots = new Map(); reads.set(owner, slots); }

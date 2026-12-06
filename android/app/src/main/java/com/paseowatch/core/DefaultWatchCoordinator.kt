@@ -31,11 +31,8 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
     private var lanRecovery: Job? = null
     private var refresh: Job? = null
     private var started = false
-    private data class CountSourceSnapshot(val hosts: List<HostLiveCounts>, val updatedAtMs: Long)
     private val countsLock = Any()
-    private val countSources = linkedMapOf<String, CountSourceSnapshot>()
-    private var primaryWsServerId: String = ""
-    private var legacyCounts: WatchLiveCounts? = null
+    private val countsRegistry = HostCountsRegistry()
 
     // Increment after probing the new default network, even when its selected URL is identical.
     private val version = MutableStateFlow(0L)
@@ -69,6 +66,11 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
 
     override fun saveConfig(newConfig: WatchConfig) {
         val old = config.value
+        if (old.lanUrl != newConfig.lanUrl || old.publicUrl != newConfig.publicUrl ||
+            old.remoteMode != newConfig.remoteMode || old.relayPairingLink != newConfig.relayPairingLink ||
+            old.relayWebAppUrl != newConfig.relayWebAppUrl || old.daemonPassword != newConfig.daemonPassword) {
+            synchronized(countsLock) { countsRegistry.clear(); publishCountsLocked() }
+        }
         saved.write(newConfig)
         currentConfig.value = newConfig
         if (
@@ -155,131 +157,29 @@ internal class DefaultWatchCoordinator(private val context: Context) : WatchCoor
         WatchNotificationChannels.reconcileActiveAlerts(context, activeEvents)
     }
 
-    override fun updateCounts(counts: WatchLiveCounts) {
-        synchronized(countsLock) {
-            legacyCounts = counts
-            val next = if (countSources.isNotEmpty()) computeAggregatedCountsLocked() else counts
-            publishCountsLocked(next)
-        }
+    override fun updateCounts(counts: WatchLiveCounts) = synchronized(countsLock) {
+        countsRegistry.updateLegacy(counts)
+        publishCountsLocked()
     }
 
-    override fun updateHostCounts(sourceKey: String, hosts: List<HostLiveCounts>) {
-        if (sourceKey.isBlank()) return
-        synchronized(countsLock) {
-            if (sourceKey.startsWith("ws:")) {
-                val sid = sourceKey.removePrefix("ws:")
-                if (sid.isNotBlank()) primaryWsServerId = sid
-            }
-            val cleaned = hosts.filter { it.serverId.isNotBlank() }
-            if (cleaned.isEmpty()) {
-                countSources.remove(sourceKey)
-            } else {
-                countSources[sourceKey] = CountSourceSnapshot(cleaned, SystemClock.elapsedRealtime())
-            }
-            publishCountsLocked(computeAggregatedCountsLocked())
-        }
+    override fun updateHostCounts(sourceKey: String, hosts: List<HostLiveCounts>) = synchronized(countsLock) {
+        countsRegistry.update(sourceKey, hosts, SystemClock.elapsedRealtime())
+        publishCountsLocked()
     }
 
-    override fun removeCountsSource(sourceKey: String) {
-        if (sourceKey.isBlank()) return
-        synchronized(countsLock) {
-            if (countSources.remove(sourceKey) == null) return
-            publishCountsLocked(computeAggregatedCountsLocked())
-        }
+    override fun removeCountsSource(sourceKey: String) = synchronized(countsLock) {
+        countsRegistry.invalidate(sourceKey)
+        publishCountsLocked()
     }
 
-    override fun clearCountsSourcesWithPrefix(prefix: String) {
-        synchronized(countsLock) {
-            val removed = countSources.entries.removeAll { it.key.startsWith(prefix) }
-            if (!removed) return
-            publishCountsLocked(computeAggregatedCountsLocked())
-        }
+    override fun clearCountsSourcesWithPrefix(prefix: String) = synchronized(countsLock) {
+        countsRegistry.invalidatePrefix(prefix)
+        publishCountsLocked()
     }
 
-    private fun publishCountsLocked(next: WatchLiveCounts) {
-        status.update { current ->
-            if (current.counts == next) current else current.copy(counts = next)
-        }
-    }
-
-    private fun computeAggregatedCountsLocked(): WatchLiveCounts {
-        if (countSources.isEmpty()) {
-            return legacyCounts ?: WatchLiveCounts()
-        }
-        data class Winner(val host: HostLiveCounts, val updatedAtMs: Long, var bestLabel: String)
-        val merged = linkedMapOf<String, Winner>()
-        for (snapshot in countSources.values) {
-            for (item in snapshot.hosts) {
-                val sid = item.serverId
-                if (sid.isBlank()) continue
-                val candidateLabel = item.hostLabel.trim()
-                val existing = merged[sid]
-                if (existing == null) {
-                    merged[sid] = Winner(item, snapshot.updatedAtMs, candidateLabel.ifBlank { sid })
-                } else {
-                    val replace = (item.authoritative && !existing.host.authoritative) ||
-                        (item.authoritative == existing.host.authoritative && snapshot.updatedAtMs >= existing.updatedAtMs)
-                    val preferredLabel = pickBetterLabel(existing.bestLabel, candidateLabel, sid, replace)
-                    if (replace) {
-                        merged[sid] = Winner(item, snapshot.updatedAtMs, preferredLabel)
-                    } else {
-                        existing.bestLabel = preferredLabel
-                    }
-                }
-            }
-        }
-        if (merged.isEmpty()) {
-            return legacyCounts ?: WatchLiveCounts()
-        }
-        val sortedHosts = merged.values
-            .map { winner ->
-                val h = winner.host
-                val reporter = if (h.authoritative) {
-                    h.serverId
-                } else {
-                    h.reporterServerId.ifBlank { primaryWsServerId.ifBlank { h.serverId } }
-                }
-                h.copy(
-                    hostLabel = winner.bestLabel.ifBlank { h.serverId },
-                    reporterServerId = reporter
-                )
-            }
-            .sortedWith(
-                compareByDescending<HostLiveCounts> { it.serverId == primaryWsServerId }
-                    .thenBy { it.hostLabel.lowercase() }
-                    .thenBy { it.serverId }
-            )
-        var running = 0
-        var question = 0
-        var permission = 0
-        var failed = 0
-        for (h in sortedHosts) {
-            running += h.running.coerceAtLeast(0)
-            question += h.question.coerceAtLeast(0)
-            permission += h.permission.coerceAtLeast(0)
-            failed += h.failed.coerceAtLeast(0)
-        }
-        return WatchLiveCounts(
-            running = running,
-            question = question,
-            permission = permission,
-            failed = failed,
-            hasData = true,
-            hosts = sortedHosts
-        )
-    }
-
-    private fun pickBetterLabel(current: String, incoming: String, serverId: String, preferIncoming: Boolean): String {
-        val currentHuman = current.isNotBlank() && current != serverId
-        val incomingHuman = incoming.isNotBlank() && incoming != serverId
-        return when {
-            incomingHuman && !currentHuman -> incoming
-            currentHuman && !incomingHuman -> current
-            preferIncoming && incoming.isNotBlank() -> incoming
-            current.isNotBlank() -> current
-            incoming.isNotBlank() -> incoming
-            else -> serverId
-        }
+    private fun publishCountsLocked() {
+        val next = countsRegistry.counts()
+        status.update { current -> if (current.counts == next) current else current.copy(counts = next) }
     }
 
     fun serviceStarted() { started = true }

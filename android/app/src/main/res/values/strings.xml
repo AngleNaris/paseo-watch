@@ -101,4 +101,10 @@
     <string name="app_theme_system">跟随系统</string>
     <string name="app_theme_dark">深色</string>
     <string name="app_theme_light">浅色</string>
+    <string name="host_health_online">在线</string>
+    <string name="host_health_degraded">弱网降级</string>
+    <string name="host_health_offline">离线</string>
+    <string name="host_health_unreachable">业务不可达</string>
+    <string name="host_health_unknown">状态待核对</string>
+    <string name="host_health_disabled">已停用</string>
 </resources>

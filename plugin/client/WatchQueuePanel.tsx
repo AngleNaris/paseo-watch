@@ -1129,6 +1129,12 @@ export function WatchQueuePanel({
                   resolvingDecision={resolvingMap[event.id] ?? null}
                   dismissing={Boolean(dismissingMap[event.id])}
                   actionError={cardErrors[event.id] ?? null}
+                  onAnswerQuestion={async (item, answers) => {
+                    const result = await replyMutation.mutateAsync({ agentId: item.agentId, serverId: item.serverId ?? undefined,
+                      eventId: item.id, questionRequestId: item.permission!.requestId, answers, message: "" });
+                    if (!result.ok) throw new Error(result.error ?? "回答提交失败，请重试");
+                    toast.show("已回答问题", { variant: "success" });
+                  }}
                   onResolvePermission={(item, decision) => {
                     void handleResolvePermission(item, decision);
                   }}

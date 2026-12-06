@@ -9,6 +9,8 @@ import { completedObservation, completionIdentity, expectedCompletionTurn, needs
 import { Store } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
 import { guardedRead } from "./network";
+import { permissionAttention } from "./questions";
+import { extractQuestions, formatQuestions, isQuestionRequest, type QuestionRequest } from "../shared/questions";
 
 import { BOT_ROLE, BOT_TAG, listActiveAgents, runningConversationIds } from "./activity";
 export { BOT_ROLE, BOT_TAG };
@@ -60,7 +62,7 @@ export function workspaceDisplayName(ws: { name?: string | null; directory?: str
 }
 
 export function extractTimelineReply(
-  rows: ReadonlyArray<{ item: { type: string; text?: string; name?: string; kind?: string; data?: unknown } }>,
+  rows: ReadonlyArray<{ item: QuestionRequest & { type: string; text?: string; data?: unknown } }>,
 ): { text: string; askedUser: boolean } {
   const parts: string[] = [];
   let askedUser = false;
@@ -86,7 +88,14 @@ export function extractTimelineReply(
       }
     }
     if (item.type === "tool_call" && typeof item.name === "string" && /request_user_input|ask[_-]?user|question[_-]?card/i.test(item.name)) {
-      askedUser = true;
+      // Async questions remain completed transcript items even after answering. Only the live
+      // pending request establishes their waiting state (handled by hooks and reconciliation).
+      if (!/request_user_input_async$/i.test(item.name)) askedUser = true;
+      const body = formatQuestions(extractQuestions(item));
+      if (body) parts.push(body);
+      else if (item.detail?.type === "plain_text" && typeof (item.detail as { text?: unknown }).text === "string") {
+        parts.push((item.detail as { text: string }).text);
+      }
     }
   }
   return { text: parts.join("\n\n"), askedUser };
@@ -94,7 +103,9 @@ export function extractTimelineReply(
 
 export function replyAttention(rows: Parameters<typeof extractTimelineReply>[0]) {
   const { text, askedUser } = extractTimelineReply(rows);
-  const last = text.trimEnd().split("\n").at(-1) ?? "";
+  const classificationText = rows.some(({ item }) => item.type === "tool_call" && /request_user_input_async$/i.test(item.name ?? ""))
+    ? extractTimelineReply(rows.filter(({ item }) => !(item.type === "tool_call" && /request_user_input_async$/i.test(item.name ?? "")))).text : text;
+  const last = classificationText.trimEnd().split("\n").at(-1) ?? "";
   const question = askedUser || /[?？][\s*_"”’）)]*$|请(?:你|您)?(?:选择|确认|决定)|等(?:你|您)确认|(?:please (?:choose|confirm|decide)|let me know (?:if|which))/i.test(last);
   return { category: question ? "question" as const : "completed" as const,
     summary: text.slice(0, 600) || (question ? "等待你的答复" : "回合已完成"), detail: text.slice(0, 48000) || undefined };
@@ -212,6 +223,13 @@ export class Monitor {
         const source = await this.source(paseo, agent);
         const dispatchId = targetTurn ? target?.dispatchId : undefined;
         const live = (await guardedRead(paseo, `agent:${agent.id}`, () => paseo.agents.ref(agent.id).refresh()).catch(() => null))?.agent;
+        if (outcome.kind === "completed" && live?.pendingPermissions.some(isQuestionRequest)) {
+          for (const request of live.pendingPermissions.filter(isQuestionRequest)) {
+            await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, serverId: null,
+              ...permissionAttention(request) }, dispatchId, !!agent.parentAgentId);
+          }
+          return;
+        }
         const current = observe({ ...live, status: "idle", activeTurn: null }, this.store.observation(null, agent.id));
         if (outcome.kind === "failed") {
           if (target && targetTurn) this.store.updateTarget(null, agent.id, { phase: "failed", blockedReason: undefined });
@@ -271,20 +289,21 @@ export class Monitor {
         }
         return;
       }
-      if (this.ignore(agent) || (!this.settings().notifyOnPermission && !this.store.getBotTarget(null, agent.id))) return;
+      const attention = permissionAttention(request);
+      const enabled = attention.category === "question" ? this.settings().notifyOnQuestion : this.settings().notifyOnPermission;
+      if (this.ignore(agent) || (!enabled && !this.store.getBotTarget(null, agent.id))) return;
       this.store.updateTarget(null, agent.id, { phase: "blocked_permission", blockedReason: request.title || request.name,
         pendingPermissionsCount: Math.max(1, this.store.getBotTarget(null, agent.id)?.pendingPermissionsCount ?? 0) }, paseo);
       const source = await this.source(paseo, agent);
       await recordAttention(this.store, this.settings(), this.onBotForward, paseo, {
-        ...source, serverId: null, category: "permission", summary: request.title || request.description || request.name,
-        detail: request.description, permission: { requestId: request.id, title: request.title,
-          description: request.description, toolName: request.name, kind: request.kind, resolved: false },
+        ...source, serverId: null, ...attention,
       }, this.store.getBotTarget(null, agent.id)?.dispatchId, !!agent.parentAgentId);
     });
     server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
       await ready;
       const event = this.permission(agent.id, requestId, null);
-      if (event) this.store.mark(event.id, true, resolution.behavior === "allow" ? "权限已批准" : "权限已拒绝", resolution.behavior);
+      if (event) this.store.mark(event.id, true, event.category === "question" ?
+        (resolution.behavior === "allow" ? "已回答问题" : "问题已取消") : resolution.behavior === "allow" ? "权限已批准" : "权限已拒绝", resolution.behavior);
       this.noteResolution(null, agent.id, requestId, resolution.behavior);
       const target = this.store.getBotTarget(null, agent.id);
       const live = (await guardedRead(paseo, `agent:${agent.id}`, () => paseo.agents.ref(agent.id).refresh()).catch(() => null))?.agent;
@@ -367,10 +386,7 @@ export class Monitor {
           const previous = this.store.observation(null, agent.id);
           const current = { ...observe(agent, previous), hookCompletion: false };
           for (const perm of agent.pendingPermissions ?? []) {
-            await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, category: "permission",
-              summary: perm.title || perm.description || perm.name || "权限审批请求", detail: perm.description,
-              permission: { requestId: perm.id, title: perm.title, description: perm.description,
-                toolName: perm.name, kind: perm.kind, resolved: false },
+            await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, ...permissionAttention(perm),
             }, target?.dispatchId, subagent);
           }
           const failed = agent.status === "error" || agent.attentionReason === "error" || !!agent.lastError;
@@ -429,10 +445,10 @@ export class Monitor {
           continue;
         }
         if (live.background || live.id === this.store.state.botAgentId || live.metadata?.[BOT_ROLE] === BOT_TAG) continue;
-        if (ev.category === "permission") {
+        if (ev.permission) {
           const reqId = ev.permission?.requestId;
           if (reqId && !live.pendingPermissions?.some(perm => perm.id === reqId)) {
-            this.store.mark(ev.id, true, "权限已处理");
+            this.store.mark(ev.id, true, ev.category === "question" ? "问题已处理" : "权限已处理");
           }
           continue;
         }
@@ -483,7 +499,7 @@ export class Monitor {
     return { records, visible, agents, localHostInfo,
       running: visible.filter(a => runningIds.has(a.id)).length,
       totalActive: visible.filter(a => a.status !== "closed").length,
-      livePermission: agents.reduce((count, a) => count + a.pendingPermissionsCount, 0),
+      livePermission: visible.reduce((count, a) => count + (a.pendingPermissions ?? []).filter(p => !isQuestionRequest(p)).length, 0),
       liveFailed: visible.filter(a => !a.activeTurn && a.status !== "running" && (a.status === "error" || a.lastError)).length,
     };
   }
