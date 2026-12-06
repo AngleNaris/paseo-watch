@@ -4,8 +4,10 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
+import { WatchCollapsible } from "./WatchCollapsible";
+import { ensureWatchCardStyles } from "./web";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
@@ -398,6 +400,10 @@ function ExpandToggle({
   const [active, setActive] = useState(false);
   const ink = active ? theme.colors.accent : theme.colors.foregroundMuted;
 
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
+
   return (
     <Pressable
       accessibilityRole="button"
@@ -413,7 +419,12 @@ function ExpandToggle({
         { opacity: pressed ? 0.72 : 1 },
       ]}
     >
-      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={12} color={ink} />
+      <View
+        testID={expanded ? "pw-chevron-open" : "pw-chevron-closed"}
+        style={styles.chevronWrap}
+      >
+        <Icon name="ChevronDown" size={12} color={ink} />
+      </View>
       <Text style={[styles.expandBtnText, { color: ink }]}>
         {expanded ? collapseLabel : expandLabel}
       </Text>
@@ -484,6 +495,10 @@ function WatchReceiptCard({
   const cleanMessage = sanitizeTimelineText(data.message) || data.message;
   const isLong = cleanMessage.length > 220 || cleanMessage.split(/\r?\n/).length > 4;
   const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
 
   const phaseLabel = getFriendlyPhaseLabel(data.phase);
   const statusText =
@@ -563,18 +578,53 @@ function WatchReceiptCard({
           },
         ]}
       >
-        <Text
-          style={[
-            styles.bodyText,
-            {
-              color:
-                data.status === "failed" ? theme.colors.statusDanger : theme.colors.foreground,
-            },
-          ]}
-          numberOfLines={isLong && !expanded ? 4 : undefined}
-        >
-          {cleanMessage}
-        </Text>
+        {isLong ? (
+          <View style={styles.collapsiblePair}>
+            <WatchCollapsible open={!expanded} keepMounted>
+              <Text
+                style={[
+                  styles.bodyText,
+                  {
+                    color:
+                      data.status === "failed"
+                        ? theme.colors.statusDanger
+                        : theme.colors.foreground,
+                  },
+                ]}
+                numberOfLines={4}
+              >
+                {cleanMessage}
+              </Text>
+            </WatchCollapsible>
+            <WatchCollapsible open={expanded}>
+              <Text
+                style={[
+                  styles.bodyText,
+                  {
+                    color:
+                      data.status === "failed"
+                        ? theme.colors.statusDanger
+                        : theme.colors.foreground,
+                  },
+                ]}
+              >
+                {cleanMessage}
+              </Text>
+            </WatchCollapsible>
+          </View>
+        ) : (
+          <Text
+            style={[
+              styles.bodyText,
+              {
+                color:
+                  data.status === "failed" ? theme.colors.statusDanger : theme.colors.foreground,
+              },
+            ]}
+          >
+            {cleanMessage}
+          </Text>
+        )}
 
         {isLong ? (
           <ExpandToggle
@@ -604,7 +654,10 @@ function WatchForwardCard({
   const preview = buildSafeForwardPreview(cleanBody);
   const [expanded, setExpanded] = useState(false);
 
-  const displayBody = preview.isLong && !expanded ? preview.text : cleanBody;
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
+
   const sourcePrefix = data.sourceKind === "auto_forward" ? "自动转发" : "星台回传";
   const padH = layout.compact ? 11 : 14;
   const padV = layout.compact ? 9 : 11;
@@ -667,14 +720,39 @@ function WatchForwardCard({
           },
         ]}
       >
-        <WatchRichContent
-          content={displayBody}
-          theme={theme}
-          serverId={data.serverId}
-          agentId={data.agentId}
-          eventId={data.eventId}
-          requireConsent
-        />
+        {preview.isLong ? (
+          <View style={styles.collapsiblePair}>
+            <WatchCollapsible open={!expanded} keepMounted>
+              <WatchRichContent
+                content={preview.text}
+                theme={theme}
+                serverId={data.serverId}
+                agentId={data.agentId}
+                eventId={data.eventId}
+                requireConsent
+              />
+            </WatchCollapsible>
+            <WatchCollapsible open={expanded}>
+              <WatchRichContent
+                content={cleanBody}
+                theme={theme}
+                serverId={data.serverId}
+                agentId={data.agentId}
+                eventId={data.eventId}
+                requireConsent
+              />
+            </WatchCollapsible>
+          </View>
+        ) : (
+          <WatchRichContent
+            content={cleanBody}
+            theme={theme}
+            serverId={data.serverId}
+            agentId={data.agentId}
+            eventId={data.eventId}
+            requireConsent
+          />
+        )}
         {preview.isLong ? (
           <ExpandToggle
             expanded={expanded}
@@ -787,6 +865,10 @@ function WatchHandoffCard({
   const padH = layout.compact ? 11 : 14;
   const padV = layout.compact ? 9 : 11;
 
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
+
   return (
     <View
       testID="paseo-watch-handoff-card"
@@ -860,6 +942,10 @@ function WatchContextRestoredCard({
   const cleanSummary = sanitizeTimelineText(data.summary);
   const hasSummary = Boolean(cleanSummary);
   const isLong = cleanSummary.length > 180 || cleanSummary.split(/\r?\n/).length > 4;
+
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
 
   const stats: Array<{ label: string; value: string }> = [];
   if (data.turnCount > 0) stats.push({ label: "对话", value: `${data.turnCount} 轮` });
@@ -943,12 +1029,27 @@ function WatchContextRestoredCard({
             },
           ]}
         >
-          <Text
-            style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}
-            numberOfLines={isLong && !expanded ? 3 : undefined}
-          >
-            {cleanSummary}
-          </Text>
+          {isLong ? (
+            <View style={styles.collapsiblePair}>
+              <WatchCollapsible open={!expanded} keepMounted>
+                <Text
+                  style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}
+                  numberOfLines={3}
+                >
+                  {cleanSummary}
+                </Text>
+              </WatchCollapsible>
+              <WatchCollapsible open={expanded}>
+                <Text style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}>
+                  {cleanSummary}
+                </Text>
+              </WatchCollapsible>
+            </View>
+          ) : (
+            <Text style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}>
+              {cleanSummary}
+            </Text>
+          )}
           {isLong ? (
             <ExpandToggle
               expanded={expanded}
@@ -1455,15 +1556,25 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontVariant: ["tabular-nums"],
   },
+  collapsiblePair: {
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  chevronWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+  },
   bodyText: {
     fontSize: 13,
     lineHeight: 20,
     minWidth: 0,
+    flexShrink: 1,
   },
   summaryBodyText: {
     fontSize: 12.5,
     lineHeight: 19,
     minWidth: 0,
+    flexShrink: 1,
   },
   expandBtn: {
     flexDirection: "row",

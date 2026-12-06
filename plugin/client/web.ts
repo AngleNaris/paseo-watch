@@ -187,8 +187,9 @@ interface SharedWebTopTabsManager {
 export const WATCH_SPLIT_MIN_WIDTH = 900;
 const BAR_ID = "paseo-watch-web-top-tabs";
 const STYLE_ID = "paseo-watch-web-top-tabs-style";
+const CARD_STYLE_ID = "paseo-watch-card-motion-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
-const SHARED_MANAGER_VERSION = 10;
+const SHARED_MANAGER_VERSION = 12;
 let lastTheme: WebTopTabsTheme = {
   surface0: "#121518",
   surface1: "#181C20",
@@ -198,6 +199,27 @@ let lastTheme: WebTopTabsTheme = {
   foregroundMuted: "#949EAE",
   accent: "#916DB0",
 };
+
+export function ensureWatchCardStyles(): void {
+  if (Platform.OS !== "web" || typeof document === "undefined") return;
+  if (document.getElementById(CARD_STYLE_ID)) return;
+  const host = document.head ?? document.body;
+  if (!host) return;
+  const el = document.createElement("style");
+  el.id = CARD_STYLE_ID;
+  el.textContent = [
+    `[data-testid="pw-collapse-closed"], [data-testid="pw-collapse-open"] { display: grid !important; grid-template-columns: minmax(0, 1fr); grid-template-rows: 0fr; opacity: 0; visibility: hidden; pointer-events: none; transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, visibility 0ms linear 200ms; min-width: 0; max-width: 100%; }`,
+    `[data-testid="pw-collapse-open"] { grid-template-rows: 1fr; opacity: 1; visibility: visible; pointer-events: auto; transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, visibility 0ms linear 0ms; }`,
+    `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
+    `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
+    `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-closed"], [data-testid="pw-collapse-open"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { transition: none !important; } }`,
+    `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-patrol-card"], [data-testid="paseo-watch-queue-dock"], [data-testid="paseo-watch-queue-root"] { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
+    `[data-testid="paseo-watch-forward-card"] p, [data-testid="paseo-watch-forward-card"] li, [data-testid="paseo-watch-forward-card"] code, [data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] p, [data-testid="paseo-watch-handoff-card"] code, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-receipt-card"] span, [data-testid="paseo-watch-context-restored-card"] span, [data-testid="paseo-watch-queue-dock"] p, [data-testid="paseo-watch-queue-dock"] li, [data-testid="paseo-watch-queue-dock"] code, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] p, [data-testid="paseo-watch-queue-root"] li, [data-testid="paseo-watch-queue-root"] code, [data-testid="paseo-watch-queue-root"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
+    `[data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] pre { white-space: pre-wrap; overflow-x: auto; }`,
+  ].join("\n");
+  host.appendChild(el);
+}
 
 export async function openExternal(url: string): Promise<void> {
   if (Platform.OS === "web") {
@@ -1460,7 +1482,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Replace the entire headerRow content uniformly on BOTH Duty Bot & Watch Queue pages so switching tabs causes zero visual shift.
     `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}),`,
     `html[${ATTR_MODE}] :has(> #${BAR_ID}) > :not(#${BAR_ID}) { display: none !important; }`,
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; position: relative; -webkit-app-region: drag; app-region: drag; }`,
+    `html[${ATTR_MODE}] #${BAR_ID}, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { position: relative; -webkit-app-region: drag; app-region: drag; user-select: none; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"]::before, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"]::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; -webkit-app-region: no-drag; app-region: no-drag; pointer-events: none; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] button, html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="button"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="tablist"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="tab"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] input, html[${ATTR_MODE}] [${ATTR_HEADER}="1"] a, html[${ATTR_MODE}] #${BAR_ID} button, html[${ATTR_MODE}] #${BAR_ID} [role="tablist"], html[${ATTR_MODE}] #${BAR_ID} [role="tab"], html[${ATTR_MODE}] #${BAR_ID} [role="button"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] button, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] [role="button"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] a, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] input, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-actions"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-actions"] *, html[${ATTR_MODE}] [data-testid="desktop-window-controls"], html[${ATTR_MODE}] [data-testid="desktop-window-controls"] *, #${HOST_MENU_ID}, #${HOST_MENU_ID} * { -webkit-app-region: no-drag; app-region: no-drag; }`,
+    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] [dir="auto"]:not(header *):not(button *):not([role="button"] *) { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
+    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; }`,
     `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; } }`,
     `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; color: var(--pw-muted); }`,
@@ -1530,7 +1557,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     cursor: "pointer",
   });
   menuBtn.innerHTML =
-    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>';
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>';
 
   const group = document.createElement("div");
   group.setAttribute("role", "tablist");
@@ -1631,7 +1658,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     alignItems: "center",
   });
   hostSwitchChevron.innerHTML =
-    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
+    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
   hostSwitchBtn.appendChild(hostSwitchLabel);
   hostSwitchBtn.appendChild(hostSwitchChevron);
 
@@ -1669,7 +1696,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     cursor: "pointer",
   });
   settingsBtn.innerHTML =
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 
   group.appendChild(botBtn);
   group.appendChild(queueBtn);
@@ -1835,13 +1862,19 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         flex: "1 1 auto",
       });
       const check = document.createElement("span");
-      check.textContent = isCurrent ? "✓" : "";
+      check.setAttribute("aria-hidden", "true");
+      if (isCurrent) {
+        check.innerHTML =
+          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+      }
       Object.assign(check.style, {
-        width: "12px",
-        flex: "0 0 12px",
+        width: "14px",
+        height: "14px",
+        flex: "0 0 14px",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
         color: currentTheme.accent,
-        fontWeight: "700",
-        fontSize: "11.5px",
       });
       const nameEl = document.createElement("span");
       nameEl.textContent = h.hostLabel || h.serverId;

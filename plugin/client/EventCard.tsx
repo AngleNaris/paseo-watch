@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -14,9 +14,10 @@ import {
 import type { WatchEventItem } from "../shared/contracts";
 import { mapQuestionAnswers } from "../shared/questions";
 import { IconTooltipButton } from "./IconTooltipButton";
+import { WatchCollapsible } from "./WatchCollapsible";
 import { WatchRichContent, buildTailPreview, parseWatchRichContent } from "./WatchMediaBlock";
 import { formatRelativeTime, getCategoryPresentation } from "./watchTypes";
-import { blurActiveWebElement, stabilizeCardToggleScroll } from "./web";
+import { blurActiveWebElement, ensureWatchCardStyles, stabilizeCardToggleScroll } from "./web";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -143,6 +144,10 @@ export function EventCard({
   onOpenAgent,
 }: EventCardProps) {
   const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
   const [collapseActive, setCollapseActive] = useState(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [answering, setAnswering] = useState(false);
@@ -405,82 +410,87 @@ export function EventCard({
             </View>
           ))}
         </View>
-      ) : expanded ? (
-        <View style={styles.detailBlock}>
-          <View
-            style={[
-              styles.detailContainer,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.detailTopBar,
-                {
-                  backgroundColor: theme.colors.surface2,
-                  borderBottomColor: theme.colors.border,
-                },
-              ]}
-            >
-              <Text style={[styles.detailTopLabel, { color: theme.colors.foregroundMuted }]}>
-                完整回复
+      ) : (
+        <View style={styles.collapsiblePair}>
+          <WatchCollapsible open={!expanded} keepMounted>
+            <View style={styles.detailBlock}>
+              <Text
+                style={[styles.summaryText, { color: theme.colors.foreground }]}
+                numberOfLines={3}
+              >
+                {tailInfo.preview || event.summary}
               </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="收起完整回复"
-                onHoverIn={() => setCollapseActive(true)}
-                onHoverOut={() => setCollapseActive(false)}
-                onFocus={() => setCollapseActive(true)}
-                onBlur={() => setCollapseActive(false)}
-                onPress={handleToggleExpand}
-                style={({ pressed }) => [
-                  styles.detailCollapseBtn,
-                  NO_OUTLINE_WEB,
-                  { opacity: pressed ? 0.72 : 1 },
+            </View>
+          </WatchCollapsible>
+          <WatchCollapsible open={expanded}>
+            <View style={styles.detailBlock}>
+              <View
+                style={[
+                  styles.detailContainer,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
                 ]}
               >
-                <Icon
-                  name="ChevronUp"
-                  size={12}
-                  color={collapseActive ? theme.colors.foreground : theme.colors.foregroundMuted}
-                />
-                <Text
+                <View
                   style={[
-                    styles.detailCollapseText,
+                    styles.detailTopBar,
                     {
-                      color: collapseActive
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
+                      backgroundColor: theme.colors.surface2,
+                      borderBottomColor: theme.colors.border,
                     },
                   ]}
                 >
-                  收起
-                </Text>
-              </Pressable>
+                  <Text style={[styles.detailTopLabel, { color: theme.colors.foregroundMuted }]}>
+                    完整回复
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="收起完整回复"
+                    onHoverIn={() => setCollapseActive(true)}
+                    onHoverOut={() => setCollapseActive(false)}
+                    onFocus={() => setCollapseActive(true)}
+                    onBlur={() => setCollapseActive(false)}
+                    onPress={handleToggleExpand}
+                    style={({ pressed }) => [
+                      styles.detailCollapseBtn,
+                      NO_OUTLINE_WEB,
+                      { opacity: pressed ? 0.72 : 1 },
+                    ]}
+                  >
+                    <Icon
+                      name="ChevronUp"
+                      size={12}
+                      color={collapseActive ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      style={[
+                        styles.detailCollapseText,
+                        {
+                          color: collapseActive
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                        },
+                      ]}
+                    >
+                      收起
+                    </Text>
+                  </Pressable>
+                </View>
+                <View style={styles.detailBody}>
+                  <WatchRichContent
+                    requireConsent
+                    content={fullContent || event.summary}
+                    serverId={event.serverId}
+                    agentId={event.agentId}
+                    eventId={event.id}
+                    theme={theme}
+                  />
+                </View>
+              </View>
             </View>
-            <View style={styles.detailBody}>
-              <WatchRichContent
-                requireConsent
-                content={fullContent || event.summary}
-                serverId={event.serverId}
-                agentId={event.agentId}
-                eventId={event.id}
-                theme={theme}
-              />
-            </View>
-          </View>
-        </View>
-      ) : (
-        <View style={styles.detailBlock}>
-          <Text
-            style={[styles.summaryText, { color: theme.colors.foreground }]}
-            numberOfLines={3}
-          >
-            {tailInfo.preview || event.summary}
-          </Text>
+          </WatchCollapsible>
         </View>
       )}
 
@@ -794,10 +804,15 @@ const styles = StyleSheet.create({
     opacity: 0.45,
     flexShrink: 0,
   },
+  collapsiblePair: {
+    minWidth: 0,
+    maxWidth: "100%",
+  },
   summaryText: {
     fontSize: 13,
     lineHeight: 20,
     minWidth: 0,
+    flexShrink: 1,
   },
   detailBlock: {
     gap: 6,

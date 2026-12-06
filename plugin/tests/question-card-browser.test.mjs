@@ -27,7 +27,7 @@ const paths={Send:'m22 2-7 20-4-9-9-4Z M22 2 11 13',Circle:'',CircleCheck:'m9 12
 export const Icon=({name,size=14,color})=>React.createElement('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:color,strokeWidth:2,'aria-hidden':true,style:{flexShrink:0}},name.includes('Circle')?React.createElement('circle',{cx:12,cy:12,r:10}):null,React.createElement('path',{d:paths[name]||paths.HelpCircle}));
 export const WatchRichContent=({content})=>React.createElement('span',null,content);
 export const buildTailPreview=text=>({preview:text,truncated:false}),parseWatchRichContent=()=>({hasMedia:false});
-export const blurActiveWebElement=()=>{},stabilizeCardToggleScroll=()=>{};`;
+export const blurActiveWebElement=()=>{},ensureWatchCardStyles=()=>{},stabilizeCardToggleScroll=()=>{};`;
 
 test("question cards at 390px and desktop dual columns: answers, validation, retry, receipt and no outline", { skip: !chrome && "Chromium required", timeout: 90000 }, async t => {
   let http, browserServer, browser;

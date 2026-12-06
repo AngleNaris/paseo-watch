@@ -85,7 +85,14 @@ async function exerciseTabs(api) {
   await frame();
   const switcher = bar.querySelector('[aria-haspopup="menu"]');
   switcher.click();
-  check(document.querySelectorAll('[role="menuitemradio"]').length === 2, "host picker lost its entries");
+  const hostItems = [...document.querySelectorAll('[role="menuitemradio"]')];
+  check(hostItems.length === 2, "host picker lost its entries");
+  const selectedHostItem = hostItems.find(el => el.getAttribute("aria-checked") === "true");
+  const unselectedHostItem = hostItems.find(el => el.getAttribute("aria-checked") === "false");
+  check(Boolean(selectedHostItem?.querySelector('svg[aria-hidden="true"]')), "selected host menuitem missing SVG check icon");
+  check(!/[✓✔]/.test(selectedHostItem?.textContent || ""), "selected host menuitem still uses Unicode checkmark");
+  check(!unselectedHostItem?.querySelector("svg") && !/[✓✔]/.test(unselectedHostItem?.textContent || ""),
+    "unselected host menuitem should not render check icon or Unicode glyph");
   switcher.click();
 
   const replacement = makeShell();
@@ -336,6 +343,37 @@ async function exerciseWideSplit(api) {
   check(refreshBtn.getBoundingClientRect().right <= controls.getBoundingClientRect().left - 8,
     `dock header action overlapped window controls: ${refreshBtn.getBoundingClientRect().right} vs ${controls.getBoundingClientRect().left}`);
   check(splitEvents.some(e => e.splitActive && e.mode === "bot"), "split mode callback missing");
+
+  // Verify desktop window drag regions and no-drag interactive controls.
+  const appRegionOf = (el) => {
+    const cs = getComputedStyle(el);
+    return cs.getPropertyValue("-webkit-app-region") || cs.getPropertyValue("app-region") || cs.webkitAppRegion || "";
+  };
+  check(appRegionOf(bar) === "drag", `expected bar drag region, got "${appRegionOf(bar)}"`);
+  check(appRegionOf(dockHeader) === "drag", `expected dockHeader drag region, got "${appRegionOf(dockHeader)}"`);
+  check(appRegionOf(bar.querySelector("button")) === "no-drag", "menu button must be no-drag");
+  check(appRegionOf(settingsBtn) === "no-drag", "settings button must be no-drag");
+  check(appRegionOf(refreshBtn) === "no-drag", "dock refresh button must be no-drag");
+  check(appRegionOf(controls) === "no-drag", "window controls must be no-drag");
+
+  // Verify long unbroken JSON wraps inside Bot timeline without horizontal clipping.
+  const longP = document.createElement("p");
+  longP.textContent = '{"eventId":"evt_1234567890","workspace":"C:\\\\very\\\\long\\\\unbroken\\\\path\\\\without\\\\any\\\\spaces\\\\or\\\\breaks","payload":"' + "x".repeat(260) + '"}';
+  mainPane.appendChild(longP);
+  check(longP.scrollWidth <= mainPane.clientWidth + 1, `long unbroken JSON overflowed: ${longP.scrollWidth} > ${mainPane.clientWidth}`);
+  longP.remove();
+
+  // Verify card motion styles inject cleanly with reversible grid transitions.
+  api.ensureWatchCardStyles();
+  const collapseProbe = document.createElement("div");
+  collapseProbe.setAttribute("data-testid", "pw-collapse-closed");
+  collapseProbe.innerHTML = '<div data-testid="pw-collapse-inner">content</div>';
+  document.body.appendChild(collapseProbe);
+  check(getComputedStyle(collapseProbe).display === "grid", "collapsible container did not use CSS grid");
+  check(getComputedStyle(collapseProbe).transitionProperty.includes("grid-template-rows"), "collapsible missing grid-template-rows transition");
+  collapseProbe.setAttribute("data-testid", "pw-collapse-open");
+  check(getComputedStyle(collapseProbe).opacity === "1" || getComputedStyle(collapseProbe).visibility === "visible", "open collapsible not visible");
+  collapseProbe.remove();
 
   // Verify zero mutation/frame churn in split mode
   const mutations = [];

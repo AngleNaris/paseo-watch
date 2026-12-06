@@ -629,7 +629,7 @@ export function WatchQueuePanel({
   );
 
   const toolbarActionsEl = (
-    <View style={styles.toolbarActions}>
+    <View testID="paseo-watch-dock-actions" style={styles.toolbarActions}>
       <IconTooltipButton
         theme={theme}
         icon="SlidersHorizontal"
@@ -910,14 +910,11 @@ export function WatchQueuePanel({
                       ]}
                     >
                       <View style={styles.dropdownItemLeft}>
-                        <Text
-                          style={[
-                            styles.dropdownCheck,
-                            { color: active ? theme.colors.accent : "transparent" },
-                          ]}
-                        >
-                          ✓
-                        </Text>
+                        <View style={styles.dropdownCheckSlot}>
+                          {active ? (
+                            <Icon name="Check" size={13} color={theme.colors.accent} />
+                          ) : null}
+                        </View>
                         <Text
                           style={[
                             styles.dropdownItemLabel,
@@ -955,14 +952,11 @@ export function WatchQueuePanel({
                       ]}
                     >
                       <View style={styles.dropdownItemLeft}>
-                        <Text
-                          style={[
-                            styles.dropdownCheck,
-                            { color: hostFilter === "all" ? theme.colors.accent : "transparent" },
-                          ]}
-                        >
-                          ✓
-                        </Text>
+                        <View style={styles.dropdownCheckSlot}>
+                          {hostFilter === "all" ? (
+                            <Icon name="Check" size={13} color={theme.colors.accent} />
+                          ) : null}
+                        </View>
                         <Text
                           style={[
                             styles.dropdownItemLabel,
@@ -1004,14 +998,11 @@ export function WatchQueuePanel({
                           ]}
                         >
                           <View style={styles.dropdownItemLeft}>
-                            <Text
-                              style={[
-                                styles.dropdownCheck,
-                                { color: active ? theme.colors.accent : "transparent" },
-                              ]}
-                            >
-                              ✓
-                            </Text>
+                            <View style={styles.dropdownCheckSlot}>
+                              {active ? (
+                                <Icon name="Check" size={13} color={theme.colors.accent} />
+                              ) : null}
+                            </View>
                             <Text
                               numberOfLines={1}
                               style={[
@@ -1953,10 +1944,12 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
-  dropdownCheck: {
-    width: 12,
-    fontSize: 11.5,
-    fontWeight: "700",
+  dropdownCheckSlot: {
+    width: 14,
+    height: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   dropdownItemLabel: {
     fontSize: 12.5,
