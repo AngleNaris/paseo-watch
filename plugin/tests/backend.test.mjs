@@ -99,9 +99,10 @@ async function approvalFixture(t, remote = false) {
 }
 
 for (const remote of [false, true]) {
-  test(`Bot proposes on ${remote ? "remote" : "local"} card until a person confirms their own decision`, async t => {
+  test(`Bot always proposes on ${remote ? "remote" : "local"} card until a person confirms their own decision`, async t => {
     const f = await approvalFixture(t, remote), id = f.add();
-    assert.equal(f.settings.botCanResolvePermissions, false);
+    assert.equal("botCanResolvePermissions" in f.settings, false);
+    assert.equal("botCanResolvePermissions" in WatchSettingsSchema.parse({ botCanResolvePermissions: true }), false);
     const tracked = f.store.trackBotTarget({ agentId: f.a.id, serverId: remote ? "r1" : null, agentTitle: "project", phase: "running" });
     const input = { eventId: id, decision: "allow", reason: "Review the requested scope" };
     const result = await f.run(input);
@@ -120,43 +121,32 @@ for (const remote of [false, true]) {
     const seq = f.store.state.seq;
     assert.deepEqual((await f.run(input)).structuredContent.botProposal, card.permission.botProposal);
     assert.equal(f.store.state.seq, seq); assert.deepEqual(f.sends, []);
+    // Even if an injected legacy flag is present in settings, Bot still only updates its proposal and never resolves directly.
+    f.settings.botCanResolvePermissions = true;
+    const second = await f.run({ eventId: id, decision: "deny", reason: "Re-evaluated as risky" });
+    assert.equal(second.isError, false, second.text);
+    assert.equal(second.structuredContent.executed, false);
+    assert.deepEqual(f.sends, []);
+    assert.equal(f.store.state.events.find(e => e.id === id).permission.botProposal.decision, "deny");
     const confirmed = await f.actions.resolve(f.api, { agentId: f.a.id, eventId: id, requestId: "p", decision: "deny" }, false);
     assert.deepEqual(f.sends, [{ requestId: "p", decision: "deny" }]);
     assert.equal(confirmed.handled, true); assert.equal(confirmed.permission.resolved, true);
     assert.equal(confirmed.permission.decision, "deny"); assert.equal(confirmed.permission.botProposal, undefined);
   });
-  test(`explicit opt-in allows ${remote ? "remote" : "local"} Bot approval after daemon acknowledgement`, async t => {
-    const f = await approvalFixture(t, remote), id = f.add();
-    await f.run({ eventId: id, decision: "deny" });
-    f.settings.botCanResolvePermissions = true;
-    assert.deepEqual(f.sends, []);
-    const direct = await f.run({ eventId: id, decision: "allow" });
-    assert.equal(direct.isError, false, direct.text);
-    assert.match(direct.text, /已批准/);
-    assert.deepEqual(f.sends, [{ requestId: "p", decision: "allow" }]);
-    const card = new Store(f.path).state.events[0];
-    assert.equal(card.permission.botProposal, undefined); assert.equal(card.permission.decision, "allow"); assert.equal(card.handled, true);
-  });
 }
 
-test("disabling Bot approval while a remote subscribe is opening downgrades a slow receipt to a proposal", async t => {
-  const f = await approvalFixture(t, true), gate = deferred();
-  f.settings.botCanResolvePermissions = true;
-  f.prep.ready = gate.promise;
-  const operation = f.run({ serverId: "r1", agentId: f.a.id, requestId: "p", decision: "deny" });
-  await f.subscribed.promise;
-  const initial = await operation; assert.equal(initial.structuredContent.phase, "accepting");
-  f.settings.botCanResolvePermissions = false;
-  gate.resolve(); await tick(); await tick();
-  assert.deepEqual(f.sends, []); assert.equal(f.releases(), 1);
-  const receipt = parseWatchReceiptMessage(f.receipts[0]);
-  assert.equal(receipt.status, "blocked"); assert.equal(receipt.dispatchId, initial.structuredContent.dispatchId);
-  assert.match(receipt.message, /建议拒绝/);
+test("Bot proposal for an unindexed live remote request queues a card without subscribing or writing a resolution", async t => {
+  const f = await approvalFixture(t, true);
+  const result = await f.run({ serverId: "r1", agentId: f.a.id, requestId: "p", decision: "deny", reason: "Needs manual approval" });
+  assert.equal(result.isError, false, result.text);
+  assert.equal(result.structuredContent.executed, false);
+  assert.equal(result.structuredContent.phase, "blocked_permission");
+  assert.deepEqual(f.sends, []); assert.equal(f.releases(), 0);
   const card = f.store.state.events[0];
   assert.equal(card.permission.botProposal.decision, "deny"); assert.equal(card.handled, false);
 });
 
-test("delegated permission tool consumes its bound grant but can only propose by default", async t => {
+test("delegated permission tool consumes its bound grant and always proposes without direct approval", async t => {
   const f = await approvalFixture(t), eventId = f.add();
   const grant = { tool: "watch_resolve_permission", input: { eventId, decision: "deny", reason: "Needs user review" } };
   f.store.trackBotTarget({ agentId: "child", agentTitle: "Child", delegatedAction: grant });

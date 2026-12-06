@@ -143,8 +143,6 @@ export const WatchSettingsSchema = z.object({
   includeSubagents: z.boolean().default(false),
   /** Automatically forward all attention-requiring events (local and remote) to Duty Bot when enabled. */
   autoForwardToBot: z.boolean().default(false),
-  /** Opt-in toggle allowing Duty Bot to directly resolve tool permissions; default false requires human card confirmation. */
-  botCanResolvePermissions: z.boolean().default(false),
   maxEvents: z.number().int().min(20).max(500).default(120),
   /** Opt-in host toggle to bypass workspace/directory containment for media previews (mirrors FanFrame, default: false). */
   mediaAllowAllPaths: z.boolean().default(false),

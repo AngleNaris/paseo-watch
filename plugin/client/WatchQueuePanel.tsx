@@ -641,7 +641,7 @@ export function WatchQueuePanel({
         <IconTooltipButton
           theme={theme}
           icon="Settings"
-          tooltip="观星台设置（自动转发 / 代审批 / 记忆 / 媒体目录）"
+          tooltip="观星台设置（自动转发 / 默认模型 / 记忆 / 媒体目录）"
           onPress={onOpenSettings}
         />
       ) : null}

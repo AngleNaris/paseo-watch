@@ -130,9 +130,9 @@ for (const remote of [false, true]) {
     assert.equal(f.store.state.events.find(e => e.id === permissionId).handled, false);
     assert.deepEqual(f.a.pendingPermissions.map(p => p.id), ["danger"]);
   });
-  test(`${where}: Bot explicitly answers question while permission approval stays disabled`, async t => {
+  test(`${where}: Bot explicitly answers question while permission approval stays proposal-only`, async t => {
     const f = fixture(t, remote), id = f.add();
-    assert.equal(f.settings.botCanResolvePermissions, false);
+    assert.equal("botCanResolvePermissions" in f.settings, false);
     const result = await f.runBot({ eventId: id, message: "测试渠道" });
     assert.equal(result.isError, false, result.text); assert.match(result.text, /已回答/);
     assert.equal(f.responses.length, 1); assert.deepEqual(f.sent, []); assert.equal(f.store.state.events[0].handled, true);

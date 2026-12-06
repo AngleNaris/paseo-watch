@@ -462,16 +462,6 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
               setDraft((prev) => (prev ? { ...prev, autoForwardToBot: value } : prev));
             }}
           />
-          <SettingsSwitch
-            label="启用代我审批"
-            hint="默认关闭：观星 Bot 仅提交审批提案，须由你在待关注卡片点击确认后才会执行权限审批。开启后才允许 Bot 自动代为批准或拒绝工具权限（高风险，请谨慎开启）"
-            value={Boolean(currentDraft.botCanResolvePermissions)}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              setDraft((prev) => (prev ? { ...prev, botCanResolvePermissions: value } : prev));
-            }}
-          />
           <SettingsInput
             key={`${revision}-persona`}
             label="观星 Bot 人格 / 自定义系统提示词"
