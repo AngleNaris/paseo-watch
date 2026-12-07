@@ -612,3 +612,178 @@ test("wide desktop activates side-by-side split, hides tabs, keeps settings reac
   const { stdout } = await browser;
   assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
 });
+
+async function exerciseNonMaximizedWindowsControls(api) {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  let frames = [];
+  window.requestAnimationFrame = (fn) => frames.push(fn);
+  const frame = async () => {
+    const pending = frames;
+    frames = [];
+    pending.forEach(fn => fn());
+    await Promise.resolve();
+  };
+  try { localStorage.removeItem("paseo-watch:dock-collapsed"); } catch {}
+
+  const setViewportWidth = (w) => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: w });
+    document.documentElement.style.width = `${w}px`;
+    document.body.style.width = `${w}px`;
+    document.querySelector(".app-shell").style.width = `${w}px`;
+    const controls = document.querySelector('[data-testid="desktop-window-controls"]');
+    controls.style.left = `${w - 138}px`;
+  };
+
+  // Mirror current Paseo desktop DOM: left sidebar uses left-sidebar-resize-handle (no desktop-sidebar testID),
+  // retained hidden workspace has an inactive paseo-watch-dock-header BEFORE the active one,
+  // and AdaptiveWorkspaceChrome swaps ScreenHeader -> CompactWorkspaceHeader when center column < 500px.
+  const stale = document.createElement("div");
+  stale.setAttribute("aria-hidden", "true");
+  stale.style.display = "none";
+  stale.innerHTML =
+    '<div data-testid="paseo-watch-dock-header"><span>stale</span><div data-testid="paseo-watch-dock-actions"><button type="button">S</button></div></div>';
+  document.body.prepend(stale);
+
+  const shell = document.createElement("div");
+  shell.className = "app-shell";
+  shell.innerHTML =
+    '<div id="agent-list-gesture-host-desktop" style="position:relative;flex:0 0 260px;width:260px;height:100%;display:flex;flex-direction:column">' +
+      '<div class="real-left-sidebar" style="position:relative;flex:1;width:260px;height:100%;display:flex;flex-direction:column">' +
+        '<div data-testid="sidebar-nav-scroll" style="height:120px">Nav</div>' +
+        '<div style="flex:1"></div>' +
+        '<div data-testid="sidebar-footer" style="height:40px">Footer</div>' +
+        '<div data-testid="left-sidebar-resize-handle" style="position:absolute;top:0;right:0;bottom:0;width:6px"></div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="workspace-row" style="display:flex;flex:1 1 0%;min-width:0;height:100%">' +
+      '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
+        '<div id="center-header-slot"></div>' +
+      '</div>' +
+      '<div id="file-explorer-gesture-host-bot" style="flex-shrink:0;min-width:0;height:100%;display:flex">' +
+        '<div data-testid="workspace-explorer-sidebar" style="flex:1;min-width:0;display:flex;flex-direction:column">' +
+          '<div class="native-explorer-tabs" style="height:36px">Changes | Files</div>' +
+          '<div data-testid="paseo-watch-queue-dock" style="display:flex;flex-direction:column;flex:1;min-width:0">' +
+            '<div data-testid="paseo-watch-dock-header" style="height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;gap:8px">' +
+              '<span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden">待关注 5</span>' +
+              '<div data-testid="paseo-watch-dock-actions" style="display:flex;gap:4px;flex-shrink:0">' +
+                '<button type="button" style="width:28px;height:28px">1</button>' +
+                '<button type="button" style="width:28px;height:28px">2</button>' +
+                '<button type="button" style="width:28px;height:28px">3</button>' +
+                '<button type="button" id="last-dock-btn" style="width:28px;height:28px">4</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div data-testid="desktop-window-controls" style="position:fixed;top:0;left:1062px;width:138px;height:35px"></div>';
+  document.body.prepend(shell);
+
+  const headerSlot = shell.querySelector("#center-header-slot");
+  const mountCompactCenterHeader = () => {
+    headerSlot.innerHTML =
+      '<div class="compact-ws-root" style="display:flex;flex-direction:column;padding:0 12px">' +
+        '<div class="compact-ws-row" style="display:flex;flex-direction:row;align-items:center;height:36px;gap:8px">' +
+          '<div style="display:flex;flex-direction:row"><button type="button" data-testid="menu-button">M</button></div>' +
+          '<div style="flex:1;min-width:0"><span data-testid="workspace-header-title">观星台</span></div>' +
+        '</div>' +
+      '</div>';
+  };
+  const mountFullScreenHeader = () => {
+    headerSlot.innerHTML =
+      '<header data-testid="composer-dock-header"><div class="row" style="display:flex;flex-direction:row;align-items:center;height:40px;padding:0 12px"><button type="button" data-testid="menu-button">M</button><span data-testid="workspace-header-title">观星台</span></div></header>';
+  };
+
+  // Case 1: Non-maximized 1200px window with 260px real sidebar -> split active (940 >= 900),
+  // center column < 500px so AdaptiveWorkspaceChrome switches to CompactWorkspaceHeader (no composer-dock-header!).
+  setViewportWidth(1200);
+  mountCompactCenterHeader();
+  const tabs = api.mountWebTopTabs({ serverId: "local", hostLabel: "win-pc", supportsSplit: true, onSelectBot() {}, onSelectQueue() {}, onOpenSettings() {} });
+  tabs.update({ botWorkspaceId: "bot", unreadCount: 5 });
+  await frame();
+
+  const controls = shell.querySelector('[data-testid="desktop-window-controls"]');
+  const lastDockBtn = shell.querySelector("#last-dock-btn");
+  const bar = document.querySelector("#paseo-watch-web-top-tabs");
+  check(window.__paseoWatchSharedTabs.revision >= 15, "expected shared manager revision >= 15");
+  check(api.isWebSplitMode(), "expected split active at 1200px - 260px sidebar = 940px");
+  check(bar && headerSlot.contains(bar), "top bar failed to mount into narrowed desktop CompactWorkspaceHeader");
+  const gapNonMax = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
+  check(gapNonMax >= 10, `non-maximized dock buttons overlapped window controls: gap=${gapNonMax}`);
+
+  // Case 2: Even if center header is temporarily detached/missing, dock buttons MUST still clear window controls.
+  headerSlot.innerHTML = "";
+  await Promise.resolve();
+  await frame();
+  const gapNoHeader = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
+  check(gapNoHeader >= 10, `dock buttons lost window-control clearance when center header detached: gap=${gapNoHeader}`);
+
+  // Case 3: Non-maximized medium window (1080px - 260px sidebar = 820px < 900px) -> accurately exits split mode
+  // and top bar clears window controls cleanly.
+  setViewportWidth(1080);
+  mountFullScreenHeader();
+  window.dispatchEvent(new Event("resize"));
+  await frame();
+  check(!api.isWebSplitMode(), "expected split inactive at 1080px with 260px real sidebar (820px < 900px)");
+  const gapSingle = Math.round(controls.getBoundingClientRect().left - bar.getBoundingClientRect().right);
+  check(gapSingle >= 10, `single-column non-maximized top bar overlapped window controls: gap=${gapSingle}`);
+
+  // Case 4: Maximized window (1920px, ScreenHeader) -> split active and >= 10px clearance.
+  setViewportWidth(1920);
+  mountFullScreenHeader();
+  window.dispatchEvent(new Event("resize"));
+  await frame();
+  check(api.isWebSplitMode(), "expected split active at maximized 1920px");
+  const gapMax = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
+  check(gapMax >= 10, `maximized dock buttons overlapped window controls: gap=${gapMax}`);
+
+  // Case 5: Restore from maximized back to non-maximized 1240px with CompactWorkspaceHeader -> stays clear.
+  setViewportWidth(1240);
+  mountCompactCenterHeader();
+  window.dispatchEvent(new Event("resize"));
+  await frame();
+  check(api.isWebSplitMode(), "expected split active at restored 1240px (980px >= 900px)");
+  const gapRestored = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
+  check(gapRestored >= 10, `restored non-maximized dock buttons overlapped window controls: gap=${gapRestored}`);
+
+  // Case 6: Fullscreen (controls hidden) -> padding-right returns to 12px with zero blank gap.
+  controls.style.display = "none";
+  await Promise.resolve();
+  await frame();
+  check(
+    getComputedStyle(document.documentElement).getPropertyValue("--pw-dock-padding-right").trim() === "12px",
+    "dock padding-right did not reset to 12px when window controls hidden",
+  );
+
+  tabs.destroy();
+}
+
+test("non-maximized and maximized Windows desktop windows keep dock actions clear of native window controls", {
+  skip: !chrome && "Set CHROME_BIN to a Chromium executable",
+}, async t => {
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const html = `<!doctype html><meta charset=utf-8><style>
+    *{box-sizing:border-box}html,body{margin:0;height:800px;background:#121518;color:#edf0f5}
+    .app-shell{display:flex;height:800px}
+  </style><body><main></main><output></output><script>
+    const exports = {}, require = () => ({Platform:{OS:"web"}});
+    ${outputText}
+    (${exerciseNonMaximizedWindowsControls})(exports).then(() => document.querySelector("output").textContent = "passed",
+      error => document.querySelector("output").textContent = error.stack);
+    </script>`;
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const profile = await mkdtemp(join(tmpdir(), "paseo-nonmax-tabs-test-"));
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
+  const browser = promisify(execFile)(chrome, [
+    "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
+    `--user-data-dir=${profile}`, "--window-size=1920,800", "--dump-dom", url,
+  ], { timeout: 15000, windowsHide: true, maxBuffer: 2 ** 20 });
+  const { stdout } = await browser;
+  assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
+});

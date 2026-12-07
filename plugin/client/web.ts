@@ -97,6 +97,7 @@ interface DomWindow {
     display: string;
     visibility: string;
     opacity: string;
+    position?: string;
     paddingRight?: string;
     overflowY?: string;
     overflow?: string;
@@ -194,7 +195,7 @@ const CARD_STYLE_ID = "paseo-watch-card-motion-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 14;
+const SHARED_MANAGER_REVISION = 16;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -1392,9 +1393,12 @@ function findRowInsideHeaderShell(shell: DomElement): DomElement | null {
 }
 
 function findHeaderRowFromAnchor(anchor: DomElement, vw: number): DomElement | null {
-  // Walk up to the full-width flex-row header bar (handles both Desktop ScreenHeader and Mobile CompactHeader).
+  // Walk up to the column-wide flex-row header bar (handles Desktop ScreenHeader, Desktop split CompactWorkspaceHeader, and Mobile CompactHeader).
+  // Keep strict vw * 0.55 on mobile (<640px); on desktop allow narrowed split center panes (<500px COMPACT_CONTENT_WIDTH) down to 220px.
+  const minRowWidth = vw < 640 ? vw * 0.55 : Math.min(vw * 0.55, 220);
   let cur: DomElement | null = anchor.parentElement;
   let best: DomElement | null = null;
+  let bestWidth = 0;
   for (let depth = 0; depth < 7 && cur; depth += 1) {
     if (isVisibleOnScreen(cur)) {
       const cs = window.getComputedStyle(cur);
@@ -1404,9 +1408,11 @@ function findHeaderRowFromAnchor(anchor: DomElement, vw: number): DomElement | n
         cs.flexDirection === "row" &&
         rect.height >= 24 &&
         rect.height <= 96 &&
-        rect.width >= vw * 0.55
+        rect.width >= minRowWidth &&
+        rect.width >= bestWidth - 1
       ) {
         best = cur;
+        bestWidth = rect.width;
       }
     }
     cur = cur.parentElement;
@@ -1562,6 +1568,15 @@ function visibleWindowControls(): DomElement | null {
   return null;
 }
 
+function findVisibleDockHeader(): DomElement | null {
+  const headers = document.querySelectorAll('[data-testid="paseo-watch-dock-header"]');
+  for (let i = headers.length - 1; i >= 0; i -= 1) {
+    const el = headers[i];
+    if (el && !isInsideInactiveRoute(el) && isVisibleOnScreen(el)) return el;
+  }
+  return null;
+}
+
 function calcDesktopWindowControlsClearance(headerRow: DomElement, controls: DomElement | null): number {
   if (!controls) return 0;
   const ctrlRect = controls.getBoundingClientRect();
@@ -1588,18 +1603,72 @@ function calcPaddingRightForControls(
   return Math.max(basePadPx, Math.ceil(elRect.right - ctrlRect.left) + 10);
 }
 
+function findVisibleDesktopSidebar(vw: number, vh: number): { el: DomElement; width: number } | null {
+  // 1. Legacy/test explicit desktop sidebar testID.
+  const legacy = document.querySelectorAll('[data-testid="desktop-sidebar"]');
+  for (let i = 0; i < legacy.length; i += 1) {
+    const sb = legacy[i];
+    if (sb && !isInsideInactiveRoute(sb) && isVisibleOnScreen(sb)) {
+      const sw = sb.getBoundingClientRect().width;
+      if (sw > 0 && sw < vw) return { el: sb, width: sw };
+    }
+  }
+  if (vw < 600) return null;
+
+  // 2. Current Paseo desktop LeftSidebar: anchored on the left edge and carries [data-testid="left-sidebar-resize-handle"]
+  //    or [data-testid="sidebar-footer"] / [data-testid="sidebar-nav-scroll"].
+  const findColumnAncestor = (anchor: DomElement, maxDepth: number): { el: DomElement; width: number } | null => {
+    let cur = anchor.parentElement;
+    let best: { el: DomElement; width: number } | null = null;
+    for (let depth = 0; depth < maxDepth && cur; depth += 1) {
+      if (isVisibleOnScreen(cur)) {
+        const rect = cur.getBoundingClientRect();
+        if (
+          rect.left <= 4 &&
+          rect.width >= 120 &&
+          rect.width < vw * 0.55 &&
+          rect.height >= vh * 0.5
+        ) {
+          best = { el: cur, width: rect.width };
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return best;
+  };
+
+  for (const selector of [
+    '[data-testid="left-sidebar-resize-handle"]',
+    '[data-testid="sidebar-footer"]',
+    '[data-testid="sidebar-nav-scroll"]',
+  ]) {
+    const list = document.querySelectorAll(selector);
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const anchor = list[i];
+      if (!anchor || isInsideInactiveRoute(anchor) || !isVisibleOnScreen(anchor)) continue;
+      // Paseo wraps BOTH docked desktop and overlay mobile LeftSidebar in #agent-list-gesture-host-*.
+      // Skip only overlay drawers (position: absolute/fixed), never the docked desktop sidebar column.
+      const gestureHost = anchor.closest?.('[id^="agent-list-gesture-host-"]');
+      if (gestureHost) {
+        const gPos = window.getComputedStyle(gestureHost).position || "";
+        if (gPos === "absolute" || gPos === "fixed") continue;
+      }
+      const col = findColumnAncestor(anchor, 8);
+      if (col) return col;
+    }
+  }
+  return null;
+}
+
 function measureSplitContainer(): { containerEl: DomElement | null; width: number } {
   // The layout viewport and app sidebar are outside the workspace/explorer split.
   // Never fall back to a pane/header or a depth-limited ancestor: opening the dock
   // shrinks those nodes, producing a ResizeObserver-driven 900px feedback loop.
   const vw = window.innerWidth || 1024;
-  const sidebars = document.querySelectorAll('[data-testid="desktop-sidebar"]');
-  for (let i = 0; i < sidebars.length; i += 1) {
-    const sb = sidebars[i];
-    if (sb && isVisibleOnScreen(sb)) {
-      const sw = sb.getBoundingClientRect().width;
-      if (sw > 0 && sw < vw) return { containerEl: sb, width: vw - sw };
-    }
+  const vh = window.innerHeight || 768;
+  const sb = findVisibleDesktopSidebar(vw, vh);
+  if (sb && sb.width > 0 && sb.width < vw) {
+    return { containerEl: sb.el, width: vw - sb.width };
   }
   return { containerEl: null, width: vw };
 }
@@ -1693,7 +1762,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="file-explorer-backdrop"] { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) > div:first-child:not(:has([data-testid="paseo-watch-queue-dock"])) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-pane-main"] { min-width: 420px !important; }`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) { min-width: clamp(380px, 38%, 520px) !important; max-width: 52% !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) { min-width: clamp(400px, 38%, 520px) !important; max-width: 52% !important; }`,
   ].join("\n");
   (document.head ?? document.body)!.appendChild(styleEl);
 
@@ -2497,11 +2566,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           : findVisibleHeaderRow(mode);
       headerNeedsLookup = false;
       mountedRow = headerRow;
-      const controls = headerRow ? visibleWindowControls() : null;
+      // Resolve window controls & visible dock header independently of headerRow so non-maximized
+      // windows (e.g. when AdaptiveWorkspaceChrome switches to CompactWorkspaceHeader) never lose
+      // right-edge clearance on paseo-watch-dock-header.
+      const controls = visibleWindowControls();
       const splitInfo = measureSplitContainer();
-      const dockHeaderEl = document.querySelectorAll('[data-testid="paseo-watch-dock-header"]')[0] ?? null;
       const hasDockMounted = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]').length > 0;
-      observeLayout(headerRow, controls, splitInfo.containerEl, dockHeaderEl);
 
       const splitCapable =
         Boolean(entry.supportsSplit && entry.botWorkspaceId) &&
@@ -2542,9 +2612,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         scheduleHeaderRecovery();
       }
 
+      const liveDockHeader = findVisibleDockHeader();
+      observeLayout(headerRow, controls, splitInfo.containerEl, liveDockHeader);
       if (rootEl) {
-        const dockPadRight = splitActive && dockHeaderEl && isVisibleOnScreen(dockHeaderEl)
-          ? calcPaddingRightForControls(dockHeaderEl, controls, 12) : 12;
+        const dockPadRight = liveDockHeader
+          ? calcPaddingRightForControls(liveDockHeader, controls, 12)
+          : 12;
         setCssVariableIfChanged(rootEl, "--pw-dock-padding-right", `${dockPadRight}px`);
       }
 
@@ -2733,7 +2806,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   // A retained screen can disappear with its entire header still parented inside it,
   // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
   // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
-  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
+  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
   const attrHeaderAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"]';
   const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"]';
   const anchors = `${headerAnchors},${sidebarRows}`;
@@ -2758,7 +2831,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           // Visibility and safe-area changes matter; native sibling styles do not:
           // CSS owns their hiding, even when React replaces an entire style/class.
           return target === mountedRow ||
-            target.matches?.('[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="composer-dock-header"],[data-testid="floating-header"]') ||
+            target === observedSplitContainer ||
+            target === observedDockHeader ||
+            target.matches?.('[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]') ||
             Boolean(target.contains?.(bar) && !isVisibleOnScreen(bar)) ||
             Boolean(target.querySelector?.(attrHeaderAnchors));
         }
