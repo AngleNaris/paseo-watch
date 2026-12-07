@@ -46,22 +46,133 @@ async function exerciseTabs(api) {
   const row = active.querySelector(".row");
   check(row.contains(bar), "expected tabs in desktop ScreenHeader");
   const sidebar = document.createElement("nav");
-  sidebar.innerHTML = '<div data-testid="sidebar-project-row-project">paseo-watch-bot</div>' +
+  sidebar.innerHTML =
+    '<div data-testid="sidebar-project-row-project">paseo-watch-bot</div>' +
     '<div data-testid="sidebar-workspace-list-project"></div>' +
     '<button data-testid="sidebar-workspace-row-local:bot"></button>' +
-    '<button data-testid="sidebar-workspace-row-other:bot"></button>';
+    '<button data-testid="sidebar-workspace-row-other:bot"></button>' +
+    // Real Paseo 0.19+ ProjectBlock with leading initial "P" + shortcut badge "1" (textContent === "Ppaseo-watch-bot1")
+    '<div role="group" aria-label="paseo-watch-bot" data-testid="real-bot-group">' +
+      '<div><div role="button" data-testid="sidebar-project-row-proj_bot">' +
+        '<div><div data-testid="project-icon-only"><div><div>P</div></div></div><div><span>paseo-watch-bot</span></div></div>' +
+        '<div><span>1</span></div>' +
+      '</div></div>' +
+      '<div data-testid="sidebar-workspace-list-proj_bot">' +
+        '<div role="button" data-testid="sidebar-workspace-row-local:wks_bot"><span data-testid="sidebar-workspace-title-local:wks_bot">观星台</span></div>' +
+        '<div role="button" data-testid="sidebar-workspace-row-bf-20251105:wks_remote_bot"><span data-testid="sidebar-workspace-title-bf-20251105:wks_remote_bot">观星台</span></div>' +
+      '</div>' +
+      '<div data-testid="sidebar-project-show-more-proj_bot">Show more</div>' +
+    '</div>' +
+    // Adjacent normal projects (including prefix-similar "paseo-watch" and "Starcode") must stay visible
+    '<div role="group" aria-label="paseo-watch" data-testid="real-pw-group">' +
+      '<div><div role="button" data-testid="sidebar-project-row-proj_pw">' +
+        '<div><div data-testid="project-icon-only"><div><div>P</div></div></div><div><span>paseo-watch</span></div></div>' +
+      '</div></div>' +
+      '<div data-testid="sidebar-workspace-list-proj_pw">' +
+        '<div role="button" data-testid="sidebar-workspace-row-local:wks_pw"><span>Paseo Watch</span></div>' +
+      '</div>' +
+    '</div>' +
+    '<div role="group" aria-label="Starcode" data-testid="real-sc-group">' +
+      '<div><div role="button" data-testid="sidebar-project-row-proj_sc">' +
+        '<div><div data-testid="project-icon-only"><div><div>S</div></div></div><div><span>Starcode</span></div></div>' +
+      '</div></div>' +
+      '<div data-testid="sidebar-workspace-list-proj_sc">' +
+        '<div role="button" data-testid="sidebar-workspace-row-local:wks_sc"><span>Starcode</span></div>' +
+      '</div>' +
+    '</div>' +
+    // Status-grouped standalone workspace rows (remote bot row with project metadata vs normal row)
+    '<div role="button" data-testid="sidebar-workspace-row-remote:wks_status_bot"><span>观星台</span><div><span>paseo-watch-bot</span></div></div>' +
+    '<div role="button" data-testid="sidebar-workspace-row-remote:wks_status_pw"><span>Paseo Watch</span><div><span>paseo-watch</span></div></div>' +
+    // FanFrame Status-By-Project sidebar: plain outer wrapper (no role="group", no sidebar-workspace-list-*),
+    // project row with leading "P" + "paseo-watch-bot" + "· bf-20251105", and JSON-array workspace keys without project text inside rows
+    '<div data-testid="ff-status-bucket">' +
+      '<div data-testid="ff-bot-block">' +
+        '<div data-testid="sidebar-project-row-done::paseo-watch-bot">' +
+          '<div role="button"><div><div><span>P</span></div></div><span>paseo-watch-bot</span><span>· bf-20251105</span></div>' +
+        '</div>' +
+        '<div>' +
+          '<div data-testid=\'sidebar-workspace-row-["bf-20251105","wks_remote_bot"]\'><span>观星台</span></div>' +
+        '</div>' +
+      '</div>' +
+      '<div data-testid="ff-pw-block">' +
+        '<div data-testid="sidebar-project-row-done::paseo-watch">' +
+          '<div role="button"><div><div><span>P</span></div></div><span>paseo-watch</span></div>' +
+        '</div>' +
+        '<div>' +
+          '<div data-testid=\'sidebar-workspace-row-["local","wks_pw"]\'><span>Paseo Watch</span></div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    // FanFrame Pinned / standalone workspace rows using JSON.stringify([serverId, workspaceId]) with no project text
+    '<div data-testid=\'sidebar-workspace-row-["local","bot"]\'><span>观星台</span></div>' +
+    '<div data-testid=\'sidebar-workspace-row-["local","ordinary"]\'><span>普通工作区</span></div>';
   row.style.opacity = "1";
   document.body.append(sidebar);
   await Promise.resolve();
   await frame();
   const [project, list, botRow, peerRow] = sidebar.children;
+  const realBotGroup = sidebar.querySelector('[data-testid="real-bot-group"]');
+  const realBotProjectRow = sidebar.querySelector('[data-testid="sidebar-project-row-proj_bot"]');
+  const realBotWsList = sidebar.querySelector('[data-testid="sidebar-workspace-list-proj_bot"]');
+  const realBotShowMore = sidebar.querySelector('[data-testid="sidebar-project-show-more-proj_bot"]');
+  const realPwGroup = sidebar.querySelector('[data-testid="real-pw-group"]');
+  const realPwRow = sidebar.querySelector('[data-testid="sidebar-workspace-row-local:wks_pw"]');
+  const realScGroup = sidebar.querySelector('[data-testid="real-sc-group"]');
+  const statusRemoteBot = sidebar.querySelector('[data-testid="sidebar-workspace-row-remote:wks_status_bot"]');
+  const statusRemotePw = sidebar.querySelector('[data-testid="sidebar-workspace-row-remote:wks_status_pw"]');
+  const ffStatusBucket = sidebar.querySelector('[data-testid="ff-status-bucket"]');
+  const ffBotBlock = sidebar.querySelector('[data-testid="ff-bot-block"]');
+  const ffBotProjectRow = sidebar.querySelector('[data-testid="sidebar-project-row-done::paseo-watch-bot"]');
+  const ffPwBlock = sidebar.querySelector('[data-testid="ff-pw-block"]');
+  const ffPwRow = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","wks_pw"]\']');
+  const ffPinnedBot = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","bot"]\']');
+  const ffPinnedOrdinary = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","ordinary"]\']');
   const hidden = el => getComputedStyle(el).display === "none";
   check(hidden(project) && hidden(list) && hidden(botRow) && !hidden(peerRow), "mixed chrome/sidebar mutation lost row ownership");
+  check(
+    hidden(realBotGroup) && hidden(realBotProjectRow) && hidden(realBotWsList) && hidden(realBotShowMore),
+    "real Paseo 0.19+ paseo-watch-bot project block (with leading P avatar & shortcut badge) was not hidden",
+  );
+  check(
+    !hidden(realPwGroup) && !hidden(realPwRow) && !hidden(realScGroup),
+    "adjacent normal project groups (paseo-watch / Starcode) were collaterally hidden",
+  );
+  check(
+    hidden(statusRemoteBot) && !hidden(statusRemotePw),
+    "status-view remote bot workspace row should be hidden without hiding normal paseo-watch row",
+  );
+  check(
+    hidden(ffBotBlock) && hidden(ffBotProjectRow) && hidden(ffPinnedBot) &&
+    !hidden(ffStatusBucket) && !hidden(ffPwBlock) && !hidden(ffPwRow) && !hidden(ffPinnedOrdinary),
+    "FanFrame sidebar should hide paseo-watch-bot block & JSON-keyed bot row without hiding bucket or adjacent normal projects",
+  );
+  // Recycled DOM nodes must automatically unhide when host rebinds them to normal projects/workspaces
   botRow.dataset.testid = "sidebar-workspace-row-local:ordinary";
   project.textContent = "ordinary";
+  realBotGroup.setAttribute("aria-label", "KasidiaSkills");
+  realBotProjectRow.querySelector("span").textContent = "KasidiaSkills";
+  statusRemoteBot.querySelector(":scope > div > span").textContent = "KasidiaSkills";
+  ffBotProjectRow.querySelectorAll("span")[1].textContent = "KasidiaSkills";
+  ffPinnedBot.dataset.testid = 'sidebar-workspace-row-["local","ordinary2"]';
   await Promise.resolve();
   await frame();
-  check(!hidden(botRow) && !hidden(project) && !hidden(list), "recycled sidebar nodes remained hidden");
+  const recycledStates = {
+    botRow: hidden(botRow),
+    project: hidden(project),
+    list: hidden(list),
+    realBotGroup: hidden(realBotGroup),
+    realBotProjectRow: hidden(realBotProjectRow),
+    realBotWsList: hidden(realBotWsList),
+    realBotShowMore: hidden(realBotShowMore),
+    statusRemoteBot: hidden(statusRemoteBot),
+    ffBotBlock: hidden(ffBotBlock),
+    ffBotProjectRow: hidden(ffBotProjectRow),
+    ffPinnedBot: hidden(ffPinnedBot),
+  };
+  check(
+    !Object.values(recycledStates).some(Boolean),
+    `recycled sidebar nodes remained hidden: ${JSON.stringify(recycledStates)}`,
+  );
   sidebar.remove();
   check(mountedNotices === 1, "mounted state did not publish synchronously");
   check(getComputedStyle(other.firstChild).opacity === "1", "unrelated ScreenHeader was blanked");
