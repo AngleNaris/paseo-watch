@@ -228,21 +228,25 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
+const CARD_STYLE_REV = "4";
+
 export function ensureWatchCardStyles(): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
-  if (document.getElementById(CARD_STYLE_ID)) return;
+  const existing = document.getElementById(CARD_STYLE_ID);
+  if (existing && existing.getAttribute?.("data-rev") === CARD_STYLE_REV) return;
   const host = document.head ?? document.body;
   if (!host) return;
-  const el = document.createElement("style");
+  const el = existing ?? document.createElement("style");
   el.id = CARD_STYLE_ID;
+  el.setAttribute("data-rev", CARD_STYLE_REV);
   el.textContent = [
-    `[data-testid="pw-collapse-closed"], [data-testid="pw-collapse-open"] { display: grid !important; grid-template-columns: minmax(0, 1fr); grid-template-rows: 0fr; opacity: 0; visibility: hidden; pointer-events: none; transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, visibility 0ms linear 200ms; min-width: 0; max-width: 100%; }`,
-    `[data-testid="pw-collapse-open"] { grid-template-rows: 1fr; opacity: 1; visibility: visible; pointer-events: auto; transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, visibility 0ms linear 0ms; }`,
+    `@keyframes pwCollapseFadeIn { from { opacity: 0; } to { opacity: 1; } }`,
+    `[data-testid="pw-collapse-closed"] { display: none !important; }`,
+    `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; animation: pwCollapseFadeIn 120ms ease; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
-    `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
+    `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
-    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-closed"], [data-testid="pw-collapse-open"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { transition: none !important; } }`,
-    `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-dispatch-status-bar"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-memory-notice-bar"], [data-testid="paseo-watch-patrol-card"] { content-visibility: auto; contain-intrinsic-size: auto 32px; }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"] { animation: none !important; } [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { transition: none !important; } }`,
     `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-dispatch-status-bar"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-memory-notice-bar"], [data-testid="paseo-watch-patrol-card"], [data-testid="paseo-watch-queue-dock"], [data-testid="paseo-watch-queue-root"] { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
     `[data-testid="pw-timeline-strip-toggle"], [data-testid="paseo-watch-forward-card"] button, [data-testid="paseo-watch-receipt-card"] button, [data-testid="paseo-watch-dispatch-status-bar"] button, [data-testid="paseo-watch-handoff-card"] button, [data-testid="paseo-watch-context-restored-card"] button, [data-testid="paseo-watch-memory-notice-bar"] button, [data-testid="paseo-watch-patrol-card"] button { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="paseo-watch-forward-card"] p, [data-testid="paseo-watch-forward-card"] li, [data-testid="paseo-watch-forward-card"] code, [data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] p, [data-testid="paseo-watch-handoff-card"] code, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-receipt-card"] span, [data-testid="paseo-watch-context-restored-card"] span, [data-testid="paseo-watch-queue-dock"] p, [data-testid="paseo-watch-queue-dock"] li, [data-testid="paseo-watch-queue-dock"] code, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] p, [data-testid="paseo-watch-queue-root"] li, [data-testid="paseo-watch-queue-root"] code, [data-testid="paseo-watch-queue-root"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
@@ -254,7 +258,7 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea { resize: vertical; scrollbar-width: thin; }`,
   ].join("\n");
-  host.appendChild(el);
+  if (!existing) host.appendChild(el);
 }
 
 export async function openExternal(url: string): Promise<void> {

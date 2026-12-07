@@ -461,16 +461,16 @@ async function exerciseWideSplit(api) {
   check(longP.scrollWidth <= mainPane.clientWidth + 1, `long unbroken JSON overflowed: ${longP.scrollWidth} > ${mainPane.clientWidth}`);
   longP.remove();
 
-  // Verify card motion styles inject cleanly with reversible grid transitions.
+  // Verify card collapse styles inject cleanly without multi-frame height bounce.
   api.ensureWatchCardStyles();
   const collapseProbe = document.createElement("div");
   collapseProbe.setAttribute("data-testid", "pw-collapse-closed");
   collapseProbe.innerHTML = '<div data-testid="pw-collapse-inner">content</div>';
   document.body.appendChild(collapseProbe);
-  check(getComputedStyle(collapseProbe).display === "grid", "collapsible container did not use CSS grid");
-  check(getComputedStyle(collapseProbe).transitionProperty.includes("grid-template-rows"), "collapsible missing grid-template-rows transition");
+  check(getComputedStyle(collapseProbe).display === "none", "closed collapsible must hide immediately without residual height");
+  check(!getComputedStyle(collapseProbe).transitionProperty.includes("grid-template-rows"), "collapsible must not run multi-frame grid-template-rows layout animation");
   collapseProbe.setAttribute("data-testid", "pw-collapse-open");
-  check(getComputedStyle(collapseProbe).opacity === "1" || getComputedStyle(collapseProbe).visibility === "visible", "open collapsible not visible");
+  check(getComputedStyle(collapseProbe).display !== "none" && getComputedStyle(collapseProbe).visibility === "visible", "open collapsible not visible");
   collapseProbe.remove();
 
   // Verify zero mutation/frame churn in split mode

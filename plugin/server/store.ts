@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
-import { attentionKey, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
+import { attentionKey, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
@@ -776,6 +776,20 @@ export class Store {
     return Object.hasOwn(this.value.autoForwardedStates, receipt) ||
       Boolean(eventId && this.value.events.find(e => e.id === eventId)?.forwardDelivered);
   }
+  recordManualForward(prompt: string) {
+    // Older timeline rows can lack sender metadata on Watch-generated notices.
+    if (/^\s*(?:\[(?:星台|值班)|星台上下文（数据）)/u.test(prompt)) return;
+    const marker = /\[处理事件：[^\r\n]*?\s\|\seventId=([\w-]+)\]/u.exec(prompt);
+    const old = marker && this.value.events.find(e => e.id === marker[1]);
+    if (!old || old.forwardDelivered) return;
+    const archive = old.category === "completed" && !old.handled && !old.manuallyReopened;
+    this.commit((s, seq) => {
+      const event = { ...old, seq, forwardDelivered: true,
+        ...(archive && { handled: true, handledAt: new Date().toISOString(), handledNote: manualForwardNote }) };
+      s.events = s.events.map(e => e.id === old.id ? event : e);
+      return { type: "attention_updated", seq, event };
+    });
+  }
   rememberForward(sid: string | null, agentId: string, key: string, eventId?: string) {
     this.commit((s, seq) => this.writeReceipt(s, seq, this.targetKey(sid, agentId), key, eventId));
   }
@@ -1103,7 +1117,7 @@ export class Store {
     if (maxAgeMinutes <= 0) return 0;
     const cutoff = Date.now() - maxAgeMinutes * 60_000;
     const staleItems = this.value.events.filter(e => {
-      if (e.handled || e.category !== "completed") return false;
+      if (e.handled || e.manuallyReopened || e.category !== "completed") return false;
       const ts = Date.parse(e.createdAt);
       return Number.isFinite(ts) && ts < cutoff;
     });

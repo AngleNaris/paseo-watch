@@ -301,7 +301,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
 
   if (settings.status === "loading" || (settings.status === "ready" && !draft)) {
     return (
-      <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
+      <View style={styles.root}>
         <Loading />
       </View>
     );
@@ -313,8 +313,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         style={[
           styles.errorContainer,
           {
-            backgroundColor: theme.colors.surface0,
-            padding: layout.compact ? 16 : 24,
+            paddingVertical: layout.compact ? 12 : 16,
           },
         ]}
       >
@@ -582,10 +581,10 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   return (
     <ScrollView
       testID="pw-settings-root"
-      style={[styles.root, { backgroundColor: theme.colors.surface0 }]}
+      style={styles.root}
       contentContainerStyle={[
         styles.content,
-        { padding: layout.compact ? 14 : 24 },
+        { paddingTop: layout.compact ? 8 : 12, paddingBottom: layout.compact ? 24 : 32 },
       ]}
     >
       {/* 1. Dedicated Multi-Line Bot Persona Section */}
@@ -764,14 +763,12 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         </View>
       </SettingsSection>
 
-      {/* 2. Bot Dispatch Pool (Provider / Model / Thinking Level) */}
+      {/* 2. Bot Dispatch Pool (Provider / Model / Thinking Level) — default collapsed */}
       <SettingsSection title="Bot 派发可选模型池">
-        <Text style={[styles.sectionNote, { color: theme.colors.foregroundMuted }]}>
-          约束观星 Bot 创建新 Agent 时的可选 Provider、模型与思考等级（本机、远端、项目对话与内部子代理共用）。
-        </Text>
         <DispatchPoolEditor
           theme={theme}
           compact={layout.compact}
+          defaultExpanded={false}
           pool={poolDraft}
           savedPool={savedPool}
           providers={catalogProviders}
@@ -803,6 +800,20 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             setPoolError(null);
             setPoolFeedback(null);
           }}
+        />
+      </SettingsSection>
+
+      {/* 3. Persistent Bot Memory — default collapsed with category tabs */}
+      <SettingsSection title="观星 Bot 持久化记忆">
+        <WatchMemoryPanel
+          theme={theme}
+          collapsible
+          defaultExpanded={false}
+          memories={watchStateQuery.data?.memories ?? []}
+          saving={savingMemory}
+          deletingId={deletingMemoryId}
+          onSave={handleSaveMemory}
+          onDelete={handleDeleteMemory}
         />
       </SettingsSection>
 
@@ -1096,18 +1107,6 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         </Pressable>
       </View>
 
-      {/* 6. Persistent Bot Memory */}
-      <SettingsSection title="观星 Bot 持久化记忆">
-        <WatchMemoryPanel
-          theme={theme}
-          memories={watchStateQuery.data?.memories ?? []}
-          saving={savingMemory}
-          deletingId={deletingMemoryId}
-          onSave={handleSaveMemory}
-          onDelete={handleDeleteMemory}
-        />
-      </SettingsSection>
-
       {/* 7. Low-frequency Tier 3 Reset */}
       <SettingsSection title="重置">
         <SettingsCard>
@@ -1129,19 +1128,19 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+    width: "100%",
+    minWidth: 0,
+    backgroundColor: "transparent",
   },
   content: {
     gap: 20,
     width: "100%",
-    maxWidth: 860,
-    alignSelf: "center",
-  },
-  sectionNote: {
-    fontSize: 12,
-    lineHeight: 18,
-    marginBottom: 8,
+    minWidth: 0,
+    paddingHorizontal: 0,
   },
   customCard: {
+    width: "100%",
+    minWidth: 0,
     borderWidth: 1,
     padding: 12,
     gap: 10,
@@ -1233,6 +1232,9 @@ const styles = StyleSheet.create({
   },
   errorContainer: {
     flex: 1,
+    width: "100%",
+    minWidth: 0,
+    backgroundColor: "transparent",
     gap: 10,
   },
   errorHeading: {

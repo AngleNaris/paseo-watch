@@ -20,7 +20,7 @@ const WATCH_TOOL_EXACT_RE =
 const NATIVE_DELEGATE = /^(?:(?:mcp__)?paseo(?:__|:|\/|\.))?(?:create_agent|send_agent_prompt|list_hosts|list_workspaces|spawn_agent|send_input|invoke_subagent)$/i;
 const PASSIVE_DETAIL = new Set(["unknown", "plain_text"]);
 
-export function isDutyBot(agent: Pick<PluginHookAgent, "id" | "metadata" | "background">, store: Store) {
+export function isDutyBot(agent: Pick<PluginHookAgent, "id"> & Partial<Pick<PluginHookAgent, "metadata" | "background">>, store: Store) {
   return !agent.background && agent.id === store.state.botAgentId && agent.metadata?.[BOT_ROLE] === BOT_TAG;
 }
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -119,6 +119,7 @@ export class Monitor {
   private localHostInfoCache: { serverId: string | null; label: string; expires: number } | null = null;
   private pending = new Map<string, Promise<void>>();
   private resolutions = new Map<string, (decision: "allow" | "deny") => void>();
+  private lastBotHistoryRead?: { botId: string; lastUserMessageAt: string };
   private reconciling = false;
   constructor(
     private store: Store,
@@ -190,6 +191,20 @@ export class Monitor {
     return agent.background || agent.metadata?.[BOT_ROLE] === BOT_TAG || agent.id === this.store.state.botAgentId ||
       (!!agent.parentAgentId && !this.settings().includeSubagents && !this.store.getBotTarget(null, agent.id));
   }
+  private async reconcileManualForwards(paseo: PaseoApi, botId: string, lastUserMessageAt?: string | null) {
+    if (lastUserMessageAt && this.lastBotHistoryRead?.botId === botId &&
+        this.lastBotHistoryRead.lastUserMessageAt === lastUserMessageAt) return;
+    if (!this.store.state.events.some(e => !e.forwardDelivered)) return;
+    const tail = await guardedRead(paseo, "manual-forwards:" + botId, () =>
+      paseo.agents.ref(botId).timeline.refetch({ direction: "tail", limit: 48, wholeTurns: true }), 2500).catch(() => null);
+    if (!tail || botId !== this.store.state.botAgentId) return;
+    if (lastUserMessageAt && tail.entries.length) this.lastBotHistoryRead = { botId, lastUserMessageAt };
+    for (const { item } of tail.entries) {
+      if (item.type === "user_message" && !("sourceAgentId" in item && item.sourceAgentId)) {
+        this.store.recordManualForward(item.text);
+      }
+    }
+  }
   private async source(paseo: PaseoApi, agent: PluginHookAgent) {
     const [workspaceName, hostLabel] = await Promise.all([
       this.workspace(paseo, agent.workspaceId),
@@ -209,6 +224,7 @@ export class Monitor {
     server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
       await ready;
       rememberApi?.(paseo);
+      if (isDutyBot(agent, this.store)) return this.reconcileManualForwards(paseo, agent.id);
       if (this.ignore(agent)) return;
       await this.ordered(agent.id, async () => {
         this.store.saveObservation(null, agent.id, observe({ status: "running", activeTurn: { turnId } },
@@ -222,6 +238,7 @@ export class Monitor {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       await ready;
       rememberApi?.(paseo);
+      if (isDutyBot(agent, this.store)) return this.reconcileManualForwards(paseo, agent.id);
       if (this.ignore(agent)) return;
       await this.ordered(agent.id, async () => {
         if (outcome.kind === "canceled") {
@@ -388,6 +405,8 @@ export class Monitor {
       const seenAt = new Date().toISOString();
       const cursorsAtStart = this.store.state.monitorCursors;
       const snapshot = await this.localActivity(paseo, false);
+      const dutyBot = snapshot.records.find(a => isDutyBot(a, this.store));
+      if (dutyBot) await this.reconcileManualForwards(paseo, dutyBot.id, dutyBot.lastUserMessageAt);
       const hostLastSeen = this.store.hostLastSeen(null);
       const { localHostInfo, livePermission, liveFailed } = snapshot;
       for (const target of Object.values(this.store.state.botTargets)) {
@@ -482,7 +501,7 @@ export class Monitor {
           this.store.mark(ev.id, true, "对话正在运行");
           continue;
         }
-        if (ev.category === "completed" && !live.requiresAttention && !live.pendingPermissions?.length) {
+        if (ev.category === "completed" && !ev.manuallyReopened && !live.requiresAttention && !live.pendingPermissions?.length) {
           const ageMs = now - Date.parse(ev.createdAt);
           if (Number.isFinite(ageMs) && ageMs > 90_000) {
             this.store.mark(ev.id, true, "已在原对话查看");

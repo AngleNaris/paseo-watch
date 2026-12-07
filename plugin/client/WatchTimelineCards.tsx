@@ -4,10 +4,10 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
-import { ensureWatchCardStyles } from "./web";
+import { blurActiveWebElement, ensureWatchCardStyles, stabilizeCardToggleScroll } from "./web";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
@@ -393,15 +393,23 @@ function CollapsibleTimelineStrip({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [active, setActive] = useState(false);
+  const cardRef = useRef<unknown>(null);
 
   useEffect(() => {
     if (Platform.OS === "web") ensureWatchCardStyles();
   }, []);
 
+  const handleToggle = useCallback(() => {
+    blurActiveWebElement();
+    stabilizeCardToggleScroll(cardRef.current, expanded);
+    setExpanded((prev) => !prev);
+  }, [expanded]);
+
   const padH = compact ? 9 : 11;
 
   return (
     <View
+      ref={cardRef as never}
       testID={testID}
       style={[
         styles.cardShell,
@@ -421,14 +429,13 @@ function CollapsibleTimelineStrip({
         onHoverOut={() => setActive(false)}
         onFocus={() => setActive(true)}
         onBlur={() => setActive(false)}
-        onPress={() => setExpanded((prev) => !prev)}
-        style={({ pressed }) => [
+        onPress={handleToggle}
+        style={[
           styles.stripButton,
           NO_OUTLINE_WEB,
           {
             paddingHorizontal: padH,
             backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-            opacity: pressed ? 0.85 : 1,
           },
         ]}
       >
