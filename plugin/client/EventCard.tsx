@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -125,7 +125,7 @@ export interface EventCardProps {
   onOpenAgent?: (agentId: string, serverId?: string | null) => void;
 }
 
-export function EventCard({
+export const EventCard = memo(function EventCard({
   event,
   defaultHostLabel,
   theme,
@@ -286,7 +286,7 @@ export function EventCard({
             </Text>
           </View>
 
-          {!event.handled && event.forwardDelivered ? (
+          {event.forwardDelivered ? (
             <View style={styles.forwardedInline}>
               <Icon name="Bot" size={11} color={theme.colors.foregroundMuted} />
               <Text
@@ -685,7 +685,7 @@ export function EventCard({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   questionList: { gap: 16, minWidth: 0 },

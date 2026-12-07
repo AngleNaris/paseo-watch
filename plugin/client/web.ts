@@ -16,6 +16,8 @@ interface DomStyle {
 }
 interface DomElement {
   id: string;
+  nodeType?: number;
+  tagName?: string;
   textContent: string | null;
   innerHTML?: string;
   style: DomStyle;
@@ -58,6 +60,7 @@ interface DomMutationRecord {
   addedNodes: DomNodeList;
   removedNodes: DomNodeList;
   type: string;
+  attributeName?: string | null;
 }
 interface DomWindow {
   open(url: string, target: string, features: string): unknown;
@@ -195,7 +198,7 @@ const CARD_STYLE_ID = "paseo-watch-card-motion-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 16;
+const SHARED_MANAGER_REVISION = 19;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -239,9 +242,17 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
     `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-closed"], [data-testid="pw-collapse-open"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { transition: none !important; } }`,
-    `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-patrol-card"], [data-testid="paseo-watch-queue-dock"], [data-testid="paseo-watch-queue-root"] { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
+    `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-dispatch-status-bar"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-memory-notice-bar"], [data-testid="paseo-watch-patrol-card"] { content-visibility: auto; contain-intrinsic-size: auto 32px; }`,
+    `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-dispatch-status-bar"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-memory-notice-bar"], [data-testid="paseo-watch-patrol-card"], [data-testid="paseo-watch-queue-dock"], [data-testid="paseo-watch-queue-root"] { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
+    `[data-testid="pw-timeline-strip-toggle"], [data-testid="paseo-watch-forward-card"] button, [data-testid="paseo-watch-receipt-card"] button, [data-testid="paseo-watch-dispatch-status-bar"] button, [data-testid="paseo-watch-handoff-card"] button, [data-testid="paseo-watch-context-restored-card"] button, [data-testid="paseo-watch-memory-notice-bar"] button, [data-testid="paseo-watch-patrol-card"] button { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="paseo-watch-forward-card"] p, [data-testid="paseo-watch-forward-card"] li, [data-testid="paseo-watch-forward-card"] code, [data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] p, [data-testid="paseo-watch-handoff-card"] code, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-receipt-card"] span, [data-testid="paseo-watch-context-restored-card"] span, [data-testid="paseo-watch-queue-dock"] p, [data-testid="paseo-watch-queue-dock"] li, [data-testid="paseo-watch-queue-dock"] code, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] p, [data-testid="paseo-watch-queue-root"] li, [data-testid="paseo-watch-queue-root"] code, [data-testid="paseo-watch-queue-root"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `[data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] pre { white-space: pre-wrap; overflow-x: auto; }`,
+    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 0; transition: opacity 140ms ease; }`,
+    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"], [data-testid="pw-mem-card-editing"] [data-testid="pw-mem-actions"] { opacity: 1; }`,
+    `@media (pointer: coarse) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 1; } }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { transition: none !important; } }`,
+    `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
+    `[data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea { resize: vertical; scrollbar-width: thin; }`,
   ].join("\n");
   host.appendChild(el);
 }
@@ -1233,6 +1244,7 @@ export function mountWatchWebMedia(
     img.setAttribute("src", options.url);
     img.setAttribute("alt", options.title);
     img.setAttribute("loading", "lazy");
+    img.setAttribute("decoding", "async");
     Object.assign(img.style, {
       display: "block",
       maxWidth: "100%",
@@ -1332,6 +1344,8 @@ const ATTR_SPLIT = "data-paseo-watch-split";
 const ATTR_WIDE = "data-paseo-watch-wide";
 const ATTR_DOCK_HIDDEN = "data-paseo-watch-dock-hidden";
 const ATTR_HEADER = "data-paseo-watch-header";
+const ATTR_COMPACT_ROOT = "data-paseo-watch-compact-root";
+const ATTR_COMPACT_SHELL = "data-paseo-watch-compact-shell";
 const ATTR_HIDDEN_WS = "data-paseo-watch-hidden-ws";
 
 function isInsideInactiveRoute(el: DomElement | null | undefined): boolean {
@@ -1490,73 +1504,27 @@ function setCssVariableIfChanged(el: DomElement, name: string, value: string): v
   if (el.style.getPropertyValue?.(name) !== value) el.style.setProperty?.(name, value);
 }
 
-function hideBotWorkspacesFromSidebar(botWorkspaceIds: Set<string>): void {
-  // Hide dedicated Duty Bot workspace rows and their "paseo-watch-bot" project headers in Paseo's left sidebar.
-  const projectRows = document.querySelectorAll('[data-testid^="sidebar-project-row-"]');
-  for (let i = 0; i < projectRows.length; i += 1) {
-    const row = projectRows[i];
-    if (!row) continue;
-    const text = row.textContent || "";
-    if (!text.includes("paseo-watch-bot")) continue;
-    setAttrIfChanged(row, ATTR_HIDDEN_WS, "1");
-
-    // Check enclosing section wrapper (e.g. StatusByProjectSidebarView or 1-child button wrapper in SidebarWorkspaceList).
-    const parent = row.parentElement as (DomElement & {
-      getAttribute?: (n: string) => string | null;
-      querySelectorAll?: (s: string) => DomNodeList;
-      nextElementSibling?: DomElement | null;
-    }) | null;
-    const parentTestId = parent?.getAttribute?.("data-testid") || "";
-    const parentIsSingleProjectSection =
-      Boolean(parent) &&
-      !parentTestId &&
-      (parent?.querySelectorAll?.('[data-testid^="sidebar-project-row-"]').length ?? 0) === 1;
-
-    const anchorForSiblings = parentIsSingleProjectSection ? parent! : row;
-    if (parentIsSingleProjectSection && parent && !parent.querySelectorAll?.('[data-testid="sidebar-project-list"]').length) {
-      // If parent only wraps this single bot project (and optionally its workspace list), hide the whole section to avoid blank margins.
-      const kidsCount = parent.children?.length ?? 0;
-      const hasWsListInside = Boolean(parent.querySelectorAll?.('[data-testid^="sidebar-workspace-list-"],[data-testid^="sidebar-workspace-row-"]').length);
-      if (kidsCount === 1 || hasWsListInside) {
-        setAttrIfChanged(parent, ATTR_HIDDEN_WS, "1");
-      }
-    }
-
-    let sib = (anchorForSiblings as unknown as { nextElementSibling?: DomElement | null }).nextElementSibling ?? null;
-    while (sib) {
-      const sibAny = sib as unknown as {
-        getAttribute?: (n: string) => string | null;
-        querySelector?: (s: string) => DomElement | null;
-        nextElementSibling?: DomElement | null;
-      };
-      const sibId = sibAny.getAttribute?.("data-testid") || "";
-      const isBotWsList = sibId.startsWith("sidebar-workspace-list-") && sibId.includes("paseo-watch-bot");
-      const isDirectWsRow = sibId.startsWith("sidebar-workspace-row-");
-      const isWsWrapper =
-        !sibId.startsWith("sidebar-project-row-") &&
-        Boolean(sibAny.querySelector?.('[data-testid^="sidebar-workspace-row-"]')) &&
-        !sibAny.querySelector?.('[data-testid^="sidebar-project-row-"]');
-      if (isBotWsList || isDirectWsRow || isWsWrapper) {
-        setAttrIfChanged(sib, ATTR_HIDDEN_WS, "1");
-        sib = sibAny.nextElementSibling ?? null;
-      } else {
-        break;
-      }
+function hideBotWorkspacesFromSidebar(workspaceKeys: Set<string>): void {
+  const hidden = new Set<DomElement>();
+  const projects = new Set<string>();
+  const projectPrefix = "sidebar-project-row-";
+  const listPrefix = "sidebar-workspace-list-";
+  const rowPrefix = "sidebar-workspace-row-";
+  for (const row of Array.from(document.querySelectorAll('[data-testid^="sidebar-project-row-"]'))) {
+    if (row.textContent?.trim() === "paseo-watch-bot") {
+      projects.add((row.getAttribute?.("data-testid") ?? "").slice(projectPrefix.length));
+      hidden.add(row);
     }
   }
-  if (botWorkspaceIds.size === 0) return;
-  const wsRows = document.querySelectorAll('[data-testid^="sidebar-workspace-row-"]');
-  for (let i = 0; i < wsRows.length; i += 1) {
-    const row = wsRows[i];
-    if (!row) continue;
-    const testId = (row as unknown as { getAttribute?: (n: string) => string | null }).getAttribute?.("data-testid") || "";
-    for (const wsId of botWorkspaceIds) {
-      if (wsId && testId.includes(wsId)) {
-        setAttrIfChanged(row, ATTR_HIDDEN_WS, "1");
-        break;
-      }
-    }
+  for (const row of Array.from(document.querySelectorAll('[data-testid^="sidebar-workspace-"]'))) {
+    const id = row.getAttribute?.("data-testid") ?? "";
+    if ((id.startsWith(listPrefix) && projects.has(id.slice(listPrefix.length))) ||
+        (id.startsWith(rowPrefix) && workspaceKeys.has(id.slice(rowPrefix.length)))) hidden.add(row);
   }
+  for (const node of Array.from(document.querySelectorAll(`[${ATTR_HIDDEN_WS}]`))) {
+    if (!hidden.has(node)) node.removeAttribute(ATTR_HIDDEN_WS);
+  }
+  for (const node of hidden) setAttrIfChanged(node, ATTR_HIDDEN_WS, "1");
 }
 
 function visibleWindowControls(): DomElement | null {
@@ -1718,13 +1686,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Hide the internal Duty Bot workspace & paseo-watch-bot project rows from Paseo's left sidebar list.
     `[${ATTR_HIDDEN_WS}="1"] { display: none !important; }`,
     // Replace the entire headerRow content uniformly on BOTH Duty Bot & Watch Queue pages so switching tabs causes zero visual shift.
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}),`,
-    `html[${ATTR_MODE}] :has(> #${BAR_ID}) > :not(#${BAR_ID}) { display: none !important; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}) { display: none !important; }`,
     `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; position: relative; -webkit-app-region: drag; app-region: drag; }`,
     `html[${ATTR_MODE}] #${BAR_ID}, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { position: relative; -webkit-app-region: drag; app-region: drag; user-select: none; }`,
     `html[${ATTR_MODE}] [${ATTR_HEADER}="1"]::before, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"]::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; -webkit-app-region: no-drag; app-region: no-drag; pointer-events: none; }`,
     `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] button, html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="button"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="tablist"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="tab"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] input, html[${ATTR_MODE}] [${ATTR_HEADER}="1"] a, html[${ATTR_MODE}] #${BAR_ID} button, html[${ATTR_MODE}] #${BAR_ID} [role="tablist"], html[${ATTR_MODE}] #${BAR_ID} [role="tab"], html[${ATTR_MODE}] #${BAR_ID} [role="button"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] button, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] [role="button"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] a, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] input, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-actions"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-actions"] *, html[${ATTR_MODE}] [data-testid="desktop-window-controls"], html[${ATTR_MODE}] [data-testid="desktop-window-controls"] *, #${HOST_MENU_ID}, #${HOST_MENU_ID} * { -webkit-app-region: no-drag; app-region: no-drag; }`,
-    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] [dir="auto"]:not(header *):not(button *):not([role="button"] *) { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
+    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; }`,
     `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; } }`,
@@ -1752,6 +1719,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); color: var(--pw-muted); }`,
     `html[${ATTR_WIDE}="1"] #${BAR_ID} [data-testid="paseo-watch-split-settings"]:not([hidden]) { display: flex !important; }`,
     `html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { padding-right: var(--pw-dock-padding-right, 12px) !important; }`,
+    // Unify desktop (>=640px) left header (both ScreenHeader and narrowed CompactWorkspaceHeader) and right dock header
+    // to Paseo's 36px desktop titlebar rail so top edges, bottom dividers and backgrounds align flush with zero floating gap.
+    `@media (min-width: 640px) {`,
+    `  html[${ATTR_MODE}] { --pw-desktop-header-height: 36px; }`,
+    `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding-top: 0 !important; padding-bottom: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; position: relative; -webkit-app-region: drag; app-region: drag; }`,
+    `  html[${ATTR_MODE}] [${ATTR_COMPACT_ROOT}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding: 0 !important; margin: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; }`,
+    `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] > [${ATTR_COMPACT_ROOT}="1"] { height: 100% !important; min-height: 0 !important; border-bottom: none !important; background-color: transparent !important; }`,
+    `  html[${ATTR_MODE}] [${ATTR_COMPACT_ROOT}="1"] > [${ATTR_HEADER}="1"] { height: 100% !important; min-height: 0 !important; padding-top: 0 !important; padding-bottom: 0 !important; padding-left: 12px !important; padding-right: 12px !important; border-bottom: none !important; background-color: transparent !important; box-sizing: border-box !important; }`,
+    `  html[${ATTR_MODE}] [data-testid="composer-dock-header"] [${ATTR_HEADER}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; }`,
+    `  html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; box-sizing: border-box !important; }`,
+    `}`,
     // On Duty Bot page: hide redundant desktop agent tab row without hiding CompactWorkspaceHeader on narrow windows, and hide right explorer pane unless split mode is active & hosting watch-queue-dock.
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] > div:first-child > :not([data-testid="composer-dock-header"]):not(:has(#${BAR_ID})):not(:has([data-testid="menu-button"])):not(:has([data-testid="workspace-header-title"])) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="workspace-explorer-sidebar"],`,
@@ -1998,7 +1976,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let lastAppliedDockIcon: "hide" | "show" = "hide";
   let mountedRow: DomElement | null = null;
   let taggedHeaderRow: DomElement | null = null;
+  let taggedCompactRoot: DomElement | null = null;
+  let taggedCompactShell: DomElement | null = null;
   let headerNeedsLookup = true;
+
   let appliedTheme: WebTopTabsTheme | undefined;
   let hostMenuEl: DomElement | null = null;
   let isRendering = false;
@@ -2012,7 +1993,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const restoreHeaderSiblings = () => {
     removeAttrIfPresent(taggedHeaderRow, ATTR_HEADER);
+    removeAttrIfPresent(taggedCompactRoot, ATTR_COMPACT_ROOT);
+    removeAttrIfPresent(taggedCompactShell, ATTR_COMPACT_SHELL);
     taggedHeaderRow = null;
+    taggedCompactRoot = null;
+    taggedCompactShell = null;
   };
 
   const syncHeaderSiblings = (headerRow: DomElement | null) => {
@@ -2022,6 +2007,42 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (!headerRow) return;
     setAttrIfChanged(headerRow, ATTR_HEADER, "1");
     taggedHeaderRow = headerRow;
+
+    const isInlineCompactHeader =
+      !headerRow.closest?.('[data-testid="composer-dock-header"]') &&
+      !headerRow.closest?.('[data-testid="floating-header"]');
+    let nextRoot: DomElement | null = null;
+    let nextShell: DomElement | null = null;
+    if (isInlineCompactHeader) {
+      const p1 = headerRow.parentElement;
+      if (
+        p1 &&
+        p1 !== document.body &&
+        p1 !== document.documentElement &&
+        p1.getBoundingClientRect().height <= 120
+      ) {
+        nextRoot = p1;
+        const p2 = p1.parentElement;
+        if (
+          p2 &&
+          p2 !== document.body &&
+          p2 !== document.documentElement &&
+          p2.getBoundingClientRect().height <= 120
+        ) {
+          nextShell = p2;
+        }
+      }
+    }
+    if (taggedCompactRoot && taggedCompactRoot !== nextRoot) {
+      removeAttrIfPresent(taggedCompactRoot, ATTR_COMPACT_ROOT);
+    }
+    if (taggedCompactShell && taggedCompactShell !== nextShell) {
+      removeAttrIfPresent(taggedCompactShell, ATTR_COMPACT_SHELL);
+    }
+    if (nextRoot) setAttrIfChanged(nextRoot, ATTR_COMPACT_ROOT, "1");
+    if (nextShell) setAttrIfChanged(nextShell, ATTR_COMPACT_SHELL, "1");
+    taggedCompactRoot = nextRoot;
+    taggedCompactShell = nextShell;
   };
 
   const closeHostMenu = () => {
@@ -2491,6 +2512,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     restoreHeaderSiblings();
     mountedRow = null;
     bar.remove();
+    for (const row of Array.from(document.querySelectorAll(`[${ATTR_HIDDEN_WS}]`))) row.removeAttribute(ATTR_HIDDEN_WS);
     styleEl.remove();
     publishMounted();
     if (window.__paseoWatchSharedTabs === manager) {
@@ -2509,7 +2531,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const rootEl = document.documentElement;
       const wsIds = new Set<string>();
       for (const entry of entries.values()) {
-        if (entry.botWorkspaceId) wsIds.add(entry.botWorkspaceId);
+        if (entry.botWorkspaceId && entry.serverId) wsIds.add(`${entry.serverId}:${entry.botWorkspaceId}`);
       }
       hideBotWorkspacesFromSidebar(wsIds);
 
@@ -2807,10 +2829,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
   // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
   const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
-  const attrHeaderAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"]';
+  const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
   const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"]';
   const anchors = `${headerAnchors},${sidebarRows}`;
-  const containsAnchor = (node: DomElement) => node.matches?.(anchors) || Boolean(node.querySelector?.(anchors));
+  const LEAF_CONTENT_TAGS = new Set(["SPAN", "P", "A", "CODE", "PRE", "LI", "SVG", "PATH", "IMG", "TEXTAREA", "INPUT", "BUTTON", "LABEL", "BR", "HR"]);
+  const containsAnchor = (node: DomElement) => {
+    if (!node || (typeof node.nodeType === "number" && node.nodeType !== 1)) return false;
+    if (node.matches?.(anchors)) return true;
+    if (node.tagName && LEAF_CONTENT_TAGS.has(node.tagName)) return false;
+    return Boolean(node.querySelector?.(anchors));
+  };
+
   let observer: { observe: (t: DomElement, o: { childList?: boolean; subtree?: boolean }) => void; disconnect: () => void } | null = null;
   if (window.MutationObserver && document.body) {
     observer = new window.MutationObserver((records?: DomMutationRecord[]) => {
@@ -2824,29 +2853,74 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         renderNow();
         return;
       }
-      const relevant = records?.some(({ target, type, addedNodes, removedNodes }) => {
-        if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID}`)) return false;
-        if (type === "attributes") {
-          if (!activeEntry) return false;
-          // Visibility and safe-area changes matter; native sibling styles do not:
-          // CSS owns their hiding, even when React replaces an entire style/class.
-          return target === mountedRow ||
-            target === observedSplitContainer ||
-            target === observedDockHeader ||
-            target.matches?.('[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]') ||
-            Boolean(target.contains?.(bar) && !isVisibleOnScreen(bar)) ||
-            Boolean(target.querySelector?.(attrHeaderAnchors));
+      let relevant = false;
+      if (records) {
+        for (let i = 0; i < records.length; i += 1) {
+          const { target, type, attributeName, addedNodes, removedNodes } = records[i]!;
+          if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID}`)) continue;
+          if (type === "attributes") {
+            if (attributeName === "data-testid" && (target.matches?.(sidebarRows) || target.getAttribute?.(ATTR_HIDDEN_WS))) {
+              relevant = true;
+              break;
+            }
+            if (!activeEntry) continue;
+            if (
+              target === mountedRow ||
+              target === observedSplitContainer ||
+              target === observedDockHeader ||
+              target.matches?.(chromeAttrTargets)
+            ) {
+              relevant = true;
+              break;
+            }
+            // Only re-check bar visibility when a visibility/inert attribute changes on an ancestor,
+            // or inline style hides an ancestor — never force getBoundingClientRect/querySelector on
+            // routine class/style churn across workspace-pane-main or chat items!
+            if (target.contains?.(bar)) {
+              const isVisAttr =
+                attributeName === "aria-hidden" ||
+                attributeName === "inert" ||
+                attributeName === "hidden";
+              const isInlineHide =
+                attributeName === "style" &&
+                (target.style?.display === "none" ||
+                  target.style?.visibility === "hidden" ||
+                  target.style?.opacity === "0");
+              if (isVisAttr || isInlineHide) {
+                relevant = true;
+                break;
+              }
+            }
+            continue;
+          }
+          if (target.closest?.('[data-testid^="sidebar-project-row-"]')) {
+            relevant = true;
+            break;
+          }
+          for (let j = 0; j < addedNodes.length; j += 1) {
+            const n = addedNodes[j]!;
+            if (containsAnchor(n)) {
+              relevant = true;
+              break;
+            }
+          }
+          if (relevant) break;
+          for (let j = 0; j < removedNodes.length; j += 1) {
+            const n = removedNodes[j]!;
+            if (containsAnchor(n)) {
+              relevant = true;
+              break;
+            }
+          }
+          if (relevant) break;
         }
-        // Inspect the changed nodes, never their workspace ancestor. Timeline/card
-        // childList updates are content updates, not a request to redo the layout.
-        return Array.from(addedNodes).some(containsAnchor) || Array.from(removedNodes).some(containsAnchor);
-      });
+      }
       if (!relevant) return;
       headerNeedsLookup = true;
       if (activeEntry && (!bar.isConnected || !mountedRow || !isVisibleOnScreen(mountedRow))) renderNow();
       else scheduleRender();
     });
-    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "inert", "hidden", "style", "class"] };
+    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["data-testid", "aria-hidden", "inert", "hidden", "style", "class"] };
     observer.observe(document.body, options);
     if (document.head) observer.observe(document.head, { childList: true });
   }

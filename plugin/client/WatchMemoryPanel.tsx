@@ -1,13 +1,34 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type TextStyle,
+  type ViewStyle,
+} from "react-native";
 import type { WatchMemoryCategory, WatchMemoryItem } from "../shared/contracts";
 import {
   MEMORY_CATEGORY_OPTIONS,
   formatRelativeTime,
   getMemoryCategoryLabel,
 } from "./watchTypes";
+import { ensureWatchCardStyles } from "./web";
+
+const NO_OUTLINE_WEB =
+  Platform.OS === "web"
+    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
+    : undefined;
+
+const WEB_PRE_WRAP =
+  Platform.OS === "web"
+    ? ({ whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-word" } as unknown as TextStyle)
+    : undefined;
 
 export interface WatchMemoryPanelProps {
   theme: PluginTheme;
@@ -37,6 +58,13 @@ export function WatchMemoryPanel({
   const [contentDraft, setContentDraft] = useState("");
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [focusedField, setFocusedField] = useState<"key" | "scope" | "content" | null>(null);
+  const formRef = useRef<unknown>(null);
+  const contentInputRef = useRef<unknown>(null);
+
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
 
   const resetForm = () => {
     setKeyDraft("");
@@ -77,19 +105,41 @@ export function WatchMemoryPanel({
     setScopeDraft(item.scope ?? "");
     setContentDraft(item.content);
     setFormError(null);
+    if (Platform.OS === "web") {
+      requestAnimationFrame(() => {
+        const box = formRef.current as { scrollIntoView?: (opts: { behavior?: string; block?: string }) => void } | null;
+        box?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+        const input = contentInputRef.current as { focus?: (opts?: { preventScroll?: boolean }) => void } | null;
+        input?.focus?.({ preventScroll: true });
+      });
+    }
   };
 
+  const lineCount = contentDraft ? contentDraft.split(/\r?\n/).length : 0;
+
   return (
-    <View style={styles.root}>
+    <View testID="pw-mem-root" style={styles.root}>
       <View
+        ref={formRef as never}
         style={[
           styles.formBox,
           {
             backgroundColor: theme.colors.surface1,
-            borderColor: theme.colors.border,
+            borderColor: editingKey ? theme.colors.accent : theme.colors.border,
           },
         ]}
       >
+        {editingKey ? (
+          <View style={styles.editingHeader}>
+            <Text style={[styles.editingLabel, { color: theme.colors.accent }]} numberOfLines={1}>
+              正在编辑记忆：{editingKey}
+            </Text>
+            <Text style={[styles.metaCount, { color: theme.colors.foregroundMuted }]}>
+              {contentDraft.length} 字{lineCount > 1 ? ` · ${lineCount} 行` : ""}
+            </Text>
+          </View>
+        ) : null}
+
         <View style={styles.chipRow}>
           {MEMORY_CATEGORY_OPTIONS.map((opt) => {
             const active = categoryDraft === opt.key;
@@ -100,6 +150,7 @@ export function WatchMemoryPanel({
                 onPress={() => setCategoryDraft(opt.key)}
                 style={[
                   styles.chip,
+                  NO_OUTLINE_WEB,
                   {
                     backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
                     borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -129,6 +180,8 @@ export function WatchMemoryPanel({
               setKeyDraft(text);
               setFormError(null);
             }}
+            onFocus={() => setFocusedField("key")}
+            onBlur={() => setFocusedField((prev) => (prev === "key" ? null : prev))}
             placeholder={
               categoryDraft === "goal"
                 ? "标识 key（如 goal.paseo-watch）"
@@ -138,16 +191,20 @@ export function WatchMemoryPanel({
             style={[
               styles.input,
               styles.keyInput,
+              NO_OUTLINE_WEB,
               {
                 color: theme.colors.foreground,
                 backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
+                borderColor:
+                  focusedField === "key" ? theme.colors.accent : theme.colors.border,
               },
             ]}
           />
           <TextInput
             value={scopeDraft}
             onChangeText={setScopeDraft}
+            onFocus={() => setFocusedField("scope")}
+            onBlur={() => setFocusedField((prev) => (prev === "scope" ? null : prev))}
             placeholder={
               categoryDraft === "goal"
                 ? "所属项目/工作区（如 paseo-watch）"
@@ -157,36 +214,44 @@ export function WatchMemoryPanel({
             style={[
               styles.input,
               styles.scopeInput,
+              NO_OUTLINE_WEB,
               {
                 color: theme.colors.foreground,
                 backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
+                borderColor:
+                  focusedField === "scope" ? theme.colors.accent : theme.colors.border,
               },
             ]}
           />
         </View>
 
         <TextInput
+          ref={contentInputRef as never}
           value={contentDraft}
           onChangeText={(text) => {
             setContentDraft(text);
             setFormError(null);
           }}
+          onFocus={() => setFocusedField("content")}
+          onBlur={() => setFocusedField((prev) => (prev === "content" ? null : prev))}
           multiline
+          numberOfLines={5}
           placeholder={
             categoryDraft === "goal"
               ? "填写该项目或阶段的明确任务目标，启用自动转发后观星 Bot 将以此为指挥与推进依据…"
-              : "写入你的偏好、项目任务目标、主机约定或长期事项（Bot 重建后也会自动带入）…"
+              : "写入你的偏好、项目任务目标、主机约定或长期事项（支持多行，Bot 重建后自动带入）…"
           }
           placeholderTextColor={theme.colors.foregroundMuted}
           textAlignVertical="top"
           style={[
             styles.input,
             styles.contentInput,
+            NO_OUTLINE_WEB,
             {
               color: theme.colors.foreground,
               backgroundColor: theme.colors.surface0,
-              borderColor: theme.colors.border,
+              borderColor:
+                focusedField === "content" ? theme.colors.accent : theme.colors.border,
             },
           ]}
         />
@@ -204,6 +269,8 @@ export function WatchMemoryPanel({
               onPress={resetForm}
               style={[
                 styles.actionBtn,
+                styles.cancelBtn,
+                NO_OUTLINE_WEB,
                 {
                   backgroundColor: theme.colors.surface0,
                   borderColor: theme.colors.border,
@@ -224,6 +291,7 @@ export function WatchMemoryPanel({
             }}
             style={[
               styles.actionBtn,
+              NO_OUTLINE_WEB,
               {
                 backgroundColor: theme.colors.accent,
                 borderColor: theme.colors.accent,
@@ -262,15 +330,16 @@ export function WatchMemoryPanel({
           {memories.map((item) => {
             const busy = deletingId === item.id;
             const rel = formatRelativeTime(item.updatedAt);
+            const isEditing = editingKey === item.key;
             return (
               <View
                 key={item.id}
+                testID={isEditing ? "pw-mem-card-editing" : "pw-mem-card"}
                 style={[
                   styles.itemCard,
                   {
                     backgroundColor: theme.colors.surface1,
-                    borderColor:
-                      editingKey === item.key ? theme.colors.accent : theme.colors.border,
+                    borderColor: isEditing ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
               >
@@ -323,39 +392,47 @@ export function WatchMemoryPanel({
                     ) : null}
                   </View>
 
-                  <View style={styles.itemActions}>
+                  <View style={styles.itemMetaRight}>
                     {rel ? (
                       <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>
                         {rel}
                       </Text>
                     ) : null}
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`编辑记忆 ${item.key}`}
-                      onPress={() => startEdit(item)}
-                      style={styles.iconBtn}
-                    >
-                      <Icon name="Pencil" size={12} color={theme.colors.foregroundMuted} />
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`删除记忆 ${item.key}`}
-                      disabled={busy}
-                      onPress={() => {
-                        void onDelete(item);
-                      }}
-                      style={[styles.iconBtn, { opacity: busy ? 0.45 : 1 }]}
-                    >
-                      {busy ? (
-                        <ActivityIndicator size="small" color={theme.colors.statusDanger} />
-                      ) : (
-                        <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
-                      )}
-                    </Pressable>
+                    <View testID="pw-mem-actions" style={styles.itemActions}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`编辑记忆 ${item.key}`}
+                        onPress={() => startEdit(item)}
+                        style={[styles.iconBtn, NO_OUTLINE_WEB]}
+                      >
+                        <Icon name="Pencil" size={12} color={theme.colors.foregroundMuted} />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`删除记忆 ${item.key}`}
+                        disabled={busy}
+                        onPress={() => {
+                          void onDelete(item);
+                        }}
+                        style={[styles.iconBtn, NO_OUTLINE_WEB, { opacity: busy ? 0.45 : 1 }]}
+                      >
+                        {busy ? (
+                          <ActivityIndicator size="small" color={theme.colors.statusDanger} />
+                        ) : (
+                          <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
+                        )}
+                      </Pressable>
+                    </View>
                   </View>
                 </View>
 
-                <Text style={[styles.itemContent, { color: theme.colors.foreground }]}>
+                <Text
+                  style={[
+                    styles.itemContent,
+                    WEB_PRE_WRAP,
+                    { color: theme.colors.foreground },
+                  ]}
+                >
                   {item.content}
                 </Text>
               </View>
@@ -373,8 +450,24 @@ const styles = StyleSheet.create({
   },
   formBox: {
     borderWidth: 1,
-    padding: 10,
+    padding: 12,
+    gap: 9,
+  },
+  editingHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 8,
+  },
+  editingLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+    flex: 1,
+    minWidth: 0,
+  },
+  metaCount: {
+    fontSize: 11.5,
+    flexShrink: 0,
   },
   chipRow: {
     flexDirection: "row",
@@ -401,9 +494,9 @@ const styles = StyleSheet.create({
   },
   input: {
     borderWidth: 1,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    fontSize: 12.5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 13,
   },
   keyInput: {
     flex: 1,
@@ -414,48 +507,55 @@ const styles = StyleSheet.create({
     minWidth: 120,
   },
   contentInput: {
-    minHeight: 60,
-    lineHeight: 18,
+    minHeight: 112,
+    maxHeight: 280,
+    lineHeight: 20,
+    paddingVertical: 9,
   },
   errorText: {
     fontSize: 12,
   },
   formActions: {
     flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
     width: "100%",
     gap: 8,
   },
+  cancelBtn: {
+    flexShrink: 0,
+  },
   actionBtn: {
-    flex: 1,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
     gap: 5,
     borderWidth: 1,
     minHeight: 34,
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingVertical: 7,
   },
   actionBtnText: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: "600",
   },
   emptyBox: {
     borderWidth: 1,
-    padding: 10,
+    padding: 12,
   },
   emptyText: {
-    fontSize: 12,
-    lineHeight: 17,
+    fontSize: 12.5,
+    lineHeight: 18,
   },
   list: {
     gap: 6,
   },
   itemCard: {
     borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 6,
   },
   itemHeader: {
     flexDirection: "row",
@@ -481,7 +581,7 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   itemKey: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: "600",
     flexShrink: 1,
   },
@@ -490,22 +590,28 @@ const styles = StyleSheet.create({
     paddingHorizontal: 5,
     paddingVertical: 1,
     borderWidth: 1,
-    maxWidth: 110,
+    maxWidth: 120,
+  },
+  itemMetaRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
   },
   itemActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
     flexShrink: 0,
   },
   timeText: {
     fontSize: 11,
   },
   iconBtn: {
-    padding: 3,
+    padding: 4,
   },
   itemContent: {
     fontSize: 12.5,
-    lineHeight: 18,
+    lineHeight: 19,
   },
 });

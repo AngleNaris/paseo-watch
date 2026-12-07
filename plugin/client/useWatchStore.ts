@@ -256,7 +256,8 @@ export function useWatchStore(hostId: string) {
 
   const stateQuery = useQuery({
     queryKey,
-    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: true }), signal),
+    // WatchQueuePanel never reads state.providers (the Bot modal & Settings screen fetch providers on demand).
+    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: false }), signal),
     staleTime: 10_000,
     structuralSharing: watchSnapshotSharing(hostId),
   });

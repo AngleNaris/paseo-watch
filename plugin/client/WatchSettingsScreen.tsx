@@ -16,21 +16,45 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type ViewStyle,
+} from "react-native";
 import {
   deleteMemoryRpc,
+  getBotSettingsRpc,
   getWatchStateRpc,
+  saveBotPersonaRpc,
+  saveDispatchPoolRpc,
   updateBotConfigRpc,
   upsertMemoryRpc,
   watchSettings,
+  type DispatchPool,
   type WatchMemoryCategory,
   type WatchMemoryItem,
   type WatchSettings,
 } from "../shared/contracts";
+import {
+  DispatchPoolEditor,
+  type DispatchPoolHostChoice,
+} from "./DispatchPoolEditor";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import { dispatchPoolsEqual, normalizeDispatchPool } from "./dispatchPoolModel";
 import { watchStateQueryKey } from "./useWatchStore";
 import { extractErrorMessage } from "./watchTypes";
+import { ensureWatchCardStyles } from "./web";
+
+const NO_OUTLINE_WEB =
+  Platform.OS === "web"
+    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
+    : undefined;
 
 function pickSafeDefaultMode(modes: ReadonlyArray<{ id: string }>): string {
   const safePreferred = modes.find((m) => m.id === "auto" || m.id === "default");
@@ -65,25 +89,102 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   const toast = useToast();
   const queryClient = useQueryClient();
   const getWatchState = useRpc(getWatchStateRpc);
+  const getBotSettings = useRpc(getBotSettingsRpc);
+  const saveBotPersona = useRpc(saveBotPersonaRpc);
+  const saveDispatchPool = useRpc(saveDispatchPoolRpc);
   const updateBotConfig = useRpc(updateBotConfigRpc);
   const upsertMemory = useRpc(upsertMemoryRpc);
   const deleteMemory = useRpc(deleteMemoryRpc);
 
-  const providersQuery = useQuery({
-    queryKey: ["paseo-watch", "settings-providers", host.id],
-    queryFn: () => getWatchState({ includeProviders: true }),
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
+
+  // Fast initial load of effective persona & saved dispatch pool (no provider probe delay).
+  const botSettingsQuery = useQuery({
+    queryKey: ["paseo-watch", "bot-settings", host.id],
+    queryFn: () => getBotSettings({}),
+    staleTime: 15_000,
+  });
+
+  // Catalog host selector (defaults to null = local host).
+  const [catalogServerId, setCatalogServerId] = useState<string | null>(null);
+
+  // Full provider/model/thinkingOptions catalog for dispatch pool (and local bot model options).
+  const catalogQuery = useQuery({
+    queryKey: ["paseo-watch", "bot-settings-catalog", host.id, catalogServerId ?? "__local__"],
+    queryFn: () =>
+      getBotSettings({
+        includeProviders: true,
+        ...(catalogServerId ? { serverId: catalogServerId } : {}),
+      }),
     staleTime: 30_000,
   });
 
+  // Always keep local host providers available for Bot's own Provider/Model dropdowns.
+  const localCatalogQuery = useQuery({
+    queryKey: ["paseo-watch", "bot-settings-catalog", host.id, "__local__"],
+    queryFn: () => getBotSettings({ includeProviders: true }),
+    staleTime: 30_000,
+  });
+
+  // Lightweight state snapshot for memories & known remote hosts list.
+  const watchStateQuery = useQuery({
+    queryKey: ["paseo-watch", "settings-watch-state", host.id],
+    queryFn: () => getWatchState({ includeProviders: false }),
+    staleTime: 20_000,
+  });
+
+  // Host settings form state
   const [draft, setDraft] = useState<WatchSettings | null>(null);
   const [maxEventsText, setMaxEventsText] = useState("120");
   const [autoArchiveText, setAutoArchiveText] = useState("30");
   const [extraMediaDirsText, setExtraMediaDirsText] = useState("");
+  const [mediaDirsFocused, setMediaDirsFocused] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
+
+  // Persona editor state (backed by watch.get-bot-settings + watch.save-bot-persona)
+  const [personaInitialized, setPersonaInitialized] = useState(false);
+  const [savedPersona, setSavedPersona] = useState("");
+  const [personaDraft, setPersonaDraft] = useState("");
+  const [personaFocused, setPersonaFocused] = useState(false);
+  const [savingPersona, setSavingPersona] = useState(false);
+  const [personaError, setPersonaError] = useState<string | null>(null);
+  const [personaFeedback, setPersonaFeedback] = useState<string | null>(null);
+  const personaDirtyRef = useRef(false);
+
+  // Dispatch pool editor state (backed by watch.get-bot-settings + watch.save-dispatch-pool)
+  const [poolInitialized, setPoolInitialized] = useState(false);
+  const [savedPool, setSavedPool] = useState<DispatchPool>([]);
+  const [poolDraft, setPoolDraft] = useState<DispatchPool>([]);
+  const [savingPool, setSavingPool] = useState(false);
+  const [poolError, setPoolError] = useState<string | null>(null);
+  const [poolFeedback, setPoolFeedback] = useState<string | null>(null);
+  const poolDirtyRef = useRef(false);
+
+  // Memory state
   const [savingMemory, setSavingMemory] = useState(false);
   const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
 
+  const personaDirty = personaInitialized && personaDraft !== savedPersona;
+  personaDirtyRef.current = personaDirty;
+
+  const poolDirty = poolInitialized && !dispatchPoolsEqual(poolDraft, savedPool);
+  poolDirtyRef.current = poolDirty;
+
+  // Reset local editor baselines when switching host.
+  useEffect(() => {
+    setCatalogServerId(null);
+    setPersonaInitialized(false);
+    setPoolInitialized(false);
+    setPersonaError(null);
+    setPersonaFeedback(null);
+    setPoolError(null);
+    setPoolFeedback(null);
+  }, [host.id]);
+
+  // Sync host settings draft.
   useEffect(() => {
     if (settings.status === "ready") {
       setDraft(settings.values);
@@ -93,10 +194,48 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     }
   }, [settings.status, settings.status === "ready" ? settings.revision : ""]);
 
-  const providers = providersQuery.data?.providers ?? [];
+  // Async persona & pool initialization + safe background refresh (never clobber active drafts).
+  const latestBotSettings = botSettingsQuery.data ?? catalogQuery.data;
+  useEffect(() => {
+    if (!latestBotSettings) return;
+    if (!personaInitialized || !personaDirtyRef.current) {
+      setSavedPersona(latestBotSettings.persona);
+      setPersonaDraft(latestBotSettings.persona);
+      setPersonaInitialized(true);
+    } else {
+      setSavedPersona(latestBotSettings.persona);
+    }
+    if (!poolInitialized || !poolDirtyRef.current) {
+      setSavedPool(latestBotSettings.pool);
+      setPoolDraft(latestBotSettings.pool);
+      setPoolInitialized(true);
+    } else {
+      setSavedPool(latestBotSettings.pool);
+    }
+  }, [latestBotSettings, personaInitialized, poolInitialized]);
+
+  const localProviders = localCatalogQuery.data?.providers ?? [];
+  const catalogProviders = catalogQuery.data?.providers ?? localProviders;
+
+  const hostChoices = useMemo<DispatchPoolHostChoice[]>(() => {
+    const hosts = watchStateQuery.data?.counts.hosts ?? [];
+    if (hosts.length <= 1) return [];
+    const list: DispatchPoolHostChoice[] = [
+      {
+        serverId: null,
+        label: watchStateQuery.data?.localHostLabel || host.label || "本机",
+      },
+    ];
+    for (const h of hosts) {
+      if (h.authoritative) continue;
+      if (list.some((item) => item.serverId === h.serverId)) continue;
+      list.push({ serverId: h.serverId, label: h.hostLabel || h.serverId });
+    }
+    return list;
+  }, [host.label, watchStateQuery.data?.counts.hosts, watchStateQuery.data?.localHostLabel]);
 
   const providerOptions = useMemo(() => {
-    const list = providers.map((p) => ({
+    const list = localProviders.map((p) => ({
       value: p.id,
       label: p.available ? p.label : `${p.label} (不可用)`,
     }));
@@ -107,11 +246,11 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
       list.push({ value: "codex", label: "codex" });
     }
     return list;
-  }, [draft?.botProvider, providers]);
+  }, [draft?.botProvider, localProviders]);
 
   const selectedProvider = useMemo(
-    () => providers.find((p) => p.id === draft?.botProvider),
-    [draft?.botProvider, providers],
+    () => localProviders.find((p) => p.id === draft?.botProvider),
+    [draft?.botProvider, localProviders],
   );
 
   const modelOptions = useMemo(() => {
@@ -193,6 +332,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             }}
             style={[
               styles.button,
+              NO_OUTLINE_WEB,
               {
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.border,
@@ -212,6 +352,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             }}
             style={[
               styles.button,
+              NO_OUTLINE_WEB,
               {
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.statusDanger,
@@ -233,13 +374,88 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   const revision = settings.revision;
 
   const parsedExtraDirs = parseExtraMediaDirs(extraMediaDirsText);
-  const isDirty =
-    JSON.stringify(currentDraft) !== JSON.stringify(savedValues) ||
+  // Host-settings dirty check deliberately excludes botPersona (saved via saveBotPersonaRpc).
+  const isHostSettingsDirty =
+    JSON.stringify({ ...currentDraft, botPersona: savedValues.botPersona }) !==
+      JSON.stringify(savedValues) ||
     maxEventsText.trim() !== String(savedValues.maxEvents) ||
     autoArchiveText.trim() !== String(savedValues.completedAutoArchiveMinutes ?? 30) ||
     JSON.stringify(parsedExtraDirs) !== JSON.stringify(savedValues.mediaExtraAllowedDirs ?? []);
 
-  async function handleSave() {
+  async function handleSavePersona(recreateBot: boolean) {
+    setPersonaError(null);
+    setPersonaFeedback(null);
+    setSavingPersona(true);
+    try {
+      const res = await saveBotPersona({
+        persona: personaDraft,
+        recreateBot,
+      });
+      if (!res.ok) {
+        const msg = res.error ?? "保存人格设定失败";
+        setPersonaError(msg);
+        toast.error(msg);
+        // Re-read effective persona per contract (persistence may have succeeded even if recreate failed).
+        try {
+          const latest = await getBotSettings({});
+          setSavedPersona(latest.persona);
+          setPersonaDraft(latest.persona);
+          setPersonaInitialized(true);
+        } catch {
+          // Keep current draft if re-read fails.
+        }
+        return;
+      }
+      const persisted = res.botStatus.persona ?? personaDraft;
+      setSavedPersona(persisted);
+      setPersonaDraft(persisted);
+      setPersonaInitialized(true);
+      const msg = recreateBot ? "人格设定已保存并重建观星 Bot" : "人格设定已保存";
+      setPersonaFeedback(msg);
+      toast.show(msg, { variant: "success" });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["paseo-watch", "bot-settings", host.id] }),
+        queryClient.invalidateQueries({ queryKey: watchStateQueryKey(host.id, true) }),
+        queryClient.invalidateQueries({ queryKey: watchStateQueryKey(host.id, false) }),
+      ]);
+    } catch (err) {
+      const msg = extractErrorMessage(err, "保存人格设定失败");
+      setPersonaError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingPersona(false);
+    }
+  }
+
+  async function handleSaveDispatchPool() {
+    setPoolError(null);
+    setPoolFeedback(null);
+    setSavingPool(true);
+    try {
+      const normalized = normalizeDispatchPool(poolDraft, catalogProviders);
+      const res = await saveDispatchPool({ pool: normalized });
+      setSavedPool(res.pool);
+      setPoolDraft(res.pool);
+      setPoolInitialized(true);
+      setPoolFeedback("派发模型池已保存");
+      toast.show("派发模型池已保存", { variant: "success" });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["paseo-watch", "bot-settings", host.id] }),
+        queryClient.invalidateQueries({
+          queryKey: ["paseo-watch", "bot-settings-catalog", host.id],
+        }),
+      ]);
+    } catch (err) {
+      // Preserve draft on save failure per contract.
+      const msg = extractErrorMessage(err, "保存派发模型池失败");
+      setPoolError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingPool(false);
+    }
+  }
+
+  async function handleSaveHostSettings() {
     setValidationError(null);
     setSavedFeedback(null);
 
@@ -255,23 +471,24 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
       return;
     }
 
+    // Preserve original settings.values.botPersona verbatim per contract.
     const nextValues: WatchSettings = {
       ...currentDraft,
+      botPersona: savedValues.botPersona,
       maxEvents: parsedMax,
       completedAutoArchiveMinutes: parsedArchive,
       mediaExtraAllowedDirs: parseExtraMediaDirs(extraMediaDirsText),
     };
 
-    const botChanged =
+    const botModelChanged =
       nextValues.botProvider !== savedValues.botProvider ||
       nextValues.botModel !== savedValues.botModel ||
       nextValues.botModeId !== savedValues.botModeId ||
-      nextValues.botThinkingOptionId !== savedValues.botThinkingOptionId ||
-      nextValues.botPersona !== savedValues.botPersona;
+      nextValues.botThinkingOptionId !== savedValues.botThinkingOptionId;
 
     const ok = await settings.save(nextValues, revision);
     if (ok) {
-      if (botChanged) {
+      if (botModelChanged) {
         try {
           const res = await updateBotConfig({
             provider: nextValues.botProvider,
@@ -292,8 +509,8 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           return;
         }
       }
-      setSavedFeedback(botChanged ? "设置已保存，观星 Bot 已按新配置重建" : "设置已保存");
-      toast.show(botChanged ? "观星台设置已保存，观星 Bot 已更新" : "观星台设置已保存", {
+      setSavedFeedback(botModelChanged ? "设置已保存，观星 Bot 已按新配置重建" : "设置已保存");
+      toast.show(botModelChanged ? "观星台设置已保存，观星 Bot 已更新" : "观星台设置已保存", {
         variant: "success",
       });
     }
@@ -311,7 +528,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
 
   async function refreshMemoryQueries() {
     await Promise.all([
-      providersQuery.refetch(),
+      watchStateQuery.refetch(),
       queryClient.invalidateQueries({ queryKey: watchStateQueryKey(host.id, true) }),
       queryClient.invalidateQueries({ queryKey: watchStateQueryKey(host.id, false) }),
     ]);
@@ -360,14 +577,317 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     }
   }
 
+  const personaLineCount = personaDraft ? personaDraft.split(/\r?\n/).length : 0;
+
   return (
     <ScrollView
+      testID="pw-settings-root"
       style={[styles.root, { backgroundColor: theme.colors.surface0 }]}
       contentContainerStyle={[
         styles.content,
-        { padding: layout.compact ? 16 : 24 },
+        { padding: layout.compact ? 14 : 24 },
       ]}
     >
+      {/* 1. Dedicated Multi-Line Bot Persona Section */}
+      <SettingsSection title="观星 Bot 人格设定">
+        <View
+          testID="pw-persona-card"
+          style={[
+            styles.customCard,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.cardHeaderRow}>
+            <View style={styles.cardHeaderTitleWrap}>
+              <Text style={[styles.cardTitle, { color: theme.colors.foreground }]}>
+                人格与自定义系统提示词
+              </Text>
+              <Text style={[styles.cardHint, { color: theme.colors.foregroundMuted }]}>
+                支持多行长文与换行；仅保存将在下次重建生效，点击「保存并立即应用」会立即重建观星 Bot。
+              </Text>
+            </View>
+            {personaInitialized ? (
+              <Text style={[styles.metaStats, { color: theme.colors.foregroundMuted }]}>
+                {personaDraft.length} 字{personaLineCount > 1 ? ` · ${personaLineCount} 行` : ""}
+              </Text>
+            ) : null}
+          </View>
+
+          {!personaInitialized && botSettingsQuery.isLoading ? (
+            <View style={styles.inlineLoading}>
+              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+              <Text style={[styles.cardHint, { color: theme.colors.foregroundMuted }]}>
+                正在读取当前生效的人格设定…
+              </Text>
+            </View>
+          ) : (
+            <TextInput
+              testID="pw-persona-textarea"
+              accessibilityLabel="观星 Bot 人格与自定义系统提示词"
+              value={personaDraft}
+              onChangeText={(text) => {
+                setPersonaDraft(text);
+                setPersonaError(null);
+                setPersonaFeedback(null);
+              }}
+              onFocus={() => setPersonaFocused(true)}
+              onBlur={() => setPersonaFocused(false)}
+              multiline
+              numberOfLines={8}
+              editable={!savingPersona}
+              placeholder="例如：用简短活泼的语气替我盯着各个对话；遇到权限审批或出错先帮我提炼重点，不要擅自改动无关文件…"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              textAlignVertical="top"
+              style={[
+                styles.personaTextarea,
+                NO_OUTLINE_WEB,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: personaFocused ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            />
+          )}
+
+          {botSettingsQuery.isError && !personaInitialized ? (
+            <Text style={[styles.feedbackText, { color: theme.colors.statusDanger }]}>
+              读取人格设定失败：{extractErrorMessage(botSettingsQuery.error, "请稍后重试")}
+            </Text>
+          ) : personaError ? (
+            <Text style={[styles.feedbackText, { color: theme.colors.statusDanger }]}>
+              {personaError}
+            </Text>
+          ) : personaFeedback ? (
+            <Text style={[styles.feedbackText, { color: theme.colors.statusSuccess }]}>
+              {personaFeedback}
+            </Text>
+          ) : null}
+
+          <View style={styles.cardActionRow}>
+            {personaDirty ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="撤销人格修改"
+                disabled={savingPersona}
+                onPress={() => {
+                  setPersonaDraft(savedPersona);
+                  setPersonaError(null);
+                  setPersonaFeedback(null);
+                }}
+                style={[
+                  styles.secondaryBtn,
+                  NO_OUTLINE_WEB,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: savingPersona ? 0.55 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.compactBtnText, { color: theme.colors.foregroundMuted }]}>
+                  撤销修改
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="仅保存人格设定"
+              disabled={savingPersona || !personaDirty}
+              onPress={() => {
+                void handleSavePersona(false);
+              }}
+              style={({ pressed }) => [
+                styles.primaryCompactBtn,
+                NO_OUTLINE_WEB,
+                {
+                  backgroundColor:
+                    personaDirty && !savingPersona ? theme.colors.accent : theme.colors.surface2,
+                  borderColor:
+                    personaDirty && !savingPersona ? theme.colors.accent : theme.colors.border,
+                  opacity: !personaDirty || savingPersona ? 0.55 : pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              {savingPersona ? (
+                <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+              ) : (
+                <Icon
+                  name="Check"
+                  size={13}
+                  color={
+                    personaDirty ? theme.colors.accentForeground : theme.colors.foregroundMuted
+                  }
+                />
+              )}
+              <Text
+                style={[
+                  styles.compactBtnText,
+                  {
+                    color: personaDirty
+                      ? theme.colors.accentForeground
+                      : theme.colors.foregroundMuted,
+                  },
+                ]}
+              >
+                保存人格
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="保存人格并立即应用"
+              disabled={savingPersona || !personaInitialized}
+              onPress={() => {
+                void handleSavePersona(true);
+              }}
+              style={({ pressed }) => [
+                styles.secondaryBtn,
+                NO_OUTLINE_WEB,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: savingPersona || !personaInitialized ? 0.55 : pressed ? 0.82 : 1,
+                },
+              ]}
+            >
+              <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+              <Text style={[styles.compactBtnText, { color: theme.colors.foreground }]}>
+                保存并立即应用
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </SettingsSection>
+
+      {/* 2. Bot Dispatch Pool (Provider / Model / Thinking Level) */}
+      <SettingsSection title="Bot 派发可选模型池">
+        <Text style={[styles.sectionNote, { color: theme.colors.foregroundMuted }]}>
+          约束观星 Bot 创建新 Agent 时的可选 Provider、模型与思考等级（本机、远端、项目对话与内部子代理共用）。
+        </Text>
+        <DispatchPoolEditor
+          theme={theme}
+          compact={layout.compact}
+          pool={poolDraft}
+          savedPool={savedPool}
+          providers={catalogProviders}
+          loadingCatalog={catalogQuery.isLoading || catalogQuery.isFetching}
+          catalogError={
+            catalogQuery.isError
+              ? extractErrorMessage(catalogQuery.error, "无法获取模型目录")
+              : null
+          }
+          saving={savingPool}
+          saveError={poolError}
+          savedFeedback={poolFeedback}
+          hostChoices={hostChoices}
+          catalogServerId={catalogServerId}
+          onChangeCatalogServerId={setCatalogServerId}
+          onRefreshCatalog={() => {
+            void catalogQuery.refetch();
+          }}
+          onChangePool={(next) => {
+            setPoolDraft(next);
+            setPoolError(null);
+            setPoolFeedback(null);
+          }}
+          onSave={() => {
+            void handleSaveDispatchPool();
+          }}
+          onDiscard={() => {
+            setPoolDraft(savedPool);
+            setPoolError(null);
+            setPoolFeedback(null);
+          }}
+        />
+      </SettingsSection>
+
+      {/* 3. Duty Bot Own Model & Automation Behavior */}
+      <SettingsSection title="观星 Bot 默认模型与行为">
+        <SettingsCard>
+          <SettingsSwitch
+            label="启用自动转发给 Bot"
+            hint="开启后自动将本机与远端主机的待关注消息转发给观星 Bot 处理，并结合「任务目标」记忆自主指挥与汇报；普通「回合完成」转交后将自动归入已处理，审批 / 提问 / 出错仍保留在待处理"
+            value={Boolean(currentDraft.autoForwardToBot)}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) => (prev ? { ...prev, autoForwardToBot: value } : prev));
+            }}
+          />
+          <SettingsSelect
+            label="默认 Provider"
+            hint="保存后会自动用新 Provider 重建观星 Bot；也可在待关注页右上角设定随时切换"
+            value={currentDraft.botProvider}
+            options={providerOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              const nextProvider = localProviders.find((p) => p.id === value);
+              setDraft((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      botProvider: value,
+                      botModel: "",
+                      botModeId: pickSafeDefaultMode(nextProvider?.modes ?? []),
+                      botThinkingOptionId: "",
+                    }
+                  : prev,
+              );
+            }}
+          />
+          <SettingsSelect
+            label="默认模型"
+            value={currentDraft.botModel}
+            options={modelOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) =>
+                prev ? { ...prev, botModel: value, botThinkingOptionId: "" } : prev,
+              );
+            }}
+          />
+          <SettingsSelect
+            label="默认权限模式"
+            value={currentDraft.botModeId}
+            options={modeOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) => (prev ? { ...prev, botModeId: value } : prev));
+            }}
+          />
+          <SettingsSelect
+            label="默认思考强度"
+            value={currentDraft.botThinkingOptionId}
+            options={thinkingOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) => (prev ? { ...prev, botThinkingOptionId: value } : prev));
+            }}
+          />
+          <SettingsSelect
+            label="Bot 派发子代理默认权限"
+            hint="Bot 通过 watch_dispatch_new_agent 新建会话/子代理时默认应用（保存即生效，无需重建 Bot）"
+            value={currentDraft.dispatchModeId ?? "default"}
+            options={dispatchModeOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              setSavedFeedback(null);
+              setDraft((prev) => (prev ? { ...prev, dispatchModeId: value } : prev));
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* 4. Event Monitoring & Notification Filtering */}
       <SettingsSection title="事件监控与通知过滤">
         <SettingsCard>
           <SettingsSwitch
@@ -450,103 +970,12 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="观星 Bot 人格与默认模型">
-        <SettingsCard>
-          <SettingsSwitch
-            label="启用自动转发给 Bot"
-            hint="开启后自动将本机与远端主机的待关注消息转发给观星 Bot 处理，并结合「任务目标」记忆自主指挥与汇报；普通「回合完成」转交后将自动归入已处理，审批 / 提问 / 出错仍保留在待处理"
-            value={Boolean(currentDraft.autoForwardToBot)}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              setDraft((prev) => (prev ? { ...prev, autoForwardToBot: value } : prev));
-            }}
-          />
-          <SettingsInput
-            key={`${revision}-persona`}
-            label="观星 Bot 人格 / 自定义系统提示词"
-            hint="注入原生观星 Bot 的系统提示词（也可在右侧待关注面板随时点设定按钮修改并立即重建会话）"
-            initialValue={currentDraft.botPersona ?? ""}
-            disabled={settings.saving}
-            onChangeText={(text) => {
-              setSavedFeedback(null);
-              setDraft((prev) => (prev ? { ...prev, botPersona: text } : prev));
-            }}
-            placeholder="例如：用简短活泼的语气替我盯着各个对话，发现需要审批或出错时先帮我提炼重点…"
-          />
-          <SettingsSelect
-            label="默认 Provider"
-            hint="保存后会自动用新 Provider 重建观星 Bot；也可在待关注页右上角设定随时切换"
-            value={currentDraft.botProvider}
-            options={providerOptions}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              const nextProvider = providers.find((p) => p.id === value);
-              setDraft((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      botProvider: value,
-                      botModel: "",
-                      botModeId: pickSafeDefaultMode(nextProvider?.modes ?? []),
-                      botThinkingOptionId: "",
-                    }
-                  : prev,
-              );
-            }}
-          />
-          <SettingsSelect
-            label="默认模型"
-            value={currentDraft.botModel}
-            options={modelOptions}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              setDraft((prev) =>
-                prev ? { ...prev, botModel: value, botThinkingOptionId: "" } : prev,
-              );
-            }}
-          />
-          <SettingsSelect
-            label="默认权限模式"
-            value={currentDraft.botModeId}
-            options={modeOptions}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              setDraft((prev) => (prev ? { ...prev, botModeId: value } : prev));
-            }}
-          />
-          <SettingsSelect
-            label="默认思考强度"
-            value={currentDraft.botThinkingOptionId}
-            options={thinkingOptions}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              setDraft((prev) => (prev ? { ...prev, botThinkingOptionId: value } : prev));
-            }}
-          />
-          <SettingsSelect
-            label="Bot 派发子代理默认权限"
-            hint="Bot 通过 watch_dispatch_new_agent 新建会话/子代理时默认应用（兼容映射 auto / acceptEdits / plan / full-access，保存即生效，无需重建 Bot）"
-            value={currentDraft.dispatchModeId ?? "default"}
-            options={dispatchModeOptions}
-            disabled={settings.saving}
-            onValueChange={(value) => {
-              setSavedFeedback(null);
-              setDraft((prev) => (prev ? { ...prev, dispatchModeId: value } : prev));
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
+      {/* 5. Media Preview Access Scope */}
       <SettingsSection title="媒体预览文件访问范围">
         <SettingsCard>
           <SettingsSwitch
             label="允许预览工作区外文件"
-            hint="默认关闭：仅允许预览对应会话工作目录及下方额外目录内的本机图片、音视频与 PDF（参照 FanFrame 安全范围）"
+            hint="默认关闭：仅允许预览对应会话工作目录及下方额外目录内的本机图片、音视频与 PDF"
             value={Boolean(currentDraft.mediaAllowAllPaths)}
             disabled={settings.saving}
             onValueChange={(value) => {
@@ -554,19 +983,40 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
               setDraft((prev) => (prev ? { ...prev, mediaAllowAllPaths: value } : prev));
             }}
           />
-          <SettingsInput
-            key={`${revision}-media-dirs`}
-            label="额外允许预览的本机目录"
-            hint="当上方开关关闭时生效；每行或用分号 ; 分隔一个绝对目录路径"
-            initialValue={extraMediaDirsText}
-            disabled={settings.saving || Boolean(currentDraft.mediaAllowAllPaths)}
-            onChangeText={(text) => {
-              setSavedFeedback(null);
-              setValidationError(null);
-              setExtraMediaDirsText(text);
-            }}
-            placeholder="例如：D:\Pictures 或 /Users/alice/exports"
-          />
+          <View style={[styles.mediaDirsBlock, { borderTopColor: theme.colors.border }]}>
+            <Text style={[styles.cardTitle, { color: theme.colors.foreground }]}>
+              额外允许预览的本机目录
+            </Text>
+            <Text style={[styles.cardHint, { color: theme.colors.foregroundMuted }]}>
+              当上方开关关闭时生效；每行或用分号 ; 分隔一个绝对目录路径
+            </Text>
+            <TextInput
+              value={extraMediaDirsText}
+              onChangeText={(text) => {
+                setSavedFeedback(null);
+                setValidationError(null);
+                setExtraMediaDirsText(text);
+              }}
+              onFocus={() => setMediaDirsFocused(true)}
+              onBlur={() => setMediaDirsFocused(false)}
+              multiline
+              numberOfLines={3}
+              editable={!settings.saving && !Boolean(currentDraft.mediaAllowAllPaths)}
+              placeholder={"例如：\nD:\\Pictures\n/Users/alice/exports"}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              textAlignVertical="top"
+              style={[
+                styles.mediaDirsTextarea,
+                NO_OUTLINE_WEB,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: mediaDirsFocused ? theme.colors.accent : theme.colors.border,
+                  opacity: currentDraft.mediaAllowAllPaths ? 0.5 : 1,
+                },
+              ]}
+            />
+          </View>
         </SettingsCard>
       </SettingsSection>
 
@@ -588,18 +1038,23 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="保存观星台设置"
-          disabled={settings.saving || !isDirty}
+          disabled={settings.saving || !isHostSettingsDirty}
           onPress={() => {
-            void handleSave();
+            void handleSaveHostSettings();
           }}
           style={({ pressed }) => [
             styles.button,
+            NO_OUTLINE_WEB,
             {
               backgroundColor:
-                isDirty && !settings.saving ? theme.colors.accent : theme.colors.surface2,
+                isHostSettingsDirty && !settings.saving
+                  ? theme.colors.accent
+                  : theme.colors.surface2,
               borderColor:
-                isDirty && !settings.saving ? theme.colors.accent : theme.colors.border,
-              opacity: !isDirty || settings.saving ? 0.55 : pressed ? 0.85 : 1,
+                isHostSettingsDirty && !settings.saving
+                  ? theme.colors.accent
+                  : theme.colors.border,
+              opacity: !isHostSettingsDirty || settings.saving ? 0.55 : pressed ? 0.85 : 1,
             },
           ]}
         >
@@ -610,7 +1065,9 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
               name="Check"
               size={14}
               color={
-                isDirty ? theme.colors.accentForeground : theme.colors.foregroundMuted
+                isHostSettingsDirty
+                  ? theme.colors.accentForeground
+                  : theme.colors.foregroundMuted
               }
             />
           )}
@@ -618,17 +1075,30 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             style={[
               styles.buttonText,
               {
-                color: isDirty
+                color: isHostSettingsDirty
                   ? theme.colors.accentForeground
                   : theme.colors.foregroundMuted,
               },
             ]}
           >
-            保存设置
+            保存通用设置
           </Text>
         </Pressable>
       </View>
 
+      {/* 6. Persistent Bot Memory */}
+      <SettingsSection title="观星 Bot 持久化记忆">
+        <WatchMemoryPanel
+          theme={theme}
+          memories={watchStateQuery.data?.memories ?? []}
+          saving={savingMemory}
+          deletingId={deletingMemoryId}
+          onSave={handleSaveMemory}
+          onDelete={handleDeleteMemory}
+        />
+      </SettingsSection>
+
+      {/* 7. Low-frequency Tier 3 Reset */}
       <SettingsSection title="重置">
         <SettingsCard>
           <SettingsAction
@@ -641,17 +1111,6 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             }}
           />
         </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="观星 Bot 持久化记忆">
-        <WatchMemoryPanel
-          theme={theme}
-          memories={providersQuery.data?.memories ?? []}
-          saving={savingMemory}
-          deletingId={deletingMemoryId}
-          onSave={handleSaveMemory}
-          onDelete={handleDeleteMemory}
-        />
       </SettingsSection>
     </ScrollView>
   );
@@ -666,6 +1125,101 @@ const styles = StyleSheet.create({
     width: "100%",
     maxWidth: 860,
     alignSelf: "center",
+  },
+  sectionNote: {
+    fontSize: 12,
+    lineHeight: 18,
+    marginBottom: 8,
+  },
+  customCard: {
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  cardHeaderRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  cardHeaderTitleWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  cardTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  cardHint: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  metaStats: {
+    fontSize: 11.5,
+    flexShrink: 0,
+    paddingTop: 2,
+  },
+  inlineLoading: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 14,
+  },
+  personaTextarea: {
+    minHeight: 168,
+    maxHeight: 360,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+    lineHeight: 21,
+  },
+  mediaDirsBlock: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
+    borderTopWidth: 1,
+  },
+  mediaDirsTextarea: {
+    minHeight: 74,
+    maxHeight: 180,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 12.5,
+    lineHeight: 19,
+  },
+  cardActionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
+  },
+  primaryCompactBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    borderWidth: 1,
+    minHeight: 34,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+  },
+  secondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    borderWidth: 1,
+    minHeight: 34,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  compactBtnText: {
+    fontSize: 12.5,
+    fontWeight: "600",
   },
   errorContainer: {
     flex: 1,
@@ -686,7 +1240,8 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   feedbackText: {
-    fontSize: 13,
+    fontSize: 12.5,
+    lineHeight: 18,
   },
   footerRow: {
     flexDirection: "row",

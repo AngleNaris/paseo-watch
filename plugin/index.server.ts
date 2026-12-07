@@ -5,6 +5,7 @@ import {
   clearHandledRpc,
   dismissEventRpc,
   ensureNativeBotRpc,
+  getBotSettingsRpc,
   getWatchStateRpc,
   upsertMemoryRpc,
   deleteMemoryRpc,
@@ -13,6 +14,7 @@ import {
   resetBotSessionRpc,
   resolvePermissionRpc,
   saveBotPersonaRpc,
+  saveDispatchPoolRpc,
   sendBotMessageRpc,
   updateBotConfigRpc,
   watchEventsSubscription,
@@ -100,22 +102,31 @@ export default function contribute(server: PluginServerContext) {
   };
 
   let syncAttention: (() => void) | undefined;
+  let loadedSettings = false;
   const apply = (state: Awaited<ReturnType<typeof settings.read>>) => {
     if (state.status !== "ready") return;
     const old = store.config(values);
-    const oldPersona = values.botPersona;
+    const previousPersona = loadedSettings ? values.botPersona : store.state.botPersonaBase;
+    // Preserve a pre-upgrade override on first load and record the host text it overrides.
+    let personaPatch: { botPersonaOverride?: string | null } = {};
+    if (previousPersona !== undefined && previousPersona !== state.values.botPersona) {
+      personaPatch = { botPersonaOverride: null };
+    } else if (!loadedSettings && previousPersona === undefined && store.state.botPersonaOverride !== null) {
+      personaPatch = { botPersonaOverride: store.state.botPersonaOverride };
+    }
+    loadedSettings = true;
     const previouslyForwarding = values.autoForwardToBot;
     values = state.values;
     store.trim(values.maxEvents);
-    if (values.autoForwardToBot) store.archiveForwardedCompletions();
+    store.archiveForwardedCompletions();
     store.expireCompleted(values.completedAutoArchiveMinutes);
     if (!previouslyForwarding && values.autoForwardToBot) syncAttention?.();
     const current = store.config(values);
     if (
-      oldPersona !== values.botPersona ||
+      personaPatch.botPersonaOverride !== undefined ||
       Object.keys(old).some(k => old[k as keyof typeof old] !== current[k as keyof typeof old])
     ) {
-      store.botStatus(values, oldPersona !== values.botPersona ? { botPersonaOverride: null } : {});
+      store.botStatus(values, personaPatch);
     }
   };
 
@@ -147,7 +158,7 @@ export default function contribute(server: PluginServerContext) {
     void remoteHosts.syncAll(paseo).catch(err => console.warn("[paseo-watch] duty sync:", errorText(err)));
   };
   monitor.register(server, ready, api => { dutyApi = api; });
-  bot.register(server, observeDuty);
+  bot.register(server, observeDuty, ready);
   syncAttention = () => {
     const live = getLiveSession();
     const api = live?.paseo ?? dutyApi;
@@ -212,6 +223,22 @@ export default function contribute(server: PluginServerContext) {
     inFlightProviders = run;
     return run;
   };
+
+  server.handle(getBotSettingsRpc, async ({ includeProviders, serverId }, { paseo }) => {
+    await ready;
+    let options: Awaited<ReturnType<typeof providers>> = [];
+    if (includeProviders) {
+      const target = await remoteHosts.apiFor(paseo, serverId);
+      try { options = target.serverId ? await providers(target.api) : await loadProviders(paseo); }
+      finally { await target.release(); }
+    }
+    return { pool: store.state.dispatchPool, persona: store.persona(values), providers: options };
+  });
+
+  server.handle(saveDispatchPoolRpc, ({ pool }) => {
+    store.saveDispatchPool(pool);
+    return { pool: store.state.dispatchPool };
+  });
 
   server.handle(getWatchStateRpc, async ({ includeProviders }, { paseo }) => {
     await ready;

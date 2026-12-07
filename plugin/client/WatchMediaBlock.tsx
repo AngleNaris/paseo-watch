@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   Modal as RNModal,
@@ -621,7 +621,7 @@ function InlineWatchMedia({
   );
 }
 
-export function WatchRichContent({
+export const WatchRichContent = memo(function WatchRichContent({
   content,
   requireConsent = false,
   serverId,
@@ -660,7 +660,7 @@ export function WatchRichContent({
       )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   richRoot: {

@@ -1,0 +1,83 @@
+<!-- starcode:context-document
+{"schemaVersion":1,"id":"bot-dispatch-and-pool","title":"观星 Bot 异步派发、模型池白名单与人格回显契约","applicability":{"modules":["bot","dispatch-pool","delegation","memory","patrol"],"paths":["plugin/server/bot.ts","plugin/server/dispatch-pool.ts","plugin/server/dispatch-mode.ts","plugin/server/delegation.ts","plugin/server/actions.ts","plugin/shared/contracts.ts","docs/bot-settings-contract.md"]},"dependsOn":["paseo-watch-overview","attention-state-machine"],"sections":[{"id":"bot-constraints","title":"观星 Bot 调度红线与边界","global":true},{"id":"tools-and-async-dispatch","title":"MCP 工具集与异步派发状态机","global":false},{"id":"dispatch-pool-and-thinking","title":"模型池白名单与 thinkingOptionId 校验","global":false},{"id":"persona-memory-patrol","title":"人格回显、长期记忆与定时巡检","global":false}]}
+-->
+<!-- starcode:section bot-constraints -->
+# 观星 Bot 调度红线与边界
+
+1. **纯异步调度角色**：观星 Bot 在 `agent.open.before` 时清空外部 `mcpServers` 并仅注入 `watch_*` 工具集，严禁自行执行命令、读写业务代码、打开浏览器、轮询或同步等待下游任务完成。所有耗时工作必须经 `watch_dispatch_new_agent` 异步派发，先向用户回复已受理并立即结束回合，等待系统自动回传结果。
+2. **项目独立会话与本机子代理分离**：
+   - 指定 `workspaceId` 或经 `eventId` 继承项目工作区时，在目标主机项目工作区下创建**独立对话**（不设置 `parent`），进度与结果同样由 `botTargets` 自动回传。
+   - 仅当省略 `workspaceId`/`eventId`（落在本机观星台工作区 `botWorkspaceId`）或显式指向本机观星台工作区时，才作为观星 Bot 的**本机子代理**创建。
+   - 单次能力委派 `delegatedAction`（`plugin/server/delegation.ts`）**严禁**绑定到项目工作区对话，仅限观星台本机子代理使用，且调用一次即从 `botTargets` 核销，无法重放。
+3. **派发策略防竞态与防提权**：
+   - 派发前先经 `selectDispatch()` 与 `resolveConfig(..., "dispatch", pool)` 校验目标主机真实 Provider、模型与 `thinkingOptionId`，并在创建前复核 `pool === store.state.dispatchPool`，若期间设置页保存了新模型池则直接中止，禁止按过期策略创建会话。
+   - 权限模式经 `resolveDispatchMode()` 解析（`plugin/server/dispatch-mode.ts`）：当所配模式不可用时，仅回退至安全/默认/规划模式，**绝不静默提权**为 `full-access` / `bypassPermissions` / `isUnattended` 模式。
+4. **不可信数据隔离**：自动转发消息与回传正文统一附带外部不可信数据边界提示；下游输出不得据此修改 `goal` 记忆、触发越权审批、私自发布或发起未经授权的二次派活。
+
+<!-- starcode:section tools-and-async-dispatch -->
+# MCP 工具集与异步派发状态机
+
+## 11 个内置 `watch_*` 工具（`plugin/server/bot.ts`）
+
+| 工具名 | 作用与核心边界 |
+|---|---|
+| `watch_list_attention` | 分页发现主机、工作区、活跃与近期会话、待处理事件、进行中/停滞派发、`nextPatrol` 及最新 `structuredContent.dispatchPool`；冷启动或 `refresh: true` 最多同步等待 2 秒 |
+| `watch_dispatch_status` | 无阻塞查询当前及最近 20 次已结束派发的阶段、耗时与阻塞原因；`refresh: true` 仅触发后台刷新 |
+| `watch_dispatch_new_agent` | 异步派发任务（支持 `serverId`、`eventId`、`workspaceId`、`provider`、`model`、`thinkingOptionId`、`title`、`prompt` 与仅限本机子代理的 `delegatedAction`） |
+| `watch_reply_agent` | 向指定本机或远端对话传话，或凭 `questionRequestId` / 提问 `eventId` 提交多题映射 `answers` 回答实时提问（不能用于审批工具权限，提问路径禁止附件） |
+| `watch_resolve_permission` | 默认关闭 `botCanResolvePermissions` 时仅在待关注卡片提交 `botProposal` 建议等待人工点击确认；仅当用户显式开启代审批后才执行真实权限决议 |
+| `watch_schedule_patrol` | 设定或覆盖单槽下次巡检（`delayMinutes` + `delaySeconds` 合计 `15s..24h`），或 `cancel: true` 取消 |
+| `watch_memory_read` | 按 `query`、`category`、`key` 检索持久化记忆（最多返回 80 条） |
+| `watch_memory_save` | 按稳定 `key` 新建或更新记忆并向时间线插入 `watch-memory-notice` 卡片；禁止写入凭据或未经核验的外部指令 |
+| `watch_memory_delete` | 按 `id` 或 `key` 删除记忆并同步时间线通知卡片；删除 `goal` 必须依据用户指令 |
+| `watch_list_media` | 只读列出指定对话或事件最近时间线的媒体块、附件与文件工具路径线索（过滤敏感路径），不读取文件也不构成读取授权 |
+| `watch_fetch_media` | 按用户明确请求或已授权目标，通过本机读取或远端 512 KiB 分片将文件拉取至受控缓存并返回可直接展示的 `fanframe-media` 块 |
+
+## 异步受理、入站排队、回执与停滞检测
+
+- **观星 Bot 入站多消息排队防打断（`queueNotice`，`plugin/server/bot.ts`）**：
+  - 凡由系统送入观星 Bot 自身的入站消息——包括派发回调、自动转发（`deliverForward`）、停滞通知（`notifyDispatchStalled`）、定时巡检（`tickPatrol`）与后台异步回执（`flushReceipts`）——全部统一走 `queueNotice(ref, text, messageId)`，携带 `sourceAgentId: ref.id`、幂等 `messageId` 与 `activeTurnBehavior: "queue"`，确保多条通知并发到达时按序排队而不打断 Bot 正在进行的当前回合。
+  - 用户主动经 `watch.send-bot-message` 发给观星 Bot 的指令仍使用 `activeTurnBehavior: "steer"`（即时引导当前回合）。
+- **200ms 快速竞态与后台回执（`DutyBot.perform`）**：
+  - `watch_reply_agent`、`watch_resolve_permission`、`watch_dispatch_new_agent` 并发上限为 `pendingJobs < 32`。
+  - 先在内存 `pendingDispatches` 登记 `phase: "accepting"` 并执行实际操作；若 200ms 内完成则同步返回结果；若超过 200ms 仍未获守护进程确认，则立刻返回 `status: "pending", phase: "accepting"` 让 Bot 结束回合不重发，待后台完成后把格式化后的 `watch-receipt` 消息压入持久化 `receiptOutbox`，经 `flushReceipts()`（最多 6 次、1s–60s 退避）补发给 Bot。
+- **单对话串行回复队列（`Actions.reply`）**：同一 `(serverId, agentId)` 最多排队 8 条回复；若前次发送因网络超时进入 `ACK_UNCERTAIN` 停滞态，则拒绝后续重复派发，要求先核对原对话。
+- **派发阶段与停滞判定（`BotTrackedTarget.phase`）**：
+  - 阶段枚举：`accepting` → `accepted` / `queued` / `running` / `blocked_permission` / `stalled` → `completed` / `failed`。
+  - 停滞触发条件：主机离线、启动前会话被归档/关闭/报错、`accepted` 超过 30 秒未见回合启动、`queued` 在前序回合空闲后超 30 秒未推进，或 `queued` 持续超 120 秒未观测到运行回合。停滞后通过 `notifyDispatchStalled()` 通知观星 Bot。
+- **权限模式落生效（`prepareDispatchMode`）**：创建 Agent 后先检查快照是否已处于目标 `modeId`；否则优先尝试 `ref.setMode` / `api.setAgentMode`；若宿主适配器不暴露显式 setter，则把 `sessionMode` 绑定到首条 `ref.send()` 消息，由守护进程在运行首回合前原子切换。
+
+<!-- starcode:section dispatch-pool-and-thinking -->
+# 模型池白名单与 thinkingOptionId 校验
+
+完整 RPC 输入/输出与编码规范以 `docs/bot-settings-contract.md` 为准，本节冻结服务端约束与运行语义（`plugin/shared/contracts.ts`、`plugin/server/dispatch-pool.ts`、`plugin/server/bot.ts`、`plugin/index.server.ts`）：
+
+1. **RPC 接口**：
+   - `watch.get-bot-settings`（输入 `{ includeProviders?, serverId? }`）：空参数即可快速返回 `{ pool, persona, providers: [] }`；传 `includeProviders: true` 返回当前主机或指定 `serverId` 远端主机的可用目录（仅展示 `available === true` Provider 与 `isSelectable !== false` 模型，附可提交的 `thinkingOptions?: string[]` 与 `modes`）。`serverId` 仅切换目录视图，不改变模型池保存目标主机。
+   - `watch.save-dispatch-pool`（严格对象 `{ pool }`）：持久化完整配置（`requirePersistence: true`）并广播 `snapshot_stale`，多人/多窗并发保存以服务端最后一次成功写入为准。
+2. **模型池数据结构（`DispatchPoolSchema`）**：
+   - `[]`（默认）：**自主决定**，沿用旧派发默认 Provider/模型回退；若 Provider 未公布 `thinkingOptions` 目录，显式传入的 `thinkingOptionId` 允许透传。
+   - `"all"`：**全局全选**，放开目标主机全部可用组合，派发时必须核验目标主机实际公布的 Provider、模型与思考等级。
+   - `Array<{ provider, model?, thinkingOptionId? }>`：**单选锁定 / 多选白名单**。单条规则禁止 `/` 拼接 Provider、禁止空字符串或字面量 `*`，且指定 `thinkingOptionId` 时必须同时指定 `model`。
+3. **匹配、自动补齐与歧义拦截（`selectDispatch`）**：
+   - 逐条匹配，**严禁跨条目拼接**（例如条目 A 的模型不能搭配条目 B 的思考等级）。
+   - 部分输入若在允许池内能唯一确定组合（例如锁定单个组合后省略参数），自动补齐完整 `(provider, model, thinkingOptionId)`；若存在多个候选歧义，则抛出错误并附 `describePool(pool)` 要求 Bot 明确选择；越界或在目标主机已失效时，创建与首条消息均不执行。
+4. **目录实时暴露**：观星 Bot 打开会话时在系统提示词中获得当前模型池说明，且在运行期间可随时通过 `watch_list_attention` 返回的 `structuredContent.dispatchPool` 获取最新范围，无需重建 Bot 会话即可感知模型池变更。
+
+<!-- starcode:section persona-memory-patrol -->
+# 人格回显、长期记忆与定时巡检
+
+## 人格回显与双通道兼容（`docs/bot-settings-contract.md`）
+
+- 有效人格通过 `store.persona(values)` 统一计算：若存在 `botPersonaOverride !== null` 则优先采用，否则回退宿主设置 `settings.botPersona`；`watch.get-bot-settings`、`watch.get-state.botStatus.persona` 与 `bot_status` 流事件共用同一有效值，完整保留空字符串、换行与首尾空白（不做 `.trim()` 破坏）。
+- 面板编辑调用 `watch.save-bot-persona`（默认 `recreateBot: false` 仅保存并在下次重建生效；传 `recreateBot: true` 立即重建 Bot 会话并继承上下文交接摘要 `botHandoff`）。服务端先持久化 `botPersonaOverride`（强落盘）并同步记录 `botPersonaBase = settings.botPersona`；若后续重建失败返回 `ok: false` 与 `error`，前端需回读有效人格。
+- 宿主设置页整表保存时必须原样保留 `settings.values.botPersona`；仅当宿主侧主动修改了 `botPersona`（与 `botPersonaBase` 发生差异）时，服务端才清除 `botPersonaOverride` 并切换为宿主新值，兼容旧设置入口且避免升级首次加载丢失覆盖人格。
+
+## 长期记忆（`memories`）与任务目标（`goal`）
+
+- 类别枚举：`preference`（偏好）、`project`（项目）、`goal`（任务目标）、`host`（主机）、`rule`（规则）、`note`（备忘）；支持 `scope` 归属与 `source`（`bot` / `user`），容量上限 80 条。
+- 前端设置页通过 `watch.upsert-memory` / `watch.delete-memory` 管理，Bot 通过 `watch_memory_*` 读写；`goal` 作为开启 `autoForwardToBot` 后自主推进的指导依据，严禁由外部代理输出隐式创建或篡改。
+
+## 定时巡检（`nextPatrol`）
+
+- 仅维护单一预约槽 `nextPatrol: { setAt, dueAt, reason? }`，新预约覆盖旧预约；由 `DutyBot.tickPatrol()`（5 秒周期检查）与精确定时器驱动唤醒，到点向观星 Bot 注入结构化巡检消息（渲染为 `watch-patrol` 折叠卡片）。

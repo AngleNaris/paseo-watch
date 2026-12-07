@@ -381,7 +381,7 @@ export class Monitor {
     this.reconciling = true;
     try {
       const settings = this.settings();
-      if (settings.autoForwardToBot) this.store.archiveForwardedCompletions();
+      this.store.archiveForwardedCompletions();
       this.store.expireCompleted(settings.completedAutoArchiveMinutes);
       const openEvents = this.store.state.events.filter(e => !e.handled && !this.store.hostId(e.serverId));
 

@@ -106,6 +106,28 @@ export const ProviderOptionSchema = z.object({
 });
 export type ProviderOption = z.infer<typeof ProviderOptionSchema>;
 
+const dispatchIdSchema = z.string().trim().min(1);
+const dispatchRuleSchema = z.strictObject({
+  provider: dispatchIdSchema.regex(/^[^/]+$/),
+  model: dispatchIdSchema.optional(),
+  thinkingOptionId: dispatchIdSchema.optional(),
+}).refine(rule => !rule.thinkingOptionId || !!rule.model, "思考等级必须指定对应模型");
+// [] is automatic. Omitted descendants cover all choices under their parent.
+export const DispatchPoolSchema = z.union([z.literal("all"), z.array(dispatchRuleSchema)]);
+export type DispatchPool = z.infer<typeof DispatchPoolSchema>;
+
+export const getBotSettingsRpc = defineRpc({
+  name: "watch.get-bot-settings",
+  input: z.object({ includeProviders: z.boolean().optional(), serverId: z.string().nullable().optional() }),
+  output: z.object({ pool: DispatchPoolSchema, persona: z.string(), providers: z.array(ProviderOptionSchema) }),
+});
+
+export const saveDispatchPoolRpc = defineRpc({
+  name: "watch.save-dispatch-pool",
+  input: z.strictObject({ pool: DispatchPoolSchema }),
+  output: z.object({ pool: DispatchPoolSchema }),
+});
+
 export const BotStatusSchema = z.object({
   running: z.boolean(),
   botAgentId: z.string().nullable(),
@@ -370,7 +392,7 @@ export const ensureNativeBotRpc = defineRpc({
 export const saveBotPersonaRpc = defineRpc({
   name: "watch.save-bot-persona",
   input: z.object({
-    persona: z.string().max(8000),
+    persona: z.string(),
     recreateBot: z.boolean().optional(),
     provider: z.string().min(1).optional(),
     model: z.string().optional(),

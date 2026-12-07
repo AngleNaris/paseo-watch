@@ -299,7 +299,7 @@ export class RemoteHostWatcher {
     const isStale = () => Boolean(signal?.aborted || myGen !== this.syncGen);
     // Aging is independent of any RPC succeeding.
     for (const target of Object.values(this.store.state.botTargets)) this.store.stallTarget(target.serverId, target.agentId, localPaseo);
-    if (this.settings().autoForwardToBot) this.store.archiveForwardedCompletions();
+    this.store.archiveForwardedCompletions();
     if (Date.now() < this.listBackoff.nextRetryAtMs) {
       return;
     }

@@ -11,8 +11,9 @@ registerHooks({resolve(specifier,context,next){
   if(context.parentURL?.endsWith("/index.client.tsx")&&specifier.startsWith("./client/")&&!/useWatchStore|watchTypes/.test(specifier))return {url:new URL("./global-network-runtime.mjs",import.meta.url).href,shortCircuit:true};
   return next(specifier,context);
 },load(url,context,next){if(url.endsWith("/index.client.tsx"))return {format:"module",shortCircuit:true,source:ts.transpileModule(readFileSync(new URL(url),"utf8"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext,jsx:ts.JsxEmit.ReactJSX}}).outputText};return next(url,context);}});
-const { useWatchStore, watchStateQueryKey, useWatchStreamSync, watchSnapshotSharing }=await import("../client/useWatchStore.ts");
-const { default: contribute }=await import("../index.client.tsx");
+const { useWatchStore, watchStateQueryKey, useWatchStreamSync, watchSnapshotSharing } = await import("../client/useWatchStore.ts");
+const { applyWatchStreamEvent, countWatchEventsForFilter, filterWatchEvents } = await import("../client/watchTypes.ts");
+const { default: contribute } = await import("../index.client.tsx");
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
 const tick=()=>new Promise(r=>setImmediate(r));
 const snapshot=(seq=0,revision=0)=>({latestSeq:seq,countsRevision:revision,counts:{running:revision,countsRevision:revision},events:[],botMessages:[],providers:[],unreadCount:0,botStatus:{}});
@@ -112,4 +113,55 @@ test("background reconnect preserves backoff saturation instead of resetting to 
   assert.equal(runtime.subscription.input.recoveryEpoch,epochAfterBg,"backoff must not reset to 500ms burst");
   t.mock.timers.tick(13005);runtime.render();
   assert.equal(runtime.subscription.input.recoveryEpoch,epochAfterBg+1,"next retry should fire after saturated 15s delay");
+});
+
+test("archived forwarded completions leave pending queue and unread badge while blocking forwarded cards stay pending", () => {
+  const baseEvent = (overrides) => ({
+    id: overrides.id,
+    seq: overrides.seq,
+    category: overrides.category,
+    agentId: `agent-${overrides.id}`,
+    agentTitle: `任务 ${overrides.id}`,
+    summary: "summary",
+    createdAt: "2026-12-07T06:00:00.000Z",
+    handled: false,
+    forwardDelivered: true,
+    ...overrides,
+  });
+
+  const pendingPermission = baseEvent({ id: "perm-1", seq: 1, category: "permission" });
+  const pendingQuestion = baseEvent({ id: "q-1", seq: 2, category: "question" });
+  const pendingFailed = baseEvent({ id: "fail-1", seq: 3, category: "failed" });
+  const pendingCompletion = baseEvent({ id: "done-1", seq: 4, category: "completed", forwardDelivered: false });
+
+  let state = {
+    ...snapshot(4, 1),
+    unreadCount: 4,
+    events: [pendingCompletion, pendingFailed, pendingQuestion, pendingPermission],
+  };
+
+  // Stream delivers archived forwarded completion update (handled: true, forwardDelivered: true)
+  const archivedCompletion = {
+    ...pendingCompletion,
+    seq: 5,
+    handled: true,
+    handledNote: "已转交 Bot 回传",
+    forwardDelivered: true,
+  };
+  state = applyWatchStreamEvent(state, { type: "attention_updated", seq: 5, event: archivedCompletion });
+
+  assert.equal(state.unreadCount, 3, "archived forwarded completion must drop unread badge");
+  assert.deepEqual(countWatchEventsForFilter(state.events, "pending"), { total: 3, pending: 3 });
+  assert.deepEqual(countWatchEventsForFilter(state.events, "completed"), { total: 1, pending: 0 });
+  assert.deepEqual(countWatchEventsForFilter(state.events, "all"), { total: 4, pending: 3 });
+  assert.deepEqual(
+    filterWatchEvents(state.events, "pending").map((e) => e.id),
+    ["fail-1", "q-1", "perm-1"],
+  );
+  const allIds = filterWatchEvents(state.events, "all").map((e) => e.id);
+  assert.deepEqual(allIds, ["fail-1", "q-1", "perm-1", "done-1"]);
+  const completedList = filterWatchEvents(state.events, "completed");
+  assert.equal(completedList.length, 1);
+  assert.equal(completedList[0].forwardDelivered, true);
+  assert.equal(completedList[0].handled, true);
 });

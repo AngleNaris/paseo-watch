@@ -10,3 +10,4 @@ android/app/build/
 local.properties
 .DS_Store
 Thumbs.db
+/docs/review-shots/
