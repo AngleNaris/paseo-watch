@@ -665,7 +665,7 @@ export class RemoteHostWatcher {
       for (const ev of openForAgent) {
         if (ev.permission && !currentPermIds.has(ev.permission.requestId)) {
           this.store.mark(ev.id, true, ev.category === "question" ? "问题已处理" : "权限已处理");
-        } else if (ev.category === "completed" && !reqAttn && currentPermIds.size === 0) {
+        } else if (ev.category === "completed" && !ev.manuallyReopened && !reqAttn && currentPermIds.size === 0) {
           const ageMs = now - Date.parse(ev.createdAt);
           if (Number.isFinite(ageMs) && ageMs > 90_000) {
             this.store.mark(ev.id, true, "已在远程对话查看");

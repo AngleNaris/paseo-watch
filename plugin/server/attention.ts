@@ -5,8 +5,9 @@ import type { Store } from "./store";
 
 export const forwardedCompletionNote = "已自动转交 Bot";
 export const forwardedCallbackCompletionNote = "已转交 Bot 回传";
+export const manualForwardNote = "已手动转交 Bot";
 export function isForwardedCompletionNote(note: string | null | undefined): boolean {
-  return note === forwardedCompletionNote || note === forwardedCallbackCompletionNote;
+  return note === manualForwardNote || note === forwardedCompletionNote || note === forwardedCallbackCompletionNote;
 }
 
 type EventInput = Omit<WatchEventItem, "id" | "createdAt" | "seq" | "handled">;

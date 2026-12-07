@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -13,6 +13,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import type { WatchMemoryCategory, WatchMemoryItem } from "../shared/contracts";
+import { WatchCollapsible } from "./WatchCollapsible";
 import {
   MEMORY_CATEGORY_OPTIONS,
   formatRelativeTime,
@@ -30,11 +31,24 @@ const WEB_PRE_WRAP =
     ? ({ whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-word" } as unknown as TextStyle)
     : undefined;
 
+const TAB_CATEGORY_ORDER: readonly WatchMemoryCategory[] = [
+  "goal",
+  "preference",
+  "project",
+  "rule",
+  "host",
+  "note",
+];
+
+type MemoryTabKey = "all" | WatchMemoryCategory;
+
 export interface WatchMemoryPanelProps {
   theme: PluginTheme;
   memories: readonly WatchMemoryItem[];
   saving?: boolean;
   deletingId?: string | null;
+  collapsible?: boolean;
+  defaultExpanded?: boolean;
   onSave: (input: {
     key: string;
     content: string;
@@ -49,9 +63,16 @@ export function WatchMemoryPanel({
   memories,
   saving = false,
   deletingId = null,
+  collapsible = false,
+  defaultExpanded = true,
   onSave,
   onDelete,
 }: WatchMemoryPanelProps) {
+  const [panelOpen, setPanelOpen] = useState(!collapsible || defaultExpanded);
+  const [toggleHover, setToggleHover] = useState(false);
+  const [activeTab, setActiveTab] = useState<MemoryTabKey>("all");
+  const [editorOpen, setEditorOpen] = useState(false);
+
   const [keyDraft, setKeyDraft] = useState("");
   const [categoryDraft, setCategoryDraft] = useState<WatchMemoryCategory>("preference");
   const [scopeDraft, setScopeDraft] = useState("");
@@ -66,12 +87,66 @@ export function WatchMemoryPanel({
     if (Platform.OS === "web") ensureWatchCardStyles();
   }, []);
 
-  const resetForm = () => {
+  const categoryCounts = useMemo(() => {
+    const map = new Map<WatchMemoryCategory, number>();
+    for (const item of memories) {
+      const cat = item.category ?? "note";
+      map.set(cat, (map.get(cat) ?? 0) + 1);
+    }
+    return map;
+  }, [memories]);
+
+  const visibleTabs = useMemo(() => {
+    const tabs: Array<{ key: MemoryTabKey; label: string; count: number }> = [
+      { key: "all", label: "全部", count: memories.length },
+    ];
+    for (const cat of TAB_CATEGORY_ORDER) {
+      const count = categoryCounts.get(cat) ?? 0;
+      if (count > 0 || activeTab === cat) {
+        tabs.push({ key: cat, label: getMemoryCategoryLabel(cat), count });
+      }
+    }
+    return tabs;
+  }, [activeTab, categoryCounts, memories.length]);
+
+  useEffect(() => {
+    if (activeTab !== "all" && (categoryCounts.get(activeTab) ?? 0) === 0) {
+      setActiveTab("all");
+    }
+  }, [activeTab, categoryCounts]);
+
+  const filteredMemories = useMemo(() => {
+    if (activeTab === "all") return memories;
+    return memories.filter((item) => (item.category ?? "note") === activeTab);
+  }, [activeTab, memories]);
+
+  const collapsedBreakdown = useMemo(() => {
+    if (memories.length === 0) return "暂无持久化记忆";
+    const parts: string[] = [];
+    for (const cat of TAB_CATEGORY_ORDER) {
+      const c = categoryCounts.get(cat) ?? 0;
+      if (c > 0) parts.push(`${getMemoryCategoryLabel(cat)} ${c}`);
+    }
+    return parts.join(" · ");
+  }, [categoryCounts, memories.length]);
+
+  const resetForm = (closeEditor = true) => {
     setKeyDraft("");
     setScopeDraft("");
     setContentDraft("");
     setEditingKey(null);
     setFormError(null);
+    if (closeEditor) setEditorOpen(false);
+  };
+
+  const openCreateForm = () => {
+    setEditingKey(null);
+    setKeyDraft("");
+    setScopeDraft("");
+    setContentDraft("");
+    setCategoryDraft(activeTab === "all" ? "preference" : activeTab);
+    setFormError(null);
+    setEditorOpen(true);
   };
 
   const handleSubmit = async () => {
@@ -94,7 +169,7 @@ export function WatchMemoryPanel({
       ...(cleanScope ? { scope: cleanScope } : {}),
     });
     if (ok) {
-      resetForm();
+      resetForm(true);
     }
   };
 
@@ -105,6 +180,7 @@ export function WatchMemoryPanel({
     setScopeDraft(item.scope ?? "");
     setContentDraft(item.content);
     setFormError(null);
+    setEditorOpen(true);
     if (Platform.OS === "web") {
       requestAnimationFrame(() => {
         const box = formRef.current as { scrollIntoView?: (opts: { behavior?: string; block?: string }) => void } | null;
@@ -117,39 +193,22 @@ export function WatchMemoryPanel({
 
   const lineCount = contentDraft ? contentDraft.split(/\r?\n/).length : 0;
 
-  return (
-    <View testID="pw-mem-root" style={styles.root}>
-      <View
-        ref={formRef as never}
-        style={[
-          styles.formBox,
-          {
-            backgroundColor: theme.colors.surface1,
-            borderColor: editingKey ? theme.colors.accent : theme.colors.border,
-          },
-        ]}
-      >
-        {editingKey ? (
-          <View style={styles.editingHeader}>
-            <Text style={[styles.editingLabel, { color: theme.colors.accent }]} numberOfLines={1}>
-              正在编辑记忆：{editingKey}
-            </Text>
-            <Text style={[styles.metaCount, { color: theme.colors.foregroundMuted }]}>
-              {contentDraft.length} 字{lineCount > 1 ? ` · ${lineCount} 行` : ""}
-            </Text>
-          </View>
-        ) : null}
-
-        <View style={styles.chipRow}>
-          {MEMORY_CATEGORY_OPTIONS.map((opt) => {
-            const active = categoryDraft === opt.key;
+  const panelBody = (
+    <View style={styles.expandedInner}>
+      {/* Category Tabs + Single Tier-1 Create trigger */}
+      <View style={styles.toolbarRow}>
+        <View style={styles.tabStrip} accessibilityRole="tablist">
+          {visibleTabs.map((tab) => {
+            const active = activeTab === tab.key;
             return (
               <Pressable
-                key={opt.key}
-                accessibilityRole="button"
-                onPress={() => setCategoryDraft(opt.key)}
+                key={tab.key}
+                testID={`pw-mem-tab-${tab.key}`}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setActiveTab(tab.key)}
                 style={[
-                  styles.chip,
+                  styles.tabBtn,
                   NO_OUTLINE_WEB,
                   {
                     backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
@@ -159,178 +218,292 @@ export function WatchMemoryPanel({
               >
                 <Text
                   style={[
-                    styles.chipText,
+                    styles.tabLabel,
                     {
                       color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                       fontWeight: active ? "600" : "400",
                     },
                   ]}
+                  numberOfLines={1}
                 >
-                  {opt.label}
+                  {tab.label}
+                </Text>
+                <Text
+                  style={[
+                    styles.tabCount,
+                    {
+                      color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
+                  {tab.count}
                 </Text>
               </Pressable>
             );
           })}
         </View>
 
-        <View style={styles.rowInputs}>
-          <TextInput
-            value={keyDraft}
-            onChangeText={(text) => {
-              setKeyDraft(text);
-              setFormError(null);
-            }}
-            onFocus={() => setFocusedField("key")}
-            onBlur={() => setFocusedField((prev) => (prev === "key" ? null : prev))}
-            placeholder={
-              categoryDraft === "goal"
-                ? "标识 key（如 goal.paseo-watch）"
-                : "标识 key（如 pref.tone）"
+        <Pressable
+          testID="pw-mem-add-btn"
+          accessibilityRole="button"
+          accessibilityLabel={editorOpen && !editingKey ? "收起新增记忆表单" : "新增持久化记忆"}
+          onPress={() => {
+            if (editorOpen && !editingKey) {
+              resetForm(true);
+            } else {
+              openCreateForm();
             }
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.input,
-              styles.keyInput,
-              NO_OUTLINE_WEB,
-              {
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface0,
-                borderColor:
-                  focusedField === "key" ? theme.colors.accent : theme.colors.border,
-              },
-            ]}
-          />
-          <TextInput
-            value={scopeDraft}
-            onChangeText={setScopeDraft}
-            onFocus={() => setFocusedField("scope")}
-            onBlur={() => setFocusedField((prev) => (prev === "scope" ? null : prev))}
-            placeholder={
-              categoryDraft === "goal"
-                ? "所属项目/工作区（如 paseo-watch）"
-                : "范围（可选，如 remote-host）"
-            }
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.input,
-              styles.scopeInput,
-              NO_OUTLINE_WEB,
-              {
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface0,
-                borderColor:
-                  focusedField === "scope" ? theme.colors.accent : theme.colors.border,
-              },
-            ]}
-          />
-        </View>
-
-        <TextInput
-          ref={contentInputRef as never}
-          value={contentDraft}
-          onChangeText={(text) => {
-            setContentDraft(text);
-            setFormError(null);
           }}
-          onFocus={() => setFocusedField("content")}
-          onBlur={() => setFocusedField((prev) => (prev === "content" ? null : prev))}
-          multiline
-          numberOfLines={5}
-          placeholder={
-            categoryDraft === "goal"
-              ? "填写该项目或阶段的明确任务目标，启用自动转发后观星 Bot 将以此为指挥与推进依据…"
-              : "写入你的偏好、项目任务目标、主机约定或长期事项（支持多行，Bot 重建后自动带入）…"
-          }
-          placeholderTextColor={theme.colors.foregroundMuted}
-          textAlignVertical="top"
           style={[
-            styles.input,
-            styles.contentInput,
+            styles.addBtn,
             NO_OUTLINE_WEB,
             {
-              color: theme.colors.foreground,
-              backgroundColor: theme.colors.surface0,
+              backgroundColor:
+                editorOpen && !editingKey ? theme.colors.surface2 : theme.colors.surface0,
               borderColor:
-                focusedField === "content" ? theme.colors.accent : theme.colors.border,
+                editorOpen && !editingKey ? theme.colors.accent : theme.colors.border,
             },
           ]}
-        />
-
-        {formError ? (
-          <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-            {formError}
+        >
+          <Icon
+            name={editorOpen && !editingKey ? "X" : "Bookmark"}
+            size={12}
+            color={editorOpen && !editingKey ? theme.colors.foreground : theme.colors.accent}
+          />
+          <Text
+            style={[
+              styles.addBtnText,
+              {
+                color: editorOpen && !editingKey ? theme.colors.foreground : theme.colors.foreground,
+              },
+            ]}
+          >
+            {editorOpen && !editingKey ? "收起" : "新增记忆"}
           </Text>
-        ) : null}
+        </Pressable>
+      </View>
 
-        <View style={styles.formActions}>
-          {editingKey ? (
+      {/* On-demand multi-line editor */}
+      <WatchCollapsible open={editorOpen}>
+        <View
+          ref={formRef as never}
+          testID="pw-mem-editor"
+          style={[
+            styles.formBox,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: editingKey ? theme.colors.accent : theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.editingHeader}>
+            <Text
+              style={[
+                styles.editingLabel,
+                { color: editingKey ? theme.colors.accent : theme.colors.foreground },
+              ]}
+              numberOfLines={1}
+            >
+              {editingKey ? `正在编辑记忆：${editingKey}` : "新增持久化记忆"}
+            </Text>
+            <Text style={[styles.metaCount, { color: theme.colors.foregroundMuted }]}>
+              {contentDraft.length} 字{lineCount > 1 ? ` · ${lineCount} 行` : ""}
+            </Text>
+          </View>
+
+          <View style={styles.chipRow}>
+            {MEMORY_CATEGORY_OPTIONS.map((opt) => {
+              const active = categoryDraft === opt.key;
+              return (
+                <Pressable
+                  key={opt.key}
+                  accessibilityRole="button"
+                  onPress={() => setCategoryDraft(opt.key)}
+                  style={[
+                    styles.chip,
+                    NO_OUTLINE_WEB,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.chipText,
+                      {
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontWeight: active ? "600" : "400",
+                      },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={styles.rowInputs}>
+            <TextInput
+              value={keyDraft}
+              onChangeText={(text) => {
+                setKeyDraft(text);
+                setFormError(null);
+              }}
+              onFocus={() => setFocusedField("key")}
+              onBlur={() => setFocusedField((prev) => (prev === "key" ? null : prev))}
+              placeholder={
+                categoryDraft === "goal"
+                  ? "标识 key（如 goal.paseo-watch）"
+                  : "标识 key（如 pref.tone）"
+              }
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.input,
+                styles.keyInput,
+                NO_OUTLINE_WEB,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderColor:
+                    focusedField === "key" ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            />
+            <TextInput
+              value={scopeDraft}
+              onChangeText={setScopeDraft}
+              onFocus={() => setFocusedField("scope")}
+              onBlur={() => setFocusedField((prev) => (prev === "scope" ? null : prev))}
+              placeholder={
+                categoryDraft === "goal"
+                  ? "所属项目/工作区（如 paseo-watch）"
+                  : "范围（可选，如 remote-host）"
+              }
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.input,
+                styles.scopeInput,
+                NO_OUTLINE_WEB,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderColor:
+                    focusedField === "scope" ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            />
+          </View>
+
+          <TextInput
+            ref={contentInputRef as never}
+            value={contentDraft}
+            onChangeText={(text) => {
+              setContentDraft(text);
+              setFormError(null);
+            }}
+            onFocus={() => setFocusedField("content")}
+            onBlur={() => setFocusedField((prev) => (prev === "content" ? null : prev))}
+            multiline
+            numberOfLines={5}
+            placeholder={
+              categoryDraft === "goal"
+                ? "填写该项目或阶段的明确任务目标，启用自动转发后观星 Bot 将以此为指挥与推进依据…"
+                : "写入你的偏好、项目任务目标、主机约定或长期事项（支持多行，Bot 重建后自动带入）…"
+            }
+            placeholderTextColor={theme.colors.foregroundMuted}
+            textAlignVertical="top"
+            style={[
+              styles.input,
+              styles.contentInput,
+              NO_OUTLINE_WEB,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface1,
+                borderColor:
+                  focusedField === "content" ? theme.colors.accent : theme.colors.border,
+              },
+            ]}
+          />
+
+          {formError ? (
+            <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+              {formError}
+            </Text>
+          ) : null}
+
+          <View style={styles.formActions}>
             <Pressable
               accessibilityRole="button"
-              onPress={resetForm}
+              onPress={() => resetForm(true)}
               style={[
                 styles.actionBtn,
                 styles.cancelBtn,
                 NO_OUTLINE_WEB,
                 {
-                  backgroundColor: theme.colors.surface0,
+                  backgroundColor: theme.colors.surface1,
                   borderColor: theme.colors.border,
                 },
               ]}
             >
               <Text style={[styles.actionBtnText, { color: theme.colors.foregroundMuted }]}>
-                取消编辑
+                取消
               </Text>
             </Pressable>
-          ) : null}
 
-          <Pressable
-            accessibilityRole="button"
-            disabled={saving}
-            onPress={() => {
-              void handleSubmit();
-            }}
-            style={[
-              styles.actionBtn,
-              NO_OUTLINE_WEB,
-              {
-                backgroundColor: theme.colors.accent,
-                borderColor: theme.colors.accent,
-                opacity: saving ? 0.6 : 1,
-              },
-            ]}
-          >
-            {saving ? (
-              <ActivityIndicator size="small" color={theme.colors.accentForeground} />
-            ) : (
-              <Icon name="Bookmark" size={12} color={theme.colors.accentForeground} />
-            )}
-            <Text style={[styles.actionBtnText, { color: theme.colors.accentForeground }]}>
-              {editingKey ? "更新记忆" : "写入记忆"}
-            </Text>
-          </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={saving}
+              onPress={() => {
+                void handleSubmit();
+              }}
+              style={[
+                styles.actionBtn,
+                NO_OUTLINE_WEB,
+                {
+                  backgroundColor: theme.colors.accent,
+                  borderColor: theme.colors.accent,
+                  opacity: saving ? 0.6 : 1,
+                },
+              ]}
+            >
+              {saving ? (
+                <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+              ) : (
+                <Icon name="Bookmark" size={12} color={theme.colors.accentForeground} />
+              )}
+              <Text style={[styles.actionBtnText, { color: theme.colors.accentForeground }]}>
+                {editingKey ? "更新记忆" : "写入记忆"}
+              </Text>
+            </Pressable>
+          </View>
         </View>
-      </View>
+      </WatchCollapsible>
 
-      {memories.length === 0 ? (
+      {/* Filtered Memory List */}
+      {filteredMemories.length === 0 ? (
         <View
           style={[
             styles.emptyBox,
             {
-              backgroundColor: theme.colors.surface1,
+              backgroundColor: theme.colors.surface0,
               borderColor: theme.colors.border,
             },
           ]}
         >
           <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-            暂无持久化记忆。你可以在此添加，或直接让观星 Bot 帮你记住偏好与约定。
+            {memories.length === 0
+              ? "暂无持久化记忆。点右上角「新增记忆」添加，或直接让观星 Bot 帮你记住偏好与约定。"
+              : "当前分类下暂无记忆。"}
           </Text>
         </View>
       ) : (
         <View style={styles.list}>
-          {memories.map((item) => {
+          {filteredMemories.map((item) => {
             const busy = deletingId === item.id;
             const rel = formatRelativeTime(item.updatedAt);
-            const isEditing = editingKey === item.key;
+            const isEditing = editingKey === item.key && editorOpen;
             return (
               <View
                 key={item.id}
@@ -338,37 +511,39 @@ export function WatchMemoryPanel({
                 style={[
                   styles.itemCard,
                   {
-                    backgroundColor: theme.colors.surface1,
+                    backgroundColor: theme.colors.surface0,
                     borderColor: isEditing ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
               >
                 <View style={styles.itemHeader}>
                   <View style={styles.itemBadges}>
-                    <View
-                      style={[
-                        styles.catPill,
-                        {
-                          backgroundColor: theme.colors.surface2,
-                          borderColor:
-                            item.category === "goal" ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
+                    {activeTab === "all" ? (
+                      <View
                         style={[
-                          styles.catText,
+                          styles.catPill,
                           {
-                            color:
-                              item.category === "goal"
-                                ? theme.colors.accent
-                                : theme.colors.foreground,
+                            backgroundColor: theme.colors.surface2,
+                            borderColor:
+                              item.category === "goal" ? theme.colors.accent : theme.colors.border,
                           },
                         ]}
                       >
-                        {getMemoryCategoryLabel(item.category)}
-                      </Text>
-                    </View>
+                        <Text
+                          style={[
+                            styles.catText,
+                            {
+                              color:
+                                item.category === "goal"
+                                  ? theme.colors.accent
+                                  : theme.colors.foreground,
+                            },
+                          ]}
+                        >
+                          {getMemoryCategoryLabel(item.category)}
+                        </Text>
+                      </View>
+                    ) : null}
                     <Text
                       style={[styles.itemKey, { color: theme.colors.foreground }]}
                       numberOfLines={1}
@@ -382,7 +557,7 @@ export function WatchMemoryPanel({
                           {
                             color: theme.colors.foregroundMuted,
                             borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface0,
+                            backgroundColor: theme.colors.surface1,
                           },
                         ]}
                         numberOfLines={1}
@@ -442,11 +617,192 @@ export function WatchMemoryPanel({
       )}
     </View>
   );
+
+  if (!collapsible) {
+    return (
+      <View testID="pw-mem-root" style={styles.root}>
+        {panelBody}
+      </View>
+    );
+  }
+
+  return (
+    <View
+      testID="pw-mem-root"
+      style={[
+        styles.collapsibleShell,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor: toggleHover ? theme.colors.accent : theme.colors.border,
+        },
+      ]}
+    >
+      <Pressable
+        testID="pw-mem-panel-toggle"
+        accessibilityRole="button"
+        accessibilityLabel={`${panelOpen ? "收起" : "展开"}持久化记忆`}
+        aria-expanded={panelOpen}
+        onHoverIn={() => setToggleHover(true)}
+        onHoverOut={() => setToggleHover(false)}
+        onFocus={() => setToggleHover(true)}
+        onBlur={() => setToggleHover(false)}
+        onPress={() => setPanelOpen((prev) => !prev)}
+        style={[
+          styles.collapseBar,
+          NO_OUTLINE_WEB,
+          {
+            backgroundColor: toggleHover ? theme.colors.surface2 : theme.colors.surface1,
+          },
+        ]}
+      >
+        <View style={styles.collapseBarLeft}>
+          <Icon name="Bookmark" size={13} color={theme.colors.accent} />
+          <Text style={[styles.collapseTitle, { color: theme.colors.foreground }]}>
+            {`共 ${memories.length} 条记忆`}
+          </Text>
+          {memories.length > 0 ? (
+            <Text
+              style={[styles.collapseBreakdown, { color: theme.colors.foregroundMuted }]}
+              numberOfLines={1}
+            >
+              {collapsedBreakdown}
+            </Text>
+          ) : null}
+        </View>
+
+        <View style={styles.collapseBarRight}>
+          <Text style={[styles.toggleLabel, { color: theme.colors.foregroundMuted }]}>
+            {panelOpen ? "收起" : "管理"}
+          </Text>
+          <View
+            testID={panelOpen ? "pw-chevron-open" : "pw-chevron-closed"}
+            style={styles.chevronWrap}
+          >
+            <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+          </View>
+        </View>
+      </Pressable>
+
+      <WatchCollapsible open={panelOpen}>
+        <View
+          style={[
+            styles.collapsibleBody,
+            { borderTopColor: theme.colors.border },
+          ]}
+        >
+          {panelBody}
+        </View>
+      </WatchCollapsible>
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({
   root: {
+    width: "100%",
+    minWidth: 0,
+  },
+  collapsibleShell: {
+    borderWidth: 1,
+    width: "100%",
+    minWidth: 0,
+  },
+  collapseBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    minHeight: 42,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    width: "100%",
+    minWidth: 0,
+  },
+  collapseBarLeft: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  collapseTitle: {
+    fontSize: 12.5,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  collapseBreakdown: {
+    fontSize: 12,
+    flex: 1,
+    minWidth: 0,
+    textAlign: "left",
+  },
+  collapseBarRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  toggleLabel: {
+    fontSize: 12,
+  },
+  chevronWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  collapsibleBody: {
+    borderTopWidth: 1,
+    padding: 12,
+  },
+  expandedInner: {
+    gap: 10,
+    width: "100%",
+    minWidth: 0,
+  },
+  toolbarRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  tabStrip: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  tabBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    minHeight: 28,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  tabLabel: {
+    fontSize: 12,
+  },
+  tabCount: {
+    fontSize: 11,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  addBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    minHeight: 28,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    flexShrink: 0,
+  },
+  addBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
   },
   formBox: {
     borderWidth: 1,
@@ -554,8 +910,8 @@ const styles = StyleSheet.create({
   itemCard: {
     borderWidth: 1,
     paddingHorizontal: 11,
-    paddingVertical: 9,
-    gap: 6,
+    paddingVertical: 8,
+    gap: 5,
   },
   itemHeader: {
     flexDirection: "row",

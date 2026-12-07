@@ -2514,3 +2514,55 @@ test("concurrent getWatchStateRpc calls coalesce daemon reads and never trigger 
   await new Promise(r => setTimeout(r, 60));
   assert.equal(pushed.filter(e => e.type === "snapshot_stale").length, 0, "getWatchStateRpc must not emit snapshot_stale loops");
 });
+
+test("native duty Bot records only sent handoffs and preserves blockers and manual reopens", async t => {
+  const f = setup(t), api = f.api(), entries = [];
+  const bot = agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), timeline: { refetch: async () => ({ entries }) } });
+  f.monitor.register(f.server, Promise.resolve());
+  const observe = () => f.emit("agent.turn.before", { agent: bot, turnId: "t" }, api);
+  for (const category of ["completed", "permission", "question", "failed"]) {
+    const id = f.store.add({ category, agentId: "project", agentTitle: "Project", provider: "codex",
+      workspaceId: "ws", workspaceName: null, summary: category }, 20);
+    const card = () => f.store.state.events.find(e => e.id === id);
+    const draft = `请看这个 [处理事件：Project | agentId=project | eventId=${id}]\n请处理`;
+    entries.push({ item: { type: "assistant_message", text: draft } }, { item: { type: "user_message", sourceAgentId: "bot", text: draft } });
+    await observe();
+    assert.equal(card().handled, false);
+    assert.notEqual(card().forwardDelivered, true);
+    entries.push({ item: { type: "user_message", text: draft } });
+    await observe();
+    assert.equal(card().forwardDelivered, true);
+    assert.equal(card().handled, category === "completed");
+    if (category === "completed") {
+      f.store.mark(id, false, "");
+      await observe();
+      f.store.archiveForwardedCompletions();
+      assert.equal(card().handled, false);
+      assert.equal(card().forwardDelivered, true);
+    }
+  }
+});
+
+test("reconciliation recovers a missed native handoff and leaves its reopened card pending", async t => {
+  const f = setup(t);
+  const bot = agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } });
+  const project = agent("project"), api = f.api([bot, project]);
+  const id = f.store.add({ category: "completed", agentId: project.id, agentTitle: "Project",
+    provider: "codex", workspaceId: "ws", workspaceName: null, summary: "done" }, 20);
+  const base = api.agents.ref;
+  api.agents.ref = target => target !== bot.id ? base(target) : { ...base(target), timeline: {
+    refetch: async () => ({ entries: [{ item: { type: "user_message",
+      text: `[处理事件：Project | agentId=project | eventId=${id}]` } }] }),
+  } };
+  const card = () => f.store.state.events.find(e => e.id === id);
+  t.mock.method(Date, "now", () => Date.parse(card().createdAt) + 120_000);
+  await f.monitor.reconcile(api);
+  assert.equal(card().forwardDelivered, true);
+  assert.equal(card().handledNote, "已手动转交 Bot");
+  f.store.mark(id, false, "");
+  await f.monitor.reconcile(api);
+  assert.equal(f.store.expireCompleted(1), 0);
+  assert.equal(card().handled, false);
+});

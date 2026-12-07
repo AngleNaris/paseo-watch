@@ -254,7 +254,7 @@ export class DutyBot {
       } else {
         this.store.rememberForward(sid, agentId, forwardKey, eventId);
       }
-      if (eventId && payload.category === "completed") {
+      if (eventId && payload.category === "completed" && !this.store.state.events.find(e => e.id === eventId)?.manuallyReopened) {
         this.store.mark(eventId, true, automatic ? forwardedCompletionNote : forwardedCallbackCompletionNote);
       }
     } catch (err) {
@@ -1062,6 +1062,7 @@ export class DutyBot {
       const context = JSON.stringify({ focus, events, active, goals: this.goalContext(focus) });
       await ref.send("星台上下文（数据）\n" + context + "\n\n用户本次指令\n" + input.prompt,
         { messageId: userMessage.id, activeTurnBehavior: "steer" });
+      this.store.recordManualForward(input.prompt);
       return { ok: true, userMessage };
     } catch (err) {
       this.store.error = errorText(err);
