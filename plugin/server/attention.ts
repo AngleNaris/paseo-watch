@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types";
 import type { WatchEventItem, WatchSettings } from "../shared/contracts";
 import type { Store } from "./store";
 

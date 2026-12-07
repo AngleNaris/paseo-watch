@@ -1,4 +1,4 @@
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { BOT_ROLE, BOT_TAG, runningConversationIds } from "./activity";
 import type { Store } from "./store";
 import { guardedRead } from "./network";

@@ -1,7 +1,7 @@
 {
   "name": "paseo-watch",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Zero-overhead programmatic multi-agent watchtower, single-page reply & permission triage, and model-selectable Duty Bot for Paseo.",
   "files": [
     "paseo-plugin.json",

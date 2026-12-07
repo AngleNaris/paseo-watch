@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types";
 import type { ActiveAgentSummary, WatchSettings } from "../shared/contracts";
 import { permissionAttention } from "./questions";
 import { isQuestionRequest } from "../shared/questions";

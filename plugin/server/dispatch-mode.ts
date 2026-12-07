@@ -1,4 +1,4 @@
-import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentHandle, PaseoApi } from "./paseo-types";
 
 interface ProviderMode {
   id: string;

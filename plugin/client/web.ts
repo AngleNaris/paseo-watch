@@ -61,7 +61,7 @@ interface DomMutationRecord {
 }
 interface DomWindow {
   open(url: string, target: string, features: string): unknown;
-  location: { pathname: string; href: string };
+  location: { pathname: string; href: string; origin?: string };
   history?: {
     pushState: (...args: unknown[]) => void;
     replaceState: (...args: unknown[]) => void;
@@ -804,19 +804,87 @@ export function stabilizeCardToggleScroll(cardNode: unknown, collapsing: boolean
   }
 }
 
+export function sanitizeWebDownloadFileName(raw: string, fallback = "download"): string {
+  const leaf = String(raw ?? "").split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const cleaned = leaf
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[:*?"<>|]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  if (!cleaned) return fallback;
+  if (cleaned.length <= 160) return cleaned;
+  const extMatch = /(\.[a-zA-Z0-9]{1,12})$/.exec(cleaned);
+  const ext = extMatch?.[1] ?? "";
+  return cleaned.slice(0, Math.max(1, 160 - ext.length)).replace(/[.\s]+$/g, "") + ext;
+}
+
+export function buildWebMediaDownloadUrl(url: string): string {
+  if (/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{64}\/[a-f0-9-]{36}\.[a-z0-9]+(?:\?.*)?$/i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      if (!parsed.searchParams.has("download")) parsed.searchParams.set("download", "1");
+      return parsed.toString();
+    } catch {
+      return url.includes("?") ? `${url}&download=1` : `${url}?download=1`;
+    }
+  }
+  return url;
+}
+
+function clickDownloadAnchor(href: string, fileName: string, openInNewTab = false): void {
+  const a = document.createElement("a");
+  a.setAttribute("href", href);
+  a.setAttribute("download", fileName);
+  a.setAttribute("rel", "noopener noreferrer");
+  if (openInNewTab) a.setAttribute("target", "_blank");
+  a.style.display = "none";
+  document.body!.appendChild(a);
+  a.click?.();
+  a.remove();
+}
+
 export function triggerWebDownload(url: string, fileName: string): void {
   if (Platform.OS !== "web" || typeof document === "undefined" || !document.body) return;
+  const safeName = sanitizeWebDownloadFileName(fileName, "download");
+  const targetUrl = buildWebMediaDownloadUrl(url);
   try {
-    const a = document.createElement("a");
-    a.setAttribute("href", url);
-    a.setAttribute("download", fileName || "download");
-    a.setAttribute("rel", "noopener noreferrer");
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.click?.();
-    a.remove();
+    const isBlobOrData = targetUrl.startsWith("blob:") || targetUrl.startsWith("data:");
+    const isLocalCache = targetUrl !== url;
+    let isCrossOriginHttp = false;
+    if (!isBlobOrData && !isLocalCache && /^https?:\/\//i.test(targetUrl) && typeof window !== "undefined") {
+      try {
+        const parsed = new URL(targetUrl, window.location?.href || undefined);
+        isCrossOriginHttp = Boolean(window.location?.origin && parsed.origin !== window.location.origin);
+      } catch {
+        isCrossOriginHttp = false;
+      }
+    }
+    if (isCrossOriginHttp && typeof fetch === "function" && window.URL?.createObjectURL) {
+      void fetch(targetUrl)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.blob();
+        })
+        .then((blob) => {
+          const objectUrl = window.URL!.createObjectURL(blob);
+          clickDownloadAnchor(objectUrl, safeName);
+          setTimeout(() => {
+            try { window.URL?.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+          }, 60_000);
+        })
+        .catch(() => {
+          try {
+            clickDownloadAnchor(targetUrl, safeName, true);
+          } catch {
+            void openExternal(targetUrl);
+          }
+        });
+      return;
+    }
+    clickDownloadAnchor(targetUrl, safeName);
   } catch {
-    void openExternal(url);
+    void openExternal(targetUrl);
   }
 }
 
@@ -941,25 +1009,33 @@ export function openWatchImageLightbox(options: {
     applyTransform(animate);
   };
 
-  const makeToolBtn = (label: string, svgPath: string, onClick: () => void) => {
+  const makeToolBtn = (label: string, svgPath: string, onClick: () => void, textLabel?: string, testId?: string) => {
     const btn = document.createElement("button");
     btn.setAttribute("type", "button");
     btn.setAttribute("aria-label", label);
     btn.setAttribute("title", label);
+    if (testId) btn.setAttribute("data-testid", testId);
     Object.assign(btn.style, {
-      width: btnPx,
+      width: textLabel ? "auto" : btnPx,
+      minWidth: btnPx,
       height: btnPx,
       display: "flex",
       alignItems: "center",
       justifyContent: "center",
+      gap: textLabel ? "5px" : "0",
       border: `1px solid ${colors.border}`,
       backgroundColor: colors.surface2,
       color: colors.foreground,
       cursor: "pointer",
       outline: "none",
-      padding: "0",
+      boxShadow: "none",
+      padding: textLabel ? "0 10px" : "0",
+      fontSize: "12px",
+      fontWeight: "600",
+      whiteSpace: "nowrap",
     });
-    btn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${svgPath}</svg>`;
+    const svg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${svgPath}</svg>`;
+    btn.innerHTML = textLabel ? `${svg}<span>${textLabel}</span>` : svg;
     btn.addEventListener("click", (e) => {
       e.stopPropagation?.();
       onClick();
@@ -997,7 +1073,13 @@ export function openWatchImageLightbox(options: {
     makeToolBtn("重置视图", '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>', () => setZoom(1)),
   );
   toolbar.appendChild(
-    makeToolBtn("保存图片", '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>', () => triggerWebDownload(options.url, options.title || "image.png")),
+    makeToolBtn(
+      "下载图片",
+      '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+      () => triggerWebDownload(options.url, options.title || "image.png"),
+      "下载",
+      "paseo-watch-lightbox-download",
+    ),
   );
   toolbar.appendChild(
     makeToolBtn("关闭预览", '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', close),
@@ -1129,16 +1211,19 @@ export function mountWatchWebMedia(
   const styleId = "paseo-watch-media-focus";
   if (!document.getElementById(styleId) && document.head) {
     const style = document.createElement("style"); style.id = styleId;
-    style.textContent = '[data-testid="paseo-watch-media-card"] :focus{outline:none!important;box-shadow:none!important}[data-testid="paseo-watch-media-card"] [role="button"]:focus-visible{opacity:.7}';
+    style.textContent = '[data-testid="paseo-watch-media-card"] :focus,#paseo-watch-image-lightbox :focus{outline:none!important;box-shadow:none!important}[data-testid="paseo-watch-media-card"] [role="button"]:focus-visible,#paseo-watch-image-lightbox button:focus-visible{opacity:.78}';
     document.head.appendChild(style);
   }
 
-  if (options.kind === "text" || options.kind === "file") {
-    const text = document.createElement(options.kind === "text" ? "pre" : "div");
-    text.textContent = options.kind === "text" ? options.text ?? "" : "此文件可通过右上角下载";
+  if (options.kind === "text") {
+    const text = document.createElement("pre");
+    text.textContent = options.text ?? "";
     Object.assign(text.style, { margin: "0", padding: "12px", maxHeight: "360px", overflowY: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", minWidth: "0", maxWidth: "100%", fontSize: "12px", lineHeight: "1.6", color: options.textColor, backgroundColor: options.bgColor, outline: "none" });
     container.appendChild(text);
     return () => text.remove();
+  }
+  if (options.kind === "file") {
+    return () => {};
   }
 
   let mediaEl: DomElement;

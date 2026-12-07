@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { hostname } from "node:os";
 import { basename } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types";
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import type { ActiveAgentSummary, ProviderOption, WatchSettings } from "../shared/contracts";
 import { attentionKey, offerAttention, recordAttention, type BotForwardCallback } from "./attention";

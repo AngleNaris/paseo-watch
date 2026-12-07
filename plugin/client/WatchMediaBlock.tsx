@@ -107,6 +107,52 @@ function MediaIconAction({
   );
 }
 
+function MediaHeaderDownloadButton({
+  onPress,
+  theme,
+}: {
+  onPress: () => void;
+  theme: PluginTheme;
+}) {
+  const [active, setActive] = useState(false);
+  return (
+    <Pressable
+      testID="paseo-watch-media-download"
+      accessibilityRole="button"
+      accessibilityLabel="下载媒体文件"
+      onPress={onPress}
+      onHoverIn={() => setActive(true)}
+      onHoverOut={() => setActive(false)}
+      onFocus={() => setActive(true)}
+      onBlur={() => setActive(false)}
+      style={({ pressed }) => [
+        styles.mediaDownloadBtn,
+        NO_OUTLINE_WEB,
+        {
+          borderColor: active ? theme.colors.accent : theme.colors.border,
+          backgroundColor: active ? theme.colors.surface1 : "transparent",
+          opacity: pressed ? 0.72 : 1,
+        },
+      ]}
+    >
+      <Icon
+        name="Download"
+        size={12}
+        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        style={[
+          styles.mediaDownloadText,
+          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+        ]}
+        numberOfLines={1}
+      >
+        下载
+      </Text>
+    </Pressable>
+  );
+}
+
 function MediaInlineButton({
   icon,
   label,
@@ -194,9 +240,19 @@ function InlineWatchMedia({
   const [error, setError] = useState<string | null>(null);
   const [nativeLightboxOpen, setNativeLightboxOpen] = useState(false);
   const webHostRef = useRef<unknown>(null);
+  const downloadOnReadyRef = useRef(false);
 
   // Never load unverified remote http(s) URLs inside an inline PDF iframe (mirrors FanFrame blob-only PDF).
   const safeInlinePdf = resolvedKind === "pdf" && Boolean(resolvedUrl && resolvedUrl.startsWith("blob:"));
+
+  const handleDownload = (url = resolvedUrl, name = resolvedName) => {
+    if (!url) return;
+    if (Platform.OS === "web") {
+      triggerWebDownload(url, name);
+    } else {
+      void openExternal(url);
+    }
+  };
 
   const openLightbox = () => {
     if (!resolvedUrl) return;
@@ -214,11 +270,16 @@ function InlineWatchMedia({
   useEffect(() => {
     if (!consented) return;
     if (!isLocal) {
+      const nextName = title || shortFileName(src);
       setResolvedUrl(src);
       setResolvedKind(mediaKind);
-      setResolvedName(title || shortFileName(src));
+      setResolvedName(nextName);
       setLoading(false);
       setError(null);
+      if (downloadOnReadyRef.current) {
+        downloadOnReadyRef.current = false;
+        handleDownload(src, nextName);
+      }
       return;
     }
     let cancelled = false;
@@ -260,13 +321,19 @@ function InlineWatchMedia({
         createdBlobUrl = createWebMediaUrl(parts, info.mime);
         if (!createdBlobUrl) throw Error("此客户端不支持媒体 Blob，请使用 Paseo Web 客户端");
         setResolvedUrl(createdBlobUrl);
+        if (downloadOnReadyRef.current) {
+          downloadOnReadyRef.current = false;
+          triggerWebDownload(createdBlobUrl, title || info.title);
+        }
       } else {
+        downloadOnReadyRef.current = false;
         setError("请在 Paseo 桌面、Web 或观星台 Android WebView 中预览此文件");
       }
       setLoading(false);
     })()
       .catch((err) => {
         if (cancelled) return;
+        downloadOnReadyRef.current = false;
         setError(err instanceof Error ? err.message : "读取媒体失败");
         setLoading(false);
       });
@@ -283,7 +350,7 @@ function InlineWatchMedia({
 
   useEffect(() => {
     if (Platform.OS !== "web" || !resolvedUrl || !consented) return;
-    if (resolvedKind === "pdf" && !safeInlinePdf) return;
+    if (resolvedKind === "file" || (resolvedKind === "pdf" && !safeInlinePdf)) return;
     return mountWatchWebMedia(webHostRef.current, {
       kind: resolvedKind,
       url: resolvedUrl,
@@ -336,7 +403,7 @@ function InlineWatchMedia({
           >
             {kindLabel}
           </Text>
-          {resolvedUrl ? (
+          {consented && resolvedUrl ? (
             <View style={styles.mediaActions}>
               {resolvedKind === "image" ? (
                 <MediaIconAction
@@ -346,16 +413,8 @@ function InlineWatchMedia({
                   theme={theme}
                 />
               ) : null}
-              <MediaIconAction
-                icon="Download"
-                label="下载媒体文件"
-                onPress={() => {
-                  if (Platform.OS === "web") {
-                    triggerWebDownload(resolvedUrl, resolvedName);
-                  } else {
-                    void openExternal(resolvedUrl);
-                  }
-                }}
+              <MediaHeaderDownloadButton
+                onPress={() => handleDownload()}
                 theme={theme}
               />
             </View>
@@ -376,13 +435,25 @@ function InlineWatchMedia({
           >
             转发内容中的媒体默认不自动拉取
           </Text>
-          <MediaInlineButton
-            icon={kindIcon}
-            label="加载此媒体文件"
-            accessibilityLabel="加载此媒体文件"
-            onPress={() => setConsented(true)}
-            theme={theme}
-          />
+          <View style={styles.mediaConsentActions}>
+            <MediaInlineButton
+              icon={kindIcon}
+              label="加载此媒体文件"
+              accessibilityLabel="加载此媒体文件"
+              onPress={() => setConsented(true)}
+              theme={theme}
+            />
+            <MediaInlineButton
+              icon="Download"
+              label="下载"
+              accessibilityLabel="加载并下载媒体文件"
+              onPress={() => {
+                downloadOnReadyRef.current = true;
+                setConsented(true);
+              }}
+              theme={theme}
+            />
+          </View>
         </View>
       ) : loading ? (
         <View
@@ -435,7 +506,7 @@ function InlineWatchMedia({
           />
         </View>
       ) : resolvedUrl ? (
-        resolvedKind === "pdf" && !safeInlinePdf ? (
+        resolvedKind === "file" ? (
           <View
             style={[
               styles.mediaStatus,
@@ -444,8 +515,34 @@ function InlineWatchMedia({
           >
             <Icon name="FileText" size={14} color={theme.colors.foregroundMuted} />
             <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
-              外部 PDF 为避免内嵌网页风险，请点右上角下载或在新窗口打开
+              {resolvedName} 支持直接下载到本地保存
             </Text>
+            <MediaInlineButton
+              icon="Download"
+              label="下载文件"
+              accessibilityLabel="下载此文件"
+              onPress={() => handleDownload()}
+              theme={theme}
+            />
+          </View>
+        ) : resolvedKind === "pdf" && !safeInlinePdf ? (
+          <View
+            style={[
+              styles.mediaStatus,
+              { backgroundColor: theme.colors.surface0 },
+            ]}
+          >
+            <Icon name="FileText" size={14} color={theme.colors.foregroundMuted} />
+            <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
+              外部 PDF 为避免内嵌网页风险，请直接下载或在新窗口打开
+            </Text>
+            <MediaInlineButton
+              icon="Download"
+              label="下载 PDF"
+              accessibilityLabel="下载此文件"
+              onPress={() => handleDownload()}
+              theme={theme}
+            />
           </View>
         ) : Platform.OS === "web" ? (
           <View
@@ -476,6 +573,22 @@ function InlineWatchMedia({
                 style={[styles.nativeLightboxBackdrop, NO_OUTLINE_WEB]}
                 onPress={() => setNativeLightboxOpen(false)}
               >
+                <View style={styles.nativeLightboxBar}>
+                  <MediaInlineButton
+                    icon="Download"
+                    label="下载图片"
+                    accessibilityLabel="下载图片"
+                    onPress={() => handleDownload()}
+                    theme={theme}
+                  />
+                  <MediaInlineButton
+                    icon="X"
+                    label="关闭"
+                    accessibilityLabel="关闭图片预览"
+                    onPress={() => setNativeLightboxOpen(false)}
+                    theme={theme}
+                  />
+                </View>
                 <Image
                   source={{ uri: resolvedUrl }}
                   resizeMode="contain"
@@ -492,8 +605,15 @@ function InlineWatchMedia({
             ]}
           >
             <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
-              请点击右上角下载或打开 {resolvedName}
+              {resolvedName}
             </Text>
+            <MediaInlineButton
+              icon="Download"
+              label="下载文件"
+              accessibilityLabel="下载此文件"
+              onPress={() => handleDownload()}
+              theme={theme}
+            />
           </View>
         )
       ) : null}
@@ -603,6 +723,21 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  mediaDownloadBtn: {
+    height: 24,
+    paddingHorizontal: 7,
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  mediaDownloadText: {
+    fontSize: 11,
+    fontWeight: "600",
+    lineHeight: 14,
+  },
   mediaConsentBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -611,6 +746,12 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingHorizontal: 12,
     paddingVertical: 11,
+  },
+  mediaConsentActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
   inlineActionBtn: {
     flexDirection: "row",
@@ -658,6 +799,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     padding: 16,
+  },
+  nativeLightboxBar: {
+    position: "absolute",
+    top: 16,
+    right: 16,
+    zIndex: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   nativeLightboxImg: {
     width: "100%",

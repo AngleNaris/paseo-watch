@@ -1,4 +1,4 @@
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "./paseo-types";
 
 export const BOT_ROLE = "paseoWatch.role";
 export const BOT_TAG = "duty-bot";

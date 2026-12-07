@@ -1,4 +1,4 @@
-import type { PaseoApi, PaseoAgentConfig, PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoApi, PaseoAgentConfig, PaseoAgentHandle } from "./paseo-types";
 import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type AgentToolContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";

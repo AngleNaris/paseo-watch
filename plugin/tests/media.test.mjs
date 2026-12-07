@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { get } from "node:http";
 import { pathToFileURL } from "node:url";
-const { WatchMedia, assertPublicPath, normalizeMediaPath, parseRange, localMediaEndpoint, CHUNK_BYTES } = await import("../server/media.ts");
+const { WatchMedia, assertPublicPath, normalizeMediaPath, parseRange, sanitizeDownloadFileName, buildContentDisposition, localMediaEndpoint, CHUNK_BYTES } = await import("../server/media.ts");
 const { parseWatchRichContent } = await import("../shared/richContent.ts");
 const { parseMediaReferences } = await import("../shared/media.ts");
 const { WatchSettingsSchema } = await import("../shared/contracts.ts");
@@ -270,4 +270,49 @@ test("event identifiers bind host and agent; missing or mismatched event cannot 
   await assert.rejects(f.media.inspect({ path, eventId: id, agentId: "other" }, f.api), /对话不匹配/);
   await assert.rejects(f.media.inspect({ path, eventId: id, serverId: "remote" }, f.api), /主机不匹配/);
   await assert.rejects(f.media.inspect({ path, eventId: "missing" }, f.api), /事件不存在/);
+});
+
+test("HTTP media endpoint supports ?download=1 attachment headers with safe filename encoding and preserves security checks", async t => {
+  assert.equal(sanitizeDownloadFileName("..\\..\\evil\r\n\"测试 报告?.pdf"), "evil_测试 报告_.pdf");
+  assert.equal(sanitizeDownloadFileName("   ...   ", "fallback.bin"), "fallback.bin");
+  const header = buildContentDisposition("attachment", "演示 音频\r\n\"clip.wav");
+  assert.match(header, /^attachment; filename="[^"\r\n]+"; filename\*=UTF-8''/);
+  assert.doesNotMatch(header, /[\r\n]/);
+
+  const f = await fixture(t);
+  const wav = join(f.root, "中文 音频.wav"); await writeFile(wav, "WAVE_DATA");
+  const png = join(f.root, "photo.png"); await writeFile(png, "PNG_DATA");
+  const zip = join(f.root, "archive.zip"); await writeFile(zip, "ZIP_DATA");
+  const fetchedWav = await f.media.fetch({ path: wav, agentId: "agent" }, f.api);
+  const fetchedPng = await f.media.fetch({ path: png, agentId: "agent" }, f.api);
+  const fetchedZip = await f.media.fetch({ path: zip, agentId: "agent" }, f.api);
+
+  // Default preview stays inline for audio/image, attachment for generic file.
+  const inlineWav = await fetch(fetchedWav.localUrl);
+  assert.equal(inlineWav.status, 200);
+  assert.match(inlineWav.headers.get("content-disposition") ?? "", /^inline; filename=/);
+  const defaultZip = await fetch(fetchedZip.localUrl);
+  assert.equal(defaultZip.status, 200);
+  assert.match(defaultZip.headers.get("content-disposition") ?? "", /^attachment; filename="archive\.zip"; filename\*=UTF-8''archive\.zip$/);
+
+  // Explicit ?download=1 forces attachment for audio and image too with RFC 5987 UTF-8 filename.
+  const dlWav = await fetch(`${fetchedWav.localUrl}?download=1`);
+  assert.equal(dlWav.status, 200);
+  assert.equal(await dlWav.text(), "WAVE_DATA");
+  assert.equal(dlWav.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(dlWav.headers.get("cache-control"), "no-store");
+  assert.match(
+    dlWav.headers.get("content-disposition") ?? "",
+    /^attachment; filename="[^"]+\.wav"; filename\*=UTF-8''%E4%B8%AD%E6%96%87%20%E9%9F%B3%E9%A2%91\.wav$/,
+  );
+
+  const dlPng = await fetch(`${fetchedPng.localUrl}?download=true`);
+  assert.equal(dlPng.status, 200);
+  assert.equal(await dlPng.text(), "PNG_DATA");
+  assert.match(dlPng.headers.get("content-disposition") ?? "", /^attachment; filename="photo\.png"; filename\*=UTF-8''photo\.png$/);
+
+  // Security boundaries still hold when ?download=1 is passed.
+  assert.equal((await fetch(`${fetchedPng.localUrl.replace(/\/[a-f0-9]{64}\//, "/" + "0".repeat(64) + "/")}?download=1`)).status, 404);
+  assert.equal((await fetch(`${fetchedPng.localUrl}?download=1`, { headers: { Origin: "https://evil.test" } })).status, 403);
+  assert.equal((await fetch(`${fetchedPng.localUrl}?download=1`, { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
 });
