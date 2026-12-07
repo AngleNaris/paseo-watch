@@ -226,7 +226,7 @@ for (const remote of [false, true]) for (const tracked of [false, true]) {
     ack.resolve(); await send;
     const persisted = new Store(f.path), card = persisted.state.events.find(e => e.id === pending.id);
     assert.equal(card.forwardDelivered, true); assert.equal(card.handled, true);
-    assert.equal(card.handledNote, "已自动转交 Bot"); assert.ok(card.handledAt);
+    assert.equal(card.handledNote, tracked ? "已转交 Bot 回传" : "已自动转交 Bot"); assert.ok(card.handledAt);
     assert.deepEqual(persisted.activeAlertRefs(), []);
     assert.equal(notices.length, 1);
     if (tracked) assert.ok(parseWatchForwardMessage(notices[0])?.dispatchId);
@@ -259,7 +259,7 @@ test("permission proposals, questions and failures stream delivery receipts and 
   assert.equal(request.resolved, false); assert.equal(request.botProposal.decision, "deny");
 });
 
-test("failed completion delivery and a callback acknowledged with auto forwarding disabled stay pending", async t => {
+test("failed completion delivery stays pending while acknowledged callback archives even with auto forwarding disabled", async t => {
   const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api();
   const ack = deferred(), started = deferred();
   captureForwards(api, async text => {
@@ -275,12 +275,48 @@ test("failed completion delivery and a callback acknowledged with auto forwardin
   f.settings.autoForwardToBot = false;
   ack.resolve(); await sending;
   const persisted = new Store(f.path);
-  assert.equal(persisted.state.events[0].forwardDelivered, true);
-  assert.equal(persisted.state.events[0].handled, false);
-  assert.equal(persisted.activeAlertRefs().length, 2);
+  const trackedCard = persisted.state.events.find(e => e.agentId === "tracked");
+  const failedCard = persisted.state.events.find(e => e.agentId === "offline-worker");
+  assert.equal(trackedCard.forwardDelivered, true);
+  assert.equal(trackedCard.handled, true);
+  assert.equal(trackedCard.handledNote, "已转交 Bot 回传");
+  assert.equal(failedCard.handled, false);
+  assert.equal(persisted.activeAlertRefs().length, 1);
+  assert.equal(persisted.activeAlertRefs()[0].agentId, "offline-worker");
+
+  // Reopening a forwarded completion manually must stay pending across subsequent archive scans.
+  persisted.mark(trackedCard.id, false, "");
+  persisted.archiveForwardedCompletions();
+  const reopened = new Store(f.path).state.events.find(e => e.id === trackedCard.id);
+  assert.equal(reopened.handled, false);
+  assert.equal(reopened.forwardDelivered, true);
 });
 
-test("settings load and opt-in archive historical delivered completions without a connected host or a resend", async t => {
+test("tracked blocking events (permission, question, failed) stay pending even after callback delivery with auto forwarding off", async t => {
+  const f = setup(t, { autoForwardToBot: false }), h = forwardingFixture(t, f), api = f.api();
+  captureForwards(api, () => {}, () => [{ turnId: "t", item: { type: "assistant_message", text: "Need confirmation?" } }]);
+  for (const id of ["perm-t", "q-t", "fail-t", "done-t"]) {
+    f.store.trackBotTarget({ agentId: id, agentTitle: id });
+  }
+  await h.emit("agent.permission.before", { agent: agent("perm-t"), request: permission("p-tracked") }, api);
+  await h.emit("agent.turn.after", { agent: agent("q-t"), turnId: "t", outcome: { kind: "completed" } }, api);
+  await h.emit("agent.turn.after", { agent: agent("fail-t"), turnId: "t", outcome: { kind: "failed", error: Error("boom") } }, api);
+  captureForwards(api, () => {}, () => [{ turnId: "t2", item: { type: "assistant_message", text: "All checks passed." } }]);
+  await h.emit("agent.turn.after", { agent: agent("done-t"), turnId: "t2", outcome: { kind: "completed" } }, api);
+  await tick();
+  const persisted = new Store(f.path);
+  const byAgent = Object.fromEntries(persisted.state.events.map(e => [e.agentId, e]));
+  assert.equal(byAgent["done-t"].handled, true);
+  assert.equal(byAgent["done-t"].forwardDelivered, true);
+  assert.equal(byAgent["done-t"].handledNote, "已转交 Bot 回传");
+  for (const id of ["perm-t", "q-t", "fail-t"]) {
+    assert.equal(byAgent[id].handled, false, `${id} must remain pending`);
+    assert.equal(byAgent[id].forwardDelivered, true, `${id} should record delivery`);
+  }
+  assert.deepEqual(persisted.activeAlertRefs().map(r => r.agentId).sort(), ["fail-t", "perm-t", "q-t"]);
+});
+
+test("settings load archives historical delivered completions regardless of autoForwardToBot without resending", async t => {
   const f = setup(t);
   const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
   process.env.PASEO_HOME = dirname(f.path); process.env.PASEO_PLUGIN_ID = "completed-receipts";
@@ -291,28 +327,27 @@ test("settings load and opt-in archive historical delivered completions without 
     if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
   });
   const path = join(dirname(f.path), "plugin-data", "completed-receipts", "state.json"), store = new Store(path);
-  const add = (serverId, turnId, extra = {}) => store.add({ serverId, agentId: "agent", agentTitle: "Agent", workspaceId: null,
-    workspaceName: null, provider: "codex", category: "completed", summary: "result", turnId, ...extra }, 20);
-  const flagged = add(null, "old", { forwardDelivered: true });
+  const add = (serverId, turnId, extra = {}, dispatchId) => store.add({ serverId, agentId: "agent", agentTitle: "Agent", workspaceId: null,
+    workspaceName: null, provider: "codex", category: "completed", summary: "result", turnId, ...extra }, 20, dispatchId);
+  const flagged = add(null, "old", { forwardDelivered: true }, "disp-1");
   const indexed = add("offline", "remote");
   store.rememberForward("offline", "agent", "turn:remote:completed");
   const otherHost = add(null, "remote");
   const question = add(null, "q", { category: "question", forwardDelivered: true });
   const manual = add(null, "manual", { forwardDelivered: true }); store.mark(manual, true, "手动归档");
-  const settings = { ...f.settings, completedAutoArchiveMinutes: 0 };
+  const settings = { ...f.settings, autoForwardToBot: false, completedAutoArchiveMinutes: 0 };
   const start = () => contribute({ addHook() {}, handle() {}, registerSettings: () => ({
     read: async () => ({ status: "ready", values: { ...settings } }), subscribe(fn) { onSettings = fn; return () => {}; },
   }) });
   const read = () => new Store(path).state;
   dispose = start(); await tick();
-  assert.equal(read().events.find(e => e.id === flagged).handled, false);
-  settings.autoForwardToBot = true;
-  onSettings({ status: "ready", values: { ...settings } });
   const state = read();
-  for (const id of [flagged, indexed]) {
-    const e = state.events.find(e => e.id === id);
-    assert.equal(e.handled, true); assert.equal(e.forwardDelivered, true); assert.equal(e.handledNote, "已自动转交 Bot");
-  }
+  assert.equal(state.events.find(e => e.id === flagged).handled, true);
+  assert.equal(state.events.find(e => e.id === flagged).forwardDelivered, true);
+  assert.equal(state.events.find(e => e.id === flagged).handledNote, "已转交 Bot 回传");
+  assert.equal(state.events.find(e => e.id === indexed).handled, true);
+  assert.equal(state.events.find(e => e.id === indexed).forwardDelivered, true);
+  assert.equal(state.events.find(e => e.id === indexed).handledNote, "已自动转交 Bot");
   for (const id of [otherHost, question]) assert.equal(state.events.find(e => e.id === id).handled, false);
   assert.equal(state.events.find(e => e.id === manual).handledNote, "手动归档");
   dispose();
@@ -444,12 +479,52 @@ test("delivery waits for acknowledgement, throttles, retries with the same messa
   t.mock.timers.tick(15_001);
   a.pendingPermissions.push(...["two", "three", "four", "five", "six"].map(permission));
   await h.monitor.reconcile(api);
-  assert.equal(sends.length, 5);
+  assert.equal(sends.length, 7);
   assert.equal(sends[0], sends[1]);
   t.mock.timers.tick(5001);
   await h.monitor.reconcile(api); await h.monitor.reconcile(api);
   assert.equal(sends.length, 7);
   assert.equal(new Set(sends).size, 6);
+});
+
+test("busy Bot queues interleaved callbacks, receipts, patrol and automatic events in arrival order", async t => {
+  const f = setup(t, { autoForwardToBot: true }), api = f.api(), gate = deferred();
+  const active = { turnId: "executing-tool" };
+  Object.assign(f.ctx(api).agent, { status: "running", activeTurn: active });
+  f.store.running = true;
+  const notices = [];
+  captureForwards(api, async (text, options) => {
+    assert.equal(options.sourceAgentId, "bot");
+    assert.equal(options.activeTurnBehavior, "queue");
+    notices.push({ text, id: options.messageId });
+    if (notices.length === 1) await gate.promise;
+  });
+  const payload = { agentId: "worker", agentTitle: "Worker", category: "completed",
+    summary: "worker done", forwardKey: "turn:first", hostLabel: "LocalBox", serverId: null };
+  f.store.trackBotTarget({ agentId: "worker", agentTitle: "Worker" });
+  const pending = [f.bot.forwardReplyToBot(api, payload)];
+  f.store.enqueueReceipt("r1", "bot", "receipt one");
+  pending.push(f.bot.flushReceipts(api));
+  f.store.setNextPatrol(overduePatrol());
+  pending.push(f.bot.tickPatrol(api));
+  const eventId = f.store.add({ agentId: "another", agentTitle: "Another", category: "failed", summary: "check failure" });
+  const event = { ...payload, agentId: "another", category: "failed", eventId, automatic: true };
+  pending.push(f.bot.forwardReplyToBot(api, event), f.bot.forwardReplyToBot(api, event));
+  f.store.enqueueReceipt("r2", "bot", "receipt two");
+  pending.push(f.bot.flushReceipts(api));
+  await tick();
+  assert.equal(notices.length, 1);
+  gate.resolve();
+  await Promise.all(pending);
+  assert.equal(f.ctx(api).agent.activeTurn, active);
+  assert.equal(notices.length, 5);
+  assert.equal(new Set(notices.map(n => n.id)).size, 5);
+  assert.equal(parseWatchForwardMessage(notices[0].text).agentId, "worker");
+  assert.equal(notices[1].text, "receipt one");
+  assert.ok(parseWatchPatrolMessage(notices[2].text));
+  assert.ok(notices[3].text.includes(eventId));
+  assert.equal(notices[4].text, "receipt two");
+  assert.equal(f.store.state.receiptOutbox.length, 0);
 });
 
 test("absent duty bot starts once per backoff and leaves undelivered events pending", async t => {
@@ -458,7 +533,7 @@ test("absent duty bot starts once per backoff and leaves undelivered events pend
   const a = agent("a", { pendingPermissions: [permission("one"), permission("two")] }), api = f.api([a]), sends = [];
   captureForwards(api, msg => sends.push(msg)); f.store.botStatus(f.settings, { botAgentId: null });
   let starts = 0;
-  h.bot.ensureNative = async () => {
+  h.bot.ensureNativeInternal = async () => {
     if (++starts === 1) throw Error("temporarily unavailable");
     f.store.botStatus(f.settings, { botAgentId: "bot" });
   };
@@ -632,7 +707,8 @@ test("patrol tool schedules, replaces and cancels precise timers, validates boun
   t.mock.timers.tick(1); await tick();
   assert.equal(notices.length, 1);
   assert.equal(parseWatchPatrolMessage(notices[0].text).reason, "覆盖预约");
-  assert.deepEqual(notices[0].options, { activeTurnBehavior: "steer" });
+  assert.equal(notices[0].options.activeTurnBehavior, "queue");
+  assert.equal(notices[0].options.sourceAgentId, "bot");
   assert.equal(f.store.getNextPatrol(), null);
   await run({ delaySeconds: 15 });
   assert.equal((await run({ cancel: true })).structuredContent.nextPatrol, null);
@@ -645,18 +721,18 @@ test("patrol tool schedules, replaces and cancels precise timers, validates boun
 const overduePatrol = () => ({ setAt: new Date(Date.now() - 60_000).toISOString(),
   dueAt: new Date(Date.now() - 1_000).toISOString(), reason: "跟进异步事项" });
 
-test("tickPatrol consumes before sending and wakes once across concurrent ticks, including a failed ack", async t => {
+test("tickPatrol queues once across concurrent ticks and retries a lost ack with the same id", async t => {
   const f = setup(t), api = f.api(), read = deferred(), send = deferred(), base = api.agents.ref;
   const patrol = f.store.setNextPatrol(overduePatrol());
   let reads = 0, sends = 0;
   api.agents.ref = id => ({ ...base(id), refresh: async () => { reads++; await read.promise; return base(id).refresh(); },
     send: async (text, options) => {
       sends++;
-      assert.equal(f.store.getNextPatrol(), null);
-      assert.equal(new Store(f.path).getNextPatrol(), null);
+      assert.deepEqual(f.store.getNextPatrol(), patrol);
+      assert.deepEqual(new Store(f.path).getNextPatrol(), patrol);
       const parsed = parseWatchPatrolMessage(text);
       assert.equal(parsed.reason, patrol.reason); assert.equal(parsed.setAt, patrol.setAt); assert.equal(parsed.dueAt, patrol.dueAt);
-      assert.deepEqual(options, { activeTurnBehavior: "steer" });
+      assert.equal(options.activeTurnBehavior, "queue");
       await send.promise;
     } });
   const first = f.bot.tickPatrol(api);
@@ -666,23 +742,24 @@ test("tickPatrol consumes before sending and wakes once across concurrent ticks,
   send.resolve(); await first;
   await f.bot.tickPatrol(api); assert.equal(sends, 1);
   f.store.setNextPatrol(overduePatrol());
-  api.agents.ref = id => ({ ...base(id), send: async () => { sends++; throw Error("ack lost"); } });
+  const ids = [];
+  api.agents.ref = id => ({ ...base(id), send: async (_, options) => { sends++; ids.push(options.messageId); if (ids.length === 1) throw Error("ack lost"); } });
   await assert.rejects(f.bot.tickPatrol(api), /ack lost/);
-  await f.bot.tickPatrol(api); assert.equal(sends, 2); assert.equal(f.store.getNextPatrol(), null);
+  await f.bot.tickPatrol(api); assert.equal(sends, 3); assert.equal(f.store.getNextPatrol(), null);
+  assert.equal(ids[0], ids[1]);
 });
 
-test("tickPatrol defers busy bots, skips missing/closed/archived bots and does not recreate sessions", async t => {
+test("tickPatrol skips missing/closed/archived bots and does not recreate sessions", async t => {
   const f = setup(t), api = f.api(), botAgent = f.ctx(api).agent, base = api.agents.ref;
   let sends = 0;
   api.agents.ref = id => ({ ...base(id), send: async () => { sends++; } });
   const patrol = f.store.setNextPatrol(overduePatrol());
-  for (const extra of [{ activeTurn: { turnId: "busy" } }, { status: "running" }, { archivedAt: "now" }, { status: "closed" }, { metadata: {} }, { background: true }]) {
+  for (const extra of [{ archivedAt: "now" }, { status: "closed" }, { metadata: {} }, { background: true }]) {
     const previous = { ...botAgent }; Object.assign(botAgent, extra);
     await f.bot.tickPatrol(api);
     assert.equal(sends, 0); assert.deepEqual(f.store.getNextPatrol(), patrol);
     for (const key of Object.keys(botAgent)) delete botAgent[key]; Object.assign(botAgent, previous);
   }
-  f.store.running = true; await f.bot.tickPatrol(api); f.store.running = false;
   f.store.botStatus(f.settings, { botAgentId: null }); await f.bot.tickPatrol(api);
   f.store.botStatus(f.settings, { botAgentId: "missing" }); await f.bot.tickPatrol(api);
   assert.equal(sends, 0); assert.deepEqual(f.store.getNextPatrol(), patrol);
@@ -710,7 +787,7 @@ test("tickPatrol restores a future timer on reload and ignores replaced/cancelle
   }
 });
 
-test("an exact timer that expires during a turn waits for the next idle tick", async t => {
+test("an exact timer queues one patrol during an active turn", async t => {
   const f = setup(t), api = f.api(), botAgent = f.ctx(api).agent, base = api.agents.ref;
   let sends = 0;
   api.agents.ref = id => ({ ...base(id), send: async () => { sends++; } });
@@ -720,8 +797,8 @@ test("an exact timer that expires during a turn waits for the next idle tick", a
   await execute(tools.get("watch_schedule_patrol"), { delaySeconds: 15 }, f.ctx(api));
   botAgent.activeTurn = { turnId: "busy" };
   t.mock.timers.tick(15_000); await tick();
-  assert.equal(sends, 0); assert.ok(f.store.getNextPatrol());
-  t.mock.timers.tick(20_000); await tick(); assert.equal(sends, 0);
+  assert.equal(sends, 1); assert.equal(f.store.getNextPatrol(), null);
+  t.mock.timers.tick(20_000); await tick(); assert.equal(sends, 1);
   botAgent.activeTurn = null;
   await f.bot.tickPatrol(api); assert.equal(sends, 1); assert.equal(f.store.getNextPatrol(), null);
 });
@@ -798,6 +875,9 @@ test("watch_list_attention discovers local/remote directories, filters hosts/pro
   const tools = await f.tools(api), tool = tools.get("watch_list_attention");
   const list = input => execute(tool, input, f.ctx(api));
   const first = await list({});
+  assert.deepEqual(first.structuredContent.dispatchPool, []);
+  f.store.saveDispatchPool([{ provider: "remote-model-provider" }]);
+  assert.deepEqual((await list({})).structuredContent.dispatchPool, [{ provider: "remote-model-provider" }]);
   assert.equal(first.structuredContent.localServerId, "self");
   assert.equal(first.structuredContent.localHostLabel, "LocalBox");
   assert.equal(first.structuredContent.hosts.length, 3);
@@ -1084,14 +1164,14 @@ test("remote offline targets stall and persisted old target records load without
   assert.equal(restored.dispatches()[0].phase, "accepted");
 });
 
-async function permissionDispatchFixture(t, { provider = "codex", modes, remote = false, makeHandle, defaultModeId } = {}) {
+async function permissionDispatchFixture(t, { provider = "codex", modes, models = [{ id: "model" }], remote = false, makeHandle, defaultModeId } = {}) {
   const f = setup(t), created = [], sent = [];
   const api = f.api([], [], [workspace("ws")], { self: directory.self,
     hosts: [{ serverId: "r1", label: "Remote", enabled: true, status: "online" }] });
   const target = remote ? f.api() : api;
   api.hosts.client = async id => { assert.equal(id, "r1"); return target; };
   target.providers = { waitForReady: async () => ({ entries: [{ enabled: true, status: "ready", provider, defaultModeId,
-    models: [{ id: "model" }], modes: modes.map(m => typeof m === "string" ? { id: m } : m) }] }) };
+    models, modes: modes.map(m => typeof m === "string" ? { id: m } : m) }] }) };
   const workspaceRef = target.workspaces.ref;
   target.workspaces.ref = id => ({ ...workspaceRef(id), agents: { create: async input => {
     created.push(input);
@@ -1105,8 +1185,73 @@ async function permissionDispatchFixture(t, { provider = "codex", modes, remote 
     return execute(tool, { serverId: remote ? "r1" : null, workspaceId: "ws", provider, title: "Worker",
       prompt: "do it", ...extra }, f.ctx(api));
   };
-  return { ...f, target, dispatch, created, sent };
+  return { ...f, api, target, dispatch, created, sent };
 }
+
+test("dispatch pool locks, disambiguates and enforces complete tuples on the target host", async t => {
+  const models = [{ id: "a", thinkingOptions: [{ id: "low" }, { id: "high" }] }, { id: "b", thinkingOptions: [{ id: "low" }] }];
+  const f = await permissionDispatchFixture(t, { remote: true, modes: ["default"], models });
+  const first = { provider: "codex", model: "a", thinkingOptionId: "high" };
+  const second = { provider: "codex", model: "b", thinkingOptionId: "low" };
+  const send = (input = {}) => f.dispatch("default", { provider: undefined, ...input });
+  const created = async (input, model, level) => {
+    const result = await send(input);
+    assert.equal(result.isError, false, result.text);
+    assert.equal(f.created.at(-1).config.provider, "codex/" + model);
+    assert.equal(f.created.at(-1).config.thinkingOptionId, level);
+  };
+  const denied = async (input, ...expected) => {
+    const count = f.created.length, result = await send(input);
+    assert.equal(result.isError, true, result.text);
+    for (const text of expected) assert.ok(result.text.includes(text), result.text);
+    assert.equal(f.created.length, count);
+  };
+  // Legacy automatic dispatch still uses the provider default (including its historical model fallback).
+  await created({ model: "retired" }, "a", undefined);
+  await created({ thinkingOptionId: "low" }, "a", "low");
+  f.store.saveDispatchPool([first]);
+  f.settings.botProvider = "different-duty-provider";
+  await created({}, "a", "high");
+  await denied({ thinkingOptionId: "low" }, JSON.stringify(first));
+  f.store.saveDispatchPool([first, second]);
+  await denied({}, "请指定", JSON.stringify(first), JSON.stringify(second));
+  await denied({ model: "b", thinkingOptionId: "high" }, JSON.stringify(first), JSON.stringify(second));
+  await created({ thinkingOptionId: "low" }, "b", "low");
+  const open = f.hooks.get("agent.open.before").at(-1);
+  const result = await open({ request: { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [] } }, { paseo: f.api });
+  assert.ok(result.appendSystemPrompt.some(s => s.includes(JSON.stringify(first)) && s.includes(JSON.stringify(second))));
+  f.store.saveDispatchPool([{ provider: "codex" }]);
+  await created({ model: "b" }, "b", undefined);
+  await denied({ provider: "elsewhere" }, '{"provider":"codex"}');
+  await denied({ model: "retired" }, "目标主机", '{"provider":"codex"}');
+  f.store.saveDispatchPool([{ provider: "codex", model: "a" }]);
+  await created({ thinkingOptionId: "low" }, "a", "low");
+  await denied({ model: "b" }, "允许范围");
+  f.store.saveDispatchPool("all");
+  await created(second, "b", "low");
+  await denied({ ...second, thinkingOptionId: "high" }, "不支持", "全部可用");
+  await denied({ provider: "missing" }, "无法确认", "全部可用");
+  f.store.saveDispatchPool([]);
+  await created({ provider: "codex", model: "retired" }, "a", undefined);
+});
+
+test("destination catalog drift and concurrent pool edits cannot escape a dispatch lock", async t => {
+  const f = await permissionDispatchFixture(t, { modes: ["default"] });
+  // Automatic dispatch can forward provider-specific levels when its catalog omits that metadata.
+  const auto = await f.dispatch("default", { thinkingOptionId: "provider-specific" });
+  assert.equal(auto.isError, false, auto.text);
+  assert.equal(f.created[0].config.thinkingOptionId, "provider-specific");
+  const lock = { provider: "codex", model: "removed", thinkingOptionId: "high" };
+  f.store.saveDispatchPool([lock]);
+  assert.match((await f.dispatch("default")).text, /没有可用模型/);
+  f.store.saveDispatchPool([{ ...lock, model: "model" }]);
+  assert.match((await f.dispatch("default")).text, /不支持思考等级/);
+  const catalog = f.target.providers.waitForReady;
+  f.store.saveDispatchPool([]);
+  f.target.providers.waitForReady = async () => { f.store.saveDispatchPool([lock]); return catalog(); };
+  assert.match((await f.dispatch("default")).text, /已更新/);
+  assert.equal(f.created.length, 1);
+});
 
 test("watch_dispatch_new_agent recovers through a half-open probe without waiting for heavy discovery", async t => {
   const f = await permissionDispatchFixture(t, { remote: true, modes: ["default"] });
@@ -1143,6 +1288,70 @@ test("local dispatch reads each saved permission preset immediately without chan
     assert.equal(f.store.state.botAgentId, "bot");
     assert.deepEqual(f.store.config(f.settings), botConfig);
   }
+});
+
+test("settings RPCs preserve the pool and verbatim effective persona across saves, restarts and legacy state", async t => {
+  const f = setup(t, { botPersona: "宿主设置" }), api = f.api(), handlers = new Map();
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = dirname(f.path);
+  process.env.PASEO_PLUGIN_ID = "bot-settings-test";
+  let dispose, notify;
+  t.after(() => {
+    dispose?.();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+  });
+  const path = join(dirname(f.path), "plugin-data", "bot-settings-test", "state.json");
+  const old = new Store(path);
+  old.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "ws", botPersonaOverride: "旧版面板人格" });
+  old.dispose();
+  const legacy = JSON.parse(readFileSync(path, "utf8"));
+  delete legacy.botPersonaBase; delete legacy.dispatchPool;
+  writeFileSync(path, JSON.stringify(legacy));
+  const snapshot = () => ({ status: "ready", values: { ...f.settings } });
+  const start = () => contribute({
+    addHook() {}, handle(contract, fn) { handlers.set(contract.name, { contract, fn }); },
+    registerSettings: () => ({ read: async () => snapshot(), subscribe(fn) { notify = fn; return () => {}; } }),
+  });
+  const call = async (name, body = {}) => {
+    const { contract, fn } = handlers.get("watch." + name);
+    return contract.output.parse(await fn(contract.input.parse(body), { paseo: api }));
+  };
+  dispose = start();
+  assert.deepEqual(await call("get-bot-settings"), { pool: [], persona: "旧版面板人格", providers: [] });
+  const model = { id: "model", label: "Model", thinkingOptions: [{ id: "high", label: "High" }] };
+  api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
+    models: [model, { ...model, id: "hidden", isSelectable: false }], modes: [] }] }) };
+  const remoteApi = f.api(); let releases = 0;
+  remoteApi.providers = { waitForReady: async () => ({ entries: [{ provider: "remote", enabled: true, status: "ready", models: [], modes: [] }] }) };
+  remoteApi.dispose = async () => { releases++; };
+  api.hosts.list = async () => ({ self: directory.self, hosts: [{ serverId: "r1", enabled: true, status: "online" }] });
+  api.hosts.client = async () => remoteApi;
+  assert.deepEqual((await call("get-bot-settings", { includeProviders: true })).providers[0].models,
+    [{ id: "model", label: "Model", thinkingOptions: ["high"] }]);
+  assert.equal((await call("get-bot-settings", { includeProviders: true, serverId: "r1" })).providers[0].id, "remote");
+  assert.equal(releases, 1);
+  const pool = [{ provider: "codex", model: "model", thinkingOptionId: "high" }];
+  assert.deepEqual(await call("save-dispatch-pool", { pool }), { pool });
+  await assert.rejects(call("save-dispatch-pool", { pool: [{ provider: "codex", thinkingOptionId: "high" }] }));
+  await assert.rejects(call("save-dispatch-pool", { pool: [{ provider: "codex", modle: "model" }] }));
+  const persona = "  夜色\r\n" + "🌟\n".repeat(3000) + "  ";
+  const saved = await call("save-bot-persona", { persona });
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(saved.botStatus.persona, persona);
+  dispose(); dispose = start();
+  assert.deepEqual(await call("get-bot-settings"), { pool, persona, providers: [] });
+  f.settings.maxEvents++; notify(snapshot());
+  assert.equal((await call("get-bot-settings")).persona, persona);
+  assert.equal((await call("save-bot-persona", { persona: "" })).botStatus.persona, "");
+  dispose(); dispose = start();
+  assert.equal((await call("get-bot-settings")).persona, "");
+  f.settings.botPersona = "新宿主设置\n "; notify(snapshot());
+  assert.equal((await call("get-bot-settings")).persona, f.settings.botPersona);
+  assert.equal((await call("save-bot-persona", { persona: "面板修改" })).ok, true);
+  dispose(); f.settings.botPersona = "离线时修改的设置"; dispose = start();
+  assert.equal((await call("get-bot-settings")).persona, f.settings.botPersona);
+  for (const next of ["all", []]) assert.deepEqual(await call("save-dispatch-pool", { pool: next }), { pool: next });
 });
 
 test("plugin startup reads saved dispatch settings and the same registered tool observes host settings updates", async t => {
@@ -1248,7 +1457,7 @@ for (const setter of ["handle", "host", "absent", "rejected", "ignored"]) {
   });
 }
 
-test("installed workspace and agent handles forward dispatch mode to the chosen daemon on creation and first send", async t => {
+test("installed workspace and agent handles forward thinking and permission settings to the chosen daemon", async t => {
   const { createPaseoApi } = await import("@getpaseo/client");
   for (const remote of [false, true]) {
     const serverId = remote ? "r1" : "self";
@@ -1257,17 +1466,18 @@ test("installed workspace and agent handles forward dispatch mode to the chosen 
       getLastServerInfoMessage: () => ({ serverId }),
       findWorkspace: async id => workspace(id),
       createAgent: async input => {
-        calls.push(["create", input.workspaceId, input.config.modeId]);
+        calls.push(["create", input.workspaceId, input.config.modeId, input.config.thinkingOptionId]);
         return agent("child", { currentModeId: "default" });
       },
       sendAgentMessage: async (id, text, opts) => calls.push(["send", id, text, opts.sessionMode]),
     });
     t.after(() => sdk.dispose());
-    const f = await permissionDispatchFixture(t, { remote, modes: ["auto", "auto-review"] });
+    const f = await permissionDispatchFixture(t, { remote, modes: ["auto", "auto-review"],
+      models: [{ id: "model", thinkingOptions: [{ id: "high" }] }] });
     f.target.workspaces = sdk.workspaces;
-    const result = await f.dispatch("accept-edits");
+    const result = await f.dispatch("accept-edits", { thinkingOptionId: "high" });
     assert.equal(result.isError, false, result.text);
-    assert.deepEqual(calls, [["create", "ws", "auto-review"], ["send", "child", "do it", "auto-review"]]);
+    assert.deepEqual(calls, [["create", "ws", "auto-review", "high"], ["send", "child", "do it", "auto-review"]]);
   }
 });
 

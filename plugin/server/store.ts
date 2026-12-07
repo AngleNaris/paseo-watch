@@ -6,12 +6,12 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
-import { attentionKey, forwardedCompletionNote } from "./attention";
+import { attentionKey, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
-  BotMessageItemSchema, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
+  BotMessageItemSchema, DispatchPoolSchema, type DispatchPool, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
   type ActiveWatchAlertRef, type BotMessageItem, type BotStatus, type HostWatchCounts, type WatchCounts, type WatchEventItem, type WatchSettings, type WatchStreamEvent, type WatchMemoryItem,
 } from "../shared/contracts";
 
@@ -70,6 +70,7 @@ const schema = z.object({
   receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number() })).default([]),
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
+    manuallyReopened: z.boolean().optional(),
   })),
   autoForwardedStates: z.record(z.string(), z.literal(true)).default({}),
   monitorCursors: z.record(z.string(), observationSchema).default({}),
@@ -78,6 +79,8 @@ const schema = z.object({
   botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
   botWorkspaceId: z.string().nullable().default(null),
   botPersonaOverride: z.string().nullable().default(null),
+  botPersonaBase: z.string().optional(),
+  dispatchPool: DispatchPoolSchema.default([]),
   botConfig: configSchema.nullable(), sessionConfig: configSchema.nullable(),
   botConfigBase: configSchema.optional(),
   botTargets: z.record(z.string(), botTargetSchema).default({}),
@@ -135,6 +138,7 @@ function emptyState(): State {
     botAgentId: null,
     botWorkspaceId: null,
     botPersonaOverride: null,
+    dispatchPool: [],
     botConfig: null,
     sessionConfig: null,
     botTargets: {},
@@ -398,7 +402,7 @@ export class Store {
     this.emitCountsIfChanged();
   }
 
-  private writeDisk(draft: State) {
+  private writeDisk(draft: State, requirePersistence = false) {
     const tmp = this.path + "." + randomUUID() + ".tmp";
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
@@ -411,14 +415,15 @@ export class Store {
       this.observationTimer = undefined;
     } catch (err) {
       const msg = errorText(err);
-      this.storageError = `状态落盘失败（仅内存生效）：${msg}`;
+      this.storageError = requirePersistence ? `设置未保存：${msg}` : `状态落盘失败（仅内存生效）：${msg}`;
       console.warn("[paseo-watch] state persist failed:", msg);
+      if (requirePersistence) throw new Error(this.storageError);
     } finally {
       rmSync(tmp, { force: true });
     }
   }
 
-  private commit(change: Change) {
+  private commit(change: Change, requirePersistence = false) {
     if (this.disposed) return;
     const old = this.value;
     const draft = { ...old, seq: old.seq + 1 };
@@ -428,7 +433,7 @@ export class Store {
         ? old.journal.slice(0, -1)
         : old.journal;
     draft.journal = [...prevJournal, event].slice(-512);
-    this.writeDisk(draft);
+    this.writeDisk(draft, requirePersistence);
     this.value = draft;
     for (const listener of this.listeners) listener(event);
     this.emitCountsIfChanged();
@@ -510,6 +515,12 @@ export class Store {
   }
 
   stale() { this.commit((_, seq) => ({ type: "snapshot_stale", seq })); }
+  saveDispatchPool(pool: DispatchPool) {
+    this.commit((s, seq) => {
+      s.dispatchPool = pool;
+      return { type: "snapshot_stale", seq };
+    }, true);
+  }
   getNextPatrol() { return this.value.nextPatrol; }
   setNextPatrol(patrol: BotPatrol) {
     const parsed = botPatrolSchema.parse(patrol);
@@ -623,7 +634,13 @@ export class Store {
     const old = this.value.events.find(e => e.id === id);
     if (!old) return;
     if (old.handled === handled && (!decision || old.permission?.decision === decision)) return old;
-    const event = { ...old, handled, handledAt: handled ? new Date().toISOString() : null, handledNote: handled ? note : null };
+    const event = {
+      ...old,
+      handled,
+      handledAt: handled ? new Date().toISOString() : null,
+      handledNote: handled ? note : null,
+      manuallyReopened: handled ? undefined : true,
+    };
     if (decision && event.permission) event.permission = { ...event.permission, resolved: true, decision };
     if (handled && event.permission?.botProposal) event.permission = { ...event.permission, botProposal: undefined };
     this.commit((s,seq) => {
@@ -1060,15 +1077,25 @@ export class Store {
     return targets.length;
   }
   archiveForwardedCompletions() {
-    const delivered = this.value.events.filter(e => !e.handled && e.category === "completed" &&
-      (e.forwardDelivered || this.wasForwarded(this.hostId(e.serverId), e.agentId, attentionKey(e))));
+    const delivered = this.value.events.filter(e =>
+      !e.handled &&
+      !e.manuallyReopened &&
+      e.category === "completed" &&
+      (e.forwardDelivered || this.wasForwarded(this.hostId(e.serverId), e.agentId, attentionKey(e))),
+    );
     if (!delivered.length) return;
     const ids = new Set(delivered.map(e => e.id));
     const handledAt = new Date().toISOString();
     // Migrate an entire existing queue in one disk write and one subscriber refresh.
     this.commit((s, seq) => {
-      s.events = s.events.map(e => ids.has(e.id) ? { ...e, handled: true, handledAt,
-        handledNote: forwardedCompletionNote, forwardDelivered: true } : e);
+      s.events = s.events.map(e => ids.has(e.id) ? {
+        ...e,
+        handled: true,
+        handledAt,
+        handledNote: e.forwardDispatchId ? forwardedCallbackCompletionNote : forwardedCompletionNote,
+        forwardDelivered: true,
+        manuallyReopened: undefined,
+      } : e);
       return { type: "snapshot_stale", seq };
     });
   }
@@ -1114,9 +1141,10 @@ export class Store {
     }
     this.commit((s,seq) => {
       Object.assign(s,patch);
+      if (patch.botPersonaOverride !== undefined) s.botPersonaBase = settings.botPersona;
       if (patch.botConfig) s.botConfigBase = this.defaults(settings);
       return { type: "bot_status", seq, botStatus: status };
-    });
+    }, patch.botPersonaOverride != null);
     return status;
   }
 }

@@ -4,6 +4,10 @@ import type { WatchEventItem, WatchSettings } from "../shared/contracts";
 import type { Store } from "./store";
 
 export const forwardedCompletionNote = "已自动转交 Bot";
+export const forwardedCallbackCompletionNote = "已转交 Bot 回传";
+export function isForwardedCompletionNote(note: string | null | undefined): boolean {
+  return note === forwardedCompletionNote || note === forwardedCallbackCompletionNote;
+}
 
 type EventInput = Omit<WatchEventItem, "id" | "createdAt" | "seq" | "handled">;
 export interface ForwardPayload {
@@ -57,7 +61,7 @@ export async function recordAttention(store: Store, settings: WatchSettings, for
   if (!input.turnId && !input.permission && input.category !== "permission") {
     // A snapshot can omit the ID even after the hook's delivery archived this turn.
     const latest = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && e.category !== "permission");
-    if (latest?.turnId && (!latest.handled || latest.handledNote === forwardedCompletionNote) &&
+    if (latest?.turnId && (!latest.handled || isForwardedCompletionNote(latest.handledNote)) &&
         latest.category === input.category && (latest.detail || latest.summary) === (input.detail || input.summary)) {
       input = { ...input, turnId: latest.turnId };
     }

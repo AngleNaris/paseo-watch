@@ -4,7 +4,7 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
 import { ensureWatchCardStyles } from "./web";
@@ -92,71 +92,18 @@ function sanitizePatrolBody(body: string, reason?: string): string {
   return cleaned;
 }
 
-function buildSafeForwardPreview(
-  body: string,
-  maxChars = 320,
-  maxLines = 7,
-): { text: string; isLong: boolean } {
-  const trimmed = body.trim();
-  if (!trimmed) return { text: "", isLong: false };
-
-  // Measure prose length excluding fenced media JSON metadata so short prose + 1 media block
-  // never gets falsely truncated or appends a dangling ellipsis beneath a media card.
-  const proseOnly = trimmed
-    .replace(/```(?:fanframe|dsh)-media[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*/gi, "")
+function compactOneLine(raw: string | undefined, maxChars = 64): string {
+  if (!raw) return "";
+  const withoutMedia = raw
+    .replace(/```(?:fanframe|dsh)-media[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*/gi, " [媒体] ")
+    .replace(/```[\s\S]*?```/g, " [代码] ");
+  const collapsed = withoutMedia
+    .replace(/[#>*`_~\[\]]+/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
-  const proseLines = proseOnly ? proseOnly.split(/\r?\n/).length : 0;
-  if (proseOnly.length <= maxChars && proseLines <= maxLines) {
-    return { text: trimmed, isLong: false };
-  }
-
-  // Cut cleanly along line boundaries without ever splitting inside a fenced block.
-  const lines = trimmed.split(/\r?\n/);
-  const picked: string[] = [];
-  let charCount = 0;
-  let inFence = false;
-  let truncated = false;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const isFenceEdge = line.trim().startsWith("```");
-    if (isFenceEdge && !inFence) {
-      // Peek ahead to see if this entire fenced block fits; if we already have prose, stop cleanly before it.
-      if (picked.length > 0 && (charCount >= maxChars * 0.6 || picked.length >= maxLines - 1)) {
-        truncated = true;
-        break;
-      }
-      inFence = true;
-      picked.push(line);
-      continue;
-    }
-    if (inFence) {
-      picked.push(line);
-      if (isFenceEdge) inFence = false;
-      continue;
-    }
-    if (picked.length >= maxLines || (charCount + line.length > maxChars && picked.length > 0)) {
-      truncated = true;
-      break;
-    }
-    picked.push(line);
-    charCount += line.length + 1;
-  }
-
-  if (!truncated) {
-    return { text: trimmed, isLong: false };
-  }
-
-  // Remove any trailing blank lines and avoid placing a stray ellipsis directly after a closing fence.
-  while (picked.length > 0 && !picked[picked.length - 1]!.trim()) {
-    picked.pop();
-  }
-  const lastLine = picked[picked.length - 1] ?? "";
-  if (lastLine.trim().startsWith("```")) {
-    return { text: picked.join("\n"), isLong: true };
-  }
-  const joined = picked.join("\n").trimEnd();
-  return { text: `${joined}…`, isLong: true };
+  if (!collapsed) return "";
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
 function formatClock(timestamp: Date | string | undefined): string {
@@ -176,15 +123,16 @@ function shortId(id: string | undefined): string {
 
 function getToolPresentation(tool: WatchToolName): {
   label: string;
+  shortLabel: string;
   icon: string;
 } {
   switch (tool) {
     case "watch_reply_agent":
-      return { label: "回复传话", icon: "CornerDownLeft" };
+      return { label: "回复传话", shortLabel: "传话", icon: "CornerDownLeft" };
     case "watch_dispatch_new_agent":
-      return { label: "派发子代理", icon: "Bot" };
+      return { label: "派发子代理", shortLabel: "派发", icon: "Bot" };
     case "watch_resolve_permission":
-      return { label: "权限审批", icon: "Shield" };
+      return { label: "权限审批", shortLabel: "审批", icon: "Shield" };
   }
 }
 
@@ -218,17 +166,17 @@ function getDispatchPhasePresentation(
     case "accepted":
       return { label: "已受理", icon: "Send", color: theme.colors.accent };
     case "queued":
-      return { label: "排队等待", icon: "Clock", color: theme.colors.accent };
+      return { label: "排队中", icon: "Clock", color: theme.colors.accent };
     case "running":
-      return { label: "已开始运行", icon: "Play", color: theme.colors.statusSuccess };
+      return { label: "运行中", icon: "Play", color: theme.colors.statusSuccess };
     case "blocked_permission":
-      return { label: "等待权限审批", icon: "Shield", color: theme.colors.statusWarning };
+      return { label: "待审批", icon: "Shield", color: theme.colors.statusWarning };
     case "stalled":
       return { label: "暂未启动", icon: "AlertTriangle", color: theme.colors.statusDanger };
     case "completed":
       return { label: "已完成", icon: "CheckCircle", color: theme.colors.statusSuccess };
     case "failed":
-      return { label: "执行失败", icon: "AlertCircle", color: theme.colors.statusDanger };
+      return { label: "失败", icon: "AlertCircle", color: theme.colors.statusDanger };
   }
 }
 
@@ -244,7 +192,7 @@ function getFriendlyPhaseLabel(phase: string | undefined): string | undefined {
     case "running":
       return "运行中";
     case "blocked_permission":
-      return "等待权限审批";
+      return "待审批";
     case "stalled":
       return "暂未启动";
     case "completed":
@@ -294,35 +242,6 @@ function formatElapsed(sec: number | undefined): string {
   const min = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
-}
-
-function StatusBadge({
-  icon,
-  label,
-  color,
-  theme,
-}: {
-  icon: string;
-  label: string;
-  color: string;
-  theme: PluginTheme;
-}) {
-  return (
-    <View
-      style={[
-        styles.badge,
-        {
-          backgroundColor: theme.colors.surface2,
-          borderColor: theme.colors.border,
-        },
-      ]}
-    >
-      <Icon name={icon} size={12} color={color} />
-      <Text style={[styles.badgeText, { color }]} numberOfLines={1}>
-        {label}
-      </Text>
-    </View>
-  );
 }
 
 function CopyIdChip({
@@ -376,57 +295,7 @@ function CopyIdChip({
         ]}
         numberOfLines={1}
       >
-        {shortId(value)}
-      </Text>
-    </Pressable>
-  );
-}
-
-function ExpandToggle({
-  expanded,
-  expandLabel,
-  collapseLabel,
-  accessibilityLabel,
-  onPress,
-  theme,
-}: {
-  expanded: boolean;
-  expandLabel: string;
-  collapseLabel: string;
-  accessibilityLabel: string;
-  onPress: () => void;
-  theme: PluginTheme;
-}) {
-  const [active, setActive] = useState(false);
-  const ink = active ? theme.colors.accent : theme.colors.foregroundMuted;
-
-  useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      onHoverIn={() => setActive(true)}
-      onHoverOut={() => setActive(false)}
-      onFocus={() => setActive(true)}
-      onBlur={() => setActive(false)}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.expandBtn,
-        NO_OUTLINE_WEB,
-        { opacity: pressed ? 0.72 : 1 },
-      ]}
-    >
-      <View
-        testID={expanded ? "pw-chevron-open" : "pw-chevron-closed"}
-        style={styles.chevronWrap}
-      >
-        <Icon name="ChevronDown" size={12} color={ink} />
-      </View>
-      <Text style={[styles.expandBtnText, { color: ink }]}>
-        {expanded ? collapseLabel : expandLabel}
+        {`${label} ${shortId(value)}`}
       </Text>
     </Pressable>
   );
@@ -436,15 +305,20 @@ function OriginMetaRow({
   hostLabel,
   workspaceName,
   agentId,
+  dispatchId,
+  previousBotId,
   theme,
 }: {
   hostLabel?: string;
   workspaceName?: string;
   agentId?: string;
+  dispatchId?: string;
+  previousBotId?: string;
   theme: PluginTheme;
 }) {
   const hasOrigin = Boolean(hostLabel || workspaceName);
-  if (!hasOrigin && !agentId) return null;
+  const hasIds = Boolean(agentId || dispatchId || previousBotId);
+  if (!hasOrigin && !hasIds) return null;
 
   return (
     <View style={styles.metaRow}>
@@ -476,12 +350,148 @@ function OriginMetaRow({
         ) : null}
       </View>
 
-      {agentId ? <CopyIdChip label="对话 ID" value={agentId} theme={theme} /> : null}
+      <View style={styles.metaIdChips}>
+        {dispatchId ? <CopyIdChip label="派发" value={dispatchId} theme={theme} /> : null}
+        {agentId ? <CopyIdChip label="对话" value={agentId} theme={theme} /> : null}
+        {previousBotId ? <CopyIdChip label="原 Bot" value={previousBotId} theme={theme} /> : null}
+      </View>
     </View>
   );
 }
 
-function WatchReceiptCard({
+/**
+ * Shared ultra-compact default-collapsed strip contract (KFL REU-3, MIN-7, MOT-1).
+ * Every Stargaze timeline card starts collapsed to a single ~32px bar so Bot replies
+ * stand out clearly even when several notifications arrive in sequence.
+ */
+function CollapsibleTimelineStrip({
+  testID,
+  icon,
+  iconColor,
+  tag,
+  title,
+  snippet,
+  trailingMeta,
+  clock,
+  accessibilityLabel,
+  theme,
+  compact,
+  children,
+}: {
+  testID: string;
+  icon: string;
+  iconColor: string;
+  tag: string;
+  title: string;
+  snippet?: string;
+  trailingMeta?: string;
+  clock?: string;
+  accessibilityLabel: string;
+  theme: PluginTheme;
+  compact: boolean;
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [active, setActive] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
+
+  const padH = compact ? 9 : 11;
+
+  return (
+    <View
+      testID={testID}
+      style={[
+        styles.cardShell,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor:
+            expanded || active ? theme.colors.foregroundMuted : theme.colors.border,
+        },
+      ]}
+    >
+      <Pressable
+        testID="pw-timeline-strip-toggle"
+        accessibilityRole="button"
+        accessibilityLabel={`${expanded ? "收起" : "展开"}${accessibilityLabel}`}
+        aria-expanded={expanded}
+        onHoverIn={() => setActive(true)}
+        onHoverOut={() => setActive(false)}
+        onFocus={() => setActive(true)}
+        onBlur={() => setActive(false)}
+        onPress={() => setExpanded((prev) => !prev)}
+        style={({ pressed }) => [
+          styles.stripButton,
+          NO_OUTLINE_WEB,
+          {
+            paddingHorizontal: padH,
+            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+            opacity: pressed ? 0.85 : 1,
+          },
+        ]}
+      >
+        <View style={styles.stripLeft}>
+          <Icon name={icon} size={12} color={iconColor} />
+          <Text style={[styles.stripTag, { color: iconColor }]} numberOfLines={1}>
+            {tag}
+          </Text>
+          <Text
+            style={[styles.stripPrimary, { color: theme.colors.foreground }]}
+            numberOfLines={1}
+          >
+            {title}
+            {snippet && snippet !== title ? (
+              <Text style={[styles.stripSnippet, { color: theme.colors.foregroundMuted }]}>
+                {` · ${snippet}`}
+              </Text>
+            ) : null}
+          </Text>
+        </View>
+
+        <View style={styles.stripRight}>
+          {trailingMeta ? (
+            <Text style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}>
+              {trailingMeta}
+            </Text>
+          ) : null}
+          {clock ? (
+            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
+          ) : null}
+          <View
+            testID={expanded ? "pw-chevron-open" : "pw-chevron-closed"}
+            style={styles.chevronWrap}
+          >
+            <Icon
+              name="ChevronDown"
+              size={12}
+              color={active || expanded ? theme.colors.foreground : theme.colors.foregroundMuted}
+            />
+          </View>
+        </View>
+      </Pressable>
+
+      <WatchCollapsible open={expanded}>
+        <View
+          style={[
+            styles.expandedBody,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderTopColor: theme.colors.border,
+              paddingHorizontal: compact ? 10 : 12,
+              paddingVertical: compact ? 8 : 10,
+            },
+          ]}
+        >
+          {children}
+        </View>
+      </WatchCollapsible>
+    </View>
+  );
+}
+
+const WatchReceiptCard = memo(function WatchReceiptCard({
   item,
   timestamp,
   theme,
@@ -493,155 +503,54 @@ function WatchReceiptCard({
   const clock = formatClock(timestamp);
   const targetDisplay = data.agentTitle || (data.agentId ? `对话 ${shortId(data.agentId)}` : "");
   const cleanMessage = sanitizeTimelineText(data.message) || data.message;
-  const isLong = cleanMessage.length > 220 || cleanMessage.split(/\r?\n/).length > 4;
-  const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
-
   const phaseLabel = getFriendlyPhaseLabel(data.phase);
   const statusText =
     phaseLabel && phaseLabel !== statusInfo.label
       ? `${statusInfo.label} · ${phaseLabel}`
       : statusInfo.label;
 
-  const padH = layout.compact ? 11 : 14;
-  const padV = layout.compact ? 9 : 11;
-
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-receipt-card"
-      style={[
-        styles.cardShell,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
-      ]}
+      icon={statusInfo.icon}
+      iconColor={statusInfo.color}
+      tag={`${toolInfo.shortLabel}·${statusInfo.label}`}
+      title={targetDisplay || compactOneLine(cleanMessage) || toolInfo.label}
+      snippet={targetDisplay ? compactOneLine(cleanMessage) : undefined}
+      clock={clock}
+      accessibilityLabel={`${toolInfo.label}回执：${targetDisplay || statusText}`}
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={[styles.cardHeader, { paddingHorizontal: padH, paddingVertical: padV }]}>
-        <View style={styles.headerRow}>
-          <View style={styles.headerLeft}>
-            <View style={styles.inlineKind}>
-              <Icon name={toolInfo.icon} size={12} color={theme.colors.foregroundMuted} />
-              <Text
-                style={[styles.inlineKindText, { color: theme.colors.foregroundMuted }]}
-                numberOfLines={1}
-              >
-                {toolInfo.label}
-              </Text>
-            </View>
-            <StatusBadge
-              icon={statusInfo.icon}
-              label={statusText}
-              color={statusInfo.color}
-              theme={theme}
-            />
-          </View>
-
-          <View style={styles.headerRight}>
-            {data.dispatchId ? (
-              <CopyIdChip label="派发 ID" value={data.dispatchId} theme={theme} />
-            ) : null}
-            {clock ? (
-              <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-            ) : null}
-          </View>
-        </View>
-
-        {targetDisplay ? (
-          <Text
-            style={[styles.cardHeadline, { color: theme.colors.foreground }]}
-            numberOfLines={2}
-          >
-            {targetDisplay}
-          </Text>
-        ) : null}
-
-        <OriginMetaRow
-          hostLabel={data.hostLabel}
-          workspaceName={data.workspaceName}
-          agentId={data.agentId}
-          theme={theme}
-        />
+      <View style={styles.detailHeaderRow}>
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+          {targetDisplay || toolInfo.label}
+        </Text>
+        <Text style={[styles.detailStatusText, { color: statusInfo.color }]}>{statusText}</Text>
       </View>
-
-      <View
+      <OriginMetaRow
+        hostLabel={data.hostLabel}
+        workspaceName={data.workspaceName}
+        agentId={data.agentId}
+        dispatchId={data.dispatchId}
+        theme={theme}
+      />
+      <Text
         style={[
-          styles.cardBodyZone,
+          styles.bodyText,
           {
-            backgroundColor: theme.colors.surface0,
-            borderTopColor: theme.colors.border,
-            paddingHorizontal: padH,
-            paddingVertical: layout.compact ? 9 : 10,
+            color:
+              data.status === "failed" ? theme.colors.statusDanger : theme.colors.foreground,
           },
         ]}
       >
-        {isLong ? (
-          <View style={styles.collapsiblePair}>
-            <WatchCollapsible open={!expanded} keepMounted>
-              <Text
-                style={[
-                  styles.bodyText,
-                  {
-                    color:
-                      data.status === "failed"
-                        ? theme.colors.statusDanger
-                        : theme.colors.foreground,
-                  },
-                ]}
-                numberOfLines={4}
-              >
-                {cleanMessage}
-              </Text>
-            </WatchCollapsible>
-            <WatchCollapsible open={expanded}>
-              <Text
-                style={[
-                  styles.bodyText,
-                  {
-                    color:
-                      data.status === "failed"
-                        ? theme.colors.statusDanger
-                        : theme.colors.foreground,
-                  },
-                ]}
-              >
-                {cleanMessage}
-              </Text>
-            </WatchCollapsible>
-          </View>
-        ) : (
-          <Text
-            style={[
-              styles.bodyText,
-              {
-                color:
-                  data.status === "failed" ? theme.colors.statusDanger : theme.colors.foreground,
-              },
-            ]}
-          >
-            {cleanMessage}
-          </Text>
-        )}
-
-        {isLong ? (
-          <ExpandToggle
-            expanded={expanded}
-            expandLabel="展开详情"
-            collapseLabel="收起"
-            accessibilityLabel={expanded ? "收起回执详情" : "展开回执详情"}
-            onPress={() => setExpanded((prev) => !prev)}
-            theme={theme}
-          />
-        ) : null}
-      </View>
-    </View>
+        {cleanMessage}
+      </Text>
+    </CollapsibleTimelineStrip>
   );
-}
+});
 
-function WatchForwardCard({
+const WatchForwardCard = memo(function WatchForwardCard({
   item,
   timestamp,
   theme,
@@ -651,124 +560,50 @@ function WatchForwardCard({
   const presentation = getCategoryPresentation(data.category, theme);
   const clock = formatClock(timestamp);
   const cleanBody = sanitizeTimelineText(data.body) || "(无文本输出)";
-  const preview = buildSafeForwardPreview(cleanBody);
-  const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
-
-  const sourcePrefix = data.sourceKind === "auto_forward" ? "自动转发" : "星台回传";
-  const padH = layout.compact ? 11 : 14;
-  const padV = layout.compact ? 9 : 11;
+  const sourceShort = data.sourceKind === "auto_forward" ? "转发" : "回传";
+  const categoryShort = data.categoryLabel || presentation.shortLabel;
 
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-forward-card"
-      style={[
-        styles.cardShell,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
-      ]}
+      icon={presentation.icon}
+      iconColor={presentation.color}
+      tag={`${sourceShort}·${categoryShort}`}
+      title={data.agentTitle}
+      snippet={compactOneLine(cleanBody)}
+      clock={clock}
+      accessibilityLabel={`${sourceShort}${categoryShort}：${data.agentTitle}`}
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={[styles.cardHeader, { paddingHorizontal: padH, paddingVertical: padV }]}>
-        <View style={styles.headerRow}>
-          <View style={styles.headerLeft}>
-            <StatusBadge
-              icon={presentation.icon}
-              label={`${sourcePrefix} · ${data.categoryLabel || presentation.label}`}
-              color={presentation.color}
-              theme={theme}
-            />
-          </View>
-
-          <View style={styles.headerRight}>
-            {data.dispatchId ? (
-              <CopyIdChip label="派发 ID" value={data.dispatchId} theme={theme} />
-            ) : null}
-            {clock ? (
-              <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-            ) : null}
-          </View>
-        </View>
-
-        <Text
-          style={[styles.cardHeadline, { color: theme.colors.foreground }]}
-          numberOfLines={2}
-        >
+      <View style={styles.detailHeaderRow}>
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
           {data.agentTitle}
         </Text>
-
-        <OriginMetaRow
-          hostLabel={data.hostLabel}
-          workspaceName={data.workspaceName}
-          agentId={data.agentId}
-          theme={theme}
-        />
+        <Text style={[styles.detailStatusText, { color: presentation.color }]}>
+          {data.categoryLabel || presentation.label}
+        </Text>
       </View>
-
-      <View
-        style={[
-          styles.cardBodyZone,
-          {
-            backgroundColor: theme.colors.surface0,
-            borderTopColor: theme.colors.border,
-            paddingHorizontal: padH,
-            paddingVertical: padV,
-          },
-        ]}
-      >
-        {preview.isLong ? (
-          <View style={styles.collapsiblePair}>
-            <WatchCollapsible open={!expanded} keepMounted>
-              <WatchRichContent
-                content={preview.text}
-                theme={theme}
-                serverId={data.serverId}
-                agentId={data.agentId}
-                eventId={data.eventId}
-                requireConsent
-              />
-            </WatchCollapsible>
-            <WatchCollapsible open={expanded}>
-              <WatchRichContent
-                content={cleanBody}
-                theme={theme}
-                serverId={data.serverId}
-                agentId={data.agentId}
-                eventId={data.eventId}
-                requireConsent
-              />
-            </WatchCollapsible>
-          </View>
-        ) : (
-          <WatchRichContent
-            content={cleanBody}
-            theme={theme}
-            serverId={data.serverId}
-            agentId={data.agentId}
-            eventId={data.eventId}
-            requireConsent
-          />
-        )}
-        {preview.isLong ? (
-          <ExpandToggle
-            expanded={expanded}
-            expandLabel="展开完整内容"
-            collapseLabel="收起全文"
-            accessibilityLabel={expanded ? "收起完整内容" : "展开完整内容"}
-            onPress={() => setExpanded((prev) => !prev)}
-            theme={theme}
-          />
-        ) : null}
-      </View>
-    </View>
+      <OriginMetaRow
+        hostLabel={data.hostLabel}
+        workspaceName={data.workspaceName}
+        agentId={data.agentId}
+        dispatchId={data.dispatchId}
+        theme={theme}
+      />
+      <WatchRichContent
+        content={cleanBody}
+        theme={theme}
+        serverId={data.serverId}
+        agentId={data.agentId}
+        eventId={data.eventId}
+        requireConsent
+      />
+    </CollapsibleTimelineStrip>
   );
-}
+});
 
-function WatchDispatchStatusBar({
+const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
   item,
   timestamp,
   theme,
@@ -784,76 +619,43 @@ function WatchDispatchStatusBar({
       : getDefaultPhaseSummary(data.phase);
 
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-dispatch-status-bar"
-      style={[
-        styles.compactCard,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-          paddingHorizontal: layout.compact ? 11 : 13,
-          paddingVertical: layout.compact ? 8 : 9,
-        },
-      ]}
+      icon={phaseInfo.icon}
+      iconColor={phaseInfo.color}
+      tag={`${getActionKindLabel(data.actionKind)}·${phaseInfo.label}`}
+      title={data.agentTitle}
+      snippet={compactOneLine(cleanSummary)}
+      trailingMeta={elapsed}
+      clock={clock}
+      accessibilityLabel={`${getActionKindLabel(data.actionKind)}状态：${data.agentTitle}`}
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={styles.headerRow}>
-        <View style={styles.headerLeft}>
-          <StatusBadge
-            icon={phaseInfo.icon}
-            label={`${getActionKindLabel(data.actionKind)} · ${phaseInfo.label}`}
-            color={phaseInfo.color}
-            theme={theme}
-          />
-        </View>
-
-        <View style={styles.headerRight}>
-          {elapsed ? (
-            <Text style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}>
-              {elapsed}
-            </Text>
-          ) : null}
-          {data.dispatchId ? (
-            <CopyIdChip label="派发 ID" value={data.dispatchId} theme={theme} />
-          ) : null}
-          {clock ? (
-            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-          ) : null}
-        </View>
-      </View>
-
-      <View style={styles.compactSubjectRow}>
-        <Text
-          style={[styles.compactSubject, styles.compactSubjectFlex, { color: theme.colors.foreground }]}
-          numberOfLines={1}
-        >
+      <View style={styles.detailHeaderRow}>
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
           {data.agentTitle}
         </Text>
-        {data.hostLabel ? (
-          <View style={styles.compactHostTag}>
-            <Icon name="Server" size={11} color={theme.colors.foregroundMuted} />
-            <Text
-              style={[styles.metaText, { color: theme.colors.foregroundMuted }]}
-              numberOfLines={1}
-            >
-              {data.hostLabel}
-            </Text>
-          </View>
-        ) : null}
+        <Text style={[styles.detailStatusText, { color: phaseInfo.color }]}>
+          {phaseInfo.label}
+          {elapsed ? ` · ${elapsed}` : ""}
+        </Text>
       </View>
-
+      <OriginMetaRow
+        hostLabel={data.hostLabel}
+        dispatchId={data.dispatchId}
+        theme={theme}
+      />
       {cleanSummary ? (
-        <Text
-          style={[styles.compactSummary, { color: theme.colors.foregroundMuted }]}
-          numberOfLines={2}
-        >
+        <Text style={[styles.bodyText, { color: theme.colors.foregroundMuted }]}>
           {cleanSummary}
         </Text>
       ) : null}
-    </View>
+    </CollapsibleTimelineStrip>
   );
-}
+});
 
-function WatchHandoffCard({
+const WatchHandoffCard = memo(function WatchHandoffCard({
   item,
   timestamp,
   theme,
@@ -862,75 +664,34 @@ function WatchHandoffCard({
   const data = item.data;
   const clock = formatClock(timestamp);
   const cleanUserText = sanitizeTimelineText(data.userText);
-  const padH = layout.compact ? 11 : 14;
-  const padV = layout.compact ? 9 : 11;
-
-  useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
 
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-handoff-card"
-      style={[
-        styles.cardShell,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
-      ]}
+      icon="Bot"
+      iconColor={theme.colors.accent}
+      tag="转交"
+      title={data.agentTitle}
+      snippet={compactOneLine(cleanUserText)}
+      clock={clock}
+      accessibilityLabel={`转交事件：${data.agentTitle}`}
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={[styles.cardHeader, { paddingHorizontal: padH, paddingVertical: padV }]}>
-        <View style={styles.headerRow}>
-          <View style={styles.headerLeft}>
-            <StatusBadge
-              icon="Bot"
-              label="转交事件"
-              color={theme.colors.accent}
-              theme={theme}
-            />
-          </View>
-
-          <View style={styles.headerRight}>
-            <CopyIdChip label="对话 ID" value={data.agentId} theme={theme} />
-            {clock ? (
-              <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-            ) : null}
-          </View>
-        </View>
-
-        <Text
-          style={[styles.cardHeadline, { color: theme.colors.foreground }]}
-          numberOfLines={2}
-        >
-          {data.agentTitle}
-        </Text>
-
-        {data.hostLabel ? (
-          <OriginMetaRow hostLabel={data.hostLabel} theme={theme} />
-        ) : null}
-      </View>
-
-      {cleanUserText ? (
-        <View
-          style={[
-            styles.cardBodyZone,
-            {
-              backgroundColor: theme.colors.surface0,
-              borderTopColor: theme.colors.border,
-              paddingHorizontal: padH,
-              paddingVertical: layout.compact ? 9 : 10,
-            },
-          ]}
-        >
-          <Markdown>{cleanUserText}</Markdown>
-        </View>
-      ) : null}
-    </View>
+      <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+        {data.agentTitle}
+      </Text>
+      <OriginMetaRow
+        hostLabel={data.hostLabel}
+        agentId={data.agentId}
+        theme={theme}
+      />
+      {cleanUserText ? <Markdown>{cleanUserText}</Markdown> : null}
+    </CollapsibleTimelineStrip>
   );
-}
+});
 
-function WatchContextRestoredCard({
+const WatchContextRestoredCard = memo(function WatchContextRestoredCard({
   item,
   timestamp,
   theme,
@@ -938,14 +699,7 @@ function WatchContextRestoredCard({
 }: PluginTimelineItemProps<WatchContextRestoredTimelineData>) {
   const data = item.data;
   const clock = formatClock(timestamp);
-  const [expanded, setExpanded] = useState(false);
   const cleanSummary = sanitizeTimelineText(data.summary);
-  const hasSummary = Boolean(cleanSummary);
-  const isLong = cleanSummary.length > 180 || cleanSummary.split(/\r?\n/).length > 4;
-
-  useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
 
   const stats: Array<{ label: string; value: string }> = [];
   if (data.turnCount > 0) stats.push({ label: "对话", value: `${data.turnCount} 轮` });
@@ -955,118 +709,54 @@ function WatchContextRestoredCard({
     stats.push({ label: "近期派发", value: String(data.recentDispatchCount) });
   if (data.memoryCount > 0) stats.push({ label: "记忆", value: `${data.memoryCount} 条` });
 
-  const padH = layout.compact ? 11 : 14;
-  const padV = layout.compact ? 9 : 11;
+  const statsBrief = stats.map((s) => `${s.label} ${s.value}`).join(" · ");
 
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-context-restored-card"
-      style={[
-        styles.cardShell,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
-      ]}
+      icon="History"
+      iconColor={theme.colors.accent}
+      tag="上下文已恢复"
+      title={statsBrief || data.reason || "已载入先前上下文"}
+      snippet={statsBrief ? data.reason || compactOneLine(cleanSummary) : compactOneLine(cleanSummary)}
+      clock={clock}
+      accessibilityLabel="上下文已恢复详情"
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={[styles.cardHeader, { paddingHorizontal: padH, paddingVertical: padV }]}>
-        <View style={styles.headerRow}>
-          <View style={styles.headerLeft}>
-            <StatusBadge
-              icon="History"
-              label="上下文已恢复"
-              color={theme.colors.accent}
-              theme={theme}
-            />
-            {data.reason ? (
-              <Text
-                style={[styles.metaText, { color: theme.colors.foregroundMuted }]}
-                numberOfLines={1}
-              >
-                {data.reason}
+      {data.reason ? (
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+          {data.reason}
+        </Text>
+      ) : null}
+      <OriginMetaRow previousBotId={data.previousBotId} theme={theme} />
+      {stats.length > 0 ? (
+        <View style={styles.statsRow}>
+          {stats.map((stat, idx) => (
+            <View key={stat.label} style={styles.statItem}>
+              {idx > 0 ? (
+                <Text style={[styles.statSep, { color: theme.colors.border }]}>·</Text>
+              ) : null}
+              <Text style={[styles.statLabel, { color: theme.colors.foregroundMuted }]}>
+                {stat.label}
               </Text>
-            ) : null}
-          </View>
-
-          <View style={styles.headerRight}>
-            {data.previousBotId ? (
-              <CopyIdChip label="原 Bot ID" value={data.previousBotId} theme={theme} />
-            ) : null}
-            {clock ? (
-              <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-            ) : null}
-          </View>
-        </View>
-
-        {stats.length > 0 ? (
-          <View style={styles.statsRow}>
-            {stats.map((stat, idx) => (
-              <View key={stat.label} style={styles.statItem}>
-                {idx > 0 ? (
-                  <Text style={[styles.statSep, { color: theme.colors.border }]}>·</Text>
-                ) : null}
-                <Text style={[styles.statLabel, { color: theme.colors.foregroundMuted }]}>
-                  {stat.label}
-                </Text>
-                <Text style={[styles.statValue, { color: theme.colors.foreground }]}>
-                  {stat.value}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ) : null}
-      </View>
-
-      {hasSummary ? (
-        <View
-          style={[
-            styles.cardBodyZone,
-            {
-              backgroundColor: theme.colors.surface0,
-              borderTopColor: theme.colors.border,
-              paddingHorizontal: padH,
-              paddingVertical: layout.compact ? 9 : 10,
-            },
-          ]}
-        >
-          {isLong ? (
-            <View style={styles.collapsiblePair}>
-              <WatchCollapsible open={!expanded} keepMounted>
-                <Text
-                  style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}
-                  numberOfLines={3}
-                >
-                  {cleanSummary}
-                </Text>
-              </WatchCollapsible>
-              <WatchCollapsible open={expanded}>
-                <Text style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}>
-                  {cleanSummary}
-                </Text>
-              </WatchCollapsible>
+              <Text style={[styles.statValue, { color: theme.colors.foreground }]}>
+                {stat.value}
+              </Text>
             </View>
-          ) : (
-            <Text style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}>
-              {cleanSummary}
-            </Text>
-          )}
-          {isLong ? (
-            <ExpandToggle
-              expanded={expanded}
-              expandLabel="查看恢复摘要"
-              collapseLabel="收起"
-              accessibilityLabel={expanded ? "收起恢复上下文摘要" : "展开恢复上下文摘要"}
-              onPress={() => setExpanded((prev) => !prev)}
-              theme={theme}
-            />
-          ) : null}
+          ))}
         </View>
       ) : null}
-    </View>
+      {cleanSummary ? (
+        <Text style={[styles.summaryBodyText, { color: theme.colors.foregroundMuted }]}>
+          {cleanSummary}
+        </Text>
+      ) : null}
+    </CollapsibleTimelineStrip>
   );
-}
+});
 
-function WatchMemoryNoticeBar({
+const WatchMemoryNoticeBar = memo(function WatchMemoryNoticeBar({
   item,
   timestamp,
   theme,
@@ -1076,78 +766,49 @@ function WatchMemoryNoticeBar({
   const clock = formatClock(timestamp);
   const opMeta =
     data.operation === "deleted"
-      ? { label: "记忆已移除", icon: "Trash2", color: theme.colors.statusWarning }
+      ? { label: "记忆移除", icon: "Trash2", color: theme.colors.statusWarning }
       : data.operation === "updated"
-        ? { label: "记忆已更新", icon: "Bookmark", color: theme.colors.accent }
-        : { label: "记忆已写入", icon: "Bookmark", color: theme.colors.statusSuccess };
+        ? { label: "记忆更新", icon: "Bookmark", color: theme.colors.accent }
+        : { label: "记忆写入", icon: "Bookmark", color: theme.colors.statusSuccess };
   const categoryLabel = getMemoryCategoryLabel(data.category);
   const scopeText = data.scope ? `${categoryLabel} · ${data.scope}` : categoryLabel;
   const cleanContent = sanitizeTimelineText(data.content);
 
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-memory-notice-bar"
-      style={[
-        styles.compactCard,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-          paddingHorizontal: layout.compact ? 11 : 13,
-          paddingVertical: layout.compact ? 8 : 9,
-        },
-      ]}
+      icon={opMeta.icon}
+      iconColor={opMeta.color}
+      tag={opMeta.label}
+      title={data.key}
+      snippet={compactOneLine(cleanContent) || scopeText}
+      clock={clock}
+      accessibilityLabel={`${opMeta.label}：${data.key}`}
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={styles.headerRow}>
-        <View style={styles.headerLeft}>
-          <StatusBadge
-            icon={opMeta.icon}
-            label={opMeta.label}
-            color={opMeta.color}
-            theme={theme}
-          />
-          <Text
-            style={[
-              styles.metaText,
-              {
-                color:
-                  data.category === "goal"
-                    ? theme.colors.accent
-                    : theme.colors.foregroundMuted,
-              },
-            ]}
-            numberOfLines={1}
-          >
-            {scopeText}
-          </Text>
-        </View>
-
-        {clock ? (
-          <View style={styles.headerRight}>
-            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-          </View>
-        ) : null}
-      </View>
-
-      <Text
-        style={[styles.compactSubject, { color: theme.colors.foreground }]}
-        numberOfLines={1}
-      >
-        {data.key}
-      </Text>
-
-      {cleanContent ? (
+      <View style={styles.detailHeaderRow}>
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>{data.key}</Text>
         <Text
-          style={[styles.compactSummary, { color: theme.colors.foregroundMuted }]}
-          numberOfLines={2}
+          style={[
+            styles.detailStatusText,
+            {
+              color:
+                data.category === "goal" ? theme.colors.accent : theme.colors.foregroundMuted,
+            },
+          ]}
         >
-          {cleanContent}
+          {scopeText}
         </Text>
+      </View>
+      {cleanContent ? (
+        <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>{cleanContent}</Text>
       ) : null}
-    </View>
+    </CollapsibleTimelineStrip>
   );
-}
+});
 
-function WatchPatrolCard({
+const WatchPatrolCard = memo(function WatchPatrolCard({
   item,
   timestamp,
   theme,
@@ -1160,79 +821,86 @@ function WatchPatrolCard({
   const displayBody = sanitizePatrolBody(data.body, data.reason);
 
   return (
-    <View
+    <CollapsibleTimelineStrip
       testID="paseo-watch-patrol-card"
-      style={[
-        styles.compactCard,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-          paddingHorizontal: layout.compact ? 11 : 13,
-          paddingVertical: layout.compact ? 8 : 9,
-        },
-      ]}
+      icon="Clock"
+      iconColor={theme.colors.accent}
+      tag="星台巡检"
+      title={displayHeadline}
+      snippet={compactOneLine(displayBody)}
+      trailingMeta={dueClock ? `预定 ${dueClock}` : undefined}
+      clock={clock}
+      accessibilityLabel={`星台巡检：${displayHeadline}`}
+      theme={theme}
+      compact={layout.compact}
     >
-      <View style={styles.headerRow}>
-        <View style={styles.headerLeft}>
-          <StatusBadge
-            icon="Clock"
-            label="星台巡检"
-            color={theme.colors.accent}
-            theme={theme}
-          />
-          {dueClock ? (
-            <Text
-              style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}
-              numberOfLines={1}
-            >
-              {`预定 ${dueClock}`}
-            </Text>
-          ) : null}
-        </View>
-
-        {clock ? (
-          <View style={styles.headerRight}>
-            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-          </View>
+      <View style={styles.detailHeaderRow}>
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+          {displayHeadline}
+        </Text>
+        {dueClock ? (
+          <Text style={[styles.detailStatusText, { color: theme.colors.foregroundMuted }]}>
+            {`预定 ${dueClock}`}
+          </Text>
         ) : null}
       </View>
-
-      <Text
-        style={[styles.compactSubject, { color: theme.colors.foreground }]}
-        numberOfLines={2}
-      >
-        {displayHeadline}
-      </Text>
-
       {displayBody ? (
-        <Text
-          style={[styles.compactSummary, { color: theme.colors.foregroundMuted }]}
-          numberOfLines={2}
-        >
-          {displayBody}
-        </Text>
+        <Text style={[styles.bodyText, { color: theme.colors.foregroundMuted }]}>{displayBody}</Text>
       ) : null}
-    </View>
+    </CollapsibleTimelineStrip>
   );
+});
+
+const MAX_TRANSFORM_CACHE = 512;
+type CachedTransformOutput = ReturnType<
+  Parameters<PluginClientContext["addTimelineTransformer"]>[0]["transform"]
+>;
+
+function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
+  if (map.size >= MAX_TRANSFORM_CACHE) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+  return value;
 }
 
 export function contributeWatchTimelineCards(client: PluginClientContext): () => void {
+  const mediaCheckCache = new Map<string, boolean>();
+  const userCardCache = new Map<string, CachedTransformOutput>();
+
   const removeMediaTransformer = client.addTimelineTransformer({
     id: "paseo-watch-media",
     query: { itemType: "assistant_message" },
-    transform: ({ item }) =>
-      parseWatchRichContent(item.text ?? "").hasMedia
+    transform: ({ item }) => {
+      const text = item.text ?? "";
+      if (!text) return undefined;
+      let hasMedia = mediaCheckCache.get(text);
+      if (hasMedia === undefined) {
+        // Fast guard avoids full rich-content regex parsing on ordinary prose replies.
+        const maybeMedia =
+          text.includes("fanframe-media") ||
+          text.includes("dsh-media") ||
+          text.includes("![");
+        hasMedia = cacheSet(
+          mediaCheckCache,
+          text,
+          maybeMedia ? parseWatchRichContent(text).hasMedia : false,
+        );
+      }
+      return hasMedia
         ? {
             items: [
               {
                 type: "plugin",
                 kind: "watch-rich-message",
                 version: 1,
-                data: { text: item.text },
+                data: { text },
               },
             ],
           }
-        : undefined,
+        : undefined;
+    },
   });
   const removeMediaRenderer = client.addTimelineRenderer({
     kind: "watch-rich-message",
@@ -1242,114 +910,180 @@ export function contributeWatchTimelineCards(client: PluginClientContext): () =>
       <WatchRichContent content={item.data.text} agentId={agentId} theme={theme} />
     ),
   });
+  function transformNotice(raw: string): CachedTransformOutput {
+    const text = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
+    if (!text) return undefined;
+    if (userCardCache.has(text)) {
+      return userCardCache.get(text);
+    }
+    // Fast guard: all system/watch messages start with "[" or carry known watch markers.
+    const trimmedStart = text.trimStart();
+    if (
+      !trimmedStart.startsWith("[") &&
+      !trimmedStart.startsWith("【") &&
+      !text.includes("watch_") &&
+      !text.includes("星台")
+    ) {
+      return cacheSet(userCardCache, text, undefined);
+    }
+    const receipt = parseWatchReceiptMessage(text);
+    if (receipt) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: WATCH_RECEIPT_KIND,
+            version: WATCH_RECEIPT_VERSION,
+            data: receipt,
+          },
+        ],
+      });
+    }
+    const forward = parseWatchForwardMessage(text);
+    if (forward) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: WATCH_FORWARD_KIND,
+            version: WATCH_FORWARD_VERSION,
+            data: forward,
+          },
+        ],
+      });
+    }
+    const handoff = parseWatchHandoffMessage(text);
+    if (handoff) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: WATCH_HANDOFF_KIND,
+            version: WATCH_HANDOFF_VERSION,
+            data: handoff,
+          },
+        ],
+      });
+    }
+    const patrol = parseWatchPatrolMessage(text);
+    if (patrol) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: WATCH_PATROL_KIND,
+            version: WATCH_PATROL_VERSION,
+            data: patrol,
+          },
+        ],
+      });
+    }
+    // Older text notices may have only a heading and prose, without structured card fields.
+    const heading = /^\[((?:星台|值班)?(?:回传|操作回执|自动转发|派发状态|巡检|上下文恢复|上下文已恢复|记忆更新|记忆写入|记忆移除|记忆变更)|处理事件)(?=[\s·•：:\]])([^\]\r\n]*)\]\s*([\s\S]*)$/u.exec(text);
+    if (heading) {
+      return cacheSet(userCardCache, text, { items: [{
+        type: "plugin", kind: "watch-text-notice", version: 1,
+        data: { label: heading[1]!, title: heading[2]!.replace(/^[\s·•：:]+/u, ""), body: heading[3]! },
+      }] });
+    }
+    return cacheSet(userCardCache, text, undefined);
+  }
   const removeTransformer = client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
-    transform: ({ item }) => {
-      const text = item.text ?? "";
-      const receipt = parseWatchReceiptMessage(text);
-      if (receipt) {
-        return {
-          items: [
-            {
-              type: "plugin",
-              kind: WATCH_RECEIPT_KIND,
-              version: WATCH_RECEIPT_VERSION,
-              data: receipt,
-            },
-          ],
-        };
-      }
-      const forward = parseWatchForwardMessage(text);
-      if (forward) {
-        return {
-          items: [
-            {
-              type: "plugin",
-              kind: WATCH_FORWARD_KIND,
-              version: WATCH_FORWARD_VERSION,
-              data: forward,
-            },
-          ],
-        };
-      }
-      const handoff = parseWatchHandoffMessage(text);
-      if (handoff) {
-        return {
-          items: [
-            {
-              type: "plugin",
-              kind: WATCH_HANDOFF_KIND,
-              version: WATCH_HANDOFF_VERSION,
-              data: handoff,
-            },
-          ],
-        };
-      }
-      const patrol = parseWatchPatrolMessage(text);
-      if (patrol) {
-        return {
-          items: [
-            {
-              type: "plugin",
-              kind: WATCH_PATROL_KIND,
-              version: WATCH_PATROL_VERSION,
-              data: patrol,
-            },
-          ],
-        };
-      }
-      return undefined;
-    },
+    transform: ({ item }) => transformNotice(item.text),
   });
+  // Paseo projects agent-message tool calls into native bubbles AFTER running plugin transforms.
+  const removeAgentTransformer = client.addTimelineTransformer({
+    id: "paseo-watch-agent-notices",
+    query: { itemType: "tool_call" },
+    transform: ({ item }) => item.agentMessage?.event === "message"
+      ? transformNotice(item.agentMessage.text)
+      : undefined,
+  });
+  const removeTextRenderer = client.addTimelineRenderer({
+    kind: "watch-text-notice", version: 1,
+    schema: z.object({ label: z.string(), title: z.string(), body: z.string() }),
+    Component: ({ item, theme, layout, timestamp }) => (
+      <CollapsibleTimelineStrip testID="paseo-watch-text-notice" icon="Bell" iconColor={theme.colors.accent}
+        tag={item.data.label} title={item.data.title || compactOneLine(item.data.body)}
+        clock={formatClock(timestamp)} accessibilityLabel={item.data.label} theme={theme} compact={layout.compact}>
+        <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>{item.data.body}</Text>
+      </CollapsibleTimelineStrip>
+    ),
+  });
+
+  // Paseo host validates timeline renderer components with `typeof Component === "function"`,
+  // so every registered entry must be a plain function component wrapping the memoized inner card.
+  function WatchReceiptRenderer(props: PluginTimelineItemProps<WatchReceiptTimelineData>) {
+    return <WatchReceiptCard {...props} />;
+  }
+  function WatchForwardRenderer(props: PluginTimelineItemProps<WatchForwardTimelineData>) {
+    return <WatchForwardCard {...props} />;
+  }
+  function WatchDispatchStatusRenderer(props: PluginTimelineItemProps<WatchDispatchStatusTimelineData>) {
+    return <WatchDispatchStatusBar {...props} />;
+  }
+  function WatchHandoffRenderer(props: PluginTimelineItemProps<WatchHandoffTimelineData>) {
+    return <WatchHandoffCard {...props} />;
+  }
+  function WatchContextRestoredRenderer(props: PluginTimelineItemProps<WatchContextRestoredTimelineData>) {
+    return <WatchContextRestoredCard {...props} />;
+  }
+  function WatchMemoryNoticeRenderer(props: PluginTimelineItemProps<WatchMemoryNoticeTimelineData>) {
+    return <WatchMemoryNoticeBar {...props} />;
+  }
+  function WatchPatrolRenderer(props: PluginTimelineItemProps<WatchPatrolTimelineData>) {
+    return <WatchPatrolCard {...props} />;
+  }
 
   const removeReceiptRenderer = client.addTimelineRenderer({
     kind: WATCH_RECEIPT_KIND,
     version: WATCH_RECEIPT_VERSION,
     schema: WatchReceiptTimelineDataSchema,
-    Component: WatchReceiptCard,
+    Component: WatchReceiptRenderer,
   });
 
   const removeForwardRenderer = client.addTimelineRenderer({
     kind: WATCH_FORWARD_KIND,
     version: WATCH_FORWARD_VERSION,
     schema: WatchForwardTimelineDataSchema,
-    Component: WatchForwardCard,
+    Component: WatchForwardRenderer,
   });
 
   const removeStatusRenderer = client.addTimelineRenderer({
     kind: WATCH_DISPATCH_STATUS_KIND,
     version: WATCH_DISPATCH_STATUS_VERSION,
     schema: WatchDispatchStatusTimelineDataSchema,
-    Component: WatchDispatchStatusBar,
+    Component: WatchDispatchStatusRenderer,
   });
 
   const removeHandoffRenderer = client.addTimelineRenderer({
     kind: WATCH_HANDOFF_KIND,
     version: WATCH_HANDOFF_VERSION,
     schema: WatchHandoffTimelineDataSchema,
-    Component: WatchHandoffCard,
+    Component: WatchHandoffRenderer,
   });
 
   const removeContextRestoredRenderer = client.addTimelineRenderer({
     kind: WATCH_CONTEXT_RESTORED_KIND,
     version: WATCH_CONTEXT_RESTORED_VERSION,
     schema: WatchContextRestoredTimelineDataSchema,
-    Component: WatchContextRestoredCard,
+    Component: WatchContextRestoredRenderer,
   });
 
   const removeMemoryNoticeRenderer = client.addTimelineRenderer({
     kind: WATCH_MEMORY_NOTICE_KIND,
     version: WATCH_MEMORY_NOTICE_VERSION,
     schema: WatchMemoryNoticeTimelineDataSchema,
-    Component: WatchMemoryNoticeBar,
+    Component: WatchMemoryNoticeRenderer,
   });
 
   const removePatrolRenderer = client.addTimelineRenderer({
     kind: WATCH_PATROL_KIND,
     version: WATCH_PATROL_VERSION,
     schema: WatchPatrolTimelineDataSchema,
-    Component: WatchPatrolCard,
+    Component: WatchPatrolRenderer,
   });
 
   return () => {
@@ -1362,6 +1096,8 @@ export function contributeWatchTimelineCards(client: PluginClientContext): () =>
     removeStatusRenderer();
     removeForwardRenderer();
     removeReceiptRenderer();
+    removeAgentTransformer();
+    removeTextRenderer();
     removeTransformer();
   };
 }
@@ -1373,108 +1109,79 @@ const styles = StyleSheet.create({
     maxWidth: "100%",
     overflow: "hidden",
   },
-  cardHeader: {
-    gap: 5,
-    minWidth: 0,
-  },
-  cardBodyZone: {
-    borderTopWidth: 1,
-    gap: 8,
-    minWidth: 0,
-    overflow: "hidden",
-  },
-  compactCard: {
-    borderWidth: 1,
-    gap: 5,
-    minWidth: 0,
-    maxWidth: "100%",
-  },
-  headerRow: {
+  stripButton: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+    minHeight: 30,
+    paddingVertical: 5,
+    width: "100%",
     minWidth: 0,
   },
-  headerLeft: {
+  stripLeft: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
+    gap: 6,
     flex: 1,
     minWidth: 0,
   },
-  headerRight: {
+  stripTag: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    lineHeight: 16,
+    flexShrink: 0,
+  },
+  stripPrimary: {
+    fontSize: 12,
+    fontWeight: "500",
+    lineHeight: 16,
+    flex: 1,
+    minWidth: 0,
+    textAlign: "left",
+  },
+  stripSnippet: {
+    fontSize: 11.5,
+    fontWeight: "400",
+  },
+  stripRight: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
   },
-  badge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderWidth: 1,
-    flexShrink: 0,
-    maxWidth: "100%",
-  },
-  badgeText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-    lineHeight: 16,
-    flexShrink: 1,
-  },
-  inlineKind: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    flexShrink: 0,
-  },
-  inlineKindText: {
-    fontSize: 11.5,
-    fontWeight: "500",
-    lineHeight: 16,
-  },
-  cardHeadline: {
-    fontSize: 13.5,
-    fontWeight: "600",
-    lineHeight: 19,
+  expandedBody: {
+    borderTopWidth: 1,
+    gap: 8,
     minWidth: 0,
+    overflow: "hidden",
   },
-  compactSubjectRow: {
+  detailHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
     minWidth: 0,
   },
-  compactSubject: {
+  detailHeadline: {
     fontSize: 13,
     fontWeight: "600",
     lineHeight: 18,
-    minWidth: 0,
-  },
-  compactSubjectFlex: {
     flex: 1,
-  },
-  compactHostTag: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    flexShrink: 0,
-    maxWidth: 140,
-  },
-  compactSummary: {
-    fontSize: 12,
-    lineHeight: 18,
     minWidth: 0,
+  },
+  detailStatusText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    lineHeight: 16,
+    flexShrink: 0,
   },
   metaRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    flexWrap: "wrap",
+    gap: 6,
     minWidth: 0,
   },
   metaItems: {
@@ -1483,6 +1190,12 @@ const styles = StyleSheet.create({
     gap: 5,
     flex: 1,
     minWidth: 0,
+  },
+  metaIdChips: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
   },
   metaPair: {
     flexDirection: "row",
@@ -1513,8 +1226,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
     fontVariant: ["tabular-nums"],
-    flexShrink: 1,
-    minWidth: 0,
+    flexShrink: 0,
   },
   metaChip: {
     flexDirection: "row",
@@ -1535,7 +1247,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
-    paddingTop: 1,
   },
   statItem: {
     flexDirection: "row",
@@ -1556,17 +1267,13 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontVariant: ["tabular-nums"],
   },
-  collapsiblePair: {
-    minWidth: 0,
-    maxWidth: "100%",
-  },
   chevronWrap: {
     alignItems: "center",
     justifyContent: "center",
   },
   bodyText: {
-    fontSize: 13,
-    lineHeight: 20,
+    fontSize: 12.5,
+    lineHeight: 19,
     minWidth: 0,
     flexShrink: 1,
   },
@@ -1575,17 +1282,5 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     minWidth: 0,
     flexShrink: 1,
-  },
-  expandBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    alignSelf: "flex-start",
-    gap: 4,
-    paddingVertical: 2,
-  },
-  expandBtnText: {
-    fontSize: 11.5,
-    fontWeight: "500",
-    lineHeight: 16,
   },
 });

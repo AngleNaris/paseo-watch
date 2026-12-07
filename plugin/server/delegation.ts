@@ -10,6 +10,7 @@ export const createTask = z.object({
   workspaceId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
   model: z.string().optional(),
+  thinkingOptionId: z.string().optional(),
   title: z.string().min(1),
   prompt: z.string().min(1),
 });

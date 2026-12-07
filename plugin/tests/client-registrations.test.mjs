@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { build, stop } from "esbuild";
+import { fileURLToPath } from "node:url";
+
+// Regression test for Paseo host validation (`typeof Component === "function"`):
+// React.memo(...) returns an ExoticComponent object (`typeof === "object"`), which
+// makes Paseo reject the renderer with "Timeline renderer <kind>/<v> is not a component".
+test("every component registered with Paseo host (timeline renderers, screens, panels, sidebar, settings) is a plain function", async () => {
+  const resolveDir = fileURLToPath(new URL("../", import.meta.url));
+  const rnShim = `
+    export const Platform = { OS: "web" };
+    export const Linking = { openURL: async () => {} };
+    export const StyleSheet = { create: (x) => x, hairlineWidth: 1 };
+    export const View = () => null;
+    export const Text = () => null;
+    export const Pressable = () => null;
+    export const ScrollView = () => null;
+    export const Image = () => null;
+    export const TextInput = () => null;
+    export const Modal = () => null;
+    export const ActivityIndicator = () => null;
+  `;
+  const paseoShim = `
+    export const Icon = () => null;
+    export const Loading = () => null;
+    export const Markdown = () => null;
+    export const Modal = Object.assign(() => null, { Content: () => null });
+    export const ScrollView = () => null;
+    export const SettingsAction = () => null;
+    export const SettingsCard = () => null;
+    export const SettingsInput = () => null;
+    export const SettingsSection = () => null;
+    export const SettingsSelect = () => null;
+    export const SettingsSwitch = () => null;
+    export const SidebarRow = () => null;
+    export const copyText = async () => {};
+    export const useToast = () => ({ show() {}, error() {} });
+    export const useRpc = () => async () => ({});
+    export const useSettings = () => ({ status: "loading" });
+    export const useSubscription = () => ({ status: "live" });
+    export const useComposers = () => [];
+    export const defineRpc = (x) => x;
+    export const defineSettings = (x) => x;
+    export const defineSubscription = (x) => x;
+  `;
+  const entry = `
+    import contribute from "./index.client";
+    export { contribute };
+  `;
+
+  let bundled;
+  try {
+    const out = await build({
+      stdin: { contents: entry, loader: "tsx", resolveDir },
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      logLevel: "silent",
+      define: { "process.env.NODE_ENV": '"production"' },
+      plugins: [
+        {
+          name: "host-shim",
+          setup(b) {
+            b.onResolve({ filter: /^react-native$/ }, () => ({ path: "rn", namespace: "shim" }));
+            b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client(?:\/ui)?)?$/ }, () => ({
+              path: "paseo",
+              namespace: "shim",
+            }));
+            b.onLoad({ filter: /^rn$/, namespace: "shim" }, () => ({ contents: rnShim, loader: "js", resolveDir }));
+            b.onLoad({ filter: /^paseo$/, namespace: "shim" }, () => ({ contents: paseoShim, loader: "js", resolveDir }));
+          },
+        },
+      ],
+    });
+    bundled = out.outputFiles[0].text;
+  } finally {
+    await stop();
+  }
+
+  const modUrl = `data:text/javascript;base64,${Buffer.from(bundled, "utf8").toString("base64")}`;
+  const { contribute } = await import(modUrl);
+
+  const registrations = [];
+  const transforms = new Map();
+  const record = (slot, def) => {
+    registrations.push({
+      slot,
+      id: def.kind ? `${def.kind}/${def.version}` : def.id,
+      Component: def.Component,
+    });
+    return () => {};
+  };
+
+  const client = {
+    paseo: { hosts: { list: async () => ({ self: { serverId: "local", label: "local" }, hosts: [] }) } },
+    rpc: async () => ({ ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", model: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] }),
+    subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+    openScreen() {},
+    openPanel() {},
+    openSettings() {},
+    addTimelineTransformer: def => {
+      transforms.set(def.query.itemType, def.transform);
+      return () => {};
+    },
+    addTimelineRenderer: (def) => record("timelineRenderer", def),
+    addScreen: (def) => record("screen", def),
+    addWorkspacePanel: (def) => record("workspacePanel", def),
+    addSidebarHeaderItem: (def) => record("sidebarHeaderItem", def),
+    addSettingsScreen: (def) => record("settingsScreen", def),
+    addCommandCenterItem: () => () => {},
+  };
+
+  const dispose = contribute(client);
+  try {
+    const timelineRenderers = registrations.filter((r) => r.slot === "timelineRenderer");
+    assert.equal(timelineRenderers.length, 9);
+    const trailer = '\n\n<paseo-message kind="agent-message" source-agent-id="bot" message-id="m1" length="120"/>';
+    for (const [header, kind] of [
+      ["星台回传 · 目标对话有新进展", "watch-forward"],
+      ["星台操作回执 · watch_reply_agent", "watch-receipt"],
+      ["处理事件：本机 / 对话 | agentId=abc", "watch-handoff"],
+      ["星台巡检 · 定时唤醒", "watch-patrol"],
+      ["派发状态", "watch-text-notice"],
+      ["上下文恢复", "watch-text-notice"],
+      ["记忆更新", "watch-text-notice"],
+    ]) {
+      const text = `[${header}]\n\n消息正文`;
+      const project = item => transforms.get(item.type)({ item, phase: "complete" })?.items[0];
+      const plain = project({ type: "user_message", text });
+      assert.equal(plain?.kind, kind);
+      assert.deepEqual(project({ type: "user_message", sourceAgentId: "bot", text: text + trailer }), plain);
+      assert.deepEqual(project({ type: "tool_call", agentMessage: { event: "message", sender: { kind: "agent_message", agentId: "bot" }, text: text + trailer } }), plain);
+    }
+    assert.equal(transforms.get("tool_call")({ item: { agentMessage: { event: "message", text: "普通消息" } } }), undefined);
+    assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watch-queue"));
+    assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watchtower"));
+    assert.ok(registrations.some((r) => r.slot === "workspacePanel" && r.id === "watch-queue-dock"));
+    assert.ok(registrations.some((r) => r.slot === "sidebarHeaderItem" && r.id === "watchtower-nav"));
+    assert.ok(registrations.some((r) => r.slot === "settingsScreen" && r.id === "watch-settings"));
+
+    for (const reg of registrations) {
+      assert.equal(
+        typeof reg.Component,
+        "function",
+        `${reg.slot} "${reg.id}" must be a plain function component (typeof === "function"), got ${typeof reg.Component}`,
+      );
+      if (reg.slot === "timelineRenderer") {
+        // Confirm invoking the wrapper function directly returns a React element (the memoized inner card).
+        const el = reg.Component({
+          item: { data: { title: "标题", body: "正文" } },
+          agentId: "agent-1",
+          timestamp: new Date(),
+          theme: { colors: {} },
+          layout: { compact: false },
+        });
+        assert.ok(el && typeof el === "object" && "$$typeof" in el, `timelineRenderer "${reg.id}" did not return a React element`);
+      }
+    }
+  } finally {
+    dispose();
+  }
+});

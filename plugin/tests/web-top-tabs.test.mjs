@@ -45,6 +45,24 @@ async function exerciseTabs(api) {
   const bar = document.querySelector("#paseo-watch-web-top-tabs");
   const row = active.querySelector(".row");
   check(row.contains(bar), "expected tabs in desktop ScreenHeader");
+  const sidebar = document.createElement("nav");
+  sidebar.innerHTML = '<div data-testid="sidebar-project-row-project">paseo-watch-bot</div>' +
+    '<div data-testid="sidebar-workspace-list-project"></div>' +
+    '<button data-testid="sidebar-workspace-row-local:bot"></button>' +
+    '<button data-testid="sidebar-workspace-row-other:bot"></button>';
+  row.style.opacity = "1";
+  document.body.append(sidebar);
+  await Promise.resolve();
+  await frame();
+  const [project, list, botRow, peerRow] = sidebar.children;
+  const hidden = el => getComputedStyle(el).display === "none";
+  check(hidden(project) && hidden(list) && hidden(botRow) && !hidden(peerRow), "mixed chrome/sidebar mutation lost row ownership");
+  botRow.dataset.testid = "sidebar-workspace-row-local:ordinary";
+  project.textContent = "ordinary";
+  await Promise.resolve();
+  await frame();
+  check(!hidden(botRow) && !hidden(project) && !hidden(list), "recycled sidebar nodes remained hidden");
+  sidebar.remove();
   check(mountedNotices === 1, "mounted state did not publish synchronously");
   check(getComputedStyle(other.firstChild).opacity === "1", "unrelated ScreenHeader was blanked");
   check(getComputedStyle(row.firstChild).display === "none", "native title still showing");
@@ -681,17 +699,20 @@ async function exerciseNonMaximizedWindowsControls(api) {
 
   const headerSlot = shell.querySelector("#center-header-slot");
   const mountCompactCenterHeader = () => {
+    // Mirrors Paseo's real Windows CompactHeader (module 4167): WindowChromeSafeArea -> S.root (paddingTop:8, paddingHorizontal:12) -> S.row (height:56, no bottom border).
     headerSlot.innerHTML =
-      '<div class="compact-ws-root" style="display:flex;flex-direction:column;padding:0 12px">' +
-        '<div class="compact-ws-row" style="display:flex;flex-direction:row;align-items:center;height:36px;gap:8px">' +
-          '<div style="display:flex;flex-direction:row"><button type="button" data-testid="menu-button">M</button></div>' +
-          '<div style="flex:1;min-width:0"><span data-testid="workspace-header-title">观星台</span></div>' +
+      '<div class="compact-ws-shell" style="display:flex;flex-direction:column">' +
+        '<div class="compact-ws-root" style="display:flex;flex-direction:column;padding:8px 12px 0 12px">' +
+          '<div class="compact-ws-row" style="display:flex;flex-direction:row;align-items:center;height:56px;gap:8px">' +
+            '<div style="display:flex;flex-direction:row"><button type="button" data-testid="menu-button">M</button></div>' +
+            '<div style="flex:1;min-width:0"><span data-testid="workspace-header-title">观星台</span></div>' +
+          '</div>' +
         '</div>' +
       '</div>';
   };
   const mountFullScreenHeader = () => {
     headerSlot.innerHTML =
-      '<header data-testid="composer-dock-header"><div class="row" style="display:flex;flex-direction:row;align-items:center;height:40px;padding:0 12px"><button type="button" data-testid="menu-button">M</button><span data-testid="workspace-header-title">观星台</span></div></header>';
+      '<header data-testid="composer-dock-header"><div class="row" style="display:flex;flex-direction:row;align-items:center;height:36px;padding:0 12px;border-bottom:1px solid #2e353f"><button type="button" data-testid="menu-button">M</button><span data-testid="workspace-header-title">观星台</span></div></header>';
   };
 
   // Case 1: Non-maximized 1200px window with 260px real sidebar -> split active (940 >= 900),
@@ -704,12 +725,46 @@ async function exerciseNonMaximizedWindowsControls(api) {
 
   const controls = shell.querySelector('[data-testid="desktop-window-controls"]');
   const lastDockBtn = shell.querySelector("#last-dock-btn");
+  const dockHeader = shell.querySelector('[data-testid="paseo-watch-dock-header"]');
+  const mainPane = shell.querySelector('[data-testid="workspace-pane-main"]');
   const bar = document.querySelector("#paseo-watch-web-top-tabs");
-  check(window.__paseoWatchSharedTabs.revision >= 15, "expected shared manager revision >= 15");
+  check(window.__paseoWatchSharedTabs.revision >= 17, "expected shared manager revision >= 17");
   check(api.isWebSplitMode(), "expected split active at 1200px - 260px sidebar = 940px");
   check(bar && headerSlot.contains(bar), "top bar failed to mount into narrowed desktop CompactWorkspaceHeader");
   const gapNonMax = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
   check(gapNonMax >= 10, `non-maximized dock buttons overlapped window controls: gap=${gapNonMax}`);
+
+  // Verify left desktop CompactHeader and right dockHeader align flush at top=0, bottom=36px, full pane width (no 8px top gap or 12px floating sides).
+  const compactShell = headerSlot.querySelector(".compact-ws-shell");
+  const leftRectNonMax = compactShell.getBoundingClientRect();
+  const dockRectNonMax = dockHeader.getBoundingClientRect();
+  const paneRectNonMax = mainPane.getBoundingClientRect();
+  check(Math.round(leftRectNonMax.top) === 0 && Math.round(dockRectNonMax.top) === 0,
+    `top edge misaligned in non-maximized compact split: left=${leftRectNonMax.top}, right=${dockRectNonMax.top}`);
+  check(Math.round(leftRectNonMax.bottom) === 36 && Math.round(dockRectNonMax.bottom) === 36,
+    `bottom divider misaligned in non-maximized compact split: left=${leftRectNonMax.bottom}, right=${dockRectNonMax.bottom}`);
+  check(Math.round(leftRectNonMax.left) === Math.round(paneRectNonMax.left) && Math.round(leftRectNonMax.right) === Math.round(paneRectNonMax.right),
+    `compact desktop header left/right floating gap detected: header=${leftRectNonMax.left}..${leftRectNonMax.right} vs pane=${paneRectNonMax.left}..${paneRectNonMax.right}`);
+  check(getComputedStyle(compactShell).borderBottomWidth === "1px",
+    `expected 1px bottom divider on desktop compact header, got ${getComputedStyle(compactShell).borderBottomWidth}`);
+
+  // Case 1b: Non-maximized 960px window with left sidebar COLLAPSED (≡ visible) -> split active (960 >= 900) with narrowed center CompactHeader.
+  const leftSidebar = shell.querySelector("#agent-list-gesture-host-desktop");
+  leftSidebar.style.display = "none";
+  setViewportWidth(960);
+  window.dispatchEvent(new Event("resize"));
+  await frame();
+  check(api.isWebSplitMode(), "expected split active at 960px when left sidebar collapsed");
+  const leftRectCollapsed = headerSlot.querySelector(".compact-ws-shell").getBoundingClientRect();
+  const dockRectCollapsed = dockHeader.getBoundingClientRect();
+  check(Math.round(leftRectCollapsed.top) === Math.round(dockRectCollapsed.top) && Math.round(leftRectCollapsed.bottom) === Math.round(dockRectCollapsed.bottom) && Math.round(dockRectCollapsed.height) === 36,
+    `collapsed-sidebar non-maximized headers misaligned: left=${leftRectCollapsed.top}..${leftRectCollapsed.bottom}, right=${dockRectCollapsed.top}..${dockRectCollapsed.bottom}`);
+  const gapCollapsed = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
+  check(gapCollapsed >= 10, `collapsed-sidebar dock buttons overlapped window controls: gap=${gapCollapsed}`);
+  leftSidebar.style.display = "flex";
+  setViewportWidth(1200);
+  window.dispatchEvent(new Event("resize"));
+  await frame();
 
   // Case 2: Even if center header is temporarily detached/missing, dock buttons MUST still clear window controls.
   headerSlot.innerHTML = "";
@@ -728,7 +783,7 @@ async function exerciseNonMaximizedWindowsControls(api) {
   const gapSingle = Math.round(controls.getBoundingClientRect().left - bar.getBoundingClientRect().right);
   check(gapSingle >= 10, `single-column non-maximized top bar overlapped window controls: gap=${gapSingle}`);
 
-  // Case 4: Maximized window (1920px, ScreenHeader) -> split active and >= 10px clearance.
+  // Case 4: Maximized window (1920px, ScreenHeader) -> split active, >= 10px clearance, and exact 36px left/right alignment.
   setViewportWidth(1920);
   mountFullScreenHeader();
   window.dispatchEvent(new Event("resize"));
@@ -736,6 +791,10 @@ async function exerciseNonMaximizedWindowsControls(api) {
   check(api.isWebSplitMode(), "expected split active at maximized 1920px");
   const gapMax = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
   check(gapMax >= 10, `maximized dock buttons overlapped window controls: gap=${gapMax}`);
+  const leftRectMax = headerSlot.querySelector('[data-testid="composer-dock-header"] .row').getBoundingClientRect();
+  const dockRectMax = dockHeader.getBoundingClientRect();
+  check(Math.round(leftRectMax.top) === 0 && Math.round(dockRectMax.top) === 0 && Math.round(leftRectMax.bottom) === 36 && Math.round(dockRectMax.bottom) === 36,
+    `maximized headers misaligned: left=${leftRectMax.top}..${leftRectMax.bottom}, right=${dockRectMax.top}..${dockRectMax.bottom}`);
 
   // Case 5: Restore from maximized back to non-maximized 1240px with CompactWorkspaceHeader -> stays clear.
   setViewportWidth(1240);

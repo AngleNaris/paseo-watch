@@ -20,7 +20,15 @@ import {
   Text,
   TextInput,
   View,
+  type ViewStyle,
 } from "react-native";
+
+const QUEUE_PAGE_SIZE = 25;
+
+const NO_OUTLINE_WEB =
+  Platform.OS === "web"
+    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
+    : undefined;
 import {
   getWatchStateRpc,
   type ProviderOption,
@@ -107,6 +115,7 @@ export function WatchQueuePanel({
 
   const [filter, setFilter] = useState<EventFilterKey>("pending");
   const [hostFilter, setHostFilter] = useState<string>("all");
+  const [visibleCount, setVisibleCount] = useState<number>(QUEUE_PAGE_SIZE);
   const [openDropdown, setOpenDropdown] = useState<"status" | "host" | null>(null);
   const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
   const [inlineDraft, setInlineDraft] = useState("");
@@ -180,8 +189,13 @@ export function WatchQueuePanel({
     });
   }, [state?.events]);
 
+  const personaModalEditedRef = useRef(false);
   useEffect(() => {
-    if (!personaOpen) return;
+    if (!personaOpen) {
+      personaModalEditedRef.current = false;
+      return;
+    }
+    personaModalEditedRef.current = false;
     setPersonaDraft(state?.botStatus.persona ?? "");
     setProviderDraft(state?.botStatus.provider ?? "");
     setModelDraft(state?.botStatus.model ?? "");
@@ -190,7 +204,11 @@ export function WatchQueuePanel({
     setLoadingProviders(true);
     void getWatchState({ includeProviders: true })
       .then((full) => {
-        if (!cancelled) setProviderOptions(full.providers);
+        if (cancelled) return;
+        setProviderOptions(full.providers);
+        if (!personaModalEditedRef.current && typeof full.botStatus?.persona === "string") {
+          setPersonaDraft(full.botStatus.persona);
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -199,14 +217,9 @@ export function WatchQueuePanel({
     return () => {
       cancelled = true;
     };
-  }, [
-    getWatchState,
-    personaOpen,
-    state?.botStatus.modeId,
-    state?.botStatus.model,
-    state?.botStatus.persona,
-    state?.botStatus.provider,
-  ]);
+    // Intentionally initialize only when the modal opens so background stream refreshes preserve user draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [getWatchState, personaOpen]);
 
   const activeProviderOption = useMemo(
     () => providerOptions.find((p) => p.id === providerDraft) ?? null,
@@ -344,6 +357,14 @@ export function WatchQueuePanel({
     () => filterWatchEvents(hostScopedEvents, filter),
     [filter, hostScopedEvents],
   );
+  useEffect(() => {
+    setVisibleCount(QUEUE_PAGE_SIZE);
+  }, [filter, host.id, hostFilter]);
+  const visibleEvents = useMemo(
+    () => (filteredEvents.length > visibleCount ? filteredEvents.slice(0, visibleCount) : filteredEvents),
+    [filteredEvents, visibleCount],
+  );
+  const remainingCount = Math.max(0, filteredEvents.length - visibleEvents.length);
   const handledCount = useMemo(
     () => hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 1 : 0), 0),
     [hostScopedEvents],
@@ -546,7 +567,7 @@ export function WatchQueuePanel({
             modeDraft !== (state?.botStatus.modeId ?? ""));
 
         const res = await saveBotPersonaMutation.mutateAsync({
-          persona: personaDraft.trim(),
+          persona: personaDraft,
           recreateBot: recreateBot || providerChanged,
           ...(providerChanged
             ? {
@@ -589,6 +610,71 @@ export function WatchQueuePanel({
       state?.botStatus.thinkingOptionId,
       toast,
     ],
+  );
+
+  const handleToggleHandledSync = useCallback(
+    (item: WatchEventItem) => {
+      void handleToggleHandled(item);
+    },
+    [handleToggleHandled],
+  );
+
+  const handleResolvePermissionSync = useCallback(
+    (item: WatchEventItem, decision: "allow" | "deny") => {
+      void handleResolvePermission(item, decision);
+    },
+    [handleResolvePermission],
+  );
+
+  const handleFocusBotSync = useCallback(
+    (item: WatchEventItem) => {
+      void handleHandToNativeBot(item);
+    },
+    [handleHandToNativeBot],
+  );
+
+  const handleAnswerQuestion = useCallback(
+    async (item: WatchEventItem, answers: Record<string, string>) => {
+      const result = await replyMutation.mutateAsync({
+        agentId: item.agentId,
+        serverId: item.serverId ?? undefined,
+        eventId: item.id,
+        questionRequestId: item.permission!.requestId,
+        answers,
+        message: "",
+      });
+      if (!result.ok) throw new Error(result.error ?? "回答提交失败，请重试");
+      toast.show("已回答问题", { variant: "success" });
+    },
+    [replyMutation, toast],
+  );
+
+  const handleReplyTarget = useCallback(
+    (item: WatchEventItem) => {
+      setInlineReplyEventId((prev) => {
+        const nextId = prev === item.id ? null : item.id;
+        draftSessionRef.current = {
+          hostId: host.id,
+          eventId: nextId,
+          gen: draftSessionRef.current.gen + 1,
+        };
+        return nextId;
+      });
+      setInlineDraft("");
+      setInlineAttachments([]);
+    },
+    [host.id],
+  );
+
+  const handleOpenAgent = useCallback(
+    (agentId: string, serverId?: string | null) => {
+      navigation?.openAgent({
+        agentId,
+        serverId: serverId ?? undefined,
+        focusHost: Boolean(serverId),
+      });
+    },
+    [navigation],
   );
 
   const handleOpenNativeBot = useCallback(async () => {
@@ -646,11 +732,13 @@ export function WatchQueuePanel({
     [deleteMemoryMutation, toast],
   );
 
+  const toolbarIconSize = dockMode ? 26 : 28;
   const toolbarActionsEl = (
     <View testID="paseo-watch-dock-actions" style={styles.toolbarActions}>
       <IconTooltipButton
         theme={theme}
         icon="SlidersHorizontal"
+        size={toolbarIconSize}
         tooltip="观星台 Bot 设定（切换 Provider / 人格）"
         onPress={() => setPersonaOpen(true)}
       />
@@ -659,6 +747,7 @@ export function WatchQueuePanel({
         <IconTooltipButton
           theme={theme}
           icon="Settings"
+          size={toolbarIconSize}
           tooltip="观星台设置（自动转发 / 代审批 / 记忆 / 媒体目录）"
           onPress={onOpenSettings}
         />
@@ -668,6 +757,7 @@ export function WatchQueuePanel({
         <IconTooltipButton
           theme={theme}
           icon="CheckCheck"
+          size={toolbarIconSize}
           tooltip={hostFilter === "all" ? "清理全部已处理事件" : "清理当前主机已处理事件"}
           disabled={clearHandledMutation.isPending}
           loading={clearHandledMutation.isPending}
@@ -680,6 +770,7 @@ export function WatchQueuePanel({
       <IconTooltipButton
         theme={theme}
         icon="RefreshCw"
+        size={toolbarIconSize}
         tooltip="刷新待关注队列"
         disabled={isFetching}
         loading={isFetching}
@@ -690,7 +781,7 @@ export function WatchQueuePanel({
     </View>
   );
 
-  const dropdownTop = dockMode ? 79 : webTopTabsActive ? 41 : 83;
+  const dropdownTop = dockMode ? 75 : webTopTabsActive ? 41 : 83;
 
   return (
     <View
@@ -1120,62 +1211,33 @@ export function WatchQueuePanel({
               {filter === "pending" ? "当前没有待处理事件" : "当前筛选下暂无记录"}
             </Text>
             <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
-              已在原对话回复或已查看的已完成卡片会自动收敛，不会堆积。
+              已转交 Bot、已查看或已在原对话回复的完成通知会自动收敛到「全部 / 完成」，审批、提问与出错仍会留在待处理。
             </Text>
           </View>
         ) : (
-          filteredEvents.map((event) => {
-            const replyOpen = inlineReplyEventId === event.id;
-            return (
-              <View key={event.id}>
-                <EventCard
-                  event={event}
-                  defaultHostLabel={state?.localHostLabel ?? null}
-                  theme={theme}
-                  compact={layout.compact}
-                  isReplySelected={replyOpen}
-                  isBotFocused={false}
-                  canOpenAgent={canOpenAgent}
-                  resolvingDecision={resolvingMap[event.id] ?? null}
-                  dismissing={Boolean(dismissingMap[event.id])}
-                  actionError={cardErrors[event.id] ?? null}
-                  onAnswerQuestion={async (item, answers) => {
-                    const result = await replyMutation.mutateAsync({ agentId: item.agentId, serverId: item.serverId ?? undefined,
-                      eventId: item.id, questionRequestId: item.permission!.requestId, answers, message: "" });
-                    if (!result.ok) throw new Error(result.error ?? "回答提交失败，请重试");
-                    toast.show("已回答问题", { variant: "success" });
-                  }}
-                  onResolvePermission={(item, decision) => {
-                    void handleResolvePermission(item, decision);
-                  }}
-                  onReplyTarget={(item) => {
-                    const nextId = inlineReplyEventId === item.id ? null : item.id;
-                    draftSessionRef.current = {
-                      hostId: host.id,
-                      eventId: nextId,
-                      gen: draftSessionRef.current.gen + 1,
-                    };
-                    setInlineReplyEventId(nextId);
-                    setInlineDraft("");
-                    setInlineAttachments([]);
-                  }}
-                  onFocusBot={(item) => {
-                    void handleHandToNativeBot(item);
-                  }}
-                  onToggleHandled={(item) => {
-                    void handleToggleHandled(item);
-                  }}
-                  onOpenAgent={
-                    canOpenAgent
-                      ? (agentId, serverId) =>
-                          navigation?.openAgent({
-                            agentId,
-                            serverId: serverId ?? undefined,
-                            focusHost: Boolean(serverId),
-                          })
-                      : undefined
-                  }
-                />
+          <>
+            {visibleEvents.map((event) => {
+              const replyOpen = inlineReplyEventId === event.id;
+              return (
+                <View key={event.id}>
+                  <EventCard
+                    event={event}
+                    defaultHostLabel={state?.localHostLabel ?? null}
+                    theme={theme}
+                    compact={layout.compact}
+                    isReplySelected={replyOpen}
+                    isBotFocused={false}
+                    canOpenAgent={canOpenAgent}
+                    resolvingDecision={resolvingMap[event.id] ?? null}
+                    dismissing={Boolean(dismissingMap[event.id])}
+                    actionError={cardErrors[event.id] ?? null}
+                    onAnswerQuestion={handleAnswerQuestion}
+                    onResolvePermission={handleResolvePermissionSync}
+                    onReplyTarget={handleReplyTarget}
+                    onFocusBot={handleFocusBotSync}
+                    onToggleHandled={handleToggleHandledSync}
+                    onOpenAgent={canOpenAgent ? handleOpenAgent : undefined}
+                  />
 
                 {replyOpen ? (
                   <View
@@ -1380,7 +1442,30 @@ export function WatchQueuePanel({
                 ) : null}
               </View>
             );
-          })
+          })}
+          {remainingCount > 0 ? (
+            <View style={styles.loadMoreWrap}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`加载更早记录，剩余 ${remainingCount} 条`}
+                onPress={() => setVisibleCount((prev) => prev + QUEUE_PAGE_SIZE)}
+                style={({ pressed }) => [
+                  styles.loadMoreBtn,
+                  NO_OUTLINE_WEB,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.loadMoreText, { color: theme.colors.foregroundMuted }]}>
+                  {`加载更早记录（剩余 ${remainingCount} 条）`}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+          </>
         )}
       </ScrollView>
 
@@ -1544,13 +1629,18 @@ export function WatchQueuePanel({
             </Text>
             <TextInput
               value={personaDraft}
-              onChangeText={setPersonaDraft}
+              onChangeText={(text) => {
+                personaModalEditedRef.current = true;
+                setPersonaDraft(text);
+              }}
               multiline
+              numberOfLines={6}
               placeholder="例如：用简短轻松的口吻汇报进展；遇到高风险命令先提醒我再执行…"
               placeholderTextColor={theme.colors.foregroundMuted}
               textAlignVertical="top"
               style={[
                 styles.personaInput,
+                NO_OUTLINE_WEB,
                 {
                   color: theme.colors.foreground,
                   backgroundColor: theme.colors.surface1,
@@ -1629,7 +1719,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    height: 40,
+    height: 36,
     paddingHorizontal: 12,
     borderBottomWidth: 1,
     gap: 8,
@@ -1976,5 +2066,21 @@ const styles = StyleSheet.create({
   },
   dropdownItemMeta: {
     fontSize: 11.5,
+  },
+  loadMoreWrap: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  loadMoreBtn: {
+    borderWidth: 1,
+    minHeight: 34,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  loadMoreText: {
+    fontSize: 12,
+    fontWeight: "500",
   },
 });
