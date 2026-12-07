@@ -96,9 +96,9 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 ````
 
-`dsh-media` 使用同一格式。图片支持缩略图与放大；音视频使用原生控件播放、拖动；PDF 使用本地 Blob 嵌入；文本以纯文本显示前 64 KiB，完整文件可下载。zip、docx、xlsx 提供下载。自动转发或事件卡片中的文件必须点按「加载此媒体文件」后才读取。
+`dsh-media` 使用同一格式。图片支持缩略图与放大灯箱；音视频使用原生控件播放、拖动；PDF 使用本地 Blob 嵌入；文本以纯文本显示前 64 KiB；图片、视频、音频、PDF、文本与 zip/docx/xlsx 全 6 类媒体均提供一键下载按钮（含图片灯箱下载与转发卡片「加载并下载」）。自动转发或事件卡片中的文件必须点按加载后才读取。
 
-远端需要安装同版观星台并保持在线，且对端目录权限允许读取目标文件；旧版缺少 `watch.media.inspect` 时会明确报错。文件通过现有 Paseo relay/host route 以 512 KiB 分片传输，不执行远端 shell 命令。SDK 高层 API 暂无服务端跨插件 RPC，因此传输适配器使用 SDK 已导出的 `@getpaseo/client/node` 主机通道；认证凭据仅供内部握手，不进入工具返回值。
+远端需要安装同版观星台并保持在线，且对端目录权限允许读取目标文件；旧版缺少 `watch.media.inspect` 时会明确报错。文件通过现有 Paseo relay/host route 以 512 KiB 分片传输，不执行远端 shell 命令；服务端传输适配器直接基于 Node 内置 WebSocket 复用 Paseo host-route 协议，零外部包依赖，认证凭据仅供本机握手，不进入工具返回值。
 
 缓存位于 `<PASEO_HOME>/paseo-watch-bot/media-cache`，单文件最多 128 MiB（文本 2 MiB）、总容量 512 MiB，24 小时过期，并定期清理过期、最旧及中断文件。服务端提供带随机能力令牌、仅监听 loopback 的 HTTP GET/HEAD/Range 缓存端点；Web 与 Android 经认证 RPC 获取分片后创建 Blob，避免把主机的 localhost 地址当成手机地址。
 

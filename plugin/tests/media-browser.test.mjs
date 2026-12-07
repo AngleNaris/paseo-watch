@@ -73,6 +73,7 @@ test("real React media cards at 390px/1200px: consent, binary RPC, image lightbo
   }
   const xref = Buffer.byteLength(pdfParts.join("")); pdfParts.push(`xref\n0 4\n0000000000 65535 f \n${offsets.slice(1).map(n => String(n).padStart(10, "0") + " 00000 n \n").join("")}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
   await writeFile(join(root, "page.pdf"), pdfParts.join(""));
+  await writeFile(join(root, "bundle.zip"), Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array(18).fill(0)]));
   const settings = WatchSettingsSchema.parse({});
   const api = { agents: { ref: () => ({ cwd: root, refresh: async () => ({ agent: { cwd: root } }) }) } };
   const remote = { normalizeHost: async () => null };
@@ -86,13 +87,13 @@ function node(tag){return React.forwardRef(({children,style,testID,accessibility
 export const View=node('div'), Text=node('span'), Pressable=node('button'),ScrollView=node('div'),Image=node('img'),ActivityIndicator=node('span');
 export const Modal=({visible,children})=>visible?children:null;
 export const StyleSheet={create:x=>x,hairlineWidth:1};
-export const Icon=({name})=>React.createElement('span',{'aria-hidden':true},name==='Download'?'↓':name==='Maximize2'?'⛶':'');
+export const Icon=({name,size=13,color='currentColor'})=>{const p={Download:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',Maximize2:'<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',Image:'<rect x="3" y="3" width="18" height="18" rx="0"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',Film:'<rect x="2" y="2" width="20" height="20" rx="0"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',Volume2:'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>',FileText:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>'};return React.createElement('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:color,strokeWidth:2,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true,style:{flexShrink:0},dangerouslySetInnerHTML:{__html:p[name]||p.FileText}});};
 export const Markdown=({children})=>React.createElement('div',null,children);
 export const useToast=()=>({show(){}}),copyText=()=>{};
 const hooks=new Map();
 export function useRpc(contract){if(!hooks.has(contract.name))hooks.set(contract.name,async input=>{const r=await fetch('/rpc/'+contract.name,{method:'POST',body:JSON.stringify(input)});if(!r.ok)throw Error(await r.text());return contract.name.endsWith('.chunk')?new Uint8Array(await r.arrayBuffer()):r.json()});return hooks.get(contract.name)}
 export const defineRpc=x=>x,defineSettings=x=>x;`;
-  const content = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf"].map(name => '```fanframe-media\n' + JSON.stringify({ path: join(root, name), title: name }) + '\n```').join("\n");
+  const content = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf", "bundle.zip"].map(name => '```fanframe-media\n' + JSON.stringify({ path: join(root, name), title: name }) + '\n```').join("\n");
   const entry = `import React from 'react';import{createRoot}from'react-dom/client';
 import{WatchRichContent}from'./client/WatchMediaBlock';import{contributeWatchTimelineCards}from'./client/WatchTimelineCards';
 const theme={colors:{surface0:'#121518',surface1:'#191d22',surface2:'#252b33',border:'#303740',foreground:'#e6e9ef',foregroundMuted:'#a0a9b7',accent:'#bb98e8',statusWarning:'#e6b96f',statusDanger:'#e87980'}};
@@ -137,10 +138,32 @@ createRoot(document.getElementById('root')).render(<App/>);window.fixtureCleanup
     assert.ok(dimensions.scroll <= dimensions.width, JSON.stringify(dimensions)); assert.equal(dimensions.injected, undefined); assert.match(dimensions.raw, /<img src=x/);
     const headerHeight = await page.locator('[data-testid="paseo-watch-media-card"]').first().evaluate(e => e.firstElementChild.getBoundingClientRect().height);
     assert.ok(headerHeight <= 44, `media header unexpectedly stretched to ${headerHeight}px`);
-    await page.locator('img').click(); await page.waitForSelector('#paseo-watch-image-lightbox'); await page.keyboard.press('Escape');
+    // Verify image lightbox has a clear labeled download button with zero focus outline and downloads cleanly.
+    await page.locator('img').click(); await page.waitForSelector('#paseo-watch-image-lightbox');
+    const lightboxDlBtn = page.locator('[data-testid="paseo-watch-lightbox-download"]');
+    await lightboxDlBtn.focus();
+    const lbStyle = await lightboxDlBtn.evaluate(el => ({ text: el.textContent, outline: getComputedStyle(el).outlineStyle, shadow: getComputedStyle(el).boxShadow }));
+    assert.equal(lbStyle.text, "下载"); assert.equal(lbStyle.outline, "none"); assert.equal(lbStyle.shadow, "none");
+    const [lbDownload] = await Promise.all([page.waitForEvent("download"), lightboxDlBtn.click()]);
+    assert.equal(lbDownload.suggestedFilename(), "picture.png"); await lbDownload.delete();
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.getElementById('paseo-watch-image-lightbox'));
-    const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "下载媒体文件" }).first().click()]);
-    assert.equal(download.suggestedFilename(), "picture.png"); await download.delete();
+    // Verify ALL 6 media types (image, video, audio, text, pdf, file) expose visible "下载" buttons with zero focus outline and trigger real downloads.
+    const expectedFiles = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf", "bundle.zip"];
+    const dlButtons = page.locator('[data-testid="paseo-watch-media-download"]');
+    assert.equal(await dlButtons.count(), expectedFiles.length);
+    for (let i = 0; i < expectedFiles.length; i++) {
+      const btn = dlButtons.nth(i);
+      await btn.focus();
+      const btnState = await btn.evaluate(el => ({ text: el.textContent, outline: getComputedStyle(el).outlineStyle, shadow: getComputedStyle(el).boxShadow }));
+      assert.equal(btnState.text, "下载"); assert.equal(btnState.outline, "none"); assert.equal(btnState.shadow, "none");
+      const [dl] = await Promise.all([page.waitForEvent("download"), btn.click()]);
+      assert.equal(dl.suggestedFilename(), expectedFiles[i]); await dl.delete();
+    }
+    // Verify file card also exposes inline "下载文件" button and consent card exposes one-click download button.
+    const [inlineFileDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "下载此文件" }).click()]);
+    assert.equal(inlineFileDl.suggestedFilename(), "bundle.zip"); await inlineFileDl.delete();
+    assert.ok((await page.getByRole("button", { name: "加载并下载媒体文件" }).count()) >= 1);
     const playback = await page.evaluate(async () => {
       const results = [];
       for (const element of document.querySelectorAll('video,audio')) {
@@ -151,9 +174,16 @@ createRoot(document.getElementById('root')).render(<App/>);window.fixtureCleanup
       return results;
     });
     assert.equal(playback.length, 2); for (const state of playback) { assert.ok(state.duration >= 2.9); assert.ok(state.time >= 1); assert.equal(state.playing, true); assert.equal(state.controls, true); assert.equal(state.outline, 'none'); assert.equal(state.scheme, 'dark'); }
-    await page.getByRole('button', { name: '加载此媒体文件' }).first().click(); await page.waitForFunction(() => document.querySelectorAll('img').length === 2);
+    const consentBtn = page.getByRole('button', { name: '加载此媒体文件' }).first();
+    await consentBtn.scrollIntoViewIfNeeded();
+    await consentBtn.click();
+    await page.waitForFunction(() => document.querySelectorAll('img').length === 2);
     assert.ok(requests.slice(before).some(r => r.agentId === "other")); assert.deepEqual(errors, []);
-    await page.getByRole('button', { name: '加载此媒体文件' }).click(); await page.waitForFunction(() => document.querySelectorAll('img').length === 3);
+    const consentDownloadBtn = page.getByRole('button', { name: '加载并下载媒体文件' }).first();
+    await consentDownloadBtn.scrollIntoViewIfNeeded();
+    const [consentDownload] = await Promise.all([page.waitForEvent("download"), consentDownloadBtn.click()]);
+    assert.equal(consentDownload.suggestedFilename(), "external.png"); await consentDownload.delete();
+    await page.waitForFunction(() => document.querySelectorAll('img').length === 3);
     // The React commit can precede the browser's (lazy) image request. Assert the
     // completed load rather than racing the server log after node insertion.
     await page.locator('img[src$="/external.png"]').scrollIntoViewIfNeeded();

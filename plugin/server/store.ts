@@ -8,7 +8,7 @@ import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
 import { attentionKey, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
   BotMessageItemSchema, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,

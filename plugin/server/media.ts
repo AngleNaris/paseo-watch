@@ -5,8 +5,8 @@ import { mkdir, open, realpath, readdir, readFile, rename, rm, stat, writeFile }
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { PaseoApi } from "@getpaseo/client";
-import { createHostClient, createHostChannelTransport } from "@getpaseo/client/node";
+import type { PaseoApi } from "./paseo-types";
+import { localMediaEndpoint, openPeerMedia } from "./peer-rpc";
 import type { z } from "zod";
 import { inspectMediaRpc, readMediaChunkRpc, mediaInfo, mediaTarget, parseMediaReferences, type MediaKind } from "../shared/media";
 import type { WatchSettings } from "../shared/contracts";
@@ -57,34 +57,7 @@ function spec(path: string) {
   return t;
 }
 
-/** Only this adapter authenticates to the daemon. No credential is returned to tools or HTTP. */
-export function localMediaEndpoint(listen: unknown): string {
-  const ipv4 = String(listen).match(/^(?:127\.0\.0\.1|localhost|0\.0\.0\.0):([0-9]+)$/);
-  const ipv6 = String(listen).match(/^\[(?:::|::1)\]:([0-9]+)$/);
-  const port = Number(ipv4?.[1] ?? ipv6?.[1]);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("没有可用的本机 Paseo 认证端点");
-  return `ws://${ipv6 ? "[::1]" : "127.0.0.1"}:${port}/ws`;
-}
-export async function openPeerMedia(serverId: string) {
-  const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
-  const descriptor = JSON.parse(await readFile(join(home, "paseo.pid"), "utf8"));
-  const origin = createHostClient(localMediaEndpoint(descriptor.listen), { clientId: `watch-media-${randomUUID()}`, clientType: "cli",
-    reconnect: { enabled: false }, connectTimeoutMs: 10_000,
-    localCredential: async () => (await readFile(join(home, "local-credential"), "utf8")).trim() });
-  let peer: ReturnType<typeof createHostClient> | undefined;
-  try {
-    await origin.connect();
-    const dir = await origin.listHosts();
-    if (descriptor.serverId !== dir.self.serverId) throw Error("本机 daemon 身份与运行描述不匹配");
-    if (!dir.hosts.some(h => h.serverId === serverId && h.enabled && h.status === "online")) throw Error("目标主机未连接或已停用");
-    peer = createHostClient("ws://host-route/ws", { clientId: `watch-media-peer-${randomUUID()}`, clientType: "cli",
-      reconnect: { enabled: false }, connectTimeoutMs: 10_000,
-      transportFactory: createHostChannelTransport(origin, serverId, randomUUID(), null) });
-    await peer.connect();
-    return { invoke: (method: string, input: unknown) => peer!.invokePluginRpc("paseo-watch", method, input),
-      close: async () => { try { await peer?.close(); } finally { await origin.close(); } } };
-  } catch (err) { try { await peer?.close(); } finally { await origin.close(); } throw err; }
-}
+export { localMediaEndpoint, openPeerMedia };
 
 export class WatchMedia {
   private entries = new Map<string, Entry>();
@@ -391,7 +364,9 @@ export class WatchMedia {
     const addr = this.http?.address();
     if (!addr || typeof addr === "string" || req.headers.host !== `127.0.0.1:${addr.port}` || req.headers.origin || req.headers["sec-fetch-site"] === "cross-site") { res.writeHead(403).end(); return; }
     if (req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405, { Allow: "GET, HEAD" }).end(); return; }
-    const match = req.url?.match(/^\/([a-f0-9]{64})\/([a-f0-9-]{36}\.[a-z0-9]+)$/);
+    let parsedUrl: URL;
+    try { parsedUrl = new URL(req.url ?? "", "http://127.0.0.1"); } catch { res.writeHead(404).end(); return; }
+    const match = parsedUrl.pathname.match(/^\/([a-f0-9]{64})\/([a-f0-9-]{36}\.[a-z0-9]+)$/);
     const entry = match && match[1] === this.token ? this.entries.get(join(this.directory, match[2]!)) : undefined;
     if (!entry || Date.now() - entry.created >= this.limits.ttl) { res.writeHead(404).end(); return; }
     if (await realpath(entry.path) !== entry.path) { res.writeHead(404).end(); return; }
@@ -401,8 +376,13 @@ export class WatchMedia {
       if (!s.isFile() || version(s) !== entry.version) { res.writeHead(404).end(); return; }
       const range = parseRange(req.headers.range, entry.size);
       if (!range) { res.writeHead(416, { "Content-Range": `bytes */${entry.size}` }).end(); return; }
+      const downloadParam = parsedUrl.searchParams.get("download");
+      const forceDownload = downloadParam === "1" || downloadParam === "true";
       res.setHeader("Accept-Ranges", "bytes"); res.setHeader("Content-Type", entry.mime);
-      res.setHeader("Content-Disposition", `${entry.kind === "file" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(entry.title).replace(/'/g, "%27")}`);
+      res.setHeader(
+        "Content-Disposition",
+        buildContentDisposition(forceDownload || entry.kind === "file" ? "attachment" : "inline", entry.title, basename(entry.path)),
+      );
       res.setHeader("Content-Length", range.end - range.start + 1);
       if (req.headers.range) res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${entry.size}`);
       res.writeHead(req.headers.range ? 206 : 200);
@@ -425,6 +405,36 @@ export class WatchMedia {
     }
   }
 }
+export function sanitizeDownloadFileName(raw: string, fallback = "download"): string {
+  const leaf = String(raw ?? "").split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const cleaned = leaf
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[:*?"<>|]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  if (!cleaned) return fallback;
+  if (cleaned.length <= 160) return cleaned;
+  const extMatch = /(\.[a-zA-Z0-9]{1,12})$/.exec(cleaned);
+  const ext = extMatch?.[1] ?? "";
+  return cleaned.slice(0, Math.max(1, 160 - ext.length)).replace(/[.\s]+$/g, "") + ext;
+}
+
+export function buildContentDisposition(
+  disposition: "inline" | "attachment",
+  rawName: string,
+  fallback = "download",
+): string {
+  const safe = sanitizeDownloadFileName(rawName, fallback);
+  const extMatch = /(\.[a-zA-Z0-9]{1,12})$/.exec(safe);
+  const ext = extMatch?.[1] ?? "";
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  const asciiStem = stem.replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "");
+  const ascii = (asciiStem || fallback.replace(/\.[^.]+$/, "") || "download") + ext;
+  const encoded = encodeURIComponent(safe).replace(/'/g, "%27");
+  return `${disposition}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
 export function parseRange(header: string | undefined, size: number): { start: number; end: number } | null {
   if (!header) return { start: 0, end: size - 1 };
   const m = /^bytes=(\d*)-(\d*)$/.exec(header);

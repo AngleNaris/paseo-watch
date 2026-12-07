@@ -1,4 +1,4 @@
-import type { PaseoApi, PaseoAgentSendOptions } from "@getpaseo/client";
+import type { PaseoApi, PaseoAgentSendOptions } from "./paseo-types";
 import type { RpcInput } from "@getpaseo/plugin";
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
