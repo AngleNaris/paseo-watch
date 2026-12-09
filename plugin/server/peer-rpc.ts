@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { resolvePaseoHome } from "./paseo-home";
 import { join } from "node:path";
 
 const HOST_ROUTE_OPCODE = 0x30;
@@ -107,19 +107,37 @@ interface PendingWaiter {
  * WebSocket API and opens a host-routed session to invoke `paseo-watch` media
  * RPCs on a peer daemon without importing `@getpaseo/client`.
  */
+export type OpenPeerMedia = (serverId: string) => Promise<PeerMediaChannel>;
+
+export class PeerMediaUnavailableError extends Error {
+  constructor(reason: string) {
+    super("跨主机媒体不可用：" + reason + "。本机文件预览和其他观星台功能不受影响。");
+    this.name = "PeerMediaUnavailableError";
+  }
+}
+
 export async function openPeerMedia(
   serverId: string,
   options?: { home?: string; connectTimeoutMs?: number; WebSocketImpl?: SocketCtor },
 ): Promise<PeerMediaChannel> {
   const SocketImpl = options?.WebSocketImpl ?? (globalThis as unknown as { WebSocket?: SocketCtor }).WebSocket;
   if (typeof SocketImpl !== "function") {
-    throw new Error("当前 Node 运行时缺少内置 WebSocket 支持");
+    throw new PeerMediaUnavailableError("当前运行时缺少内置 WebSocket");
   }
-  const home = options?.home || process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const home = resolvePaseoHome(options?.home);
   const timeoutMs = options?.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
-  const descriptor = JSON.parse(await readFile(join(home, "paseo.pid"), "utf8")) as { listen?: unknown; serverId?: unknown };
-  const token = (await readFile(join(home, "local-credential"), "utf8")).trim();
-  const endpoint = localMediaEndpoint(descriptor.listen);
+  let endpoint: string;
+  let expectedServerId: string;
+  let token: string;
+  try {
+    const descriptor = JSON.parse(await readFile(join(home, "paseo.pid"), "utf8")) as { listen?: unknown; serverId?: unknown };
+    expectedServerId = typeof descriptor.serverId === "string" ? descriptor.serverId : "";
+    endpoint = localMediaEndpoint(descriptor.listen);
+    token = (await readFile(join(home, "local-credential"), "utf8")).trim();
+    if (!token) throw new Error("Empty local credential");
+  } catch {
+    throw new PeerMediaUnavailableError("找不到受支持的本机 Paseo 回环端点或认证配置");
+  }
 
   const ws = new SocketImpl(endpoint);
   ws.binaryType = "arraybuffer";
@@ -367,7 +385,7 @@ export async function openPeerMedia(
       directory?: { self?: { serverId?: string }; hosts?: Array<{ serverId?: string; enabled?: boolean; status?: string }> };
     }>(randomUUID(), "hosts.list.response", { type: "hosts.list.request" });
     const dir = listPayload?.directory;
-    if (descriptor.serverId !== dir?.self?.serverId) throw Error("本机 daemon 身份与运行描述不匹配");
+    if (!expectedServerId || expectedServerId !== dir?.self?.serverId) throw Error("本机 daemon 身份与运行描述不匹配");
     if (!dir?.hosts?.some(h => h.serverId === serverId && h.enabled && h.status === "online")) {
       throw Error("目标主机未连接或已停用");
     }

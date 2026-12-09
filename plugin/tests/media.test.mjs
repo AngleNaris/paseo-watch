@@ -85,6 +85,7 @@ test("explicit local fetch returns a reusable cache path and a standard fenced b
   const f = await fixture(t); const path = join(f.root, "local.txt"); await writeFile(path, "cached text");
   const result = await f.media.fetch({ path: pathToFileURL(path).href, agentId: "agent" }, f.api);
   assert.notEqual(result.path, path); assert.equal(await readFile(result.path, "utf8"), "cached text");
+  assert.ok(result.block.startsWith("```watch-media\n"));
   assert.deepEqual(parseMediaReferences(result.block), [{ path: result.path, title: "local.txt" }]);
   assert.equal((await f.media.inspect({ path: result.path }, f.api)).kind, "text");
   assert.match(result.localUrl, /^http:\/\/127\.0\.0\.1:/);
@@ -315,4 +316,13 @@ test("HTTP media endpoint supports ?download=1 attachment headers with safe file
   assert.equal((await fetch(`${fetchedPng.localUrl.replace(/\/[a-f0-9]{64}\//, "/" + "0".repeat(64) + "/")}?download=1`)).status, 404);
   assert.equal((await fetch(`${fetchedPng.localUrl}?download=1`, { headers: { Origin: "https://evil.test" } })).status, 403);
   assert.equal((await fetch(`${fetchedPng.localUrl}?download=1`, { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
+});
+
+test("missing optional peer transport does not affect local media", async t => {
+  const f = await fixture(t, { peer: null });
+  const path = join(f.root, "portable.txt");
+  await writeFile(path, "local");
+  await assert.rejects(f.media.fetch({ path, agentId: "peer-agent", serverId: "srv_remote_peer" }, f.api), /跨主机媒体不可用/);
+  const result = await f.media.fetch({ path, agentId: "agent" }, f.api);
+  assert.equal(await readFile(result.path, "utf8"), "local");
 });

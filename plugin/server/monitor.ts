@@ -220,9 +220,9 @@ export class Monitor {
     this.pending.set(id, current);
     return current.finally(() => { if (this.pending.get(id) === current) this.pending.delete(id); });
   }
-  register(server: PluginServerContext, ready: Promise<void>, rememberApi?: (api: PaseoApi) => void) {
+  register(server: PluginServerContext, ready: () => Promise<void>, rememberApi?: (api: PaseoApi) => void) {
     server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-      await ready;
+      await ready();
       rememberApi?.(paseo);
       if (isDutyBot(agent, this.store)) return this.reconcileManualForwards(paseo, agent.id);
       if (this.ignore(agent)) return;
@@ -236,7 +236,7 @@ export class Monitor {
       });
     });
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
-      await ready;
+      await ready();
       rememberApi?.(paseo);
       if (isDutyBot(agent, this.store)) return this.reconcileManualForwards(paseo, agent.id);
       if (this.ignore(agent)) return;
@@ -308,7 +308,7 @@ export class Monitor {
       });
     });
     server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
-      await ready;
+      await ready();
       rememberApi?.(paseo);
       if (isDutyBot(agent, this.store)) {
         if (isVerifiedDutyBotWatchTool(request)) {
@@ -342,7 +342,7 @@ export class Monitor {
       }, this.store.getBotTarget(null, agent.id)?.dispatchId, !!agent.parentAgentId);
     });
     server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
-      await ready;
+      await ready();
       const event = this.permission(agent.id, requestId, null);
       if (event) this.store.mark(event.id, true, event.category === "question" ?
         (resolution.behavior === "allow" ? "已回答问题" : "问题已取消") : resolution.behavior === "allow" ? "权限已批准" : "权限已拒绝", resolution.behavior);
@@ -356,7 +356,7 @@ export class Monitor {
       }, paseo);
     });
     server.addHook("agent.archive.after", async ({ agent }) => {
-      await ready;
+      await ready();
       await this.ordered(agent.id, async () => {
         for (const e of this.store.state.events) {
           if (!this.store.hostId(e.serverId) && e.agentId === agent.id && !e.handled) {

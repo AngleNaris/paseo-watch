@@ -75,7 +75,7 @@
 
 插件前端采用 **Inherit（沿用体系）** 视觉路由：严格继承 Paseo 宿主主题色板（`theme.colors.*`），与 FanFrame 直角炭灰/深浅主题无缝融合，不硬编码亮/暗背景色，不覆盖宿主全局主题。
 
-- **36px 桌面顶栏统一对齐**：桌面端（非移动端视口）观星台主会话顶栏、内联紧凑顶栏（`ATTR_COMPACT_ROOT` / `ATTR_COMPACT_SHELL`）及右侧分栏 Dock 顶栏（`paseo-watch-dock-header`）统一锁定为 `36px`（`--pw-desktop-header-height: 36px`），与 Windows 非最大化标题栏及侧栏折叠/展开态对齐且保留拖拽区（`-webkit-app-region: drag`），不与窗口控制键重叠。
+- **36px 桌面顶栏统一对齐**：桌面端（非移动端视口）观星台主会话顶栏、内联紧凑顶栏（`ATTR_COMPACT_ROOT` / `ATTR_COMPACT_SHELL`）及右侧分栏 Dock 顶栏（`paseo-watch-dock-header`）统一锁定为 `36px`（`--pw-desktop-header-height: 36px`），与 Windows 非最大化标题栏及侧栏折叠/展开态对齐，不与窗口控制键重叠。拖拽区由宿主负责，Watch 只对自身交互按钮声明 `no-drag`。
 - **32px 默认收起星台卡片**：时间线中的全部 7 类观星台结构化卡片统一通过 `CollapsibleTimelineStrip` 渲染，默认处于收起态，单行紧凑条外高 `32px`（`minHeight: 30` + 上下各 `1px` 边框）；点击展开后采用 `WatchCollapsible`（200ms CSS Grid `0fr -> 1fr` 平滑过渡，支持 `prefers-reduced-motion`，收起后卸载重媒体子树释放 Blob URL）。
 - **设置页重构基线**：独立划分多行「观星 Bot 人格设定」编辑器（异步回显不锁空值、后台刷新不覆盖正在编辑的草稿、支持「仅保存」与「保存并立即应用」）、4 模式「派发模型池」选择器（自主决定 / 全局全选 / 锁定单个 / 多选白名单，支持切换主机浏览目录且保留当前主机不可用的已存条目）、持久化记忆管理（卡片操作按钮按 `:hover` / `:focus-within` 零抖动浮现，粗指针设备常显兜底）以及兼容旧设置的宿主表单。
 - **零焦点外框与克制层级（KFL INT-2 / INT-3 / INT-3a / MIN）**：任何点击、键盘 Tab、程序聚焦或焦点恢复均严禁出现 `outline` 外框、`box-shadow` 阴影环、伪元素外框或装饰性左侧强调条；焦点状态仅通过既有边框或文字/图标色彩平滑过渡反馈。遵循操作频次三级分层，不堆砌等权重按钮、虚假在线绿点或装饰副标题。

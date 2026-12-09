@@ -1,9 +1,10 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { ensureNativeBotRpc, type WatchState } from "../shared/contracts";
+import { deadline } from "../shared/network";
 import { watchStateQueryKey } from "./useWatchStore";
 import { extractErrorMessage } from "./watchTypes";
 
@@ -25,59 +26,57 @@ export function WatchtowerScreen({
   const ensureNativeBot = useRpc(ensureNativeBotRpc);
   const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
-  const lastHandledKeyRef = useRef<string>("");
+  const [attempt, setAttempt] = useState(0);
+  // The SDK may recreate its callbacks on render. A route change or explicit retry
+  // starts a new attempt, not a callback identity change.
+  const inputs = useRef({ ensureNativeBot, navigation, queryClient });
+  inputs.current = { ensureNativeBot, navigation, queryClient };
+  const { agentId: presetAgentId, workspaceId, nonce } = params;
 
-  const openNativeBot = useCallback(async () => {
-    if (!navigation?.openAgent) {
-      setError("当前客户端不支持直接跳转到原生对话，请前往待关注队列。");
-      return;
-    }
-    setError(null);
-    const presetAgentId = params.agentId;
-    if (presetAgentId) {
-      navigation.openAgent({ agentId: presetAgentId });
-      return;
-    }
-    try {
-      const res = await ensureNativeBot({});
-      if (res.ok && res.botAgentId) {
-        if (res.botStatus) {
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const current = inputs.current;
+    const openNativeBot = async () => {
+      setError(null);
+      try {
+        if (!current.navigation?.openAgent) {
+          throw new Error("当前客户端不支持直接跳转到原生对话，请前往待关注队列。");
+        }
+        let agentId = attempt === 0 ? presetAgentId : undefined;
+        if (!agentId) {
+          const res = await deadline(current.ensureNativeBot({}), 20_000, signal, undefined, "初始化观星台超时，请重试");
+          if (!res.ok || !res.botAgentId) throw new Error(res.error ?? "打开观星台原生对话失败");
+          agentId = res.botAgentId;
           for (const full of [true, false]) {
-            queryClient.setQueryData<WatchState>(watchStateQueryKey(host.id, full), (prev) =>
+            current.queryClient.setQueryData<WatchState>(watchStateQueryKey(host.id, full), prev =>
               prev ? { ...prev, botStatus: res.botStatus } : prev,
             );
           }
         }
-        navigation.openAgent({ agentId: res.botAgentId });
-        return;
+        if (!signal.aborted) await current.navigation.openAgent({ agentId });
+      } catch (err) {
+        if (!signal.aborted) setError(extractErrorMessage(err, "打开观星台原生对话失败"));
       }
-      setError(res.error ?? "打开观星台原生对话失败");
-    } catch (err) {
-      setError(extractErrorMessage(err, "打开观星台原生对话失败"));
-    }
-  }, [ensureNativeBot, host.id, navigation, params.agentId, queryClient]);
-
-  useEffect(() => {
-    const triggerKey = `${host.id}|${params.workspaceId ?? ""}|${params.agentId ?? ""}|${params.nonce ?? "init"}`;
-    if (lastHandledKeyRef.current === triggerKey) return;
-    lastHandledKeyRef.current = triggerKey;
-    void openNativeBot();
-  }, [host.id, openNativeBot, params.agentId, params.nonce, params.workspaceId]);
+    };
+    // Deferring also prevents the discarded StrictMode setup from issuing an RPC.
+    void Promise.resolve().then(() => { if (!signal.aborted) return openNativeBot(); });
+    return () => controller.abort();
+  }, [attempt, host.id, nonce, presetAgentId, workspaceId]);
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
       {error ? (
-        <View style={styles.errorBox}>
+        <View style={styles.errorBox} accessibilityLiveRegion="polite">
           <Icon name="AlertCircle" size={20} color={theme.colors.statusDanger} />
           <Text style={[styles.errorText, { color: theme.colors.foreground }]}>{error}</Text>
           <View style={styles.actions}>
             <Pressable
               accessibilityRole="button"
-              onPress={() => {
-                void openNativeBot();
-              }}
+              onPress={() => { setError(null); setAttempt(value => value + 1); }}
               style={[
                 styles.btn,
+                Platform.OS === "web" && ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle),
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >

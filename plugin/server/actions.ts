@@ -2,7 +2,7 @@ import type { PaseoApi, PaseoAgentSendOptions } from "./paseo-types";
 import type { RpcInput } from "@getpaseo/plugin";
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { resolvePaseoHome } from "./paseo-home";
 import { basename, join } from "node:path";
 import { WatchSettingsSchema, type WatchSettings, type replyAgentRpc, type resolvePermissionRpc } from "../shared/contracts";
 import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
@@ -191,7 +191,7 @@ export class Actions {
 
       const sendAttachments: NonNullable<PaseoAgentSendOptions["attachments"]> = [];
       if (preparedFiles.length > 0) {
-        const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+        const paseoHome = resolvePaseoHome();
         const uploadDir = join(paseoHome, "paseo-watch-uploads");
         let pruned = false;
         for (const item of preparedFiles) {

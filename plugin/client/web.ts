@@ -84,6 +84,7 @@ interface DomWindow {
     readAsDataURL(blob: unknown): void;
     readAsText(blob: unknown): void;
   };
+  alert?(message: string): void;
   MutationObserver?: new (callback: (records?: DomMutationRecord[]) => void) => {
     observe(target: DomElement, options: { childList?: boolean; subtree?: boolean }): void;
     disconnect(): void;
@@ -198,7 +199,7 @@ const CARD_STYLE_ID = "paseo-watch-card-motion-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 21;
+const SHARED_MANAGER_REVISION = 22;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -302,31 +303,33 @@ export function setWebDockCollapsed(collapsed: boolean): void {
   }
 }
 
-export function navigateWatchHostSurface(
+export function reportWatchNavigationError(title: string, error: unknown): void {
+  const message = title + "：" + (error instanceof Error ? error.message : String(error));
+  console.warn("[paseo-watch]", message);
+  if (Platform.OS === "web" && typeof window !== "undefined") window.alert?.(message);
+}
+
+export async function navigateWatchHostSurface(
   serverId: string,
   surface: "watchtower" | "watch-queue",
-): void {
-  if (Platform.OS !== "web" || !serverId.trim()) return;
+): Promise<void> {
+  if (Platform.OS !== "web") throw new Error("当前客户端不支持跨主机页面跳转");
+  if (!serverId.trim()) throw new Error("缺少目标主机 ID");
   const targetId = serverId.trim();
   const mgr = window.__paseoWatchSharedTabs;
   if (mgr) {
     for (const entry of mgr.entries.values()) {
       if (entry.serverId === targetId) {
         if (surface === "watch-queue") {
-          entry.onSelectQueue();
+          await entry.onSelectQueue();
         } else {
-          entry.onSelectBot();
+          await entry.onSelectBot();
         }
         return;
       }
     }
   }
-  const targetPath = `/h/${encodeURIComponent(targetId)}/plugin/paseo-watch/surface/${surface}`;
-  try {
-    window.location.href = targetPath;
-  } catch {
-    // Ignore navigation error outside browser.
-  }
+  throw new Error("目标主机未在此客户端注册观星台入口。请先在 Paseo 切换到该主机，再从侧栏或命令面板打开观星台。");
 }
 
 function isSameWebTopTabsTheme(a: WebTopTabsTheme, b: WebTopTabsTheme): boolean {
@@ -1508,98 +1511,14 @@ function setCssVariableIfChanged(el: DomElement, name: string, value: string): v
   if (el.style.getPropertyValue?.(name) !== value) el.style.setProperty?.(name, value);
 }
 
-const BOT_PROJECT_NAME = "paseo-watch-bot";
-
-function hasExactLeafText(root: DomElement, target: string): boolean {
-  if (root.textContent?.trim() === target) return true;
-  const queryAll = (root as unknown as { querySelectorAll?: (s: string) => DomNodeList }).querySelectorAll;
-  if (!queryAll) return false;
-  const descendants = queryAll.call(root, "*");
-  for (let i = 0; i < descendants.length; i += 1) {
-    const el = descendants[i];
-    if (!el) continue;
-    if ((!el.children || el.children.length === 0) && el.textContent?.trim() === target) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isBotProjectRow(row: DomElement): boolean {
-  // Real Paseo 0.19+ wraps each project block in <View role="group" aria-label={displayName}>.
-  // The row itself contains ProjectLeadingVisual (initial letter "P") + title text + optional shortcut badge,
-  // so row.textContent is e.g. "Ppaseo-watch-bot" rather than exact "paseo-watch-bot".
-  const group = row.closest?.('[role="group"][aria-label]');
-  if (group) {
-    const label = group.getAttribute?.("aria-label")?.trim();
-    if (label === BOT_PROJECT_NAME) return true;
-    if (label) return false;
-  }
-  return hasExactLeafText(row, BOT_PROJECT_NAME);
-}
-
-function isSingleProjectBotGroup(group: DomElement, projectTestId: string): boolean {
-  if (group.getAttribute?.("aria-label")?.trim() !== BOT_PROJECT_NAME) return false;
-  const queryAll = (group as unknown as { querySelectorAll?: (s: string) => DomNodeList }).querySelectorAll;
-  if (!queryAll) return false;
-  const rows = queryAll.call(group, '[data-testid^="sidebar-project-row-"]');
-  if (rows.length !== 1) return false;
-  return rows[0]?.getAttribute?.("data-testid") === projectTestId;
-}
-
-function isSingleProjectContainer(container: DomElement, row: DomElement): boolean {
-  // Matches FanFrame's ProjectGroupBlock wrapper (<View>[projectRow, workspaceListWrapper?]</View>),
-  // which has no role="group" and no sidebar-workspace-list-* testID, without ever touching shared containers.
-  const queryAll = (container as unknown as { querySelectorAll?: (s: string) => DomNodeList }).querySelectorAll;
-  if (!queryAll) return false;
-  const projectRows = queryAll.call(container, '[data-testid^="sidebar-project-row-"]');
-  if (projectRows.length !== 1 || projectRows[0] !== row) return false;
-  const children = container.children;
-  if (!children || children.length === 0 || children.length > 2) return false;
-  if (children[0] !== row) return false;
-  if (children.length === 1) return true;
-  const second = children[1];
-  if (!second) return false;
-  const secondId = second.getAttribute?.("data-testid") ?? "";
-  if (secondId.startsWith("sidebar-workspace-row-")) return false;
-  return Boolean(
-    secondId.startsWith("sidebar-workspace-list-") ||
-      second.querySelector?.('[data-testid^="sidebar-workspace-row-"]'),
-  );
-}
-
 function hideBotWorkspacesFromSidebar(workspaceKeys: Set<string>): void {
-  const hidden = new Set<DomElement>();
-  const projects = new Set<string>();
-  const projectPrefix = "sidebar-project-row-";
-  const listPrefix = "sidebar-workspace-list-";
   const rowPrefix = "sidebar-workspace-row-";
-  const showMorePrefix = "sidebar-project-show-more-";
-  for (const row of Array.from(document.querySelectorAll('[data-testid^="sidebar-project-row-"]'))) {
-    if (isBotProjectRow(row)) {
-      const testId = row.getAttribute?.("data-testid") ?? "";
-      projects.add(testId.slice(projectPrefix.length));
-      hidden.add(row);
-      const group = row.closest?.('[role="group"][aria-label]');
-      if (group && isSingleProjectBotGroup(group, testId)) {
-        hidden.add(group);
-      } else if (row.parentElement && isSingleProjectContainer(row.parentElement, row)) {
-        hidden.add(row.parentElement);
-      }
-    }
-  }
-  for (const row of Array.from(
-    document.querySelectorAll('[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]'),
-  )) {
-    const id = row.getAttribute?.("data-testid") ?? "";
-    if (
-      (id.startsWith(listPrefix) && projects.has(id.slice(listPrefix.length))) ||
-      (id.startsWith(showMorePrefix) && projects.has(id.slice(showMorePrefix.length))) ||
-      (id.startsWith(rowPrefix) &&
-        (workspaceKeys.has(id.slice(rowPrefix.length)) || hasExactLeafText(row, BOT_PROJECT_NAME)))
-    ) {
-      hidden.add(row);
-    }
+  // Only own exact host/workspace rows. Project wrappers can contain ordinary
+  // workspaces (and host chrome), so display names never grant ownership.
+  const hidden = new Set<DomElement>();
+  for (const row of Array.from(document.querySelectorAll('[data-testid^="sidebar-workspace-row-"]'))) {
+    const key = row.getAttribute?.("data-testid")?.slice(rowPrefix.length);
+    if (key && workspaceKeys.has(key)) hidden.add(row);
   }
   for (const node of Array.from(document.querySelectorAll(`[${ATTR_HIDDEN_WS}]`))) {
     if (!hidden.has(node)) node.removeAttribute(ATTR_HIDDEN_WS);
@@ -1761,16 +1680,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID}, #${BAR_ID} *, #${HOST_MENU_ID}, #${HOST_MENU_ID} * { box-sizing: border-box; font-family: inherit; }`,
     `#${BAR_ID} button, #${HOST_MENU_ID} button { border: none; outline: none; cursor: pointer; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }`,
     `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible { outline: none !important; box-shadow: none !important; }`,
-    `html[${ATTR_MODE}] [role="button"]:focus, html[${ATTR_MODE}] [role="button"]:focus-visible, html[${ATTR_MODE}] textarea:focus, html[${ATTR_MODE}] textarea:focus-visible, html[${ATTR_MODE}] input:focus, html[${ATTR_MODE}] input:focus-visible { outline: none !important; box-shadow: none !important; }`,
     `#${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus-visible { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; border-color: var(--pw-accent, currentColor) !important; }`,
     // Hide the internal Duty Bot workspace & paseo-watch-bot project rows from Paseo's left sidebar list.
     `[${ATTR_HIDDEN_WS}="1"] { display: none !important; }`,
     // Replace the entire headerRow content uniformly on BOTH Duty Bot & Watch Queue pages so switching tabs causes zero visual shift.
     `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}) { display: none !important; }`,
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; position: relative; -webkit-app-region: drag; app-region: drag; }`,
-    `html[${ATTR_MODE}] #${BAR_ID}, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { position: relative; -webkit-app-region: drag; app-region: drag; user-select: none; }`,
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"]::before, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"]::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; -webkit-app-region: no-drag; app-region: no-drag; pointer-events: none; }`,
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] button, html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="button"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="tablist"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] [role="tab"], html[${ATTR_MODE}] [${ATTR_HEADER}="1"] input, html[${ATTR_MODE}] [${ATTR_HEADER}="1"] a, html[${ATTR_MODE}] #${BAR_ID} button, html[${ATTR_MODE}] #${BAR_ID} [role="tablist"], html[${ATTR_MODE}] #${BAR_ID} [role="tab"], html[${ATTR_MODE}] #${BAR_ID} [role="button"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] button, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] [role="button"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] a, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] input, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-actions"], html[${ATTR_MODE}] [data-testid="paseo-watch-dock-actions"] *, html[${ATTR_MODE}] [data-testid="desktop-window-controls"], html[${ATTR_MODE}] [data-testid="desktop-window-controls"] *, #${HOST_MENU_ID}, #${HOST_MENU_ID} * { -webkit-app-region: no-drag; app-region: no-drag; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; position: relative; }`,
+    `html[${ATTR_MODE}] #${BAR_ID}, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { position: relative; user-select: none; }`,
+    `#${BAR_ID} button, [data-testid="paseo-watch-dock-header"] button, [data-testid="paseo-watch-dock-header"] [role="button"], #${HOST_MENU_ID} button { -webkit-app-region: no-drag; app-region: no-drag; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; }`,
@@ -1781,8 +1698,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [aria-selected="true"] { background: var(--pw-focus-bg) !important; color: var(--pw-fg); font-weight: 600; }`,
     `#${BAR_ID} [aria-haspopup="menu"] { display: flex !important; max-width: var(--pw-host-width) !important; color: var(--pw-fg); }`,
     `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none !important; }`,
-    // Ensure WatchSidebarItem keeps room for its unread badge inside FanFrame's 3-column nav grid.
-    `[data-ff-sidebar-nav-cell="true"] [data-ff-sidebar-nav-row="true"]:has([data-testid^="plugin-sidebar-item-watchtower-nav"]) [data-ff-sidebar-nav-btn="true"] { width: auto !important; flex: 1 1 0% !important; min-width: 0 !important; }`,
     // In wide layout (split expanded OR dock collapsed by user), hide top view-switcher tabs cleanly while preserving title + dock toggle + settings button; restore tabs automatically when narrow.
     `html[${ATTR_WIDE}="1"] #${BAR_ID} [role="tablist"] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { flex: 1 1 0%; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
@@ -1803,7 +1718,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // to Paseo's 36px desktop titlebar rail so top edges, bottom dividers and backgrounds align flush with zero floating gap.
     `@media (min-width: 640px) {`,
     `  html[${ATTR_MODE}] { --pw-desktop-header-height: 36px; }`,
-    `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding-top: 0 !important; padding-bottom: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; position: relative; -webkit-app-region: drag; app-region: drag; }`,
+    `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding-top: 0 !important; padding-bottom: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; position: relative; }`,
     `  html[${ATTR_MODE}] [${ATTR_COMPACT_ROOT}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding: 0 !important; margin: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; }`,
     `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] > [${ATTR_COMPACT_ROOT}="1"] { height: 100% !important; min-height: 0 !important; border-bottom: none !important; background-color: transparent !important; }`,
     `  html[${ATTR_MODE}] [${ATTR_COMPACT_ROOT}="1"] > [${ATTR_HEADER}="1"] { height: 100% !important; min-height: 0 !important; padding-top: 0 !important; padding-bottom: 0 !important; padding-left: 12px !important; padding-right: 12px !important; border-bottom: none !important; background-color: transparent !important; box-sizing: border-box !important; }`,
@@ -1822,7 +1737,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-pane-main"] { min-width: 420px !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) { min-width: clamp(400px, 38%, 520px) !important; max-width: 52% !important; }`,
   ].join("\n");
-  (document.head ?? document.body)!.appendChild(styleEl);
 
   const bar = document.createElement("div");
   bar.id = BAR_ID;
@@ -2291,7 +2205,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         ev.stopPropagation?.();
         closeHostMenu();
         if (isCurrent) return;
-        navigateWatchHostSurface(h.serverId, activeMode === "queue" ? "watch-queue" : "watchtower");
+        void navigateWatchHostSurface(h.serverId, activeMode === "queue" ? "watch-queue" : "watchtower")
+          .catch(err => reportWatchNavigationError("无法切换到 " + h.hostLabel, err));
       });
       menu.appendChild(item);
     }
@@ -2457,13 +2372,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   hostSwitchBtn.addEventListener("click", handleHostSwitchClick);
   dockToggleBtn.addEventListener("click", handleDockToggleClick);
   settingsBtn.addEventListener("click", handleSettingsClick);
-  window.addEventListener("pointerdown", handleDocumentPointerDown);
-  window.addEventListener("keydown", handleWindowKeyDown);
 
   const resolveActiveEntry = (pathname: string): { entry: HostTabRegistration; mode: "bot" | "queue" } | null => {
     const pathServerId = parsePathServerId(pathname);
-    const onQueue = pathname.includes("/plugin/paseo-watch/surface/watch-queue");
-    const onWatchtower = pathname.includes("/plugin/paseo-watch/surface/watchtower");
+    const onQueue = /\/plugin\/paseo-watch\/surface\/watch-queue\/?$/.test(pathname);
+    const onWatchtower = /\/plugin\/paseo-watch\/surface\/watchtower\/?$/.test(pathname);
 
     // 1. Exact host match by serverId in URL (/h/<serverId>/...); never fall back to another host when URL specifies one.
     if (pathServerId) {
@@ -2561,6 +2474,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       window.cancelAnimationFrame(scheduledRafId);
       scheduledRafId = 0;
     }
+    styleEl.remove(); // Restore native chrome even if later cleanup encounters a changed layout.
     disposeWatchImageLightbox();
     closeHostMenu();
     observer?.disconnect();
@@ -2569,7 +2483,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     observedControls = null;
     observedSplitContainer = null;
     observedDockHeader = null;
-    window.clearInterval(pollId);
+    if (pollId) window.clearInterval(pollId);
     window.removeEventListener("popstate", onRouteOrResize);
     window.removeEventListener("resize", onRouteOrResize);
     window.removeEventListener("paseo-watch-nav", onRouteOrResize);
@@ -2593,14 +2507,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     mountedRow = null;
     bar.remove();
     for (const row of Array.from(document.querySelectorAll(`[${ATTR_HIDDEN_WS}]`))) row.removeAttribute(ATTR_HIDDEN_WS);
-    styleEl.remove();
     publishMounted();
     if (window.__paseoWatchSharedTabs === manager) {
       delete window.__paseoWatchSharedTabs;
     }
   };
 
-  const renderNow = () => {
+  const render = () => {
     if (isRendering || disposedManager) return;
     isRendering = true;
     let deferredCallback: (() => void) | null = null;
@@ -2825,17 +2738,25 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   };
 
+  const disableEnhancement = (err: unknown) => {
+    console.warn("[paseo-watch] Web enhancement disabled:", err);
+    try { disposeManager(); }
+    catch (cleanupError) { console.warn("[paseo-watch] Web enhancement cleanup failed:", cleanupError); }
+  };
+  const renderNow = () => {
+    try { render(); } catch (err) { disableEnhancement(err); }
+  };
+
   const scheduleRender = () => {
     if (disposedManager) return;
-    if (!window.requestAnimationFrame) {
-      renderNow();
-      return;
-    }
-    if (scheduledRafId) return;
-    scheduledRafId = window.requestAnimationFrame(() => {
-      scheduledRafId = 0;
-      renderNow();
-    });
+    try {
+      if (!window.requestAnimationFrame) { renderNow(); return; }
+      if (scheduledRafId) return;
+      scheduledRafId = window.requestAnimationFrame(() => {
+        scheduledRafId = 0;
+        renderNow();
+      });
+    } catch (err) { disableEnhancement(err); }
   };
 
   const manager: SharedWebTopTabsManager = {
@@ -2877,150 +2798,160 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     headerNeedsLookup = true;
     scheduleRender();
   };
-  if (!window.__paseoWatchHistoryPatched && window.history) {
-    window.__paseoWatchHistoryPatched = true;
-    const origPush = window.history.pushState.bind(window.history);
-    const origReplace = window.history.replaceState.bind(window.history);
-    const notifyNav = () => {
-      try {
-        window.__paseoWatchSharedTabs?.render();
-      } catch {
-        // Ignore transient nav sync errors.
-      }
-    };
-    window.history.pushState = (...args: unknown[]) => {
-      origPush(...args);
-      notifyNav();
-    };
-    window.history.replaceState = (...args: unknown[]) => {
-      origReplace(...args);
-      notifyNav();
-    };
-  }
-  window.addEventListener("popstate", onRouteOrResize);
-  window.addEventListener("resize", onRouteOrResize);
-  window.addEventListener("paseo-watch-nav", onRouteOrResize);
-
-  if (window.ResizeObserver) {
-    resizeObserver = new window.ResizeObserver(onRouteOrResize);
-    if (document.documentElement) {
-      resizeObserver.observe(document.documentElement);
-    }
-  }
-
-  // A retained screen can disappear with its entire header still parented inside it,
-  // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
-  // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
-  const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
-  const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
-  const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]';
-  const anchors = `${headerAnchors},${sidebarRows}`;
-  const LEAF_CONTENT_TAGS = new Set(["SPAN", "P", "A", "CODE", "PRE", "LI", "SVG", "PATH", "IMG", "TEXTAREA", "INPUT", "BUTTON", "LABEL", "BR", "HR"]);
-  const containsAnchor = (node: DomElement) => {
-    if (!node || (typeof node.nodeType === "number" && node.nodeType !== 1)) return false;
-    if (node.matches?.(anchors)) return true;
-    if (node.tagName && LEAF_CONTENT_TAGS.has(node.tagName)) return false;
-    return Boolean(node.querySelector?.(anchors));
-  };
-
   let observer: { observe: (t: DomElement, o: { childList?: boolean; subtree?: boolean }) => void; disconnect: () => void } | null = null;
-  if (window.MutationObserver && document.body) {
-    observer = new window.MutationObserver((records?: DomMutationRecord[]) => {
-      if (!styleEl.isConnected) {
-        renderNow();
-        return;
+  let pollId = 0;
+  const install = () => {
+    window.addEventListener("pointerdown", handleDocumentPointerDown);
+    window.addEventListener("keydown", handleWindowKeyDown);
+    if (!window.__paseoWatchHistoryPatched && window.history) {
+      window.__paseoWatchHistoryPatched = true;
+      const origPush = window.history.pushState.bind(window.history);
+      const origReplace = window.history.replaceState.bind(window.history);
+      const notifyNav = () => {
+        try {
+          window.__paseoWatchSharedTabs?.render();
+        } catch {
+          // Ignore transient nav sync errors.
+        }
+      };
+      window.history.pushState = (...args: unknown[]) => {
+        origPush(...args);
+        notifyNav();
+      };
+      window.history.replaceState = (...args: unknown[]) => {
+        origReplace(...args);
+        notifyNav();
+      };
+    }
+    window.addEventListener("popstate", onRouteOrResize);
+    window.addEventListener("resize", onRouteOrResize);
+    window.addEventListener("paseo-watch-nav", onRouteOrResize);
+
+    if (window.ResizeObserver) {
+      resizeObserver = new window.ResizeObserver(onRouteOrResize);
+      if (document.documentElement) {
+        resizeObserver.observe(document.documentElement);
       }
-      const path = window.location.pathname || "";
-      if (path !== lastWatchedPath || ((mountedRow || activeEntry) && !bar.isConnected)) {
-        headerNeedsLookup = true;
-        renderNow();
-        return;
-      }
-      let relevant = false;
-      if (records) {
-        for (let i = 0; i < records.length; i += 1) {
-          const { target, type, attributeName, addedNodes, removedNodes } = records[i]!;
-          if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID}`)) continue;
-          if (type === "attributes") {
-            if (
-              (attributeName === "data-testid" || attributeName === "aria-label") &&
-              (target.matches?.(sidebarRows) ||
-                target.getAttribute?.(ATTR_HIDDEN_WS) ||
-                target.getAttribute?.("role") === "group")
-            ) {
+    }
+
+    // A retained screen can disappear with its entire header still parented inside it,
+    // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
+    // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
+    const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
+    const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
+    const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]';
+    const anchors = `${headerAnchors},${sidebarRows}`;
+    const LEAF_CONTENT_TAGS = new Set(["SPAN", "P", "A", "CODE", "PRE", "LI", "SVG", "PATH", "IMG", "TEXTAREA", "INPUT", "BUTTON", "LABEL", "BR", "HR"]);
+    const containsAnchor = (node: DomElement) => {
+      if (!node || (typeof node.nodeType === "number" && node.nodeType !== 1)) return false;
+      if (node.matches?.(anchors)) return true;
+      if (node.tagName && LEAF_CONTENT_TAGS.has(node.tagName)) return false;
+      return Boolean(node.querySelector?.(anchors));
+    };
+
+    if (window.MutationObserver && document.body) {
+      const onMutations = (records?: DomMutationRecord[]) => {
+        if (!styleEl.isConnected) {
+          renderNow();
+          return;
+        }
+        const path = window.location.pathname || "";
+        if (path !== lastWatchedPath || ((mountedRow || activeEntry) && !bar.isConnected)) {
+          headerNeedsLookup = true;
+          renderNow();
+          return;
+        }
+        let relevant = false;
+        if (records) {
+          for (let i = 0; i < records.length; i += 1) {
+            const { target, type, attributeName, addedNodes, removedNodes } = records[i]!;
+            if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID}`)) continue;
+            if (type === "attributes") {
+              if (
+                (attributeName === "data-testid" || attributeName === "aria-label") &&
+                (target.matches?.(sidebarRows) ||
+                  target.getAttribute?.(ATTR_HIDDEN_WS) ||
+                  target.getAttribute?.("role") === "group")
+              ) {
+                relevant = true;
+                break;
+              }
+              if (!activeEntry) continue;
+              if (
+                target === mountedRow ||
+                target === observedSplitContainer ||
+                target === observedDockHeader ||
+                target.matches?.(chromeAttrTargets)
+              ) {
+                relevant = true;
+                break;
+              }
+              // Only re-check bar visibility when a visibility/inert attribute changes on an ancestor,
+              // or inline style hides an ancestor — never force getBoundingClientRect/querySelector on
+              // routine class/style churn across workspace-pane-main or chat items!
+              if (target.contains?.(bar)) {
+                const isVisAttr =
+                  attributeName === "aria-hidden" ||
+                  attributeName === "inert" ||
+                  attributeName === "hidden";
+                const isInlineHide =
+                  attributeName === "style" &&
+                  (target.style?.display === "none" ||
+                    target.style?.visibility === "hidden" ||
+                    target.style?.opacity === "0");
+                if (isVisAttr || isInlineHide) {
+                  relevant = true;
+                  break;
+                }
+              }
+              continue;
+            }
+            if (target.closest?.('[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-row-"]')) {
               relevant = true;
               break;
             }
-            if (!activeEntry) continue;
-            if (
-              target === mountedRow ||
-              target === observedSplitContainer ||
-              target === observedDockHeader ||
-              target.matches?.(chromeAttrTargets)
-            ) {
-              relevant = true;
-              break;
-            }
-            // Only re-check bar visibility when a visibility/inert attribute changes on an ancestor,
-            // or inline style hides an ancestor — never force getBoundingClientRect/querySelector on
-            // routine class/style churn across workspace-pane-main or chat items!
-            if (target.contains?.(bar)) {
-              const isVisAttr =
-                attributeName === "aria-hidden" ||
-                attributeName === "inert" ||
-                attributeName === "hidden";
-              const isInlineHide =
-                attributeName === "style" &&
-                (target.style?.display === "none" ||
-                  target.style?.visibility === "hidden" ||
-                  target.style?.opacity === "0");
-              if (isVisAttr || isInlineHide) {
+            for (let j = 0; j < addedNodes.length; j += 1) {
+              const n = addedNodes[j]!;
+              if (containsAnchor(n)) {
                 relevant = true;
                 break;
               }
             }
-            continue;
-          }
-          if (target.closest?.('[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-row-"]')) {
-            relevant = true;
-            break;
-          }
-          for (let j = 0; j < addedNodes.length; j += 1) {
-            const n = addedNodes[j]!;
-            if (containsAnchor(n)) {
-              relevant = true;
-              break;
+            if (relevant) break;
+            for (let j = 0; j < removedNodes.length; j += 1) {
+              const n = removedNodes[j]!;
+              if (containsAnchor(n)) {
+                relevant = true;
+                break;
+              }
             }
+            if (relevant) break;
           }
-          if (relevant) break;
-          for (let j = 0; j < removedNodes.length; j += 1) {
-            const n = removedNodes[j]!;
-            if (containsAnchor(n)) {
-              relevant = true;
-              break;
-            }
-          }
-          if (relevant) break;
         }
-      }
-      if (!relevant) return;
-      headerNeedsLookup = true;
-      if (activeEntry && (!bar.isConnected || !mountedRow || !isVisibleOnScreen(mountedRow))) renderNow();
-      else scheduleRender();
-    });
-    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["data-testid", "aria-label", "aria-hidden", "inert", "hidden", "style", "class"] };
-    observer.observe(document.body, options);
-    if (document.head) observer.observe(document.head, { childList: true });
-  }
-  // Modern web hosts already provide navigation events and structural observation.
-  // Poll only as a fallback for older WebViews that cannot supply those signals.
-  const pollId = observer && window.history ? 0 : window.setInterval(() => {
-    const path = window.location.pathname || "";
-    const matched = resolveActiveEntry(path);
-    if (path !== lastWatchedPath || (!observer && Boolean(matched) !== bar.isConnected)) {
-      scheduleRender();
+        if (!relevant) return;
+        headerNeedsLookup = true;
+        if (activeEntry && (!bar.isConnected || !mountedRow || !isVisibleOnScreen(mountedRow))) renderNow();
+        else scheduleRender();
+      };
+      observer = new window.MutationObserver(records => {
+        try { onMutations(records); } catch (err) { disableEnhancement(err); }
+      });
+      const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["data-testid", "aria-label", "aria-hidden", "inert", "hidden", "style", "class"] };
+      observer.observe(document.body, options);
+      if (document.head) observer.observe(document.head, { childList: true });
     }
-  }, 1200);
+    // Modern web hosts already provide navigation events and structural observation.
+    // Poll only as a fallback for older WebViews that cannot supply those signals.
+    pollId = observer && window.history ? 0 : window.setInterval(() => {
+      const path = window.location.pathname || "";
+      const matched = resolveActiveEntry(path);
+      if (path !== lastWatchedPath || (!observer && Boolean(matched) !== bar.isConnected)) {
+        scheduleRender();
+      }
+    }, 1200);
+  };
+  try { install(); }
+  catch (err) { disableEnhancement(err); throw err; }
 
   if (existing) {
     // Forward legacy host closures (which still hold a reference to the superseded manager) to the live upgraded manager.

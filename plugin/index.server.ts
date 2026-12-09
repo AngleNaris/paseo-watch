@@ -35,7 +35,6 @@ export default function contribute(server: PluginServerContext) {
   const store = new Store();
   const settings = server.registerSettings(watchSettings);
   let values = WatchSettingsSchema.parse({});
-  let revision = 0;
 
   interface LiveSession {
     paseo: PaseoApi;
@@ -114,7 +113,6 @@ export default function contribute(server: PluginServerContext) {
     } else if (!loadedSettings && previousPersona === undefined && store.state.botPersonaOverride !== null) {
       personaPatch = { botPersonaOverride: store.state.botPersonaOverride };
     }
-    loadedSettings = true;
     const previouslyForwarding = values.autoForwardToBot;
     values = state.values;
     store.trim(values.maxEvents);
@@ -128,11 +126,20 @@ export default function contribute(server: PluginServerContext) {
     ) {
       store.botStatus(values, personaPatch);
     }
+    loadedSettings = true;
   };
 
-  const cleanupSettings = settings.subscribe(state => { revision++; apply(state); });
-  const ready = settings.read().then(state => { if (!revision) apply(state); });
-  void ready.catch(err => console.error("Watch settings:", errorText(err)));
+  const cleanupSettings = settings.subscribe(apply);
+  let settingsRead: Promise<void> | null = null;
+  const ready = () => {
+    if (loadedSettings) return Promise.resolve();
+    if (settingsRead) return settingsRead;
+    settingsRead = Promise.resolve().then(() => settings.read()).then(state => {
+      if (!loadedSettings) apply(state);
+    }).finally(() => { settingsRead = null; });
+    return settingsRead;
+  };
+  void ready().catch(err => console.error("Watch settings:", errorText(err)));
 
   let botRef: DutyBot | null = null;
   const forwardToBot: BotForwardCallback = async (paseo, payload) => {
@@ -225,7 +232,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   server.handle(getBotSettingsRpc, async ({ includeProviders, serverId }, { paseo }) => {
-    await ready;
+    await ready();
     let options: Awaited<ReturnType<typeof providers>> = [];
     if (includeProviders) {
       const target = await remoteHosts.apiFor(paseo, serverId);
@@ -241,7 +248,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getWatchStateRpc, async ({ includeProviders }, { paseo }) => {
-    await ready;
+    await ready();
     const live = getLiveSession();
     if (live) {
       // Only trigger background remote refresh when stale; live timers & hooks already maintain state without feedback loops.
@@ -294,13 +301,13 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(upsertMemoryRpc, async (input) => {
-    await ready;
+    await ready();
     try { return { ok: true, ...store.upsertMemory({ ...input, source: "user" }) }; }
     catch (err) { return { ok: false, error: errorText(err) }; }
   });
 
   server.handle(deleteMemoryRpc, async (input) => {
-    await ready;
+    await ready();
     try { return { ok: true, deleted: store.deleteMemory(input).deleted }; }
     catch (err) { return { ok: false, error: errorText(err) }; }
   });
@@ -325,12 +332,12 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   server.handle(sendBotMessageRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     return bot.send(paseo, input);
   });
 
   server.handle(updateBotConfigRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     try {
       const botStatus = await bot.updateConfigAndRecreate(paseo, input);
       return { ok: true, botStatus };
@@ -345,8 +352,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(ensureNativeBotRpc, async ({ recreate }, { paseo }) => {
-    await ready;
     try {
+      await ready();
       const { workspaceId, botAgentId } = await bot.ensureNative(paseo, Boolean(recreate));
       return { ok: true, workspaceId, botAgentId, botStatus: store.status(values) };
     } catch (err) {
@@ -355,7 +362,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(saveBotPersonaRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     try {
       const res = await bot.savePersona(paseo, input);
       return { ok: true, ...res };
@@ -371,21 +378,21 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(fetchMediaRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     return media.fetch(input, paseo);
   });
   server.handle(cancelMediaRpc, input => media.cancel(input.transferId));
   server.handle(inspectMediaRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     return media.inspect(input, paseo);
   });
   server.handle(readMediaChunkRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     return media.chunk(input, paseo);
   });
   // Backward-compatible RPC for older clients, sharing the strict file policy.
   server.handle(readMediaRpc, async (input, { paseo }) => {
-    await ready;
+    await ready();
     try {
       const info = await media.inspect(input, paseo);
       if (info.size > 20 * 1024 * 1024) return { ok: false, error: "请更新客户端以分片加载大文件" };

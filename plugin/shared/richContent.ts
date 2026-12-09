@@ -1,3 +1,4 @@
+import { scanRichTokens } from "./rich-tokens";
 import { inferMediaKind, type MediaKind } from "./media";
 export { inferMediaKind } from "./media";
 export type WatchMediaKind = MediaKind;
@@ -13,50 +14,24 @@ export type WatchRichSegment =
       serverId?: string;
     };
 
-const RICH_BLOCK_RE =
-  /```(?:fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*|!\[([^\]]*)\]\(([^)\r\n]+)\)/gi;
-
-function isRemoteOrDataUrl(src: string): boolean {
-  return /^(?:https?:|data:|blob:)/i.test(src.trim());
-}
-
-function isLocalPath(src: string): boolean {
-  const s = src.trim();
-  return /^file:\/\//i.test(s) || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("/");
-}
-
-function cleanMarkdownImageTarget(rawTarget: string): string {
-  const trimmed = rawTarget.trim();
-  if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
-    return trimmed.slice(1, -1).trim();
-  }
-  // Strip optional markdown title: `url "title"`
-  const titleMatch = trimmed.match(/^(\S+)\s+["'][\s\S]*["']$/);
-  return titleMatch?.[1] ?? trimmed;
-}
-
 function shortFileName(raw: string): string {
   const clean = raw.trim().split(/[?#]/)[0] ?? raw;
   const parts = clean.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? clean;
 }
 
-export function parseWatchRichContent(text: string): {
+export function parseWatchRichContent(text: string, legacyCacheOnly = false): {
   segments: WatchRichSegment[];
   hasMedia: boolean;
 } {
   if (!text) return { segments: [], hasMedia: false };
-  RICH_BLOCK_RE.lastIndex = 0;
   const segments: WatchRichSegment[] = [];
   let cursor = 0;
   let hasMedia = false;
-  let match: RegExpExecArray | null;
-
-  while ((match = RICH_BLOCK_RE.exec(text)) !== null) {
-    const full = match[0] ?? "";
-    const mediaBlockBody = match[1];
-    const imgAlt = match[2];
-    const imgRawTarget = match[3];
+  for (const token of scanRichTokens(text)) {
+    if (token.kind !== "fence" || !["watch-media", "fanframe-media", "dsh-media"].includes(token.info)) continue;
+    const format = token.info;
+    const mediaBlockBody = token.body;
     let parsedMedia: WatchRichSegment | null = null;
 
     if (typeof mediaBlockBody === "string") {
@@ -64,6 +39,7 @@ export function parseWatchRichContent(text: string): {
         const json = JSON.parse(mediaBlockBody.trim()) as { path?: unknown; title?: unknown; serverId?: unknown };
         if (typeof json.path === "string" && /^(?:[a-z]:[\\/]|\/(?!\/))/i.test(json.path.trim())) {
           const src = json.path.trim();
+          if (legacyCacheOnly && format !== "watch-media" && !/[\\/]paseo-watch-bot[\\/]media-cache[\\/]/i.test(src)) continue;
           const mediaKind = inferMediaKind(src) ?? "file";
           const title =
             typeof json.title === "string" && json.title.trim()
@@ -74,36 +50,24 @@ export function parseWatchRichContent(text: string): {
             src,
             title,
             mediaKind,
-            isLocal: !isRemoteOrDataUrl(src),
+            isLocal: true,
             ...(typeof json.serverId === "string" ? { serverId: json.serverId } : {}),
           };
         }
       } catch {
         // Keep malformed block as plain markdown.
       }
-    } else if (typeof imgRawTarget === "string") {
-      const src = cleanMarkdownImageTarget(imgRawTarget);
-      if (src && (isRemoteOrDataUrl(src) || isLocalPath(src))) {
-        const mediaKind = inferMediaKind(src) ?? "image";
-        parsedMedia = {
-          kind: "media",
-          src,
-          title: imgAlt?.trim() || shortFileName(src),
-          mediaKind,
-          isLocal: !isRemoteOrDataUrl(src),
-        };
-      }
     }
 
     if (!parsedMedia) continue;
 
-    const before = text.slice(cursor, match.index).trim();
+    const before = text.slice(cursor, token.start).trim();
     if (before) {
       segments.push({ kind: "markdown", text: before });
     }
     segments.push(parsedMedia);
     hasMedia = true;
-    cursor = match.index + full.length;
+    cursor = token.end;
   }
 
   const tail = text.slice(cursor).trim();
@@ -126,7 +90,7 @@ export function buildTailPreview(text: string, maxChars = 190): {
 } {
   if (!text.trim()) return { preview: "", truncated: false };
   const normalized = text
-    .replace(/```(?:fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*/gi, (_m, body: string) => {
+    .replace(/```(?:watch|fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*/gi, (_m, body: string) => {
       try {
         const parsed = JSON.parse(body.trim()) as { path?: unknown; title?: unknown };
         const label =
@@ -183,3 +147,20 @@ export function buildTailPreview(text: string, maxChars = 190): {
   };
 }
 
+
+export function parseForwardedMarkdownImages(text: string): WatchRichSegment[] {
+  const segments: WatchRichSegment[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(/!\[([^\]]*)\]\(([^)\r\n]+)\)/g)) {
+    const raw = match[2]!.trim();
+    const src = raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1).trim() : raw.replace(/\s+["\x27].*["\x27]$/, "");
+    if (!/^https?:\/\//i.test(src)) continue;
+    const before = text.slice(cursor, match.index).trim();
+    if (before) segments.push({ kind: "markdown", text: before });
+    segments.push({ kind: "media", src, title: match[1]?.trim() || shortFileName(src), mediaKind: "image", isLocal: false });
+    cursor = match.index! + match[0].length;
+  }
+  const tail = text.slice(cursor).trim();
+  if (tail) segments.push({ kind: "markdown", text: tail });
+  return segments;
+}

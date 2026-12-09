@@ -187,7 +187,7 @@ function forwardingFixture(t, f, store = f.store) {
   const remote = new RemoteHostWatcher(store, () => f.settings, send);
   const bot = new DutyBot(store, () => f.settings, monitor, new Actions(store, monitor, remote), remote);
   const hooks = new Map();
-  monitor.register({ addHook: (name, hook) => hooks.set(name, hook) }, Promise.resolve());
+  monitor.register({ addHook: (name, hook) => hooks.set(name, hook) }, () => Promise.resolve());
   t.after(() => { bot.dispose(); remote.dispose(); });
   return { monitor, remote, bot, emit: (name, data, api) => hooks.get(name)(data, { paseo: api }) };
 }
@@ -1134,7 +1134,7 @@ test("monitor hooks auto-approve status tool and keep queued old-turn completion
   const f = setup(t), a = agent("a"), api = f.api([a]), decisions = [];
   const base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
-  f.monitor.register(f.server, Promise.resolve());
+  f.monitor.register(f.server, () => Promise.resolve());
   await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: "read", kind: "tool", name: "mcp__paseo__watch_dispatch_status", title: "Status", detail: { type: "plain_text" } } }, api);
   assert.equal(decisions[0].response.behavior, "allow");
   f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "queued", queuedBehindTurn: true, activeTurnId: "old" });
@@ -2078,7 +2078,7 @@ test("memory tools use bot source, validate access, and append non-waking v1 CRU
 test("media tools are bot-scoped, require an explicit fetch call and return the standard display block", async t => {
   const f = setup(t), api = f.api(), calls = [];
   const media = { list: async input => { calls.push(["list", input]); return { references: [{ path: "/work/image.png" }] }; },
-    fetch: async input => { calls.push(["fetch", input]); return { path: "/cache/image.png", block: '```fanframe-media\n{"path":"/cache/image.png","title":"image"}\n```' }; } };
+    fetch: async input => { calls.push(["fetch", input]); return { path: "/cache/image.png", block: '```watch-media\n{"path":"/cache/image.png","title":"image"}\n```' }; } };
   const bot = new DutyBot(f.store, () => f.settings, f.monitor, f.actions, f.remote, media);
   t.after(() => bot.dispose()); bot.register(f.server, () => {});
   const tools = await f.tools(api), list = tools.get("watch_list_media"), fetch = tools.get("watch_fetch_media");
@@ -2086,7 +2086,7 @@ test("media tools are bot-scoped, require an explicit fetch call and return the 
   const discovery = await execute(list, { eventId: "event" }, f.ctx(api));
   assert.equal(discovery.structuredContent.references.length, 1); assert.equal(calls.length, 1); assert.equal(calls[0][0], "list");
   const result = await execute(fetch, { path: "/work/image.png", serverId: "remote", agentId: "agent" }, f.ctx(api));
-  assert.match(result.text, /^```fanframe-media\n/); assert.equal(calls[1][1].serverId, "remote");
+  assert.match(result.text, /^```watch-media\n/); assert.equal(calls[1][1].serverId, "remote");
   const aborted = new AbortController(); aborted.abort();
   for (const tool of [list, fetch]) for (const ctx of [{ ...f.ctx(api), agent: agent("intruder") }, { ...f.ctx(api), signal: aborted.signal }]) {
     assert.equal((await execute(tool, { path: "/work/image.png", agentId: "agent" }, ctx)).isError, true);
@@ -2097,7 +2097,7 @@ test("media tools are bot-scoped, require an explicit fetch call and return the 
 test("monitor exact watch whitelist includes memory/patrol tools and retains ambiguous-name safeguards", async t => {
   const f = setup(t), api = f.api(), decisions = [], base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
-  f.monitor.register(f.server, Promise.resolve());
+  f.monitor.register(f.server, () => Promise.resolve());
   for (const tool of ["watch_list_media", "watch_fetch_media", "watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol"]) {
     for (const prefix of ["", "mcp__paseo__", "mcp__paseo_watch__", "paseo-watch:"]) {
       const name = prefix + tool;
@@ -2197,6 +2197,13 @@ test("rebuild captures bounded meaningful turns before archive, adopts callbacks
   const hook = f.hooks.get("agent.open.before")[0];
   const opened = await hook({ request: { agentId: result.botAgentId, metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: ["existing prompt"] } }, { paseo: lifecycle.api });
   const prompt = opened.appendSystemPrompt.join("\n");
+  assert.equal(opened.tools.some(tool => tool.name === "fanframe_visualize"), false);
+  const optional = await hook({ request: { agentId: result.botAgentId, metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [
+    { name: "fanframe_visualize" }, { name: "unrelated_tool" },
+  ] } }, { paseo: lifecycle.api });
+  assert.equal(optional.tools.filter(t => t.name === "fanframe_visualize").length, 1);
+  assert.equal(optional.tools.some(t => t.name === "unrelated_tool"), false);
+  assert.match(prompt, /当前工具清单确实提供仅渲染的只读可视化工具/);
   assert.match(prompt, /existing prompt/); assert.match(prompt, /\[重建恢复上下文\]/); assert.match(prompt, /继续修复项目/);
   assert.match(prompt, /进行中派发/); assert.match(prompt, /finished/);
   assert.match(prompt, /\[观星台持久化记忆\]/); assert.match(prompt, /UTF-8 without BOM/);
@@ -2530,7 +2537,7 @@ test("native duty Bot records only sent handoffs and preserves blockers and manu
   const bot = agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } });
   const base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), timeline: { refetch: async () => ({ entries }) } });
-  f.monitor.register(f.server, Promise.resolve());
+  f.monitor.register(f.server, () => Promise.resolve());
   const observe = () => f.emit("agent.turn.before", { agent: bot, turnId: "t" }, api);
   for (const category of ["completed", "permission", "question", "failed"]) {
     const id = f.store.add({ category, agentId: "project", agentTitle: "Project", provider: "codex",
@@ -2575,4 +2582,48 @@ test("reconciliation recovers a missed native handoff and leaves its reopened ca
   await f.monitor.reconcile(api);
   assert.equal(f.store.expireCompleted(1), 0);
   assert.equal(card().handled, false);
+});
+
+test("first settings read failure reaches the RPC caller and concurrent retries recover once", async t => {
+  const f = setup(t), handles = new Map(), first = deferred(), second = deferred();
+  const { ensureNativeBotRpc, getBotSettingsRpc } = await import("../shared/contracts.ts");
+  const oldHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dirname(f.path);
+  t.after(() => { if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome; });
+  let reads = 0;
+  const dispose = contribute({
+    addHook() {},
+    handle(def, handler) { handles.set(def.name, handler); },
+    registerSettings: () => ({
+      read() { return ++reads === 1 ? first.promise : second.promise; },
+      subscribe() { return () => {}; },
+    }),
+  });
+  t.after(dispose);
+  const failed = handles.get(ensureNativeBotRpc.name)({}, { paseo: {} });
+  first.reject(Error("host settings permission denied"));
+  assert.equal((await failed).error, "host settings permission denied");
+  const get = () => handles.get(getBotSettingsRpc.name)({ includeProviders: false }, { paseo: {} });
+  const pending = [get(), get()];
+  second.resolve({ status: "ready", values: { ...f.settings, botPersona: "已恢复" } });
+  for (const res of await Promise.all(pending)) assert.equal(res.persona, "已恢复");
+  assert.equal((await get()).persona, "已恢复");
+  assert.equal(reads, 2);
+});
+
+test("a hung workspace open times out and releases serialized Bot initialization for retry", async t => {
+  const f = setup(t), { api } = botLifecycle(t, f);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ref = api.workspaces.ref;
+  let calls = 0;
+  api.workspaces.ref = id => ({ ...ref(id), refresh: async () => null });
+  api.workspaces.open = async () => ++calls === 1 ? new Promise(() => {}) : { id: "bot-ws", setTitle: async () => {} };
+  const first = f.bot.ensureNative(api);
+  const rejected = assert.rejects(first, /workspaces[.]open/);
+  await tick();
+  assert.equal(calls, 1);
+  t.mock.timers.tick(8000);
+  await rejected;
+  assert.ok((await f.bot.ensureNative(api)).botAgentId);
+  assert.equal(calls, 2);
 });

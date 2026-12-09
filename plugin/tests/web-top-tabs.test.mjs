@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import ts from "typescript";
+import { runInNewContext } from "node:vm";
 
 // Run in Chromium so CSS serialization, flex geometry and mutation delivery are real.
 const chrome = process.env.CHROME_BIN || [
@@ -128,23 +129,20 @@ async function exerciseTabs(api) {
   const ffPinnedBot = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","bot"]\']');
   const ffPinnedOrdinary = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","ordinary"]\']');
   const hidden = el => getComputedStyle(el).display === "none";
-  check(hidden(project) && hidden(list) && hidden(botRow) && !hidden(peerRow), "mixed chrome/sidebar mutation lost row ownership");
+  check(!hidden(project) && !hidden(list) && hidden(botRow) && !hidden(peerRow), "only the verified host/workspace pair should hide");
   check(
-    hidden(realBotGroup) && hidden(realBotProjectRow) && hidden(realBotWsList) && hidden(realBotShowMore),
-    "real Paseo 0.19+ paseo-watch-bot project block (with leading P avatar & shortcut badge) was not hidden",
+    !hidden(realBotGroup) && !hidden(realBotProjectRow) && !hidden(realBotWsList) && !hidden(realBotShowMore),
+    "a matching project label is not ownership",
   );
   check(
-    !hidden(realPwGroup) && !hidden(realPwRow) && !hidden(realScGroup),
-    "adjacent normal project groups (paseo-watch / Starcode) were collaterally hidden",
+    !hidden(realPwGroup) && !hidden(realPwRow) && !hidden(realScGroup) &&
+    !hidden(statusRemoteBot) && !hidden(statusRemotePw),
+    "unknown identities must stay visible even if their titles match",
   );
   check(
-    hidden(statusRemoteBot) && !hidden(statusRemotePw),
-    "status-view remote bot workspace row should be hidden without hiding normal paseo-watch row",
-  );
-  check(
-    hidden(ffBotBlock) && hidden(ffBotProjectRow) && hidden(ffPinnedBot) &&
+    !hidden(ffBotBlock) && !hidden(ffBotProjectRow) && hidden(ffPinnedBot) &&
     !hidden(ffStatusBucket) && !hidden(ffPwBlock) && !hidden(ffPwRow) && !hidden(ffPinnedOrdinary),
-    "FanFrame sidebar should hide paseo-watch-bot block & JSON-keyed bot row without hiding bucket or adjacent normal projects",
+    "FanFrame should hide the verified JSON-keyed row without touching project or drag wrappers",
   );
   // Recycled DOM nodes must automatically unhide when host rebinds them to normal projects/workspaces
   botRow.dataset.testid = "sidebar-workspace-row-local:ordinary";
@@ -553,17 +551,17 @@ async function exerciseWideSplit(api) {
     `dock header action overlapped window controls: ${refreshBtn.getBoundingClientRect().right} vs ${controls.getBoundingClientRect().left}`);
   check(splitEvents.some(e => e.splitActive && e.mode === "bot"), "split mode callback missing");
 
-  // Verify desktop window drag regions and no-drag interactive controls.
+  // Verify the host drag region is untouched and Watch controls stay clickable.
   const appRegionOf = (el) => {
     const cs = getComputedStyle(el);
     return cs.getPropertyValue("-webkit-app-region") || cs.getPropertyValue("app-region") || cs.webkitAppRegion || "";
   };
-  check(appRegionOf(bar) === "drag", `expected bar drag region, got "${appRegionOf(bar)}"`);
-  check(appRegionOf(dockHeader) === "drag", `expected dockHeader drag region, got "${appRegionOf(dockHeader)}"`);
+  check(appRegionOf(bar) !== "drag", `unexpected bar drag region, got "${appRegionOf(bar)}"`);
+  check(appRegionOf(dockHeader) !== "drag", `unexpected dockHeader drag region, got "${appRegionOf(dockHeader)}"`);
   check(appRegionOf(bar.querySelector("button")) === "no-drag", "menu button must be no-drag");
   check(appRegionOf(settingsBtn) === "no-drag", "settings button must be no-drag");
   check(appRegionOf(refreshBtn) === "no-drag", "dock refresh button must be no-drag");
-  check(appRegionOf(controls) === "no-drag", "window controls must be no-drag");
+  check(appRegionOf(controls) !== "no-drag", "host window controls must remain untouched");
 
   // Verify long unbroken JSON wraps inside Bot timeline without horizontal clipping.
   const longP = document.createElement("p");
@@ -956,4 +954,16 @@ test("non-maximized and maximized Windows desktop windows keep dock actions clea
   ], { timeout: 15000, windowsHide: true, maxBuffer: 2 ** 20 });
   const { stdout } = await browser;
   assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
+});
+
+test("cross-host navigation uses the registered host action and never rewrites a private path", async () => {
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+  const exports = {}, calls = [], location = { href: "/untouched" };
+  const window = { location, __paseoWatchSharedTabs: { entries: new Map([[1, { serverId: "host/with space", onSelectBot: () => calls.push("bot") }]]) } };
+  runInNewContext(outputText, { exports, window, require: () => ({ Platform: { OS: "web" } }) });
+  await exports.navigateWatchHostSurface("host/with space", "watchtower");
+  assert.deepEqual(calls, ["bot"]);
+  await assert.rejects(exports.navigateWatchHostSurface("remote", "watch-queue"), /请先在 Paseo 切换到该主机/);
+  assert.equal(location.href, "/untouched");
 });

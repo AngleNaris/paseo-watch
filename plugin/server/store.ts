@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { resolvePaseoHome } from "./paseo-home";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
@@ -109,7 +109,7 @@ export interface HostLiveSnapshot {
 }
 
 function defaultStatePath(): string {
-  const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  const paseoHome = resolvePaseoHome();
   const pluginId = (process.env.PASEO_PLUGIN_ID?.trim() || WATCH_PLUGIN_ID).replace(/[^a-zA-Z0-9._-]/g, "_");
   const isolated = join(paseoHome, "plugin-data", pluginId, "state.json");
   const legacy = join(paseoHome, "paseo-watch-state.json");
@@ -417,9 +417,10 @@ export class Store {
       const msg = errorText(err);
       this.storageError = requirePersistence ? `设置未保存：${msg}` : `状态落盘失败（仅内存生效）：${msg}`;
       console.warn("[paseo-watch] state persist failed:", msg);
-      if (requirePersistence) throw new Error(this.storageError);
+      if (requirePersistence) throw new Error(this.storageError, { cause: err });
     } finally {
-      rmSync(tmp, { force: true });
+      try { rmSync(tmp, { force: true }); }
+      catch (err) { console.warn("[paseo-watch] state temp cleanup failed:", errorText(err)); }
     }
   }
 

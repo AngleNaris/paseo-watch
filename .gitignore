@@ -7,6 +7,7 @@ android/app/build/
 *.aab
 *.keystore
 *.jks
+*.p12
 local.properties
 .DS_Store
 Thumbs.db

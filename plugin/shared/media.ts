@@ -37,7 +37,7 @@ export type MediaReference = { path: string; title: string; serverId?: string; k
 // Parse data only. Finding a path must never initiate a file read or a fetch.
 export function parseMediaReferences(text: string): MediaReference[] {
   const found: MediaReference[] = [];
-  for (const match of text.matchAll(/```(?:fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*/gi)) {
+  for (const match of text.matchAll(/```(?:watch|fanframe|dsh)-media[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*/gi)) {
     try {
       const j = JSON.parse(match[1]!);
       if (!j || typeof j.path !== "string" || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(j.path.trim()) || j.path.length > 4096) continue;

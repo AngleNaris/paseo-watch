@@ -5,12 +5,13 @@ plugins {
 android {
     namespace = "com.paseowatch"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
     defaultConfig {
         applicationId = "com.paseowatch"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.1.11"
+        versionCode = 11
+        versionName = "0.1.12"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -18,7 +19,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildTypes {
-        release { proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
+        release {
+            isDebuggable = false
+            // The distribution stage signs this variant with an externally supplied key.
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
 }
 dependencies {

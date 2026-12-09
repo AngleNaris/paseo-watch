@@ -54,7 +54,7 @@ function fixture(t, remote, autoForwardToBot = true) {
     const watcher = new RemoteHostWatcher(store, () => settings, forward);
     bot = new DutyBot(store, () => settings, monitor, new Actions(store, monitor, watcher, () => settings), watcher);
     const hooks = new Map();
-    monitor.register({ addHook: (name, fn) => hooks.set(name, fn) }, Promise.resolve());
+    monitor.register({ addHook: (name, fn) => hooks.set(name, fn) }, () => Promise.resolve());
     const instance = { store, monitor, watcher, bot,
       scan: () => remote ? watcher.syncAll(local) : monitor.reconcile(local),
       emit: (name, payload) => hooks.get(name)(payload, { paseo: local }),

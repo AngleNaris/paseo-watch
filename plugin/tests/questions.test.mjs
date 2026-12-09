@@ -32,7 +32,7 @@ function fixture(t, remote = false, settingsInput = {}) {
   const bot = new DutyBot(store, () => settings, monitor, actions, watcher);
   const server = { addHook(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); } };
   const emit = async (name, payload) => { for (const fn of hooks.get(name) ?? []) await fn(payload, { paseo: local }); };
-  monitor.register(server, Promise.resolve()); bot.register(server, () => {});
+  monitor.register(server, () => Promise.resolve()); bot.register(server, () => {});
   let listener, releaseCount = 0, rejectWrite = false, onReady = () => {};
   const api = records => ({ hosts: { list: async () => ({ self: { serverId: "self", label: "本机" }, hosts: remote ? [{ serverId: sid, label: "远程", enabled: true, status: "online" }] : [] }) },
     workspaces: { list: async () => ({ entries: [] }), ref: () => ({ refresh: async () => null }) },

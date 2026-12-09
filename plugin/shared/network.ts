@@ -3,7 +3,7 @@ export function timeoutError(message = "网络读取超时") {
   return Object.assign(new Error(message), { code: "DAEMON_REQUEST_TIMEOUT" });
 }
 
-export function deadline<T>(read: Promise<T>, ms: number, signal?: AbortSignal, expire?: () => void): Promise<T> {
+export function deadline<T>(read: Promise<T>, ms: number, signal?: AbortSignal, expire?: () => void, message?: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (fn: () => void) => { clearTimeout(timer); signal?.removeEventListener("abort", abort); fn(); };
@@ -12,7 +12,7 @@ export function deadline<T>(read: Promise<T>, ms: number, signal?: AbortSignal, 
     read.then(value => finish(() => resolve(value)), error => finish(() => reject(error)));
     if (signal?.aborted) { abort(); return; }
     signal?.addEventListener("abort", abort, { once: true });
-    timer = setTimeout(() => finish(() => { expire?.(); reject(timeoutError()); }), ms);
+    timer = setTimeout(() => finish(() => { expire?.(); reject(timeoutError(message)); }), ms);
   });
 }
 
