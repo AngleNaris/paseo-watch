@@ -24,10 +24,12 @@ import {
   getActiveProjectFilter,
   getActiveQuoteDraft,
   getCachedProjects,
+  isActiveDecisionStatus,
   resolveProjectDisplayName,
   setActiveProjectFilter,
   setActiveQuoteDraft,
   setCachedProjects,
+  setWatchBotAgentId,
   subscribeActiveQuoteDraft,
   subscribeCachedProjects,
   subscribeLocateBotMessage,
@@ -251,7 +253,11 @@ export default function contribute(client: PluginClientContext) {
       .then((res) => {
         if (disposed || !res.ok) return;
         cachedProjects = res.projects;
-        openDecisions = res.decisions.filter((d) => d.status === "open").length;
+        openDecisions = res.decisions.filter((d) => isActiveDecisionStatus(d.status)).length;
+        if (res.watchBotId) {
+          activeBotAgentId = res.watchBotId;
+          setWatchBotAgentId(selfServerId, activeBotAgentId);
+        }
         if (selfServerId) setCachedProjects(selfServerId, res.projects);
         webTopTabs.update({
           projects: cachedProjects,
@@ -344,6 +350,7 @@ export default function contribute(client: PluginClientContext) {
         unreadCount = state.unreadCount;
         openDecisions = state.counts.openDecisions ?? openDecisions;
         activeBotAgentId = state.botStatus.botAgentId ?? activeBotAgentId;
+        if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
         if (state.localHostLabel && !selfHostLabel) {
           selfHostLabel = state.localHostLabel;
         }
@@ -387,6 +394,7 @@ export default function contribute(client: PluginClientContext) {
       summaryGeneration++;
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
       activeBotAgentId = ev.botStatus.botAgentId ?? activeBotAgentId;
+      if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
       syncWorkspaceSwitchers(ev.botStatus.botWorkspaceId);
       return;
     }
@@ -444,6 +452,7 @@ export default function contribute(client: PluginClientContext) {
       if (!selfServerId && props.host.id) {
         selfServerId = props.host.id;
         flushEarlyEvents();
+        if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
         selfHostLabel = props.host.label || selfHostLabel;
         webTopTabs.update({ serverId: selfServerId, hostLabel: selfHostLabel });
       }
@@ -507,7 +516,7 @@ export default function contribute(client: PluginClientContext) {
     client.addComposerItem({ id: "watch-bot-handoff-draft", Component: BotHandoffDraft }),
     clearBotHandoffDraft,
     registerWatchMediaFence(client, () => selfServerId),
-    contributeWatchTimelineCards(client, () => selfServerId),
+    contributeWatchTimelineCards(client, () => selfServerId, () => activeBotAgentId),
     client.addScreen({
       id: "watch-queue",
       title: "待关注",
@@ -576,12 +585,18 @@ export default function contribute(client: PluginClientContext) {
       onLoadProjectThread: async (input) => {
         const res = await client.rpc(getProjectThreadRpc, {
           ...(input.projectKey ? { projectKey: input.projectKey } : {}),
+          ...(input.beforeMessageId ? { beforeMessageId: input.beforeMessageId } : { offset: input.offset ?? 0 }),
           limit: input.limit ?? 100,
-          offset: input.offset ?? 0,
         });
-        if (res.ok && res.projects.length > 0) {
-          cachedProjects = res.projects;
-          if (selfServerId) setCachedProjects(selfServerId, res.projects);
+        if (res.ok) {
+          if (res.watchBotId) {
+            activeBotAgentId = res.watchBotId;
+            setWatchBotAgentId(selfServerId, activeBotAgentId);
+          }
+          if (res.projects.length > 0) {
+            cachedProjects = res.projects;
+            if (selfServerId) setCachedProjects(selfServerId, res.projects);
+          }
         }
         return res;
       },
@@ -651,6 +666,7 @@ export default function contribute(client: PluginClientContext) {
       if (disposed) return;
       selfServerId = dir.self.serverId ?? null;
       flushEarlyEvents();
+      if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
       const selfMeta = dir.self as { label?: string | null; hostname?: string | null };
       selfHostLabel = selfMeta.label?.trim() || selfMeta.hostname?.trim() || selfServerId;
       if (knownHosts.length === 0) {

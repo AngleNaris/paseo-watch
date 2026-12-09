@@ -23,7 +23,9 @@ import {
   type WatchStreamEvent,
 } from "../shared/contracts";
 import {
+  isActiveDecisionStatus,
   setCachedProjects,
+  setWatchBotAgentId,
   upsertOpenDecisionList,
   type WatchProjectSummary,
 } from "./watchCollabBus";
@@ -80,6 +82,7 @@ export function watchProjectThreadQueryKey(hostId: string, projectKey: string | 
 export interface WatchProjectMetaSnapshot {
   projects: WatchProjectSummary[];
   decisions: WatchDecisionRecord[];
+  watchBotId?: string;
 }
 export function captureWatchMutation(hostId: string) {
   return {
@@ -325,7 +328,8 @@ export function useWatchStore(hostId: string) {
       }
       return {
         projects: res.projects,
-        decisions: res.decisions.filter((item) => item.status === "open"),
+        decisions: res.decisions.filter((item) => isActiveDecisionStatus(item.status)),
+        watchBotId: res.watchBotId,
       };
     },
     staleTime: 10_000,
@@ -336,6 +340,13 @@ export function useWatchStore(hostId: string) {
       setCachedProjects(hostId, projectMetaQuery.data.projects);
     }
   }, [hostId, projectMetaQuery.data?.projects]);
+
+  useEffect(() => {
+    const botId = stateQuery.data?.botStatus.botAgentId ?? projectMetaQuery.data?.watchBotId;
+    if (botId) {
+      setWatchBotAgentId(hostId, botId);
+    }
+  }, [hostId, projectMetaQuery.data?.watchBotId, stateQuery.data?.botStatus.botAgentId]);
 
   const patchEventInCache = useCallback(
     (updated: WatchEventItem | undefined, source: ReturnType<typeof captureWatchMutation>) => {

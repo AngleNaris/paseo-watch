@@ -33,6 +33,7 @@ interface DomElement {
   scrollTop?: number;
   scrollHeight?: number;
   clientHeight?: number;
+  classList?: { contains(name: string): boolean };
   setAttribute(name: string, value: string): void;
   getAttribute?(name: string): string | null;
   removeAttribute(name: string): void;
@@ -76,6 +77,7 @@ interface DomDocument {
   getElementById(id: string): DomElement | null;
   querySelectorAll(selector: string): DomNodeList;
   createElement(tag: string): DomElement;
+  createTextNode?(text: string): DomElement;
   addEventListener?(event: string, listener: (ev: any) => void, options?: any): void;
   removeEventListener?(event: string, listener: (ev: any) => void, options?: any): void;
 }
@@ -95,6 +97,7 @@ interface DomWindow {
   };
   innerWidth: number;
   innerHeight: number;
+  matchMedia?(query: string): { matches: boolean };
   getSelection?(): DomSelection | null;
   atob(data: string): string;
   URL?: {
@@ -176,6 +179,7 @@ export interface WebTopTabsProject {
 }
 
 export interface WebProjectThreadItem {
+  watchBotId?: string;
   messageId: string;
   turnId?: string;
   role: "user" | "assistant" | "card";
@@ -197,6 +201,10 @@ export interface WebProjectThreadResponse {
   totalCount: number;
   hasMore: boolean;
   nextOffset?: number;
+  nextBeforeMessageId?: string;
+  partial?: boolean;
+  partialReason?: string;
+  watchBotId?: string;
 }
 
 export interface WebQuoteDraft {
@@ -257,6 +265,7 @@ interface HostTabRegistration {
   onRefreshProjects?: () => void;
   onLoadProjectThread?: (input: {
     projectKey?: string;
+    beforeMessageId?: string;
     limit?: number;
     offset?: number;
   }) => Promise<WebProjectThreadResponse>;
@@ -299,7 +308,7 @@ const QUOTE_BAR_ID = "paseo-watch-quote-bar";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 25;
+const SHARED_MANAGER_REVISION = 26;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -329,7 +338,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "6";
+const CARD_STYLE_REV = "7";
 
 export function ensureWatchCardStyles(): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
@@ -352,14 +361,31 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-timeline-strip-toggle"], [data-testid="paseo-watch-forward-card"] button, [data-testid="paseo-watch-receipt-card"] button, [data-testid="paseo-watch-dispatch-status-bar"] button, [data-testid="paseo-watch-handoff-card"] button, [data-testid="paseo-watch-context-restored-card"] button, [data-testid="paseo-watch-memory-notice-bar"] button, [data-testid="paseo-watch-patrol-card"] button, [data-testid="paseo-watch-quoted-reply-card"] button, [data-testid="paseo-watch-quoted-reply-card"] [role="button"], [data-testid="paseo-watch-project-reply-card"] button, [data-testid="paseo-watch-project-reply-card"] [role="button"], [data-testid="pw-decision-card"] button, [data-testid="pw-decision-card"] [role="button"], [data-testid="pw-decision-card"] textarea, [data-testid="pw-decision-card"] input, [data-testid="pw-project-thread-root"] button, [data-testid="pw-project-thread-root"] [role="button"], [data-testid="pw-project-thread-root"] textarea, [data-testid="pw-project-thread-root"] input { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="paseo-watch-forward-card"] p, [data-testid="paseo-watch-forward-card"] li, [data-testid="paseo-watch-forward-card"] code, [data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] p, [data-testid="paseo-watch-handoff-card"] code, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-receipt-card"] span, [data-testid="paseo-watch-context-restored-card"] span, [data-testid="paseo-watch-quoted-reply-card"] p, [data-testid="paseo-watch-quoted-reply-card"] code, [data-testid="paseo-watch-quoted-reply-card"] pre, [data-testid="paseo-watch-queue-dock"] p, [data-testid="paseo-watch-queue-dock"] li, [data-testid="paseo-watch-queue-dock"] code, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] p, [data-testid="paseo-watch-queue-root"] li, [data-testid="paseo-watch-queue-root"] code, [data-testid="paseo-watch-queue-root"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `[data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-quoted-reply-card"] pre, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] pre { white-space: pre-wrap; overflow-x: auto; }`,
-    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"] { opacity: 0; transition: opacity 140ms ease; }`,
-    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"], [data-testid="pw-mem-card-editing"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"]:hover [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-actions"], [data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-card-quote-actions"] { opacity: 1; }`,
-    `@media (pointer: coarse) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"] { opacity: 1; } }`,
-    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"] { transition: none !important; } }`,
-    `[data-pw-msg-flash="1"] { border: 1px solid var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; transition: border-color 180ms ease; }`,
+    // Tier 2 hover/focus-within slots with zero resting width so timestamps stay strictly right-aligned (KFL MIN-7, P1-2, P1-6).
+    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 0; transition: opacity 140ms ease; }`,
+    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"], [data-testid="pw-mem-card-editing"] [data-testid="pw-mem-actions"] { opacity: 1; }`,
+    `[data-testid="pw-decision-meta-right"] { position: relative; min-height: 24px; }`,
+    `[data-testid="pw-decision-card"] [data-testid="pw-decision-time"] { opacity: 1; transition: opacity 140ms ease; }`,
+    `[data-testid="pw-decision-card"] [data-testid="pw-decision-actions"] { position: absolute; right: 0; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; transition: opacity 140ms ease; z-index: 4; }`,
+    `[data-testid="pw-decision-card"]:hover [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="pw-decision-card"]:hover [data-testid="pw-decision-time"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-time"] { opacity: 0; }`,
+    `[data-testid="pw-strip-time-slot"] { opacity: 1; transition: opacity 140ms ease; }`,
+    `[data-testid="pw-card-quote-actions"] { position: absolute; right: 28px; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; transition: opacity 140ms ease; z-index: 4; }`,
+    `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-card-quote-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"] { opacity: 0; }`,
+    `[data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"] { opacity: 0; pointer-events: none; transition: opacity 140ms ease; }`,
+    `[data-testid="paseo-watch-quoted-reply-card"]:hover [data-testid="pw-quoted-reply-actions"], [data-testid="paseo-watch-quoted-reply-card"]:focus-within [data-testid="pw-quoted-reply-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-right"] { position: relative; min-height: 22px; }`,
+    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { opacity: 1; transition: opacity 140ms ease; }`,
+    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: absolute; right: 0; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; transition: opacity 140ms ease; z-index: 4; }`,
+    `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 0; }`,
+    `@media (pointer: coarse) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: static; transform: none; opacity: 1; pointer-events: auto; } [data-testid="pw-card-quote-actions"] { padding-right: 8px; } [data-testid="pw-decision-card"]:hover [data-testid="pw-decision-time"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-time"], [data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 1; } }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
+    `[data-pw-msg-flash="1"] { background-color: var(--pw-focus-bg, #252B33) !important; border-color: var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; transition: background-color 180ms ease, border-color 180ms ease; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] button, [data-testid="paseo-watch-dock-actions"] [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
-    `[data-testid="pw-icon-btn"] svg, [data-testid="paseo-watch-dock-actions"] svg, [data-testid="paseo-watch-media-card"] button svg, [data-testid="paseo-watch-media-card"] [role="button"] svg, [data-testid="pw-mem-actions"] svg, [data-testid="pw-decision-actions"] svg, [data-testid="pw-card-quote-actions"] svg, [data-testid="pw-project-thread-root"] svg, [data-testid="pw-dispatch-pool"] button svg, [data-testid="pw-dispatch-pool"] [role="button"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
+    `[data-testid="pw-icon-btn"] svg, [data-testid="paseo-watch-dock-actions"] svg, [data-testid="paseo-watch-media-card"] button svg, [data-testid="paseo-watch-media-card"] [role="button"] svg, [data-testid="pw-mem-actions"] svg, [data-testid="pw-decision-actions"] svg, [data-testid="pw-card-quote-actions"] svg, [data-testid="pw-quoted-reply-actions"] svg, [data-testid="pw-rn-pt-row-actions"] svg, [data-testid="pw-project-thread-root"] svg, [data-testid="pw-dispatch-pool"] button svg, [data-testid="pw-dispatch-pool"] [role="button"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea, [data-testid="pw-decision-card"] textarea { resize: vertical; scrollbar-width: thin; }`,
   ].join("\n");
   if (!existing) host.appendChild(el);
@@ -375,7 +401,10 @@ export function findClosestWatchMessageId(node: unknown): string | null {
   return id || null;
 }
 
-export function scrollToWatchMessageInDom(messageId: string): boolean {
+export function scrollToWatchMessageInDom(
+  messageId: string,
+  options?: { instant?: boolean },
+): boolean {
   if (Platform.OS !== "web" || typeof document === "undefined" || !messageId.trim()) return false;
   ensureWatchCardStyles();
   const targetId = messageId.trim();
@@ -405,8 +434,12 @@ export function scrollToWatchMessageInDom(messageId: string): boolean {
     target = findInRoot(document.body);
   }
   if (!target) return false;
+  const reducedMotion = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   try {
-    target.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    target.scrollIntoView?.({
+      behavior: options?.instant || reducedMotion ? "auto" : "smooth",
+      block: "center",
+    });
   } catch {
     target.scrollIntoView?.();
   }
@@ -528,7 +561,9 @@ function isSameWebTopTabsTheme(a: WebTopTabsTheme, b: WebTopTabsTheme): boolean 
     a.foregroundMuted === b.foregroundMuted &&
     a.accent === b.accent &&
     a.accentForeground === b.accentForeground &&
-    a.statusDanger === b.statusDanger
+    a.statusDanger === b.statusDanger &&
+    a.statusWarning === b.statusWarning &&
+    a.statusSuccess === b.statusSuccess
   );
 }
 
@@ -1548,6 +1583,218 @@ function trimQuoteSnippet(text: string): string {
   return [...text.trim()].slice(0, 320).join("");
 }
 
+function compactOneLineText(raw: string | undefined, maxChars = 72): string {
+  if (!raw) return "";
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, " [代码] ")
+    .replace(/[#>*`_~\[\]]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function isSafeMarkdownHref(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/^(?:https?:|mailto:)/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function appendDomText(parent: DomElement, text: string): void {
+  if (!text) return;
+  if (document.createTextNode) {
+    parent.appendChild(document.createTextNode(text));
+  } else {
+    const span = document.createElement("span");
+    span.textContent = text;
+    parent.appendChild(span);
+  }
+}
+
+function appendInlineMarkdown(parent: DomElement, text: string): void {
+  let i = 0;
+  let buf = "";
+  const flush = () => {
+    if (buf) {
+      appendDomText(parent, buf);
+      buf = "";
+    }
+  };
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flush();
+        const code = document.createElement("code");
+        code.setAttribute("class", "pw-md-code");
+        code.textContent = text.slice(i + 1, end);
+        parent.appendChild(code);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = text.slice(i + 1, closeBracket);
+          const url = text.slice(closeBracket + 2, closeParen);
+          const safeUrl = isSafeMarkdownHref(url);
+          flush();
+          if (safeUrl) {
+            const a = document.createElement("a");
+            a.setAttribute("class", "pw-md-link");
+            a.setAttribute("href", safeUrl);
+            a.setAttribute("target", "_blank");
+            a.setAttribute("rel", "noopener noreferrer");
+            appendInlineMarkdown(a, label);
+            parent.appendChild(a);
+          } else {
+            appendDomText(parent, label);
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    if (ch === "*" && text[i + 1] === "*") {
+      const end = text.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flush();
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, text.slice(i + 2, end));
+        parent.appendChild(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+    if (ch === "*" && text[i + 1] !== "*" && text[i + 1] !== " ") {
+      const end = text.indexOf("*", i + 1);
+      if (end > i + 1 && text[end - 1] !== " ") {
+        flush();
+        const em = document.createElement("em");
+        appendInlineMarkdown(em, text.slice(i + 1, end));
+        parent.appendChild(em);
+        i = end + 1;
+        continue;
+      }
+    }
+    buf += ch;
+    i += 1;
+  }
+  flush();
+}
+
+function renderSafeMarkdownInto(container: DomElement, raw: string): void {
+  container.innerHTML = "";
+  const normalized = (raw || "").replace(/\r\n?/g, "\n");
+  if (!normalized.trim()) return;
+  const lines = normalized.split("\n");
+  let i = 0;
+  const isBlockStart = (line: string) =>
+    /^\s*```/.test(line) ||
+    /^(#{1,6})\s+/.test(line) ||
+    /^\s*[-*+]\s+/.test(line) ||
+    /^\s*\d+\.\s+/.test(line) ||
+    /^\s*>\s?/.test(line);
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    // Fenced code block
+    if (/^\s*```/.test(line)) {
+      i += 1;
+      const codeLines: string[] = [];
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+        codeLines.push(lines[i]!);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const pre = document.createElement("pre");
+      pre.setAttribute("class", "pw-md-pre");
+      const code = document.createElement("code");
+      code.textContent = codeLines.join("\n");
+      pre.appendChild(code);
+      container.appendChild(pre);
+      continue;
+    }
+    // Heading
+    const hMatch = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (hMatch) {
+      const level = Math.min(3, hMatch[1]!.length);
+      const heading = document.createElement("div");
+      heading.setAttribute("class", `pw-md-h pw-md-h${level}`);
+      appendInlineMarkdown(heading, hMatch[2]!.trim());
+      container.appendChild(heading);
+      i += 1;
+      continue;
+    }
+    // Unordered list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      ul.setAttribute("class", "pw-md-list");
+      while (i < lines.length) {
+        const m = /^\s*[-*+]\s+(.+)$/.exec(lines[i]!);
+        if (!m) break;
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, m[1]!);
+        ul.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      ol.setAttribute("class", "pw-md-list");
+      while (i < lines.length) {
+        const m = /^\s*\d+\.\s+(.+)$/.exec(lines[i]!);
+        if (!m) break;
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, m[1]!);
+        ol.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+    // Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const bq = document.createElement("div");
+      bq.setAttribute("class", "pw-md-quote");
+      let first = true;
+      while (i < lines.length) {
+        const m = /^\s*>\s?(.*)$/.exec(lines[i]!);
+        if (!m) break;
+        if (!first) bq.appendChild(document.createElement("br"));
+        appendInlineMarkdown(bq, m[1]!);
+        first = false;
+        i += 1;
+      }
+      container.appendChild(bq);
+      continue;
+    }
+    // Paragraph
+    const p = document.createElement("p");
+    p.setAttribute("class", "pw-md-p");
+    let first = true;
+    while (i < lines.length && lines[i]!.trim() && !isBlockStart(lines[i]!)) {
+      if (!first) p.appendChild(document.createElement("br"));
+      appendInlineMarkdown(p, lines[i]!);
+      first = false;
+      i += 1;
+    }
+    container.appendChild(p);
+  }
+}
+
 function resolveProjectLabelFromList(
   projectKey: string | null | undefined,
   projects: readonly WebTopTabsProject[],
@@ -1947,8 +2194,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID}, #${BAR_ID} *, #${HOST_MENU_ID}, #${HOST_MENU_ID} *, #${PROJECT_MENU_ID}, #${PROJECT_MENU_ID} *, #${SEL_QUOTE_ID}, #${SEL_QUOTE_ID} *, #${HOVER_QUOTE_ID}, #${HOVER_QUOTE_ID} *, #${QUOTE_BAR_ID}, #${QUOTE_BAR_ID} *, #${PROJECT_THREAD_ID}, #${PROJECT_THREAD_ID} * { box-sizing: border-box; font-family: inherit; }`,
     `#${BAR_ID} svg, #${PROJECT_MENU_ID} svg, #${SEL_QUOTE_ID} svg, #${HOVER_QUOTE_ID} svg, #${QUOTE_BAR_ID} svg, #${PROJECT_THREAD_ID} svg, [data-testid="paseo-watch-dock-header"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `#${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${QUOTE_BAR_ID} button, #${PROJECT_THREAD_ID} button { border: none; outline: none; cursor: pointer; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease; }`,
-    `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus, #${PROJECT_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} input:focus, #${SEL_QUOTE_ID}:focus, #${HOVER_QUOTE_ID}:focus, #${QUOTE_BAR_ID} button:focus, #${QUOTE_BAR_ID} input:focus, #${PROJECT_THREAD_ID} button:focus, #${PROJECT_THREAD_ID} textarea:focus { outline: none !important; box-shadow: none !important; }`,
-    `#${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus-visible, #${QUOTE_BAR_ID} button:focus-visible, #${PROJECT_THREAD_ID} button:focus-visible { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; border-color: var(--pw-accent, currentColor) !important; }`,
+    `#${BAR_ID} button:disabled, #${QUOTE_BAR_ID} button:disabled, #${PROJECT_THREAD_ID} button:disabled { cursor: default; opacity: 0.55; }`,
+    `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus, #${PROJECT_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} input:focus, #${SEL_QUOTE_ID}:focus, #${SEL_QUOTE_ID}:focus-visible, #${HOVER_QUOTE_ID}:focus, #${HOVER_QUOTE_ID}:focus-visible, #${QUOTE_BAR_ID} button:focus, #${QUOTE_BAR_ID} button:focus-visible, #${QUOTE_BAR_ID} input:focus, #${PROJECT_THREAD_ID} button:focus, #${PROJECT_THREAD_ID} button:focus-visible, #${PROJECT_THREAD_ID} textarea:focus, #${PROJECT_THREAD_ID} a:focus, #${PROJECT_THREAD_ID} a:focus-visible { outline: none !important; box-shadow: none !important; }`,
+    `#${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus-visible, #${QUOTE_BAR_ID} button:not([data-ready="1"]):focus-visible, #${PROJECT_THREAD_ID} button:not([data-ready="1"]):focus-visible { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; border-color: var(--pw-accent, currentColor) !important; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-send[data-ready="1"]:focus-visible, #${PROJECT_THREAD_ID} .pw-pt-send[data-ready="1"]:focus-visible { background-color: var(--pw-accent) !important; color: var(--pw-accent-fg) !important; border-color: var(--pw-fg) !important; }`,
+    `#${PROJECT_MENU_ID} button[role="option"]:hover, #${HOST_MENU_ID} button[role="menuitemradio"]:hover { background-color: var(--pw-focus-bg) !important; color: var(--pw-fg) !important; }`,
     `#${QUOTE_BAR_ID} input:focus, #${PROJECT_MENU_ID} input:focus, #${PROJECT_THREAD_ID} textarea:focus { border-color: var(--pw-accent) !important; }`,
     // Hide the internal Duty Bot workspace & paseo-watch-bot project rows from Paseo's left sidebar list.
     `[${ATTR_HIDDEN_WS}="1"] { display: none !important; }`,
@@ -1960,7 +2210,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; --pw-project-width: 168px; }`,
-    `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; --pw-project-width: 88px; } }`,
+    `@media (min-width: 640px) and (max-width: 899.98px) { #${BAR_ID} { --pw-project-width: 112px; --pw-host-width: 96px; } }`,
+    `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; --pw-project-width: 72px; } #${BAR_ID} [data-testid="paseo-watch-project-clear"] { display: none !important; } }`,
     `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); }`,
     `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height) !important; line-height: var(--pw-tab-height) !important; background: transparent; color: var(--pw-muted); font-weight: 400; }`,
@@ -1977,64 +2228,119 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"]:hover { color: var(--pw-fg); }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"][hidden] { display: none !important; }`,
     `@media (max-width: 639.98px) { #${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="0"] { width: var(--pw-control-height); padding: 0; gap: 0; } #${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="0"] [data-pw-project-text="1"], #${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="0"] [data-pw-project-chevron="1"] { display: none; } }`,
-    // Floating selection & hover quote buttons + single-line quote preview bar
-    `#${SEL_QUOTE_ID} { position: fixed; z-index: 99980; height: 26px; padding: 0 9px; display: none; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; }`,
-    `#${SEL_QUOTE_ID}:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); }`,
+    // Floating selection & hover quote buttons + single-line quote preview bar (P0-1, P0-3, P1-3, P1-7)
+    `#${SEL_QUOTE_ID} { position: fixed; z-index: 99980; height: 26px; padding: 0 9px; display: none; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-accent); background-color: var(--pw-focus-bg); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; }`,
+    `#${SEL_QUOTE_ID}:hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); }`,
+    `#${SEL_QUOTE_ID}:focus-visible { background-color: var(--pw-focus-bg); border-color: var(--pw-fg); color: var(--pw-fg); }`,
     `#${HOVER_QUOTE_ID} { position: fixed; z-index: 99970; width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); }`,
     `#${HOVER_QUOTE_ID}:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
-    `#${QUOTE_BAR_ID} { width: 100%; min-width: 0; background-color: var(--pw-surface); border: 1px solid var(--pw-border); color: var(--pw-fg); padding: 4px 8px; display: flex; flex-direction: column; gap: 4px; }`,
-    `#${QUOTE_BAR_ID} .pw-qb-row { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }`,
-    `#${QUOTE_BAR_ID} .pw-qb-preview { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 0 1 42%; max-width: 42%; overflow: hidden; }`,
+    `#${HOVER_QUOTE_ID}:focus-visible { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
+    `#${QUOTE_BAR_ID} { width: 100%; min-width: 0; background-color: var(--pw-surface); border: 1px solid var(--pw-border); color: var(--pw-fg); padding: 6px 10px; display: flex; flex-direction: column; gap: 4px; }`,
+    `#${QUOTE_BAR_ID}[data-mode="native"] { border: none; border-top: 1px solid var(--pw-border); padding: 6px 14px; }`,
+    `#${QUOTE_BAR_ID}[data-mode="project"] { border: 1px solid var(--pw-border); background-color: var(--pw-surface0); padding: 4px 8px; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-row { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-preview { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 0 1 auto; max-width: 42%; overflow: hidden; }`,
+    `#${QUOTE_BAR_ID}[data-mode="project"] .pw-qb-preview { flex: 1 1 auto; max-width: none; }`,
     `#${QUOTE_BAR_ID} .pw-qb-project { flex: 0 0 auto; font-size: 11px; font-weight: 600; color: var(--pw-accent); white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }`,
     `#${QUOTE_BAR_ID} .pw-qb-snippet { flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: var(--pw-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
     `#${QUOTE_BAR_ID} .pw-qb-input { flex: 1 1 140px; min-width: 90px; height: 26px; padding: 0 8px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-fg); font-size: 12px; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-input[hidden] { display: none !important; }`,
     `#${QUOTE_BAR_ID} .pw-qb-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }`,
-    `#${QUOTE_BAR_ID} .pw-qb-btn { width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
-    `#${QUOTE_BAR_ID} .pw-qb-btn:hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-muted); }`,
+    `#${QUOTE_BAR_ID} .pw-qb-btn { width: 26px; height: 26px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
+    `#${QUOTE_BAR_ID} .pw-qb-btn[hidden] { display: none !important; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-fill-btn { width: auto; height: 26px; padding: 0 8px; gap: 4px; line-height: 1; font-size: 11.5px; font-weight: 500; white-space: nowrap; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-muted); }`,
     `#${QUOTE_BAR_ID} .pw-qb-send[data-ready="1"] { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); }`,
+    `#${QUOTE_BAR_ID} .pw-qb-send[data-ready="1"]:not(:disabled):hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); opacity: 0.9; }`,
     `#${QUOTE_BAR_ID} .pw-qb-err { font-size: 11.5px; color: var(--pw-danger); line-height: 1.4; }`,
+    `#${QUOTE_BAR_ID} .pw-qb-err[hidden] { display: none !important; }`,
     `@media (max-width: 639.98px) { #${QUOTE_BAR_ID} .pw-qb-row { flex-wrap: wrap; } #${QUOTE_BAR_ID} .pw-qb-preview { flex: 1 1 100%; max-width: 100%; } }`,
-    // Zero-intrusion project focused view overlay inside workspace-pane-main
+    // Zero-intrusion project focused view overlay inside workspace-pane-main (P0-4, P1-4, P2-3, P2-4)
     `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="workspace-pane-main"] > :not(:first-child):not(#${PROJECT_THREAD_ID}) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="agent-chat-scroll"], html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="message-input-root"] { display: none !important; }`,
     `#${PROJECT_THREAD_ID} { flex: 1 1 0%; min-height: 0; min-width: 0; display: flex; flex-direction: column; background-color: var(--pw-surface0); color: var(--pw-fg); overflow: hidden; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-bar { flex: 0 0 auto; height: 34px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; background-color: var(--pw-surface); border-bottom: 1px solid var(--pw-border); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-bar-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-name { font-size: 12.5px; font-weight: 600; color: var(--pw-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-meta { font-size: 11.5px; color: var(--pw-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-bar { flex: 0 0 auto; height: 38px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; background-color: var(--pw-surface); border-bottom: 1px solid var(--pw-border); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-meta { font-size: 12px; font-weight: 500; color: var(--pw-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-dec { font-size: 11px; font-weight: 600; color: var(--pw-accent); border: 1px solid var(--pw-accent); padding: 1px 6px; white-space: nowrap; background-color: var(--pw-surface0); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-dec[hidden] { display: none !important; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-bar-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-icon-btn { width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-icon-btn:hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-back-btn { height: 24px; padding: 0 8px; display: flex; align-items: center; gap: 4px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-fg); font-size: 11.5px; font-weight: 500; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-back-btn:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-icon-btn { width: 26px; height: 26px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-icon-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-scroll { flex: 1 1 0%; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-partial { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 14px; border-bottom: 1px solid var(--pw-border); background-color: var(--pw-surface); font-size: 11.5px; color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-partial[hidden] { display: none !important; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-partial-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-partial-btn { flex: 0 0 auto; height: 24px; padding: 0 8px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-fg); font-size: 11.5px; font-weight: 500; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-partial-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); border-color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-state { margin: auto; max-width: 380px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 28px 16px; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-state-title { font-size: 13.5px; font-weight: 600; color: var(--pw-fg); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-state-hint { font-size: 12px; line-height: 1.55; color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-state-btn { height: 28px; padding: 0 12px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 12px; font-weight: 500; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-state-btn:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-state-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-more { align-self: center; height: 28px; padding: 0 14px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); font-size: 12px; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-more:hover { color: var(--pw-fg); background-color: var(--pw-focus-bg); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-row { border: 1px solid var(--pw-border); background-color: var(--pw-surface); padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-more:not(:disabled):hover { color: var(--pw-fg); background-color: var(--pw-focus-bg); border-color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row { border: 1px solid var(--pw-border); background-color: var(--pw-surface); padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; min-width: 0; transition: border-color 120ms ease, background-color 120ms ease; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row[data-pw-card="1"] { padding: 0; gap: 0; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-row[data-watch-role="user"] { background-color: var(--pw-focus-bg); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-head-right { position: relative; display: flex; align-items: center; justify-content: flex-end; min-height: 22px; flex: 0 0 auto; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-role { font-size: 11.5px; font-weight: 600; color: var(--pw-accent); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-row[data-watch-role="user"] .pw-pt-role { color: var(--pw-fg); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-time { font-size: 11px; color: var(--pw-muted); font-variant-numeric: tabular-nums; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-time { font-size: 11px; color: var(--pw-muted); font-variant-numeric: tabular-nums; transition: opacity 140ms ease; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row-actions { position: absolute; right: 0; top: 50%; transform: translateY(-50%); display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 140ms ease; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-row-actions { opacity: 1; pointer-events: auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-head-right .pw-pt-time { opacity: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-quote-btn { width: 22px; height: 22px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-quote-btn:hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-accent); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-quote { width: 100%; text-align: left; padding: 6px 8px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; line-height: 1.45; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-quote:hover { border-color: var(--pw-accent); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-quote-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--pw-accent); font-weight: 600; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-body { font-size: 13px; line-height: 1.6; color: var(--pw-fg); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; user-select: text; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-card-strip { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0; background: transparent; color: var(--pw-fg); text-align: left; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-card-body { border-top: 1px solid var(--pw-border); padding-top: 8px; margin-top: 2px; font-size: 12.5px; line-height: 1.55; color: var(--pw-muted); white-space: pre-wrap; overflow-wrap: anywhere; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-quote-jump { display: inline-flex; align-items: center; gap: 3px; color: var(--pw-muted); font-weight: 500; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-quote:hover .pw-pt-quote-jump, #${PROJECT_THREAD_ID} .pw-pt-quote:focus-visible .pw-pt-quote-jump { color: var(--pw-fg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-body { font-size: 13px; line-height: 1.6; color: var(--pw-fg); overflow-wrap: anywhere; word-break: break-word; user-select: text; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-head { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-strip { flex: 1 1 auto; min-width: 0; min-height: 32px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 11px; background: transparent; color: var(--pw-fg); text-align: left; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-strip:hover { background-color: var(--pw-focus-bg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-tag { font-size: 11.5px; font-weight: 600; white-space: nowrap; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-primary { font-size: 12px; font-weight: 500; color: var(--pw-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-snip { font-size: 11.5px; font-weight: 400; color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-time { font-size: 11px; color: var(--pw-muted); font-variant-numeric: tabular-nums; transition: opacity 140ms ease; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-chevron { display: inline-flex; align-items: center; justify-content: center; color: var(--pw-muted); transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), color 120ms ease; transform: rotate(0deg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row[data-expanded="1"] .pw-pt-card-chevron { transform: rotate(180deg); color: var(--pw-fg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-actions { position: absolute; right: 28px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 140ms ease; z-index: 4; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-actions { opacity: 1; pointer-events: auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-time { opacity: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-body { border-top: 1px solid var(--pw-border); background-color: var(--pw-surface0); padding: 9px 11px; font-size: 12.5px; line-height: 1.55; color: var(--pw-fg); overflow-wrap: anywhere; user-select: text; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-body[hidden] { display: none !important; }`,
+    `@media (pointer: coarse) { #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions { position: static; transform: none; opacity: 1; pointer-events: auto; margin-left: 6px; } #${PROJECT_THREAD_ID} .pw-pt-card-actions { margin-right: 8px; } #${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-time { opacity: 1; } }`,
+    `@media (prefers-reduced-motion: reduce) { #${PROJECT_THREAD_ID} .pw-pt-card-chevron, #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-card-time { transition: none !important; } }`,
+    // Safe Markdown styles inside Web Project Focused View
+    `#${PROJECT_THREAD_ID} .pw-md-p { margin: 0 0 6px; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-p:last-child, #${PROJECT_THREAD_ID} .pw-md-list:last-child, #${PROJECT_THREAD_ID} .pw-md-pre:last-child, #${PROJECT_THREAD_ID} .pw-md-quote:last-child, #${PROJECT_THREAD_ID} .pw-md-h:last-child { margin-bottom: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-h { font-weight: 600; color: var(--pw-fg); margin: 4px 0 6px; line-height: 1.4; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-h1 { font-size: 15px; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-h2 { font-size: 14px; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-h3 { font-size: 13px; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-list { margin: 0 0 6px; padding-left: 18px; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-list li { margin: 2px 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 1px 4px; background-color: var(--pw-surface0); border: 1px solid var(--pw-border); }`,
+    `#${PROJECT_THREAD_ID} .pw-md-pre { margin: 4px 0 6px; padding: 8px 10px; background-color: var(--pw-surface0); border: 1px solid var(--pw-border); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-x: auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-quote { margin: 4px 0 6px; padding: 6px 9px; background-color: var(--pw-surface0); border: 1px solid var(--pw-border); color: var(--pw-muted); font-size: 12.5px; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-link { color: var(--pw-accent); text-decoration: underline; }`,
+    `#${PROJECT_THREAD_ID} .pw-md-link:focus-visible { background-color: var(--pw-focus-bg); color: var(--pw-fg); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-composer { flex: 0 0 auto; padding: 10px 14px; border-top: 1px solid var(--pw-border); background-color: var(--pw-surface); display: flex; flex-direction: column; gap: 6px; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-composer-row { display: flex; align-items: flex-end; gap: 8px; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-input { flex: 1 1 auto; min-width: 0; min-height: 36px; max-height: 120px; padding: 8px 10px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-fg); font-size: 13px; line-height: 1.45; resize: none; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-input { flex: 1 1 auto; min-width: 0; height: 36px; min-height: 36px; max-height: 120px; padding: 7px 10px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-fg); font-size: 13px; line-height: 20px; resize: none; overflow-y: hidden; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-send { flex: 0 0 auto; width: 36px; height: 36px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-focus-bg); color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-send[data-ready="1"] { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-send[data-ready="1"]:not(:disabled):hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); opacity: 0.9; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-err { font-size: 11.5px; color: var(--pw-danger); }`,
-    `[data-pw-msg-flash="1"] { border: 1px solid var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-err[hidden] { display: none !important; }`,
+    `[data-pw-msg-flash="1"] { background-color: var(--pw-focus-bg, #252B33) !important; border-color: var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; }`,
     // In wide layout (split expanded OR dock collapsed by user), hide top view-switcher tabs cleanly while preserving title + dock toggle + settings button; restore tabs automatically when narrow.
     `html[${ATTR_WIDE}="1"] #${BAR_ID} [role="tablist"] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { flex: 1 1 0%; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
@@ -2464,12 +2770,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
 
   let activeQuoteDraft: WebQuoteDraft | null = null;
+  let lastQuoteDraftKey = "";
   let quoteBarEl: DomElement | null = null;
   let quoteInputEl: DomElement | null = null;
   let quoteSendBtnEl: DomElement | null = null;
   let quoteErrEl: DomElement | null = null;
   let quoteSending = false;
   let quoteComposing = false;
+  let quoteSendGen = 0;
 
   let selQuoteBtn: DomElement | null = null;
   let selQuotePayload: WebQuoteDraft | null = null;
@@ -2480,11 +2788,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
 
   let projectThreadEl: DomElement | null = null;
-  let renderedProjectKey: string | null = null;
+  let renderedThreadScopeKey: string | null = null;
   let savedNativeScrollTop: number | null = null;
   let pendingLocateMessageId: string | null = null;
   let threadFetchGen = 0;
+  let threadSendGen = 0;
+  const threadScopeKey = (entry: HostTabRegistration | null, projectKey: string | null): string | null =>
+    entry && projectKey ? JSON.stringify([entry.key, entry.serverId ?? null, projectKey]) : null;
   let threadState: {
+    scopeKey: string | null;
     projectKey: string | null;
     loading: boolean;
     loadingMore: boolean;
@@ -2492,7 +2804,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     items: WebProjectThreadItem[];
     totalCount: number;
     hasMore: boolean;
-    nextOffset?: number;
+    nextBeforeMessageId?: string;
+    partial?: boolean;
+    partialReason?: string;
     decisions: WatchDecisionRecord[];
     expandedCards: Set<string>;
     expandedQuotes: Set<string>;
@@ -2500,6 +2814,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     sending: boolean;
     sendError: string | null;
   } = {
+    scopeKey: null,
     projectKey: null,
     loading: false,
     loadingMore: false,
@@ -2507,7 +2822,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     items: [],
     totalCount: 0,
     hasMore: false,
-    nextOffset: undefined,
+    nextBeforeMessageId: undefined,
+    partial: false,
+    partialReason: undefined,
     decisions: [],
     expandedCards: new Set(),
     expandedQuotes: new Set(),
@@ -2520,20 +2837,36 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>';
   const SVG_SEND =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>';
+  const SVG_SEND_LG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>';
   const SVG_FILL =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></svg>';
   const SVG_CLOSE =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const SVG_FOLDER =
-    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
   const SVG_REFRESH =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>';
-  const SVG_BACK =
-    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>';
   const SVG_CHECK =
     '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
   const SVG_JUMP =
     '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+  const SVG_CHEVRON_DOWN =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+  const SVG_CHEVRON_UP =
+    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>';
+  const SVG_CHECK_CIRCLE =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>';
+  const SVG_SHIELD =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+  const SVG_HELP =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+  const SVG_ALERT_CIRCLE =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+  const SVG_ALERT_TRIANGLE =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+  const SVG_BOT =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>';
+  const SVG_BELL =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg>';
 
   const hideSelQuote = () => {
     selQuotePayload = null;
@@ -2594,6 +2927,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       explicitSnippet ??
       row.getAttribute?.("data-watch-snippet") ??
       row.querySelector?.(".pw-pt-body")?.textContent ??
+      (row as unknown as { innerText?: string }).innerText ??
       row.textContent ??
       "";
     const snippet = trimQuoteSnippet(rawText);
@@ -2619,7 +2953,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const closeQuoteBar = (restoreFocus = false) => {
     const prevTarget = activeQuoteDraft?.restoreFocusTarget as DomElement | undefined;
+    quoteSendGen += 1;
     activeQuoteDraft = null;
+    lastQuoteDraftKey = "";
     quoteSending = false;
     quoteComposing = false;
     if (quoteBarEl) {
@@ -2659,6 +2995,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       return;
     }
     const draft = activeQuoteDraft;
+    const draftKey = `${draft.hostId ?? ""}|${draft.quoteRef.refId}|${draft.quoteRef.snippet}`;
+    const isNewDraft = draftKey !== lastQuoteDraftKey;
     const isProjectView = Boolean(activeEntry.activeProjectKey && projectThreadEl?.isConnected);
     const projectSlot = isProjectView
       ? projectThreadEl?.querySelector?.('[data-pw-pt-quote-slot="1"]') ?? null
@@ -2709,15 +3047,16 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       sendBtn.setAttribute("aria-label", "发送引用回复");
       sendBtn.setAttribute("title", "发送引用回复 (Enter)");
       sendBtn.setAttribute("data-ready", "0");
+      sendBtn.disabled = true;
       sendBtn.innerHTML = SVG_SEND;
 
       const fillBtn = document.createElement("button");
       fillBtn.setAttribute("type", "button");
-      fillBtn.setAttribute("class", "pw-qb-btn");
+      fillBtn.setAttribute("class", "pw-qb-btn pw-qb-fill-btn");
       fillBtn.setAttribute("data-testid", "paseo-watch-quote-fill-btn");
-      fillBtn.setAttribute("aria-label", "填入主输入框");
+      fillBtn.setAttribute("aria-label", "填入主框");
       fillBtn.setAttribute("title", "填入主框继续编辑");
-      fillBtn.innerHTML = SVG_FILL;
+      fillBtn.innerHTML = `${SVG_FILL}<span>填入主框</span>`;
 
       const closeBtn = document.createElement("button");
       closeBtn.setAttribute("type", "button");
@@ -2753,25 +3092,39 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (quoteSending || !activeQuoteDraft || !activeEntry) return;
         const replyText = (input.value ?? "").trim();
         if (!replyText) return;
-        if (!activeEntry.onSendBotReply) {
+        const reqEntry = activeEntry;
+        const sendBotReplyFn = reqEntry.onSendBotReply;
+        if (!sendBotReplyFn) {
           errEl.textContent = "当前环境暂不支持快捷直发，请点击填入主框";
           removeAttrIfPresent(errEl, "hidden");
           return;
         }
+        const reqProjectKey = reqEntry.activeProjectKey ?? null;
+        const reqScopeSig = JSON.stringify([reqEntry.key, reqEntry.serverId ?? null, reqProjectKey]);
+        const reqDraft = activeQuoteDraft;
+        const sendGen = ++quoteSendGen;
+        const isCurrentQuoteSend = () =>
+          !disposedManager &&
+          sendGen === quoteSendGen &&
+          activeEntry === reqEntry &&
+          JSON.stringify([activeEntry?.key ?? null, activeEntry?.serverId ?? null, activeEntry?.activeProjectKey ?? null]) === reqScopeSig &&
+          activeQuoteDraft === reqDraft;
+
         quoteSending = true;
         input.disabled = true;
         updateReady();
         setAttrIfChanged(errEl, "hidden", "");
         try {
-          const res = await activeEntry.onSendBotReply({
+          const res = await sendBotReplyFn({
             replyText,
-            quoteRef: activeQuoteDraft.quoteRef,
-            ...(activeEntry.activeProjectKey
-              ? { projectKey: activeEntry.activeProjectKey }
-              : activeQuoteDraft.quoteRef.projectKey
-                ? { projectKey: activeQuoteDraft.quoteRef.projectKey }
+            quoteRef: reqDraft.quoteRef,
+            ...(reqProjectKey
+              ? { projectKey: reqProjectKey }
+              : reqDraft.quoteRef.projectKey
+                ? { projectKey: reqDraft.quoteRef.projectKey }
                 : {}),
           });
+          if (!isCurrentQuoteSend()) return;
           if (!res.ok) {
             errEl.textContent = res.error || "发送失败，请重试";
             removeAttrIfPresent(errEl, "hidden");
@@ -2779,17 +3132,20 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           }
           input.value = "";
           closeQuoteBar(false);
-          if (activeEntry.activeProjectKey) {
-            void loadProjectThreadPage(activeEntry.activeProjectKey, 0, false);
+          if (reqProjectKey && activeEntry === reqEntry && activeEntry.activeProjectKey === reqProjectKey) {
+            void loadProjectThreadPage(reqProjectKey, undefined, false);
           }
         } catch (err) {
+          if (!isCurrentQuoteSend()) return;
           errEl.textContent = err instanceof Error ? err.message : String(err || "发送失败");
           removeAttrIfPresent(errEl, "hidden");
         } finally {
-          quoteSending = false;
-          if (input.isConnected) {
-            input.disabled = false;
-            updateReady();
+          if (isCurrentQuoteSend()) {
+            quoteSending = false;
+            if (input.isConnected) {
+              input.disabled = false;
+              updateReady();
+            }
           }
         }
       };
@@ -2825,6 +3181,22 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       quoteErrEl = errEl;
     }
 
+    if (isNewDraft) {
+      lastQuoteDraftKey = draftKey;
+      quoteSendGen += 1;
+      quoteSending = false;
+      if (quoteInputEl) quoteInputEl.disabled = false;
+      if (quoteErrEl) {
+        quoteErrEl.textContent = "";
+        setAttrIfChanged(quoteErrEl, "hidden", "");
+      }
+      if (quoteSendBtnEl && quoteInputEl) {
+        const ready = Boolean(quoteInputEl.value?.trim());
+        setAttrIfChanged(quoteSendBtnEl, "data-ready", ready ? "1" : "0");
+        quoteSendBtnEl.disabled = !ready;
+      }
+    }
+
     const projEl = quoteBarEl.querySelector?.('[data-pw-qb-project="1"]');
     const snipEl = quoteBarEl.querySelector?.('[data-pw-qb-snippet="1"]');
     const projLabel =
@@ -2842,9 +3214,19 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
 
     const fillBtn = quoteBarEl.querySelector?.('[data-testid="paseo-watch-quote-fill-btn"]');
-    if (fillBtn) {
-      if (activeEntry.onFillQuoteDraft && !isProjectView) removeAttrIfPresent(fillBtn, "hidden");
-      else setAttrIfChanged(fillBtn, "hidden", "");
+    if (isProjectView) {
+      setAttrIfChanged(quoteBarEl, "data-mode", "project");
+      if (quoteInputEl) setAttrIfChanged(quoteInputEl, "hidden", "");
+      if (quoteSendBtnEl) setAttrIfChanged(quoteSendBtnEl, "hidden", "");
+      if (fillBtn) setAttrIfChanged(fillBtn, "hidden", "");
+    } else {
+      setAttrIfChanged(quoteBarEl, "data-mode", nativeComposer ? "native" : "fixed");
+      if (quoteInputEl) removeAttrIfPresent(quoteInputEl, "hidden");
+      if (quoteSendBtnEl) removeAttrIfPresent(quoteSendBtnEl, "hidden");
+      if (fillBtn) {
+        if (activeEntry.onFillQuoteDraft) removeAttrIfPresent(fillBtn, "hidden");
+        else setAttrIfChanged(fillBtn, "hidden", "");
+      }
     }
 
     if (projectSlot) {
@@ -2878,10 +3260,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
     }
 
-    if (autoFocus && quoteInputEl?.focus) {
-      setTimeout(() => {
-        try { quoteInputEl?.focus?.({ preventScroll: true }); } catch { /* ignore */ }
-      }, 0);
+    if (autoFocus) {
+      const focusTarget = isProjectView
+        ? projectThreadEl?.querySelector?.('[data-testid="paseo-watch-project-composer-input"]') ?? null
+        : quoteInputEl;
+      if (focusTarget?.focus) {
+        setTimeout(() => {
+          try { focusTarget?.focus?.({ preventScroll: true }); } catch { /* ignore */ }
+        }, 0);
+      }
     }
   };
 
@@ -3024,7 +3411,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const showHoverQuoteForRow = (row: DomElement) => {
     if (disposedManager || activeMode !== "bot" || !activeEntry) return;
-    if (row.querySelector?.('[data-testid="pw-card-quote-btn"]')) {
+    if (
+      row.classList?.contains?.("pw-pt-row") ||
+      row.closest?.(`#${PROJECT_THREAD_ID}`) ||
+      row.querySelector?.('[data-testid="pw-card-quote-btn"]') ||
+      row.querySelector?.('[data-testid="paseo-watch-quoted-reply-card"]') ||
+      row.querySelector?.('[data-testid="pw-quoted-reply-quote-btn"]')
+    ) {
       hideHoverQuote();
       return;
     }
@@ -3034,7 +3427,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const vh = window.innerHeight || 768;
     const scroller =
       row.closest?.('[data-testid="agent-chat-scroll"]') ??
-      row.closest?.(`#${PROJECT_THREAD_ID} .pw-pt-scroll`) ??
       null;
     const bounds = scroller
       ? scroller.getBoundingClientRect()
@@ -3049,14 +3441,16 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
     hoverQuoteRow = row;
     const btn = ensureHoverQuoteBtn();
-    const top = Math.max(bounds.top + 4, Math.min(bounds.bottom - 28, Math.round(rect.top + 6)));
-    const left = Math.max(8, Math.min(Math.min(vw, bounds.right) - 30, Math.round(rect.right - 30)));
+    // Anchor on the top outer edge of the message row so it never covers message text, timestamps, or jump cues (P0-1).
+    const top = Math.max(bounds.top + 2, Math.min(bounds.bottom - 26, Math.round(rect.top - 22)));
+    const left = Math.max(8, Math.min(Math.min(vw, bounds.right) - 26, Math.round(rect.right - 24)));
     btn.style.top = `${top}px`;
     btn.style.left = `${left}px`;
     btn.style.display = "flex";
   };
 
   const handleScrollSyncHover = () => {
+    hideSelQuote();
     if (!hoverQuoteRow || !hoverQuoteBtn || hoverQuoteBtn.style.display === "none") return;
     if (!hoverQuoteRow.isConnected) {
       hideHoverQuote();
@@ -3100,45 +3494,92 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   };
 
-  const summarizeWebCard = (item: WebProjectThreadItem): { tag: string; title: string; body: string } => {
+  const summarizeWebCard = (
+    item: WebProjectThreadItem,
+  ): { tag: string; title: string; snippet: string; body: string; iconSvg: string; colorVar: string } => {
     const data =
       item.card?.data && typeof item.card.data === "object"
         ? (item.card.data as Record<string, unknown>)
         : {};
     const kind = item.card?.kind ?? "";
     if (kind === "watch-forward") {
+      const cat = typeof data.category === "string" ? data.category : "completed";
+      const body = typeof data.body === "string" ? data.body : item.snippetPreview;
+      const iconMeta =
+        cat === "permission"
+          ? { iconSvg: SVG_SHIELD, colorVar: "var(--pw-warning)" }
+          : cat === "question"
+            ? { iconSvg: SVG_HELP, colorVar: "var(--pw-accent)" }
+            : cat === "failed"
+              ? { iconSvg: SVG_ALERT_CIRCLE, colorVar: "var(--pw-danger)" }
+              : { iconSvg: SVG_CHECK_CIRCLE, colorVar: "var(--pw-success)" };
       return {
         tag: `回传·${typeof data.categoryLabel === "string" ? data.categoryLabel : "进展"}`,
         title: typeof data.agentTitle === "string" ? data.agentTitle : "目标对话",
-        body: typeof data.body === "string" ? data.body : item.snippetPreview,
+        snippet: compactOneLineText(body),
+        body,
+        ...iconMeta,
       };
     }
     if (kind === "watch-receipt") {
+      const status = typeof data.status === "string" ? data.status : "accepted";
+      const body = typeof data.message === "string" ? data.message : item.snippetPreview;
+      const iconMeta =
+        status === "failed"
+          ? { iconSvg: SVG_ALERT_CIRCLE, colorVar: "var(--pw-danger)" }
+          : status === "ok"
+            ? { iconSvg: SVG_CHECK_CIRCLE, colorVar: "var(--pw-success)" }
+            : status === "blocked"
+              ? { iconSvg: SVG_ALERT_TRIANGLE, colorVar: "var(--pw-warning)" }
+              : { iconSvg: SVG_SEND, colorVar: "var(--pw-accent)" };
       return {
         tag: "回执",
         title: typeof data.agentTitle === "string" ? data.agentTitle : "操作回执",
-        body: typeof data.message === "string" ? data.message : item.snippetPreview,
+        snippet: compactOneLineText(body),
+        body,
+        ...iconMeta,
       };
     }
     if (kind === "watch-dispatch-status") {
+      const body = typeof data.summary === "string" ? data.summary : item.snippetPreview;
       return {
         tag: "派发",
         title: typeof data.agentTitle === "string" ? data.agentTitle : "派发状态",
-        body: typeof data.summary === "string" ? data.summary : item.snippetPreview,
+        snippet: compactOneLineText(body),
+        body,
+        iconSvg: SVG_BOT,
+        colorVar: "var(--pw-accent)",
       };
     }
     if (kind === "watch-handoff") {
+      const body = typeof data.userText === "string" ? data.userText : item.snippetPreview;
       return {
         tag: "转交",
         title: typeof data.agentTitle === "string" ? data.agentTitle : "转交事件",
-        body: typeof data.userText === "string" ? data.userText : item.snippetPreview,
+        snippet: compactOneLineText(body),
+        body,
+        iconSvg: SVG_BOT,
+        colorVar: "var(--pw-accent)",
       };
     }
+    const body = item.text || item.snippetPreview;
     return {
       tag: "星台",
       title: item.snippetPreview.slice(0, 48) || "星台记录",
-      body: item.text || item.snippetPreview,
+      snippet: compactOneLineText(body),
+      body,
+      iconSvg: SVG_BELL,
+      colorVar: "var(--pw-accent)",
     };
+  };
+
+  const autoSizeProjectInput = (ta: DomElement | null | undefined) => {
+    if (!ta) return;
+    ta.style.height = "36px";
+    const sh = ta.scrollHeight ?? 36;
+    const nextH = Math.max(36, Math.min(120, sh));
+    ta.style.height = `${nextH}px`;
+    ta.style.overflowY = sh > 120 ? "auto" : "hidden";
   };
 
   const selectProjectFilter = (projectKey: string | null) => {
@@ -3174,31 +3615,56 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   };
 
-  const renderProjectThreadBody = () => {
+  const updateProjectThreadChrome = () => {
     if (!projectThreadEl || !activeEntry || !activeEntry.activeProjectKey) return;
     const key = activeEntry.activeProjectKey;
     const projectName = resolveProjectLabelFromList(key, activeEntry.projects);
-    const barName = projectThreadEl.querySelector?.(".pw-pt-name");
     const barMeta = projectThreadEl.querySelector?.(".pw-pt-meta");
     const barDec = projectThreadEl.querySelector?.(".pw-pt-dec");
-    const scrollEl = projectThreadEl.querySelector?.(".pw-pt-scroll");
+    const refreshEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-refresh"]');
+    const partialEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-partial"]');
+    const partialTextEl = projectThreadEl.querySelector?.("[data-pw-pt-partial-text]");
     const inputEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-composer-input"]');
     const sendEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-composer-send"]');
     const errEl = projectThreadEl.querySelector?.(".pw-pt-err");
 
-    if (barName) barName.textContent = projectName;
-    if (barMeta) barMeta.textContent = threadState.loading && threadState.items.length === 0 ? "加载中…" : `${threadState.totalCount} 条`;
+    if (barMeta) {
+      barMeta.textContent =
+        threadState.loading && threadState.items.length === 0
+          ? "加载项目记录…"
+          : `项目记录 · ${threadState.totalCount} 条`;
+    }
+    if (partialEl) {
+      if (threadState.partial && threadState.items.length > 0) {
+        if (partialTextEl) {
+          partialTextEl.textContent =
+            threadState.partialReason || "观星 Bot 历史暂不完整，请刷新后重试";
+        }
+        removeAttrIfPresent(partialEl, "hidden");
+      } else {
+        setAttrIfChanged(partialEl, "hidden", "");
+      }
+    }
     if (barDec) {
-      const openDecs = threadState.decisions.filter((d) => d.status === "open").length;
-      if (openDecs > 0) {
-        barDec.textContent = `待拍板 ${openDecs}`;
+      const activeDecs = threadState.decisions.filter(
+        (d) => d.status === "open" || d.status === "resolving",
+      ).length;
+      if (activeDecs > 0) {
+        barDec.textContent = `待拍板 ${activeDecs}`;
         removeAttrIfPresent(barDec, "hidden");
       } else {
         setAttrIfChanged(barDec, "hidden", "");
       }
     }
+    if (refreshEl) {
+      refreshEl.disabled = threadState.loading;
+    }
     if (inputEl) {
-      setAttrIfChanged(inputEl, "placeholder", `在「${projectName}」视图下向观星 Bot 发话…（Enter 发送，Shift+Enter 换行）`);
+      setAttrIfChanged(
+        inputEl,
+        "placeholder",
+        `在「${projectName}」视图下向观星 Bot 发话…（Enter 发送，Shift+Enter 换行）`,
+      );
       inputEl.disabled = threadState.sending;
     }
     if (sendEl) {
@@ -3215,7 +3681,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         setAttrIfChanged(errEl, "hidden", "");
       }
     }
-    if (!scrollEl) return;
+  };
+
+  const renderProjectThreadBody = (): boolean => {
+    if (!projectThreadEl || !activeEntry || !activeEntry.activeProjectKey) return false;
+    const key = activeEntry.activeProjectKey;
+    const projectName = resolveProjectLabelFromList(key, activeEntry.projects);
+    const scrollEl = projectThreadEl.querySelector?.(".pw-pt-scroll");
+    updateProjectThreadChrome();
+    if (!scrollEl) return false;
     scrollEl.innerHTML = "";
 
     if (threadState.loading && threadState.items.length === 0) {
@@ -3227,7 +3701,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       t.textContent = "正在载入项目对话…";
       box.appendChild(t);
       scrollEl.appendChild(box);
-      return;
+      return false;
     }
 
     if (threadState.error && threadState.items.length === 0) {
@@ -3246,7 +3720,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       retryBtn.setAttribute("type", "button");
       retryBtn.setAttribute("class", "pw-pt-state-btn");
       retryBtn.textContent = "重试";
-      retryBtn.addEventListener("click", () => { void loadProjectThreadPage(key, 0, false); });
+      retryBtn.addEventListener("click", () => { void loadProjectThreadPage(key, undefined, false); });
       const backBtn = document.createElement("button");
       backBtn.setAttribute("type", "button");
       backBtn.setAttribute("class", "pw-pt-state-btn");
@@ -3258,7 +3732,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       box.appendChild(hint);
       box.appendChild(btnRow);
       scrollEl.appendChild(box);
-      return;
+      return false;
     }
 
     if (threadState.items.length === 0) {
@@ -3280,22 +3754,42 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       box.appendChild(hint);
       box.appendChild(backBtn);
       scrollEl.appendChild(box);
-      return;
+      return false;
     }
 
-    if (threadState.hasMore && threadState.nextOffset !== undefined) {
+    if (threadState.hasMore && threadState.nextBeforeMessageId) {
       const moreBtn = document.createElement("button");
       moreBtn.setAttribute("type", "button");
       moreBtn.setAttribute("class", "pw-pt-more");
       moreBtn.setAttribute("data-testid", "paseo-watch-project-load-more");
       moreBtn.textContent = threadState.loadingMore ? "加载中…" : "加载更早记录";
       moreBtn.disabled = threadState.loadingMore;
-      const offsetVal = threadState.nextOffset;
+      const anchorId = threadState.nextBeforeMessageId;
       moreBtn.addEventListener("click", () => {
-        void loadProjectThreadPage(key, offsetVal, true);
+        void loadProjectThreadPage(key, anchorId, true);
       });
       scrollEl.appendChild(moreBtn);
     }
+
+    const triggerInlineQuote = (item: WebProjectThreadItem, restoreTarget: DomElement) => {
+      const snippet = trimQuoteSnippet(item.snippetPreview || item.text);
+      if (!snippet || !activeEntry) return;
+      applyQuoteDraft(
+        {
+          hostId: activeEntry.serverId ?? null,
+          quoteRef: {
+            refId: item.messageId,
+            role: item.role,
+            kind: "reply",
+            snippet,
+            projectKey: key,
+          },
+          projectLabel: projectName,
+          restoreFocusTarget: restoreTarget,
+        },
+        true,
+      );
+    };
 
     for (const item of threadState.items) {
       const row = document.createElement("div");
@@ -3307,81 +3801,173 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
       const isCard = item.role === "card" && item.card?.kind !== "watch-quoted-reply";
       if (isCard) {
+        row.setAttribute("data-pw-card", "1");
         const summary = summarizeWebCard(item);
         const isOpen = threadState.expandedCards.has(item.messageId);
+        row.setAttribute("data-expanded", isOpen ? "1" : "0");
+
+        const cardHead = document.createElement("div");
+        cardHead.setAttribute("class", "pw-pt-card-head");
+
         const stripBtn = document.createElement("button");
         stripBtn.setAttribute("type", "button");
         stripBtn.setAttribute("class", "pw-pt-card-strip");
+        stripBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+
         const left = document.createElement("span");
-        Object.assign(left.style, { display: "flex", alignItems: "center", gap: "6px", minWidth: "0", flex: "1 1 auto" });
+        left.setAttribute("class", "pw-pt-card-left");
+        const iconSpan = document.createElement("span");
+        iconSpan.setAttribute("class", "pw-pt-card-icon");
+        iconSpan.style.color = summary.colorVar;
+        iconSpan.innerHTML = summary.iconSvg;
         const tag = document.createElement("span");
-        tag.setAttribute("class", "pw-pt-role");
+        tag.setAttribute("class", "pw-pt-card-tag");
+        tag.style.color = summary.colorVar;
         tag.textContent = summary.tag;
-        const title = document.createElement("span");
-        Object.assign(title.style, { fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
-        title.textContent = summary.title;
+        const primary = document.createElement("span");
+        primary.setAttribute("class", "pw-pt-card-primary");
+        appendDomText(primary, summary.title);
+        if (summary.snippet && summary.snippet !== summary.title) {
+          const snip = document.createElement("span");
+          snip.setAttribute("class", "pw-pt-card-snip");
+          snip.textContent = ` · ${summary.snippet}`;
+          primary.appendChild(snip);
+        }
+        left.appendChild(iconSpan);
         left.appendChild(tag);
-        left.appendChild(title);
+        left.appendChild(primary);
+
         const right = document.createElement("span");
-        right.setAttribute("class", "pw-pt-time");
-        right.textContent = formatShortClock(item.createdAt);
+        right.setAttribute("class", "pw-pt-card-right");
+        const timeSpan = document.createElement("span");
+        timeSpan.setAttribute("class", "pw-pt-card-time");
+        timeSpan.textContent = formatShortClock(item.createdAt);
+        const chevron = document.createElement("span");
+        chevron.setAttribute("class", "pw-pt-card-chevron");
+        chevron.innerHTML = SVG_CHEVRON_DOWN;
+        right.appendChild(timeSpan);
+        right.appendChild(chevron);
+
         stripBtn.appendChild(left);
         stripBtn.appendChild(right);
-        stripBtn.addEventListener("click", () => {
-          if (threadState.expandedCards.has(item.messageId)) threadState.expandedCards.delete(item.messageId);
-          else threadState.expandedCards.add(item.messageId);
-          renderProjectThreadBody();
+
+        const actionsWrap = document.createElement("span");
+        actionsWrap.setAttribute("class", "pw-pt-card-actions");
+        const qCardBtn = document.createElement("button");
+        qCardBtn.setAttribute("type", "button");
+        qCardBtn.setAttribute("class", "pw-pt-quote-btn");
+        qCardBtn.setAttribute("data-testid", "pw-pt-row-quote-btn");
+        qCardBtn.setAttribute("aria-label", "引用此卡片");
+        qCardBtn.setAttribute("title", "引用此卡片");
+        qCardBtn.innerHTML = SVG_QUOTE;
+        qCardBtn.addEventListener("click", (ev: { stopPropagation?: () => void }) => {
+          ev.stopPropagation?.();
+          triggerInlineQuote(item, qCardBtn);
         });
-        row.appendChild(stripBtn);
+        actionsWrap.appendChild(qCardBtn);
+
+        cardHead.appendChild(stripBtn);
+        cardHead.appendChild(actionsWrap);
+        row.appendChild(cardHead);
+
+        const body = document.createElement("div");
+        body.setAttribute("class", "pw-pt-card-body");
+        let bodyRendered = false;
         if (isOpen) {
-          const body = document.createElement("div");
-          body.setAttribute("class", "pw-pt-card-body");
-          body.textContent = summary.body;
-          row.appendChild(body);
+          renderSafeMarkdownInto(body, summary.body);
+          bodyRendered = true;
+        } else {
+          body.setAttribute("hidden", "");
         }
+        row.appendChild(body);
+
+        stripBtn.addEventListener("click", () => {
+          const nextOpen = !threadState.expandedCards.has(item.messageId);
+          if (nextOpen) {
+            threadState.expandedCards.add(item.messageId);
+            if (!bodyRendered) {
+              renderSafeMarkdownInto(body, summary.body);
+              bodyRendered = true;
+            }
+            removeAttrIfPresent(body, "hidden");
+          } else {
+            threadState.expandedCards.delete(item.messageId);
+            setAttrIfChanged(body, "hidden", "");
+          }
+          setAttrIfChanged(row, "data-expanded", nextOpen ? "1" : "0");
+          setAttrIfChanged(stripBtn, "aria-expanded", nextOpen ? "true" : "false");
+        });
       } else {
         const head = document.createElement("div");
         head.setAttribute("class", "pw-pt-row-head");
         const roleEl = document.createElement("span");
         roleEl.setAttribute("class", "pw-pt-role");
         roleEl.textContent = item.role === "user" ? "你" : "观星 Bot";
+
+        const headRight = document.createElement("div");
+        headRight.setAttribute("class", "pw-pt-head-right");
         const timeEl = document.createElement("span");
         timeEl.setAttribute("class", "pw-pt-time");
         timeEl.textContent = formatShortClock(item.createdAt);
+
+        const actionsWrap = document.createElement("span");
+        actionsWrap.setAttribute("class", "pw-pt-row-actions");
+        const qRowBtn = document.createElement("button");
+        qRowBtn.setAttribute("type", "button");
+        qRowBtn.setAttribute("class", "pw-pt-quote-btn");
+        qRowBtn.setAttribute("data-testid", "pw-pt-row-quote-btn");
+        qRowBtn.setAttribute("aria-label", "引用整条消息");
+        qRowBtn.setAttribute("title", "引用整条消息");
+        qRowBtn.innerHTML = SVG_QUOTE;
+        qRowBtn.addEventListener("click", (ev: { stopPropagation?: () => void }) => {
+          ev.stopPropagation?.();
+          triggerInlineQuote(item, qRowBtn);
+        });
+        actionsWrap.appendChild(qRowBtn);
+
+        headRight.appendChild(timeEl);
+        headRight.appendChild(actionsWrap);
         head.appendChild(roleEl);
-        head.appendChild(timeEl);
+        head.appendChild(headRight);
         row.appendChild(head);
 
         if (item.quoteRef) {
+          const quoteRef = item.quoteRef;
           const qBtn = document.createElement("button");
           qBtn.setAttribute("type", "button");
           qBtn.setAttribute("class", "pw-pt-quote");
           qBtn.setAttribute("data-testid", "pw-pt-quote-jump");
+          const expandedQ = threadState.expandedQuotes.has(item.messageId);
+          qBtn.setAttribute("aria-expanded", expandedQ ? "true" : "false");
           const qHead = document.createElement("span");
           qHead.setAttribute("class", "pw-pt-quote-head");
           const qTitle = document.createElement("span");
-          qTitle.textContent = item.quoteRef.kind === "decision" ? "回应决策" : "引用原话";
+          qTitle.textContent = quoteRef.kind === "decision" ? "回应决策" : "引用原话";
           const qJump = document.createElement("span");
-          Object.assign(qJump.style, { display: "inline-flex", alignItems: "center", gap: "3px" });
-          qJump.innerHTML = `${SVG_JUMP}<span>定位</span>`;
+          qJump.setAttribute("class", "pw-pt-quote-jump");
+          qJump.innerHTML = expandedQ ? `${SVG_CHEVRON_UP}<span>收起</span>` : `${SVG_JUMP}<span>定位</span>`;
           qHead.appendChild(qTitle);
           qHead.appendChild(qJump);
           const qSnip = document.createElement("span");
-          const expandedQ = threadState.expandedQuotes.has(item.messageId);
-          qSnip.textContent = expandedQ
-            ? item.quoteRef.snippet
-            : item.quoteRef.snippet.length > 110
-              ? `${item.quoteRef.snippet.slice(0, 109)}…`
-              : item.quoteRef.snippet;
+          const formatSnippet = (full: boolean) =>
+            full
+              ? quoteRef.snippet
+              : quoteRef.snippet.length > 110
+                ? `${quoteRef.snippet.slice(0, 109)}…`
+                : quoteRef.snippet;
+          qSnip.textContent = formatSnippet(expandedQ);
           qBtn.appendChild(qHead);
           qBtn.appendChild(qSnip);
-          const refTargetId = item.quoteRef.refId;
+          const refTargetId = quoteRef.refId;
           qBtn.addEventListener("click", () => {
             const located = scrollToWatchMessageInDom(refTargetId);
             if (!located) {
-              if (threadState.expandedQuotes.has(item.messageId)) threadState.expandedQuotes.delete(item.messageId);
-              else threadState.expandedQuotes.add(item.messageId);
-              renderProjectThreadBody();
+              const nextExpanded = !threadState.expandedQuotes.has(item.messageId);
+              if (nextExpanded) threadState.expandedQuotes.add(item.messageId);
+              else threadState.expandedQuotes.delete(item.messageId);
+              qSnip.textContent = formatSnippet(nextExpanded);
+              qJump.innerHTML = nextExpanded ? `${SVG_CHEVRON_UP}<span>收起</span>` : `${SVG_JUMP}<span>定位</span>`;
+              setAttrIfChanged(qBtn, "aria-expanded", nextExpanded ? "true" : "false");
             }
           });
           row.appendChild(qBtn);
@@ -3389,28 +3975,44 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
         const body = document.createElement("div");
         body.setAttribute("class", "pw-pt-body");
-        body.textContent = item.text || item.snippetPreview;
+        renderSafeMarkdownInto(body, item.text || item.snippetPreview);
         row.appendChild(body);
       }
 
       scrollEl.appendChild(row);
     }
 
+    let didLocate = false;
     if (pendingLocateMessageId) {
       const targetId = pendingLocateMessageId;
-      if (scrollToWatchMessageInDom(targetId)) {
+      if (scrollToWatchMessageInDom(targetId, { instant: true })) {
         pendingLocateMessageId = null;
+        didLocate = true;
       }
     }
+    return didLocate;
   };
 
-  const loadProjectThreadPage = async (projectKey: string, offset: number, appendOlder: boolean) => {
-    if (!activeEntry?.onLoadProjectThread) return;
+  const loadProjectThreadPage = async (
+    projectKey: string,
+    beforeMessageId: string | undefined,
+    appendOlder: boolean,
+  ) => {
+    const reqEntry = activeEntry;
+    const reqScopeKey = threadScopeKey(reqEntry, projectKey);
+    if (!reqEntry?.onLoadProjectThread || !reqScopeKey) return;
     const gen = ++threadFetchGen;
+    const isCurrentFetch = () =>
+      !disposedManager &&
+      gen === threadFetchGen &&
+      activeEntry === reqEntry &&
+      threadScopeKey(activeEntry, activeEntry?.activeProjectKey ?? null) === reqScopeKey;
+
     const prevScrollEl = projectThreadEl?.querySelector?.(".pw-pt-scroll") ?? null;
     const prevHeight = appendOlder && prevScrollEl ? (prevScrollEl.scrollHeight ?? 0) : 0;
     const prevTop = appendOlder && prevScrollEl ? (prevScrollEl.scrollTop ?? 0) : 0;
 
+    threadState.scopeKey = reqScopeKey;
     threadState.projectKey = projectKey;
     if (appendOlder) threadState.loadingMore = true;
     else threadState.loading = true;
@@ -3418,18 +4020,27 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     renderProjectThreadBody();
 
     try {
-      const res = await activeEntry.onLoadProjectThread({ projectKey, limit: 100, offset });
-      if (disposedManager || gen !== threadFetchGen || activeEntry?.activeProjectKey !== projectKey) return;
+      const res = await reqEntry.onLoadProjectThread({
+        projectKey,
+        ...(beforeMessageId ? { beforeMessageId } : { offset: 0 }),
+        limit: 100,
+      });
+      if (!isCurrentFetch()) return;
       if (!res.ok) {
         threadState.error = res.error || "读取项目对话失败";
       } else {
         if (res.projects.length > 0) {
-          activeEntry.projects = res.projects;
+          reqEntry.projects = res.projects;
         }
         threadState.decisions = res.decisions;
         threadState.totalCount = res.totalCount;
         threadState.hasMore = res.hasMore;
-        threadState.nextOffset = res.nextOffset;
+        threadState.nextBeforeMessageId =
+          res.nextBeforeMessageId ?? (res.hasMore ? res.items[0]?.messageId : undefined);
+        threadState.partial = Boolean(res.partial);
+        threadState.partialReason = res.partial
+          ? (res.partialReason || "观星 Bot 历史暂不完整，请刷新后重试")
+          : undefined;
         if (appendOlder) {
           const seen = new Set(threadState.items.map((x) => x.messageId));
           const older = res.items.filter((x) => !seen.has(x.messageId));
@@ -3439,18 +4050,18 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         }
       }
     } catch (err) {
-      if (disposedManager || gen !== threadFetchGen) return;
+      if (!isCurrentFetch()) return;
       threadState.error = err instanceof Error ? err.message : String(err || "读取项目对话失败");
     } finally {
-      if (!disposedManager && gen === threadFetchGen) {
+      if (isCurrentFetch()) {
         threadState.loading = false;
         threadState.loadingMore = false;
-        renderProjectThreadBody();
+        const didLocate = renderProjectThreadBody();
         const curScrollEl = projectThreadEl?.querySelector?.(".pw-pt-scroll") ?? null;
         if (curScrollEl) {
           if (appendOlder && prevHeight > 0) {
             curScrollEl.scrollTop = prevTop + Math.max(0, (curScrollEl.scrollHeight ?? 0) - prevHeight);
-          } else if (!appendOlder && !pendingLocateMessageId) {
+          } else if (!appendOlder && !didLocate && !pendingLocateMessageId) {
             curScrollEl.scrollTop = curScrollEl.scrollHeight ?? 0;
           }
         }
@@ -3469,18 +4080,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
     const left = document.createElement("div");
     left.setAttribute("class", "pw-pt-bar-left");
-    const fIcon = document.createElement("span");
-    Object.assign(fIcon.style, { display: "inline-flex", color: "var(--pw-accent)", flex: "0 0 auto" });
-    fIcon.innerHTML = SVG_FOLDER;
-    const nameEl = document.createElement("span");
-    nameEl.setAttribute("class", "pw-pt-name");
     const metaEl = document.createElement("span");
     metaEl.setAttribute("class", "pw-pt-meta");
     const decEl = document.createElement("span");
     decEl.setAttribute("class", "pw-pt-dec");
     decEl.setAttribute("hidden", "");
-    left.appendChild(fIcon);
-    left.appendChild(nameEl);
     left.appendChild(metaEl);
     left.appendChild(decEl);
 
@@ -3494,17 +4098,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     refreshBtn.setAttribute("title", "刷新项目对话");
     refreshBtn.innerHTML = SVG_REFRESH;
     refreshBtn.addEventListener("click", () => {
-      if (activeEntry?.activeProjectKey) void loadProjectThreadPage(activeEntry.activeProjectKey, 0, false);
+      if (activeEntry?.activeProjectKey) void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false);
     });
-    const backBtn = document.createElement("button");
-    backBtn.setAttribute("type", "button");
-    backBtn.setAttribute("class", "pw-pt-back-btn");
-    backBtn.setAttribute("data-testid", "paseo-watch-project-back-all");
-    backBtn.setAttribute("aria-label", "返回全部项目对话");
-    backBtn.innerHTML = `${SVG_BACK}<span>返回全部</span>`;
-    backBtn.addEventListener("click", () => selectProjectFilter(null));
     right.appendChild(refreshBtn);
-    right.appendChild(backBtn);
 
     topBar.appendChild(left);
     topBar.appendChild(right);
@@ -3530,45 +4126,62 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     sendBtn.setAttribute("aria-label", "发送给观星 Bot");
     sendBtn.setAttribute("title", "发送 (Enter)");
     sendBtn.setAttribute("data-ready", "0");
-    sendBtn.innerHTML = SVG_SEND;
+    sendBtn.disabled = true;
+    sendBtn.innerHTML = SVG_SEND_LG;
     const errEl = document.createElement("div");
     errEl.setAttribute("class", "pw-pt-err");
     errEl.setAttribute("hidden", "");
 
     let ptComposing = false;
     const submitProjectMsg = async () => {
-      const key = activeEntry?.activeProjectKey;
+      const reqEntry = activeEntry;
+      const reqKey = reqEntry?.activeProjectKey ?? null;
+      const reqScopeKey = threadScopeKey(reqEntry, reqKey);
       const text = (textarea.value ?? "").trim();
-      if (!key || !text || threadState.sending || !activeEntry?.onSendBotReply) return;
+      if (!reqEntry || !reqKey || !reqScopeKey || !text || threadState.sending || !reqEntry.onSendBotReply) return;
+      const sendGen = ++threadSendGen;
+      const sentQuoteRef = activeQuoteDraft?.quoteRef.kind === "reply" ? activeQuoteDraft.quoteRef : undefined;
+      const isCurrentSend = () =>
+        !disposedManager &&
+        sendGen === threadSendGen &&
+        activeEntry === reqEntry &&
+        threadScopeKey(activeEntry, activeEntry?.activeProjectKey ?? null) === reqScopeKey;
+
       threadState.sending = true;
       threadState.sendError = null;
-      renderProjectThreadBody();
+      updateProjectThreadChrome();
       try {
-        const res = await activeEntry.onSendBotReply({
+        const res = await reqEntry.onSendBotReply({
           replyText: text,
-          projectKey: key,
-          ...(activeQuoteDraft?.quoteRef.kind === "reply"
-            ? { quoteRef: activeQuoteDraft.quoteRef }
-            : {}),
+          projectKey: reqKey,
+          ...(sentQuoteRef ? { quoteRef: sentQuoteRef } : {}),
         });
+        if (!isCurrentSend()) return;
         if (!res.ok) {
           threadState.sendError = res.error || "发送失败，请重试";
           return;
         }
         textarea.value = "";
+        autoSizeProjectInput(textarea);
         threadState.draft = "";
-        if (activeQuoteDraft) closeQuoteBar(false);
-        void loadProjectThreadPage(key, 0, false);
+        if (sentQuoteRef && activeQuoteDraft?.quoteRef === sentQuoteRef) {
+          closeQuoteBar(false);
+        }
+        void loadProjectThreadPage(reqKey, undefined, false);
       } catch (err) {
+        if (!isCurrentSend()) return;
         threadState.sendError = err instanceof Error ? err.message : String(err || "发送失败");
       } finally {
-        threadState.sending = false;
-        renderProjectThreadBody();
+        if (isCurrentSend()) {
+          threadState.sending = false;
+          updateProjectThreadChrome();
+        }
       }
     };
 
     textarea.addEventListener("input", () => {
       threadState.draft = textarea.value ?? "";
+      autoSizeProjectInput(textarea);
       const ready = !threadState.sending && Boolean(threadState.draft.trim());
       setAttrIfChanged(sendBtn, "data-ready", ready ? "1" : "0");
       sendBtn.disabled = !ready;
@@ -3589,7 +4202,31 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     composer.appendChild(compRow);
     composer.appendChild(errEl);
 
+    const partialBar = document.createElement("div");
+    partialBar.setAttribute("class", "pw-pt-partial");
+    partialBar.setAttribute("data-testid", "paseo-watch-project-partial");
+    partialBar.setAttribute("hidden", "");
+    const pLeft = document.createElement("div");
+    pLeft.setAttribute("class", "pw-pt-partial-left");
+    const pIcon = document.createElement("span");
+    Object.assign(pIcon.style, { display: "inline-flex", color: "var(--pw-warning)", flex: "0 0 auto" });
+    pIcon.innerHTML = SVG_ALERT_TRIANGLE;
+    const pText = document.createElement("span");
+    pText.setAttribute("data-pw-pt-partial-text", "1");
+    pLeft.appendChild(pIcon);
+    pLeft.appendChild(pText);
+    const pBtn = document.createElement("button");
+    pBtn.setAttribute("type", "button");
+    pBtn.setAttribute("class", "pw-pt-partial-btn");
+    pBtn.textContent = "刷新";
+    pBtn.addEventListener("click", () => {
+      if (activeEntry?.activeProjectKey) void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false);
+    });
+    partialBar.appendChild(pLeft);
+    partialBar.appendChild(pBtn);
+
     el.appendChild(topBar);
+    el.appendChild(partialBar);
     el.appendChild(scrollEl);
     el.appendChild(composer);
     projectThreadEl = el;
@@ -3597,7 +4234,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
 
   const unmountProjectThread = () => {
-    renderedProjectKey = null;
+    if (renderedThreadScopeKey !== null) {
+      threadFetchGen += 1;
+      threadSendGen += 1;
+    }
+    renderedThreadScopeKey = null;
     if (projectThreadEl) {
       projectThreadEl.remove();
       projectThreadEl = null;
@@ -3607,7 +4248,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const syncProjectThread = () => {
     const key = activeMode === "bot" ? activeEntry?.activeProjectKey ?? null : null;
-    if (!key) {
+    const scopeKey = threadScopeKey(activeEntry, key);
+    if (!key || !scopeKey) {
       if (projectThreadEl || document.documentElement?.getAttribute?.(ATTR_PROJECT_ACTIVE)) {
         unmountProjectThread();
         if (activeQuoteDraft) renderQuoteBar(false);
@@ -3620,9 +4262,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (hostPane && el.parentElement !== hostPane) {
       hostPane.appendChild(el);
     }
-    if (renderedProjectKey !== key) {
-      renderedProjectKey = key;
+    if (renderedThreadScopeKey !== scopeKey) {
+      renderedThreadScopeKey = scopeKey;
+      threadFetchGen += 1;
+      threadSendGen += 1;
       threadState = {
+        scopeKey,
         projectKey: key,
         loading: true,
         loadingMore: false,
@@ -3630,7 +4275,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         items: [],
         totalCount: 0,
         hasMore: false,
-        nextOffset: undefined,
+        nextBeforeMessageId: undefined,
+        partial: false,
+        partialReason: undefined,
         decisions: [],
         expandedCards: new Set(),
         expandedQuotes: new Set(),
@@ -3639,9 +4286,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         sendError: null,
       };
       const textarea = el.querySelector?.('[data-testid="paseo-watch-project-composer-input"]');
-      if (textarea) textarea.value = "";
+      if (textarea) {
+        textarea.value = "";
+        autoSizeProjectInput(textarea);
+      }
       renderProjectThreadBody();
-      void loadProjectThreadPage(key, 0, false);
+      void loadProjectThreadPage(key, undefined, false);
     }
     if (activeQuoteDraft) renderQuoteBar(false);
   };
@@ -3759,7 +4409,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     activeEntry.onRefreshProjects?.();
     const projects = activeEntry.projects;
     const currentTheme = manager.theme;
-    const rect = projectFilterBtn.getBoundingClientRect();
+    const rect = projectFilterWrap.getBoundingClientRect();
     const vw = window.innerWidth || 1024;
     const menu = document.createElement("div");
     menu.id = PROJECT_MENU_ID;
@@ -4327,6 +4977,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     window.removeEventListener("pointerover", handleDocumentPointerOver);
     window.removeEventListener("focusin", handleDocumentFocusIn);
     window.removeEventListener("scroll", handleScrollSyncHover, true);
+    window.removeEventListener("mouseleave", hideHoverQuote);
+    window.removeEventListener("blur", hideHoverQuote);
+    document.removeEventListener?.("mouseleave", hideHoverQuote);
     menuBtn.removeEventListener("click", handleMenuClick);
     botBtn.removeEventListener("click", handleBotClick);
     queueBtn.removeEventListener("click", handleQueueClick);
@@ -4341,7 +4994,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     removeAttrIfPresent(document.documentElement, ATTR_DOCK_HIDDEN);
     removeAttrIfPresent(document.documentElement, ATTR_PROJECT_ACTIVE);
     const rootStyle = document.documentElement?.style;
-    for (const name of ["surface0", "surface", "focus-bg", "border", "fg", "muted", "accent", "accent-fg", "danger", "dock-padding-right"]) {
+    for (const name of ["surface0", "surface", "focus-bg", "border", "fg", "muted", "accent", "accent-fg", "danger", "warning", "success", "dock-padding-right"]) {
       if (rootStyle?.getPropertyValue?.(`--pw-${name}`)) rootStyle.removeProperty?.(`--pw-${name}`);
     }
     restoreHeaderSiblings();
@@ -4415,6 +5068,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
 
       const { entry, mode } = matched;
+      if (activeEntry && activeEntry !== entry) {
+        threadFetchGen += 1;
+        threadSendGen += 1;
+        quoteSendGen += 1;
+        hideSelQuote();
+        hideHoverQuote();
+        closeHostMenu();
+        closeProjectMenu();
+      }
       activeEntry = entry;
       activeMode = mode;
       const onBot = mode === "bot";
@@ -4504,6 +5166,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         setCssVariableIfChanged(rootEl, "--pw-accent", currentTheme.accent);
         setCssVariableIfChanged(rootEl, "--pw-accent-fg", currentTheme.accentForeground || "#FFFFFF");
         setCssVariableIfChanged(rootEl, "--pw-danger", currentTheme.statusDanger || "#E5534B");
+        setCssVariableIfChanged(rootEl, "--pw-warning", currentTheme.statusWarning || "#F59E0B");
+        setCssVariableIfChanged(rootEl, "--pw-success", currentTheme.statusSuccess || "#4ADE80");
         appliedTheme = { ...currentTheme };
       }
       const titleText = !multiHost && hostName ? `观星台 · ${hostName}` : "观星台";
@@ -4706,7 +5370,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     },
     refreshActiveProjectThread() {
       if (activeMode === "bot" && activeEntry?.activeProjectKey) {
-        void loadProjectThreadPage(activeEntry.activeProjectKey, 0, false);
+        void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false);
       }
     },
     render() {
@@ -4724,6 +5388,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
 
   const onRouteOrResize = () => {
+    hideHoverQuote();
+    hideSelQuote();
     headerNeedsLookup = true;
     scheduleRender();
   };
@@ -4738,6 +5404,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     window.addEventListener("pointerover", handleDocumentPointerOver);
     window.addEventListener("focusin", handleDocumentFocusIn);
     window.addEventListener("scroll", handleScrollSyncHover, true);
+    window.addEventListener("mouseleave", hideHoverQuote);
+    window.addEventListener("blur", hideHoverQuote);
+    document.addEventListener?.("mouseleave", hideHoverQuote);
     if (!window.__paseoWatchHistoryPatched && window.history) {
       window.__paseoWatchHistoryPatched = true;
       const origPush = window.history.pushState.bind(window.history);
@@ -4916,6 +5585,7 @@ export function mountWebTopTabs(options: {
   onRefreshProjects?: () => void;
   onLoadProjectThread?: (input: {
     projectKey?: string;
+    beforeMessageId?: string;
     limit?: number;
     offset?: number;
   }) => Promise<WebProjectThreadResponse>;

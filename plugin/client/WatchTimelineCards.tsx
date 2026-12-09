@@ -11,11 +11,13 @@ import { WatchCollapsible } from "./WatchCollapsible";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
   getCachedProjects,
+  getWatchBotAgentId,
   requestLocateBotMessage,
   resolveProjectDisplayName,
   setActiveProjectFilter,
   setActiveQuoteDraft,
   subscribeCachedProjects,
+  subscribeWatchBotAgentId,
 } from "./watchCollabBus";
 import {
   blurActiveWebElement,
@@ -24,7 +26,7 @@ import {
   scrollToWatchMessageInDom,
   stabilizeCardToggleScroll,
 } from "./web";
-import { quoteSnippet, type QuoteRef } from "../shared/quote";
+import { isWatchBotQuoteSource, quoteSnippet, type QuoteRef } from "../shared/quote";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
@@ -391,6 +393,7 @@ const WATCH_PROJECT_REPLY_VERSION = 1;
 const WatchProjectReplyTimelineDataSchema = z.object({
   projectKey: z.string().min(1),
   text: z.string().min(1),
+  rawText: z.string().optional(),
 });
 type WatchProjectReplyTimelineData = z.infer<typeof WatchProjectReplyTimelineDataSchema>;
 
@@ -401,7 +404,7 @@ function parseWatchProjectReplyMessage(raw: string): WatchProjectReplyTimelineDa
     const projectKey = JSON.parse(match[1]!);
     const text = match[2]!.trim();
     if (typeof projectKey === "string" && projectKey.trim() && text) {
-      return { projectKey: projectKey.trim(), text };
+      return { projectKey: projectKey.trim(), text, rawText: raw };
     }
   } catch {
     // Plain user text.
@@ -561,7 +564,7 @@ function CollapsibleTimelineStrip({
             {
               backgroundColor: "transparent",
               paddingLeft: padH,
-              paddingRight: quoteMeta && Platform.OS === "web" ? 4 : padH,
+              paddingRight: padH,
             },
           ]}
         >
@@ -584,13 +587,17 @@ function CollapsibleTimelineStrip({
           </View>
 
           <View style={styles.stripRight}>
-            {trailingMeta ? (
-              <Text style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}>
-                {trailingMeta}
-              </Text>
-            ) : null}
-            {clock ? (
-              <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
+            {trailingMeta || clock ? (
+              <View testID="pw-strip-time-slot" style={styles.stripTimeSlot}>
+                {trailingMeta ? (
+                  <Text style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}>
+                    {trailingMeta}
+                  </Text>
+                ) : null}
+                {clock ? (
+                  <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
+                ) : null}
+              </View>
             ) : null}
             <View
               testID={expanded ? "pw-chevron-open" : "pw-chevron-closed"}
@@ -608,7 +615,7 @@ function CollapsibleTimelineStrip({
         {quoteMeta && Platform.OS === "web" ? (
           <View
             testID="pw-card-quote-actions"
-            style={[styles.cardQuoteSlot, { paddingRight: padH - 3 }]}
+            style={styles.cardQuoteSlot}
           >
             <IconTooltipButton
               theme={theme}
@@ -1032,15 +1039,29 @@ const WatchPatrolCard = memo(function WatchPatrolCard({
 
 const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
   item,
+  agentId,
   theme,
   layout,
   host,
-}: PluginTimelineItemProps<WatchQuotedReplyTimelineData>) {
+  getBotAgentId,
+}: PluginTimelineItemProps<WatchQuotedReplyTimelineData> & {
+  getBotAgentId?: () => string | null;
+}) {
   const data = item.data;
   const quoteRef = data.quoteRef;
-  const [hovered, setHovered] = useState(false);
+  const [quoteHovered, setQuoteHovered] = useState(false);
+  const [quoteFocused, setQuoteFocused] = useState(false);
+  const [fallbackHovered, setFallbackHovered] = useState(false);
+  const [fallbackFocused, setFallbackFocused] = useState(false);
   const [expandedFallback, setExpandedFallback] = useState(false);
+  const cardRef = useRef<unknown>(null);
   const hostId = host?.id ?? null;
+
+  const knownBotId = useSyncExternalStore(
+    subscribeWatchBotAgentId,
+    () => getBotAgentId?.() ?? getWatchBotAgentId(hostId),
+    () => getBotAgentId?.() ?? getWatchBotAgentId(hostId),
+  );
   const cachedProjects = useSyncExternalStore(
     subscribeCachedProjects,
     () => getCachedProjects(hostId),
@@ -1078,8 +1099,41 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
     });
   }, [hostId, quoteRef.projectKey, quoteRef.refId]);
 
+  const handleQuoteThisReply = useCallback(() => {
+    const refId = findClosestWatchMessageId(cardRef.current);
+    if (!refId) return;
+    const clean = quoteSnippet(data.replyText);
+    if (!clean) return;
+    setActiveQuoteDraft({
+      hostId,
+      quoteRef: {
+        refId,
+        role: "user",
+        kind: "reply",
+        snippet: clean,
+        ...(quoteRef.projectKey ? { projectKey: quoteRef.projectKey } : {}),
+      },
+      projectLabel,
+    });
+  }, [data.replyText, hostId, projectLabel, quoteRef.projectKey]);
+
+  const isWatchBotConversation = isWatchBotQuoteSource(
+    { watchBotId: knownBotId ?? undefined },
+    agentId,
+  );
+  if (!isWatchBotConversation) {
+    return (
+      <View testID="paseo-watch-plain-quote-fallback" style={styles.quotedReplyBody}>
+        <Markdown>{data.rawText || data.replyText}</Markdown>
+      </View>
+    );
+  }
+
+  const quoteActive = quoteHovered || quoteFocused;
+
   return (
     <View
+      ref={cardRef as never}
       testID="paseo-watch-quoted-reply-card"
       style={[
         styles.quotedCardWrap,
@@ -1088,107 +1142,150 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
         },
       ]}
     >
-      <Pressable
-        testID="pw-quote-jump-box"
-        accessibilityRole="button"
-        accessibilityLabel={`回跳定位引用原话：${compactOneLine(quoteRef.snippet, 48)}`}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
-        onFocus={() => setHovered(true)}
-        onBlur={() => setHovered(false)}
-        onPress={handleJump}
-        style={({ pressed }) => [
-          styles.quoteBox,
-          NO_OUTLINE_WEB,
+      <View
+        testID="pw-quote-outer-box"
+        style={[
+          styles.quoteOuterBox,
           {
-            backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface1,
-            borderColor: hovered ? theme.colors.accent : theme.colors.border,
-            opacity: pressed ? 0.8 : 1,
+            backgroundColor: theme.colors.surface1,
+            borderColor: quoteActive ? theme.colors.accent : theme.colors.border,
           },
         ]}
       >
-        <View style={styles.quoteBoxHeader}>
-          <View style={styles.quoteBoxHeaderLeft}>
-            <Icon name="Quote" size={11} color={theme.colors.accent} />
-            <Text style={[styles.quoteRoleLabel, { color: theme.colors.accent }]}>
-              {roleLabel}
-            </Text>
-            {projectLabel ? (
-              <View style={styles.quoteProjectBadge}>
-                <Icon name="Folder" size={10} color={theme.colors.foregroundMuted} />
-                <Text
-                  style={[styles.quoteProjectText, { color: theme.colors.foregroundMuted }]}
-                  numberOfLines={1}
-                >
-                  {projectLabel}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <View style={styles.quoteJumpCue}>
-            <Icon
-              name="CornerUpLeft"
-              size={11}
-              color={hovered ? theme.colors.accent : theme.colors.foregroundMuted}
-            />
-            <Text
-              style={[
-                styles.quoteJumpText,
-                { color: hovered ? theme.colors.foreground : theme.colors.foregroundMuted },
-              ]}
-            >
-              定位
-            </Text>
-          </View>
-        </View>
-        <Text
-          style={[styles.quoteSnippetText, { color: theme.colors.foregroundMuted }]}
-          numberOfLines={expandedFallback ? undefined : 2}
-        >
-          {quoteRef.snippet || "(无摘录)"}
-        </Text>
-      </Pressable>
-
-      {expandedFallback ? (
-        <View
-          testID="pw-quote-virtualized-fallback"
-          style={[
-            styles.quoteFallbackBar,
+        <Pressable
+          testID="pw-quote-jump-box"
+          accessibilityRole="button"
+          accessibilityLabel={
+            expandedFallback
+              ? "收起引用摘录"
+              : `回跳定位引用原话：${compactOneLine(quoteRef.snippet, 48)}`
+          }
+          aria-expanded={expandedFallback}
+          onHoverIn={() => setQuoteHovered(true)}
+          onHoverOut={() => setQuoteHovered(false)}
+          onFocus={() => setQuoteFocused(true)}
+          onBlur={() => setQuoteFocused(false)}
+          onPress={handleJump}
+          style={({ pressed }) => [
+            styles.quoteBox,
+            NO_OUTLINE_WEB,
             {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
+              backgroundColor: quoteActive ? theme.colors.surface2 : theme.colors.surface1,
+              opacity: pressed ? 0.8 : 1,
             },
           ]}
         >
-          <Text style={[styles.quoteFallbackHint, { color: theme.colors.foregroundMuted }]}>
-            原消息当前未加载在可视区，已原地展开完整摘录。
-          </Text>
-          {quoteRef.projectKey ? (
-            <Pressable
-              testID="pw-quote-open-project-btn"
-              accessibilityRole="button"
-              onPress={handleOpenProjectView}
-              style={({ pressed }) => [
-                styles.quoteFallbackBtn,
-                NO_OUTLINE_WEB,
-                {
-                  backgroundColor: theme.colors.surface2,
-                  borderColor: theme.colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                },
-              ]}
-            >
-              <Icon name="Folder" size={11} color={theme.colors.accent} />
-              <Text style={[styles.quoteFallbackBtnText, { color: theme.colors.foreground }]}>
-                查看所属项目视图
+          <View style={styles.quoteBoxHeader}>
+            <View style={styles.quoteBoxHeaderLeft}>
+              <Icon name="Quote" size={11} color={theme.colors.accent} />
+              <Text style={[styles.quoteRoleLabel, { color: theme.colors.accent }]}>
+                {roleLabel}
               </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
+              {projectLabel ? (
+                <View style={styles.quoteProjectBadge}>
+                  <Icon name="Folder" size={10} color={theme.colors.foregroundMuted} />
+                  <Text
+                    style={[styles.quoteProjectText, { color: theme.colors.foregroundMuted }]}
+                    numberOfLines={1}
+                  >
+                    {projectLabel}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.quoteJumpCue}>
+              <Icon
+                name={expandedFallback ? "ChevronUp" : "CornerUpLeft"}
+                size={11}
+                color={quoteActive ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+              <Text
+                style={[
+                  styles.quoteJumpText,
+                  { color: quoteActive ? theme.colors.foreground : theme.colors.foregroundMuted },
+                ]}
+              >
+                {expandedFallback ? "收起" : "定位"}
+              </Text>
+            </View>
+          </View>
+          <Text
+            style={[styles.quoteSnippetText, { color: theme.colors.foregroundMuted }]}
+            numberOfLines={expandedFallback ? undefined : 2}
+          >
+            {quoteRef.snippet || "(无摘录)"}
+          </Text>
+        </Pressable>
 
-      <View style={styles.quotedReplyBody}>
-        <Markdown>{data.replyText}</Markdown>
+        {expandedFallback ? (
+          <View
+            testID="pw-quote-virtualized-fallback"
+            style={[
+              styles.quoteFallbackBar,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderTopColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Text style={[styles.quoteFallbackHint, { color: theme.colors.foregroundMuted }]}>
+              原消息当前未加载在可视区，已原地展开完整摘录。
+            </Text>
+            {quoteRef.projectKey ? (
+              <Pressable
+                testID="pw-quote-open-project-btn"
+                accessibilityRole="button"
+                accessibilityLabel="查看所属项目视图"
+                onHoverIn={() => setFallbackHovered(true)}
+                onHoverOut={() => setFallbackHovered(false)}
+                onFocus={() => setFallbackFocused(true)}
+                onBlur={() => setFallbackFocused(false)}
+                onPress={handleOpenProjectView}
+                style={({ pressed }) => [
+                  styles.quoteFallbackBtn,
+                  NO_OUTLINE_WEB,
+                  {
+                    backgroundColor:
+                      fallbackHovered || fallbackFocused
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                    borderColor: fallbackFocused
+                      ? theme.colors.accent
+                      : fallbackHovered
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Folder" size={11} color={theme.colors.accent} />
+                <Text style={[styles.quoteFallbackBtnText, { color: theme.colors.foreground }]}>
+                  查看所属项目视图
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+
+      <View style={styles.quotedReplyBodyRow}>
+        <View style={styles.quotedReplyBody}>
+          <Markdown>{data.replyText}</Markdown>
+        </View>
+        {Platform.OS === "web" ? (
+          <View testID="pw-quoted-reply-actions" style={styles.quotedReplyActions}>
+            <IconTooltipButton
+              theme={theme}
+              icon="Quote"
+              tooltip="引用整条"
+              testID="pw-quoted-reply-quote-btn"
+              size={22}
+              iconSize={11}
+              backgroundColor={theme.colors.surface0}
+              onPress={handleQuoteThisReply}
+            />
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -1196,10 +1293,19 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
 
 const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
   item,
+  agentId,
   theme,
   host,
-}: PluginTimelineItemProps<WatchProjectReplyTimelineData>) {
+  getBotAgentId,
+}: PluginTimelineItemProps<WatchProjectReplyTimelineData> & {
+  getBotAgentId?: () => string | null;
+}) {
   const hostId = host?.id ?? null;
+  const knownBotId = useSyncExternalStore(
+    subscribeWatchBotAgentId,
+    () => getBotAgentId?.() ?? getWatchBotAgentId(hostId),
+    () => getBotAgentId?.() ?? getWatchBotAgentId(hostId),
+  );
   const cachedProjects = useSyncExternalStore(
     subscribeCachedProjects,
     () => getCachedProjects(hostId),
@@ -1209,28 +1315,49 @@ const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
     cachedProjects.find((p) => p.projectKey === item.data.projectKey)?.workspaceName?.trim() ||
     resolveProjectDisplayName(item.data.projectKey, hostId);
   const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+
+  const isWatchBotConversation = isWatchBotQuoteSource(
+    { watchBotId: knownBotId ?? undefined },
+    agentId,
+  );
+  if (!isWatchBotConversation) {
+    return (
+      <View testID="paseo-watch-plain-project-fallback" style={styles.quotedReplyBody}>
+        <Markdown>{item.data.rawText || item.data.text}</Markdown>
+      </View>
+    );
+  }
+
+  const active = hovered || focused;
 
   return (
     <View testID="paseo-watch-project-reply-card" style={styles.quotedCardWrap}>
       {projectLabel ? (
         <Pressable
+          testID="pw-project-reply-tag"
           accessibilityRole="button"
           accessibilityLabel={`切换到项目视图：${projectLabel}`}
           onHoverIn={() => setHovered(true)}
           onHoverOut={() => setHovered(false)}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           onPress={() => setActiveProjectFilter(hostId, item.data.projectKey)}
           style={[
             styles.projectReplyTag,
             NO_OUTLINE_WEB,
             {
-              backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface1,
-              borderColor: hovered ? theme.colors.accent : theme.colors.border,
+              backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+              borderColor: active ? theme.colors.accent : theme.colors.border,
             },
           ]}
         >
           <Icon name="Folder" size={10} color={theme.colors.accent} />
           <Text
-            style={[styles.quoteProjectText, { color: theme.colors.foregroundMuted }]}
+            style={[
+              styles.quoteProjectText,
+              { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+            ]}
             numberOfLines={1}
           >
             {projectLabel}
@@ -1258,7 +1385,11 @@ function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
   return value;
 }
 
-export function contributeWatchTimelineCards(client: PluginClientContext, getHostId: () => string | null = () => null): () => void {
+export function contributeWatchTimelineCards(
+  client: PluginClientContext,
+  getHostId: () => string | null = () => null,
+  getBotAgentId?: () => string | null,
+): () => void {
   const mediaCheckCache = new Map<string, CachedTransformOutput>();
   const userCardCache = new Map<string, CachedTransformOutput>();
 
@@ -1451,12 +1582,12 @@ export function contributeWatchTimelineCards(client: PluginClientContext, getHos
   function WatchQuotedReplyRenderer(
     props: PluginTimelineItemProps<WatchQuotedReplyTimelineData>,
   ) {
-    return <WatchQuotedReplyCard {...props} />;
+    return <WatchQuotedReplyCard {...props} getBotAgentId={getBotAgentId} />;
   }
   function WatchProjectReplyRenderer(
     props: PluginTimelineItemProps<WatchProjectReplyTimelineData>,
   ) {
-    return <WatchProjectReplyCard {...props} />;
+    return <WatchProjectReplyCard {...props} getBotAgentId={getBotAgentId} />;
   }
 
   const removeQuotedReplyRenderer = client.addTimelineRenderer({
@@ -1548,6 +1679,7 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   stripHeaderWrap: {
+    position: "relative",
     flexDirection: "row",
     alignItems: "center",
     width: "100%",
@@ -1563,6 +1695,12 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
+  stripTimeSlot: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
   cardQuoteSlot: {
     flexDirection: "row",
     alignItems: "center",
@@ -1574,8 +1712,13 @@ const styles = StyleSheet.create({
     minWidth: 0,
     maxWidth: "100%",
   },
-  quoteBox: {
+  quoteOuterBox: {
     borderWidth: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+  },
+  quoteBox: {
     paddingHorizontal: 9,
     paddingVertical: 6,
     gap: 4,
@@ -1633,7 +1776,7 @@ const styles = StyleSheet.create({
     alignSelf: "stretch",
   },
   quoteFallbackBar: {
-    borderWidth: 1,
+    borderTopWidth: 1,
     paddingHorizontal: 9,
     paddingVertical: 6,
     flexDirection: "row",
@@ -1670,9 +1813,24 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     maxWidth: "100%",
   },
-  quotedReplyBody: {
+  quotedReplyBodyRow: {
+    position: "relative",
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 8,
     minWidth: 0,
     maxWidth: "100%",
+  },
+  quotedReplyBody: {
+    flex: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  quotedReplyActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 0,
   },
   stripLeft: {
     flexDirection: "row",

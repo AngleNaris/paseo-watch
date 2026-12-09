@@ -89,8 +89,11 @@ export function IconTooltipButton({
   const showTip = hovered || focused;
   const resolvedIconColor = iconColor ?? theme.colors.foregroundMuted;
   const resolvedBg = backgroundColor ?? theme.colors.surface1;
-  const resolvedBorder =
-    focused || hovered ? theme.colors.foregroundMuted : (borderColor ?? theme.colors.border);
+  const resolvedBorder = focused
+    ? theme.colors.accent
+    : hovered
+      ? theme.colors.foregroundMuted
+      : (borderColor ?? theme.colors.border);
 
   return (
     <View style={[styles.anchor, showTip && styles.anchorRaised]}>

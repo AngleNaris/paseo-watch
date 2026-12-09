@@ -30,3 +30,5 @@ export function setCachedProjects(){}
 export function subscribeCachedProjects(){return ()=>{};}
 export function resolveProjectDisplayName(key){return key;}
 export function subscribeLocateBotMessage(){return ()=>{};}
+export function isActiveDecisionStatus(status){return status==="open"||status==="resolving";}
+export function setWatchBotAgentId(){}

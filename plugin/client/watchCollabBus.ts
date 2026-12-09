@@ -183,12 +183,52 @@ export function subscribeLocateBotMessage(
   };
 }
 
+const watchBotAgentByHost = new Map<string, string>();
+const watchBotAgentListeners = new Set<Listener>();
+
+export function getWatchBotAgentId(hostId: string | null | undefined): string | null {
+  return watchBotAgentByHost.get(normalizeHostKey(hostId)) ?? null;
+}
+
+export function setWatchBotAgentId(
+  hostId: string | null | undefined,
+  botAgentId: string | null | undefined,
+): void {
+  const key = normalizeHostKey(hostId);
+  const normalized = botAgentId?.trim() || null;
+  const prev = watchBotAgentByHost.get(key) ?? null;
+  if (prev === normalized) return;
+  if (normalized === null) {
+    watchBotAgentByHost.delete(key);
+  } else {
+    watchBotAgentByHost.set(key, normalized);
+  }
+  for (const fn of watchBotAgentListeners) {
+    try {
+      fn();
+    } catch {
+      // Ignore individual listener errors.
+    }
+  }
+}
+
+export function subscribeWatchBotAgentId(listener: Listener): () => void {
+  watchBotAgentListeners.add(listener);
+  return () => {
+    watchBotAgentListeners.delete(listener);
+  };
+}
+
+export function isActiveDecisionStatus(status: WatchDecisionRecord["status"]): boolean {
+  return status === "open" || status === "resolving";
+}
+
 export function upsertOpenDecisionList(
   list: readonly WatchDecisionRecord[],
   incoming: WatchDecisionRecord,
 ): WatchDecisionRecord[] {
   const without = list.filter((item) => item.id !== incoming.id);
-  if (incoming.status !== "open") {
+  if (!isActiveDecisionStatus(incoming.status)) {
     return without;
   }
   const next = [incoming, ...without];

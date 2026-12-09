@@ -32,10 +32,12 @@ import { IconTooltipButton } from "./IconTooltipButton";
 import {
   clearActiveQuoteDraft,
   getActiveQuoteDraft,
+  isActiveDecisionStatus,
   resolveProjectDisplayName,
   setActiveProjectFilter,
   setActiveQuoteDraft,
   setCachedProjects,
+  setWatchBotAgentId,
   subscribeActiveQuoteDraft,
   type WatchProjectSummary,
 } from "./watchCollabBus";
@@ -48,6 +50,12 @@ const NO_OUTLINE_WEB =
   Platform.OS === "web"
     ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
     : undefined;
+
+const WEB_CURSOR_POINTER =
+  Platform.OS === "web" ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined;
+
+const WEB_CURSOR_DEFAULT =
+  Platform.OS === "web" ? ({ cursor: "default" } as unknown as ViewStyle) : undefined;
 
 export interface WatchProjectThreadProps extends PluginScreenProps {
   projectKey?: string | null;
@@ -99,6 +107,12 @@ export function WatchProjectThread({
   const toast = useToast();
   const getProjectThread = useRpc(getProjectThreadRpc);
   const sendBotReply = useRpc(sendBotReplyRpc);
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const getProjectThreadRef = useRef(getProjectThread);
+  getProjectThreadRef.current = getProjectThread;
+  const sendBotReplyRef = useRef(sendBotReply);
+  sendBotReplyRef.current = sendBotReply;
 
   const initialKey = propProjectKey ?? (params?.projectKey?.trim() || null);
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(initialKey);
@@ -107,7 +121,8 @@ export function WatchProjectThread({
   const [items, setItems] = useState<ThreadItem[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [hasMore, setHasMore] = useState(false);
-  const [nextOffset, setNextOffset] = useState<number | undefined>(undefined);
+  const [nextBeforeMessageId, setNextBeforeMessageId] = useState<string | undefined>(undefined);
+  const [partialReason, setPartialReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -118,8 +133,16 @@ export function WatchProjectThread({
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [pickerOpen, setPickerOpen] = useState(false);
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
+  const [hoveredControl, setHoveredControl] = useState<string | null>(null);
+  const [focusedControl, setFocusedControl] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const loadGenRef = useRef(0);
+  const sendGenRef = useRef(0);
+  const activeScopeRef = useRef<{ hostId: string; projectKey: string | null }>({
+    hostId: host.id,
+    projectKey: initialKey,
+  });
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeQuote = useSyncExternalStore(
     subscribeActiveQuoteDraft,
@@ -136,6 +159,8 @@ export function WatchProjectThread({
     if (Platform.OS === "web") ensureWatchCardStyles();
     return () => {
       mountedRef.current = false;
+      loadGenRef.current += 1;
+      sendGenRef.current += 1;
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
     };
   }, []);
@@ -147,27 +172,40 @@ export function WatchProjectThread({
   }, [propProjectKey]);
 
   const loadPage = useCallback(
-    async (offset: number, appendOlder: boolean) => {
+    async (beforeMessageId: string | undefined, appendOlder: boolean) => {
+      const gen = ++loadGenRef.current;
+      const reqHostId = host.id;
+      const reqProjectKey = selectedProjectKey;
+      const isCurrent = () =>
+        mountedRef.current &&
+        loadGenRef.current === gen &&
+        activeScopeRef.current.hostId === reqHostId &&
+        activeScopeRef.current.projectKey === reqProjectKey;
+
       if (appendOlder) setLoadingMore(true);
       else setLoading(true);
       setLoadError(null);
       try {
-        const res = await getProjectThread({
-          ...(selectedProjectKey ? { projectKey: selectedProjectKey } : {}),
+        const res = await getProjectThreadRef.current({
+          ...(reqProjectKey ? { projectKey: reqProjectKey } : {}),
+          ...(beforeMessageId ? { beforeMessageId } : { offset: 0 }),
           limit: 100,
-          offset,
         });
-        if (!mountedRef.current) return;
+        if (!isCurrent()) return;
         if (!res.ok) {
           setLoadError(res.error ?? "读取项目对话失败");
           return;
         }
+        if (res.watchBotId) setWatchBotAgentId(reqHostId, res.watchBotId);
         setProjects(res.projects);
-        setCachedProjects(host.id, res.projects);
-        setDecisions(res.decisions);
+        setCachedProjects(reqHostId, res.projects);
+        setDecisions(res.decisions.filter((d) => isActiveDecisionStatus(d.status)));
         setTotalCount(res.totalCount);
         setHasMore(res.hasMore);
-        setNextOffset(res.nextOffset);
+        setNextBeforeMessageId(res.nextBeforeMessageId);
+        setPartialReason(
+          res.partial ? (res.partialReason || "观星 Bot 历史暂不完整，请刷新后重试") : null,
+        );
         if (appendOlder) {
           setItems((prev) => {
             const seen = new Set(prev.map((x) => x.messageId));
@@ -178,22 +216,37 @@ export function WatchProjectThread({
           setItems(res.items);
         }
       } catch (err) {
-        if (mountedRef.current) {
+        if (isCurrent()) {
           setLoadError(extractErrorMessage(err, "读取项目对话失败"));
         }
       } finally {
-        if (mountedRef.current) {
+        if (isCurrent()) {
           setLoading(false);
           setLoadingMore(false);
         }
       }
     },
-    [getProjectThread, host.id, selectedProjectKey],
+    [host.id, selectedProjectKey],
   );
 
   useEffect(() => {
-    void loadPage(0, false);
-  }, [loadPage]);
+    activeScopeRef.current = { hostId: host.id, projectKey: selectedProjectKey };
+    loadGenRef.current += 1;
+    sendGenRef.current += 1;
+    setItems([]);
+    setDecisions([]);
+    setTotalCount(0);
+    setHasMore(false);
+    setNextBeforeMessageId(undefined);
+    setPartialReason(null);
+    setLoadError(null);
+    setSendError(null);
+    setSending(false);
+    setLoadingMore(false);
+    setExpandedCards({});
+    setFlashMessageId(null);
+    void loadPage(undefined, false);
+  }, [host.id, loadPage, selectedProjectKey]);
 
   const currentProject = useMemo(
     () => projects.find((p) => p.projectKey === selectedProjectKey) ?? null,
@@ -234,32 +287,41 @@ export function WatchProjectThread({
   const handleSend = useCallback(async () => {
     const text = draft.trim();
     if (!text || sending) return;
+    const sendGen = ++sendGenRef.current;
+    const reqHostId = host.id;
+    const reqProjectKey = selectedProjectKey;
+    const quoteRef = effectiveQuote?.quoteRef;
+    const isCurrentSend = () =>
+      mountedRef.current &&
+      sendGenRef.current === sendGen &&
+      activeScopeRef.current.hostId === reqHostId &&
+      activeScopeRef.current.projectKey === reqProjectKey;
+
     setSending(true);
     setSendError(null);
     try {
-      const quoteRef = effectiveQuote?.quoteRef;
-      const res = await sendBotReply({
+      const res = await sendBotReplyRef.current({
         replyText: text,
-        ...(selectedProjectKey ? { projectKey: selectedProjectKey } : {}),
+        ...(reqProjectKey ? { projectKey: reqProjectKey } : {}),
         ...(quoteRef && quoteRef.kind === "reply" ? { quoteRef } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!isCurrentSend()) return;
       if (!res.ok) {
         setSendError(res.error ?? "发送失败，请重试");
         return;
       }
       setDraft("");
-      if (quoteRef) clearActiveQuoteDraft(host.id);
-      toast.show("已发送给观星 Bot", { variant: "success" });
-      void loadPage(0, false);
+      if (quoteRef) clearActiveQuoteDraft(reqHostId);
+      toastRef.current.show("已发送给观星 Bot", { variant: "success" });
+      void loadPage(undefined, false);
     } catch (err) {
-      if (mountedRef.current) {
+      if (isCurrentSend()) {
         setSendError(extractErrorMessage(err, "发送失败，请重试"));
       }
     } finally {
-      if (mountedRef.current) setSending(false);
+      if (isCurrentSend()) setSending(false);
     }
-  }, [draft, effectiveQuote?.quoteRef, host.id, loadPage, selectedProjectKey, sendBotReply, sending, toast]);
+  }, [draft, effectiveQuote?.quoteRef, host.id, loadPage, selectedProjectKey, sending]);
 
   const handleBack = useCallback(() => {
     setActiveProjectFilter(host.id, null);
@@ -278,6 +340,16 @@ export function WatchProjectThread({
     }, 2000);
   }, []);
 
+  const bindInteractive = (id: string) => ({
+    onHoverIn: () => setHoveredControl(id),
+    onHoverOut: () => setHoveredControl((prev) => (prev === id ? null : prev)),
+    onFocus: () => setFocusedControl(id),
+    onBlur: () => setFocusedControl((prev) => (prev === id ? null : prev)),
+  });
+
+  const isHovered = (id: string) => hoveredControl === id;
+  const isFocused = (id: string) => focusedControl === id;
+
   return (
     <View
       testID="pw-project-thread-root"
@@ -295,15 +367,26 @@ export function WatchProjectThread({
       >
         <View style={styles.headerLeft}>
           <Pressable
+            testID="pw-project-picker-trigger"
             accessibilityRole="button"
             accessibilityLabel="切换筛选项目"
+            {...bindInteractive("picker-trigger")}
             onPress={() => setPickerOpen((prev) => !prev)}
             style={({ pressed }) => [
               styles.projectTrigger,
               NO_OUTLINE_WEB,
+              WEB_CURSOR_POINTER,
               {
-                backgroundColor: pickerOpen ? theme.colors.surface2 : theme.colors.surface0,
-                borderColor: pickerOpen ? theme.colors.accent : theme.colors.border,
+                backgroundColor:
+                  pickerOpen || isHovered("picker-trigger") || isFocused("picker-trigger")
+                    ? theme.colors.surface2
+                    : theme.colors.surface0,
+                borderColor:
+                  pickerOpen || isFocused("picker-trigger")
+                    ? theme.colors.accent
+                    : isHovered("picker-trigger")
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.border,
                 opacity: pressed ? 0.8 : 1,
               },
             ]}
@@ -336,12 +419,13 @@ export function WatchProjectThread({
             theme={theme}
             icon="RefreshCw"
             tooltip="刷新项目对话"
+            testID="pw-project-refresh-btn"
             size={26}
             iconSize={13}
             disabled={loading}
             loading={loading}
             onPress={() => {
-              void loadPage(0, false);
+              void loadPage(undefined, false);
             }}
           />
           {selectedProjectKey ? (
@@ -349,18 +433,35 @@ export function WatchProjectThread({
               testID="pw-project-back-all-btn"
               accessibilityRole="button"
               accessibilityLabel="返回全部项目对话"
+              {...bindInteractive("back-all")}
               onPress={handleBack}
               style={({ pressed }) => [
                 styles.backAllBtn,
                 NO_OUTLINE_WEB,
+                WEB_CURSOR_POINTER,
                 {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
+                  backgroundColor:
+                    isHovered("back-all") || isFocused("back-all")
+                      ? theme.colors.surface2
+                      : theme.colors.surface0,
+                  borderColor: isFocused("back-all")
+                    ? theme.colors.accent
+                    : isHovered("back-all")
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.border,
                   opacity: pressed ? 0.78 : 1,
                 },
               ]}
             >
-              <Icon name="ArrowLeft" size={12} color={theme.colors.foregroundMuted} />
+              <Icon
+                name="ArrowLeft"
+                size={12}
+                color={
+                  isHovered("back-all") || isFocused("back-all")
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted
+                }
+              />
               <Text style={[styles.backAllText, { color: theme.colors.foreground }]}>
                 返回全部
               </Text>
@@ -381,14 +482,22 @@ export function WatchProjectThread({
         >
           <Pressable
             accessibilityRole="button"
+            {...bindInteractive("picker-all")}
             onPress={() => {
               setPickerOpen(false);
               handleBack();
             }}
             style={[
               styles.pickerItem,
+              NO_OUTLINE_WEB,
+              WEB_CURSOR_POINTER,
               {
-                backgroundColor: !selectedProjectKey ? theme.colors.surface2 : "transparent",
+                borderWidth: 1,
+                borderColor: isFocused("picker-all") ? theme.colors.accent : "transparent",
+                backgroundColor:
+                  !selectedProjectKey || isHovered("picker-all") || isFocused("picker-all")
+                    ? theme.colors.surface2
+                    : "transparent",
               },
             ]}
           >
@@ -396,11 +505,13 @@ export function WatchProjectThread({
           </Pressable>
           {projects.map((p) => {
             const active = p.projectKey === selectedProjectKey;
+            const pid = `picker:${p.projectKey}`;
             const name = resolveProjectDisplayName(p.projectKey, host.id, p.workspaceName);
             return (
               <Pressable
                 key={p.projectKey}
                 accessibilityRole="button"
+                {...bindInteractive(pid)}
                 onPress={() => {
                   setPickerOpen(false);
                   setSelectedProjectKey(p.projectKey);
@@ -408,10 +519,16 @@ export function WatchProjectThread({
                 }}
                 style={[
                   styles.pickerItem,
+                  NO_OUTLINE_WEB,
+                  WEB_CURSOR_POINTER,
                   {
-                    borderTopWidth: 1,
-                    borderTopColor: theme.colors.border,
-                    backgroundColor: active ? theme.colors.surface2 : "transparent",
+                    borderWidth: 1,
+                    borderColor: isFocused(pid) ? theme.colors.accent : "transparent",
+                    borderTopColor: isFocused(pid) ? theme.colors.accent : theme.colors.border,
+                    backgroundColor:
+                      active || isHovered(pid) || isFocused(pid)
+                        ? theme.colors.surface2
+                        : "transparent",
                   },
                 ]}
               >
@@ -419,7 +536,10 @@ export function WatchProjectThread({
                   style={[
                     styles.pickerLabel,
                     {
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      color:
+                        active || isHovered(pid) || isFocused(pid)
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
                       fontWeight: active ? "600" : "400",
                     },
                   ]}
@@ -465,13 +585,25 @@ export function WatchProjectThread({
             <View style={styles.stateBtnRow}>
               <Pressable
                 accessibilityRole="button"
+                {...bindInteractive("error-retry")}
                 onPress={() => {
-                  void loadPage(0, false);
+                  void loadPage(undefined, false);
                 }}
                 style={[
                   styles.stateBtn,
                   NO_OUTLINE_WEB,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  WEB_CURSOR_POINTER,
+                  {
+                    backgroundColor:
+                      isHovered("error-retry") || isFocused("error-retry")
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                    borderColor: isFocused("error-retry")
+                      ? theme.colors.accent
+                      : isHovered("error-retry")
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
+                  },
                 ]}
               >
                 <Text style={[styles.stateBtnText, { color: theme.colors.foreground }]}>重试</Text>
@@ -479,14 +611,36 @@ export function WatchProjectThread({
               {selectedProjectKey ? (
                 <Pressable
                   accessibilityRole="button"
+                  {...bindInteractive("error-back")}
                   onPress={handleBack}
                   style={[
                     styles.stateBtn,
                     NO_OUTLINE_WEB,
-                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    WEB_CURSOR_POINTER,
+                    {
+                      backgroundColor:
+                        isHovered("error-back") || isFocused("error-back")
+                          ? theme.colors.surface2
+                          : theme.colors.surface1,
+                      borderColor: isFocused("error-back")
+                        ? theme.colors.accent
+                        : isHovered("error-back")
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                    },
                   ]}
                 >
-                  <Text style={[styles.stateBtnText, { color: theme.colors.foregroundMuted }]}>
+                  <Text
+                    style={[
+                      styles.stateBtnText,
+                      {
+                        color:
+                          isHovered("error-back") || isFocused("error-back")
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  >
                     切回全部
                   </Text>
                 </Pressable>
@@ -505,11 +659,23 @@ export function WatchProjectThread({
             {selectedProjectKey ? (
               <Pressable
                 accessibilityRole="button"
+                {...bindInteractive("empty-back")}
                 onPress={handleBack}
                 style={[
                   styles.stateBtn,
                   NO_OUTLINE_WEB,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  WEB_CURSOR_POINTER,
+                  {
+                    backgroundColor:
+                      isHovered("empty-back") || isFocused("empty-back")
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                    borderColor: isFocused("empty-back")
+                      ? theme.colors.accent
+                      : isHovered("empty-back")
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
+                  },
                 ]}
               >
                 <Text style={[styles.stateBtnText, { color: theme.colors.foreground }]}>
@@ -520,28 +686,93 @@ export function WatchProjectThread({
           </View>
         ) : (
           <View style={styles.messageList}>
-            {hasMore && nextOffset !== undefined ? (
+            {partialReason ? (
+              <View
+                testID="pw-project-partial-banner"
+                style={[
+                  styles.partialBanner,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.partialLeft}>
+                  <Icon name="AlertTriangle" size={12} color={theme.colors.statusWarning} />
+                  <Text style={[styles.partialText, { color: theme.colors.foregroundMuted }]}>
+                    {partialReason}
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  {...bindInteractive("partial-refresh")}
+                  onPress={() => {
+                    void loadPage(undefined, false);
+                  }}
+                  style={[
+                    styles.partialBtn,
+                    NO_OUTLINE_WEB,
+                    WEB_CURSOR_POINTER,
+                    {
+                      backgroundColor:
+                        isHovered("partial-refresh") || isFocused("partial-refresh")
+                          ? theme.colors.surface2
+                          : theme.colors.surface0,
+                      borderColor: isFocused("partial-refresh")
+                        ? theme.colors.accent
+                        : isHovered("partial-refresh")
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.partialBtnText, { color: theme.colors.foreground }]}>刷新</Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            {hasMore && nextBeforeMessageId ? (
               <Pressable
                 testID="pw-project-load-more"
                 accessibilityRole="button"
                 disabled={loadingMore}
+                {...bindInteractive("load-more")}
                 onPress={() => {
-                  void loadPage(nextOffset, true);
+                  void loadPage(nextBeforeMessageId, true);
                 }}
                 style={({ pressed }) => [
                   styles.loadMoreBtn,
                   NO_OUTLINE_WEB,
+                  loadingMore ? WEB_CURSOR_DEFAULT : WEB_CURSOR_POINTER,
                   {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                    opacity: loadingMore ? 0.6 : pressed ? 0.8 : 1,
+                    backgroundColor:
+                      !loadingMore && (isHovered("load-more") || isFocused("load-more"))
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                    borderColor:
+                      !loadingMore && isFocused("load-more")
+                        ? theme.colors.accent
+                        : !loadingMore && isHovered("load-more")
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                    opacity: loadingMore ? 0.55 : pressed ? 0.8 : 1,
                   },
                 ]}
               >
                 {loadingMore ? (
                   <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
                 ) : null}
-                <Text style={[styles.loadMoreText, { color: theme.colors.foregroundMuted }]}>
+                <Text
+                  style={[
+                    styles.loadMoreText,
+                    {
+                      color:
+                        !loadingMore && (isHovered("load-more") || isFocused("load-more"))
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
                   加载更早记录
                 </Text>
               </Pressable>
@@ -553,27 +784,46 @@ export function WatchProjectThread({
               if (isCard) {
                 const summary = summarizeCardItem(item);
                 const open = Boolean(expandedCards[item.messageId]);
+                const cardKey = `card:${item.messageId}`;
                 return (
                   <View
                     key={item.messageId}
+                    testID="pw-rn-pt-row"
                     style={[
                       styles.cardItem,
                       {
                         backgroundColor: theme.colors.surface1,
-                        borderColor: flashed ? theme.colors.accent : theme.colors.border,
+                        borderColor:
+                          flashed || isFocused(cardKey)
+                            ? theme.colors.accent
+                            : isHovered(cardKey)
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
                       },
                     ]}
                   >
-                    <View style={styles.cardHeader}>
+                    <View
+                      style={[
+                        styles.cardHeader,
+                        {
+                          backgroundColor:
+                            isHovered(cardKey) || isFocused(cardKey)
+                              ? theme.colors.surface2
+                              : "transparent",
+                        },
+                      ]}
+                    >
                       <Pressable
                         accessibilityRole="button"
+                        aria-expanded={open}
+                        {...bindInteractive(cardKey)}
                         onPress={() =>
                           setExpandedCards((prev) => ({
                             ...prev,
                             [item.messageId]: !prev[item.messageId],
                           }))
                         }
-                        style={[styles.cardHeaderMain, NO_OUTLINE_WEB]}
+                        style={[styles.cardHeaderMain, NO_OUTLINE_WEB, WEB_CURSOR_POINTER]}
                       >
                         <Text style={[styles.cardTag, { color: theme.colors.accent }]}>
                           {summary.tag}
@@ -585,15 +835,25 @@ export function WatchProjectThread({
                           {summary.title}
                         </Text>
                       </Pressable>
-                      <IconTooltipButton
-                        theme={theme}
-                        icon="Quote"
-                        tooltip="引用此卡片"
-                        size={22}
-                        iconSize={11}
-                        backgroundColor={theme.colors.surface0}
-                        onPress={() => handleQuoteItem(item)}
-                      />
+                      <View testID="pw-rn-pt-row-right" style={styles.msgMetaRight}>
+                        <Text
+                          testID="pw-rn-pt-row-time"
+                          style={[styles.msgTime, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {formatRelativeTime(item.createdAt)}
+                        </Text>
+                        <View testID="pw-rn-pt-row-actions" style={styles.rowHoverActions}>
+                          <IconTooltipButton
+                            theme={theme}
+                            icon="Quote"
+                            tooltip="引用此卡片"
+                            size={22}
+                            iconSize={11}
+                            backgroundColor={theme.colors.surface0}
+                            onPress={() => handleQuoteItem(item)}
+                          />
+                        </View>
+                      </View>
                     </View>
                     {open ? (
                       <View
@@ -613,9 +873,11 @@ export function WatchProjectThread({
               }
 
               const isUser = item.role === "user";
+              const quoteBtnKey = `quote:${item.messageId}`;
               return (
                 <View
                   key={item.messageId}
+                  testID="pw-rn-pt-row"
                   style={[
                     styles.msgItem,
                     {
@@ -633,32 +895,45 @@ export function WatchProjectThread({
                     >
                       {isUser ? "你" : "观星 Bot"}
                     </Text>
-                    <View style={styles.msgMetaRight}>
-                      <Text style={[styles.msgTime, { color: theme.colors.foregroundMuted }]}>
+                    <View testID="pw-rn-pt-row-right" style={styles.msgMetaRight}>
+                      <Text
+                        testID="pw-rn-pt-row-time"
+                        style={[styles.msgTime, { color: theme.colors.foregroundMuted }]}
+                      >
                         {formatRelativeTime(item.createdAt)}
                       </Text>
-                      <IconTooltipButton
-                        theme={theme}
-                        icon="Quote"
-                        tooltip="引用整条"
-                        size={22}
-                        iconSize={11}
-                        backgroundColor={theme.colors.surface0}
-                        onPress={() => handleQuoteItem(item)}
-                      />
+                      <View testID="pw-rn-pt-row-actions" style={styles.rowHoverActions}>
+                        <IconTooltipButton
+                          theme={theme}
+                          icon="Quote"
+                          tooltip="引用整条"
+                          size={22}
+                          iconSize={11}
+                          backgroundColor={theme.colors.surface0}
+                          onPress={() => handleQuoteItem(item)}
+                        />
+                      </View>
                     </View>
                   </View>
 
                   {item.quoteRef ? (
                     <Pressable
                       accessibilityRole="button"
+                      {...bindInteractive(quoteBtnKey)}
                       onPress={() => triggerFlash(item.quoteRef!.refId)}
                       style={[
                         styles.inlineQuoteBox,
                         NO_OUTLINE_WEB,
+                        WEB_CURSOR_POINTER,
                         {
-                          backgroundColor: theme.colors.surface0,
-                          borderColor: theme.colors.border,
+                          backgroundColor:
+                            isHovered(quoteBtnKey) || isFocused(quoteBtnKey)
+                              ? theme.colors.surface2
+                              : theme.colors.surface0,
+                          borderColor:
+                            isHovered(quoteBtnKey) || isFocused(quoteBtnKey)
+                              ? theme.colors.accent
+                              : theme.colors.border,
                         },
                       ]}
                     >
@@ -748,27 +1023,36 @@ export function WatchProjectThread({
             accessibilityRole="button"
             accessibilityLabel="发送到观星 Bot"
             disabled={!draft.trim() || sending}
+            {...bindInteractive("composer-send")}
             onPress={() => {
               void handleSend();
             }}
-            style={({ pressed }) => [
-              styles.sendBtn,
-              NO_OUTLINE_WEB,
-              {
-                backgroundColor:
-                  draft.trim() && !sending ? theme.colors.accent : theme.colors.surface2,
-                borderColor:
-                  draft.trim() && !sending ? theme.colors.accent : theme.colors.border,
-                opacity: !draft.trim() || sending ? 0.55 : pressed ? 0.8 : 1,
-              },
-            ]}
+            style={({ pressed }) => {
+              const ready = Boolean(draft.trim()) && !sending;
+              return [
+                styles.sendBtn,
+                NO_OUTLINE_WEB,
+                ready ? WEB_CURSOR_POINTER : WEB_CURSOR_DEFAULT,
+                {
+                  backgroundColor: ready ? theme.colors.accent : theme.colors.surface2,
+                  borderColor: ready
+                    ? isFocused("composer-send")
+                      ? theme.colors.foreground
+                      : theme.colors.accent
+                    : isFocused("composer-send")
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  opacity: !ready ? 0.55 : pressed ? 0.8 : isHovered("composer-send") ? 0.92 : 1,
+                },
+              ];
+            }}
           >
             {sending ? (
               <ActivityIndicator size="small" color={theme.colors.accentForeground} />
             ) : (
               <Icon
                 name="Send"
-                size={13}
+                size={15}
                 color={
                   draft.trim() ? theme.colors.accentForeground : theme.colors.foregroundMuted
                 }
@@ -966,9 +1250,49 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   msgMetaRight: {
+    position: "relative",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    minHeight: 22,
+    gap: 6,
+    flexShrink: 0,
+  },
+  rowHoverActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 0,
+  },
+  partialBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  partialLeft: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  partialText: {
+    fontSize: 12,
+    lineHeight: 16,
+    flexShrink: 1,
+  },
+  partialBtn: {
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    flexShrink: 0,
+  },
+  partialBtnText: {
+    fontSize: 11.5,
+    fontWeight: "500",
   },
   msgTime: {
     fontSize: 11,

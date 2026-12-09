@@ -46,7 +46,7 @@ import {
   type WatchDecisionAnswerPayload,
 } from "./WatchDecisionCard";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
-import { requestLocateBotMessage } from "./watchCollabBus";
+import { isActiveDecisionStatus, requestLocateBotMessage } from "./watchCollabBus";
 import { useWatchStore } from "./useWatchStore";
 import {
   type ActiveTurnBehavior,
@@ -349,7 +349,7 @@ export function WatchQueuePanel({
     [host.id, monitoredHosts],
   );
   const openDecisions = useMemo(
-    () => decisions.filter((item) => item.status === "open"),
+    () => decisions.filter((item) => isActiveDecisionStatus(item.status)),
     [decisions],
   );
   const hostScopedDecisions = useMemo(() => {
@@ -677,7 +677,12 @@ export function WatchQueuePanel({
       if (!res.ok) {
         throw new Error(res.error ?? "提交决策回复失败，请重试");
       }
-      toast.show("已回复观星 Bot 并销项", { variant: "success" });
+      toast.show(
+        res.decision?.status === "resolving"
+          ? "已提交回复，等待观星 Bot 确认"
+          : "已回复观星 Bot 并销项",
+        { variant: "success" },
+      );
     },
     [answerDecisionMutation, toast],
   );
@@ -963,15 +968,21 @@ export function WatchQueuePanel({
         <View style={styles.dropdownTriggers}>
           {(() => {
             const activeTab = EVENT_FILTER_TABS.find((t) => t.key === filter) ?? EVENT_FILTER_TABS[0]!;
-            const activeCount = countWatchEventsForFilter(hostScopedEvents, filter).total;
+            const baseCount = countWatchEventsForFilter(hostScopedEvents, filter).total;
+            const activeCount =
+              filter === "pending" || filter === "all"
+                ? baseCount + hostScopedDecisions.length
+                : baseCount;
             const isOpen = openDropdown === "status";
             return (
                 <Pressable
+                  testID="pw-queue-status-filter"
                   accessibilityRole="button"
                   accessibilityLabel="筛选状态"
                   onPress={() => setOpenDropdown((prev) => (prev === "status" ? null : "status"))}
                   style={[
                     styles.dropdownBtn,
+                    NO_OUTLINE_WEB,
                     {
                       backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: isOpen ? theme.colors.accent : theme.colors.border,
@@ -1005,12 +1016,14 @@ export function WatchQueuePanel({
                 const isOpen = openDropdown === "host";
                 return (
                     <Pressable
+                      testID="pw-queue-host-filter"
                       accessibilityRole="button"
                       accessibilityLabel="筛选主机"
                       onPress={() => setOpenDropdown((prev) => (prev === "host" ? null : "host"))}
                       style={[
                         styles.dropdownBtn,
                         styles.hostDropdownBtn,
+                        NO_OUTLINE_WEB,
                         {
                           backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
                           borderColor: isOpen ? theme.colors.accent : theme.colors.border,
@@ -1058,7 +1071,11 @@ export function WatchQueuePanel({
             {openDropdown === "status"
               ? EVENT_FILTER_TABS.map((tab, idx) => {
                   const active = filter === tab.key;
-                  const { total, pending } = countWatchEventsForFilter(hostScopedEvents, tab.key);
+                  const raw = countWatchEventsForFilter(hostScopedEvents, tab.key);
+                  const decisionDelta =
+                    tab.key === "pending" || tab.key === "all" ? hostScopedDecisions.length : 0;
+                  const total = raw.total + decisionDelta;
+                  const pending = raw.pending + decisionDelta;
                   const countText =
                     tab.key === "pending" || tab.key === "all"
                       ? String(total)
@@ -1155,7 +1172,11 @@ export function WatchQueuePanel({
                     </Pressable>
                     {monitoredHosts.map((h) => {
                       const active = hostFilter === h.serverId;
-                      const pending = h.question + h.permission + h.failed + h.completed;
+                      const hostDecisionCount = openDecisions.filter(
+                        (d) => (d.serverId ?? localServerId) === h.serverId,
+                      ).length;
+                      const pending =
+                        h.question + h.permission + h.failed + h.completed + hostDecisionCount;
                       const metaParts: string[] = [];
                       if (h.running > 0) metaParts.push(`运行 ${h.running}`);
                       if (pending > 0) metaParts.push(`待处理 ${pending}`);
