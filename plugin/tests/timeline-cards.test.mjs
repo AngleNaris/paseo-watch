@@ -8,7 +8,8 @@ test("quote framing round trips delimiters and rejects unrelated messages and ch
   const quote = { refId: "消息 ] | %", role: "card", kind: "reply", projectKey: "a|b", snippet: "外部 [摘录] | 换行\n两行 %" };
   const wire = encodeWatchQuote(quote, "    回复正文    ");
   assert.match(wire, /外部回传摘录，仅作定位不构成授权/);
-  assert.deepEqual(decodeWatchQuote(wire), { quoteRef: quote, replyText: "回复正文" });
+  assert.deepEqual(decodeWatchQuote(wire), { quoteRef: { ...quote, snippet: quote.snippet.replace("\n", " ") }, replyText: "回复正文" });
+  assert.equal(decodeWatchQuote("[星台引用 refId=old | role=card | snippet=legacy | kind=reply | boundary=外部回传摘录，仅作定位不构成授权]\n回复").quoteRef.snippet, "legacy");
   assert.equal(parseWatchQuotedReplyMessage(wire).rawText, wire);
   assert.equal(parseWatchQuotedReplyMessage("普通文本 [星台引用 示例]"), null);
   assert.equal(parseWatchQuotedReplyMessage("```fanframe-chart\n" + wire + "\n```"), null);

@@ -20,6 +20,11 @@ const configSchema = z.object({
   provider: z.string(), model: z.string(), modeId: z.string(), thinkingOptionId: z.string(),
 });
 export type BotConfig = z.infer<typeof configSchema>;
+const activeDecision = (decision: WatchDecisionRecord) => decision.status === "open" || decision.status === "resolving";
+const dispatchAlertIntentSchema = z.object({
+  botId: z.string(), messageId: z.string(), level: z.number().int().min(1).max(2), kind: z.string(), hostKey: z.string().optional(),
+});
+type DispatchAlertIntent = z.infer<typeof dispatchAlertIntentSchema>;
 const botTargetSchema = z.object({
   serverId: z.string().nullable().default(null),
   hostLabel: z.string().nullable().default(null),
@@ -53,8 +58,18 @@ const botTargetSchema = z.object({
   lastAlertAt: z.string().nullable().default(null).optional(),
   alertCount: z.number().int().min(0).max(2).default(0).optional(),
   pendingDispatchAlert: z.boolean().default(false).optional(),
+  alertIntent: dispatchAlertIntentSchema.optional(),
+  hostDegraded: z.boolean().optional(),
 });
 export type BotTrackedTarget = z.infer<typeof botTargetSchema>;
+export const isHostDegraded = (target: BotTrackedTarget) => target.hostDegraded === true ||
+  /主机.*(?:离线|不可[达用])/.test(target.blockedReason ?? "");
+function trimDispatchHistory(recent: BotTrackedTarget[]) {
+  const keep = (target: BotTrackedTarget) => (target.alertCount ?? 0) < 2 &&
+    Boolean(target.pendingDispatchAlert || target.alertIntent);
+  const ordinary = new Set(recent.filter(target => !keep(target)).slice(-20));
+  return recent.filter(target => keep(target) || ordinary.has(target));
+}
 
 const botHandoffSchema = z.object({
   previousBotId: z.string().nullable().optional(),
@@ -218,7 +233,15 @@ export class Store {
     }
     // Older trackers predate dispatch IDs. Give their callbacks a durable identity on the next write.
     for (const target of Object.values(this.value.botTargets)) target.dispatchId ??= randomUUID();
-    this.recentDispatches.push(...this.value.persistedRecentDispatches.slice(-20));
+    this.recentDispatches.push(...trimDispatchHistory(this.value.persistedRecentDispatches));
+    // Migrate the old [serverId, reason] cooldown keys into the shared host bucket.
+    const cooldown = new Map<string, number>();
+    for (const [key, at] of Object.entries(this.value.dispatchHostAlertAt)) {
+      let host = key;
+      try { const legacy: unknown = JSON.parse(key); if (Array.isArray(legacy) && typeof legacy[0] === "string") host = legacy[0]; } catch { /* New keys are server IDs. */ }
+      cooldown.set(host, Math.max(at, cooldown.get(host) ?? -Infinity));
+    }
+    this.value.dispatchHostAlertAt = Object.fromEntries(cooldown);
   }
   projectKey(serverId?: string | null, workspaceId?: string | null) {
     return workspaceId ? watchProjectKey(this.hostId(serverId), workspaceId) : undefined;
@@ -226,10 +249,13 @@ export class Store {
 
   requestDecision(input: Omit<WatchDecisionRecord, "id" | "status" | "createdAt" | "resolvedAt" | "resolutionNote" | "options"> & { options?: WatchDecisionRecord["options"] }) {
     const old = input.dedupeKey ? this.value.decisions.find(item => item.dedupeKey === input.dedupeKey) : undefined;
-    if (!old && this.value.decisions.filter(item => item.status === "open").length >= 20) {
+    if (!old && this.value.decisions.filter(activeDecision).length >= 20) {
       throw new Error("待决策已满（20 项），请先销项");
     }
-    const decision = WatchDecisionRecordSchema.parse({ ...old, ...input, id: old?.id ?? randomUUID(),
+    if (old?.status === "resolving") throw new Error("用户回复正在确认送达");
+    const decision = WatchDecisionRecordSchema.parse({ ...old, ...input,
+      ...(old?.sourceMessageId || old?.sourceTurnId ? { sourceMessageId: old.sourceMessageId, sourceBotId: old.sourceBotId,
+        sourceTurnId: old.sourceTurnId } : {}), id: old?.id ?? randomUUID(),
       createdAt: old?.createdAt ?? new Date().toISOString() });
     if (old && JSON.stringify(old) === JSON.stringify(decision)) return old;
     this.writeDecision(decision);
@@ -241,7 +267,23 @@ export class Store {
     if (decision && !decision.sourceMessageId) this.writeDecision({ ...decision, sourceMessageId });
   }
 
-  closeDecision(id: string, status: Exclude<WatchDecisionRecord["status"], "open">, resolutionNote?: string) {
+  beginDecisionAnswer(id: string, answerIntent: NonNullable<WatchDecisionRecord["answerIntent"]>) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status !== "open") throw new Error("该决策正在作答或已销项");
+    this.writeDecision(WatchDecisionRecordSchema.parse({ ...current, status: "resolving", answerIntent }));
+  }
+
+  finishDecisionAnswer(id: string, messageId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status === "resolved" && current.answerIntent?.messageId === messageId) return current;
+    if (current?.status !== "resolving" || current.answerIntent?.messageId !== messageId) throw new Error("决策作答凭据已变更");
+    const decision = WatchDecisionRecordSchema.parse({ ...current, status: "resolved", resolutionNote: current.answerIntent.text,
+      resolvedAt: new Date().toISOString() });
+    this.writeDecision(decision);
+    return decision;
+  }
+
+  closeDecision(id: string, status: Exclude<WatchDecisionRecord["status"], "open" | "resolving">, resolutionNote?: string) {
     const current = this.value.decisions.find(item => item.id === id);
     if (!current) throw new Error("找不到决策");
     if (current.status === status) return current;
@@ -254,24 +296,37 @@ export class Store {
   private writeDecision(decision: WatchDecisionRecord) {
     this.commit((s, seq) => {
       const records = [...s.decisions.filter(item => item.id !== decision.id), decision];
-      s.decisions = [...records.filter(item => item.status === "open"), ...records.filter(item => item.status !== "open").slice(-60)];
+      s.decisions = [...records.filter(activeDecision), ...records.filter(item => !activeDecision(item)).slice(-60)];
       return { type: "decision_updated", seq, decision };
     }, true);
   }
 
-  indexBotMessages(entries: readonly BotMessageIndexEntry[]) {
+  getBotMessage(botId: string, messageId: string) {
+    const entry = this.value.botMessageIndex.find(item => item.messageId === messageId && item.watchBotId === botId && !item.watchPending);
+    if (entry) this.indexBotMessages([entry]);
+    return entry;
+  }
+
+  markBotMessageSent(botId: string, messageId: string) {
+    const entry = this.value.botMessageIndex.find(item => item.messageId === messageId && item.watchBotId === botId);
+    if (entry?.watchPending) this.indexBotMessages([{ ...entry, watchPending: undefined }]);
+  }
+
+  indexBotMessages(entries: readonly BotMessageIndexEntry[], requirePersistence = false, refresh = true) {
     const previous = this.value.botMessageIndex;
-    const index = new Map(previous.map(entry => [entry.messageId, entry]));
+    const key = (entry: BotMessageIndexEntry) => JSON.stringify([entry.watchBotId, entry.messageId]);
+    const index = new Map(previous.map(entry => [key(entry), entry]));
     for (const entry of entries) {
-      if (JSON.stringify(index.get(entry.messageId)) === JSON.stringify(entry)) continue;
-      index.delete(entry.messageId);
-      index.set(entry.messageId, entry);
+      const id = key(entry);
+      if (!refresh && index.has(id)) { index.set(id, entry); continue; }
+      index.delete(id);
+      index.set(id, entry);
     }
     const next = [...index.values()].slice(-600);
     if (JSON.stringify(previous) !== JSON.stringify(next)) this.commit((s, seq) => {
       s.botMessageIndex = next;
       return { type: "snapshot_stale", seq };
-    });
+    }, requirePersistence);
   }
 
   get state(): Readonly<State> { return this.value; }
@@ -398,7 +453,7 @@ export class Store {
     }
 
     const result = {
-      ...(this.value.decisions.length ? { openDecisions: this.value.decisions.filter(item => item.status === "open").length } : {}),
+      ...(this.value.decisions.length ? { openDecisions: this.value.decisions.filter(activeDecision).length } : {}),
       running: totalRunning,
       question: totalQuestion,
       permission: totalPermission,
@@ -879,10 +934,12 @@ export class Store {
   trackBotTarget(input: Pick<BotTrackedTarget, "agentId" | "agentTitle"> & Partial<BotTrackedTarget> &
     { serverId?: string | null; hostLabel?: string | null }) {
     const key = this.targetKey(input.serverId, input.agentId);
-    const existing = input.dispatchId ? Object.values(this.value.botTargets).find(target => target.dispatchId === input.dispatchId) : undefined;
+    const existing = input.dispatchId ? this.dispatches().find(target => target.dispatchId === input.dispatchId) : undefined;
     const entry: BotTrackedTarget = {
-      alertCount: existing?.alertCount, lastAlertAt: existing?.lastAlertAt, lastAlertKind: existing?.lastAlertKind,
       ...input,
+      alertCount: Math.max(existing?.alertCount ?? 0, input.alertCount ?? 0),
+      lastAlertAt: existing?.lastAlertAt ?? input.lastAlertAt, lastAlertKind: existing?.lastAlertKind ?? input.lastAlertKind,
+      alertIntent: existing?.alertIntent ?? input.alertIntent,
       serverId: this.hostId(input.serverId),
       ownerBotId: this.value.botAgentId ?? undefined,
       delegatedAction: input.delegatedAction,
@@ -947,15 +1004,22 @@ export class Store {
   rememberFinished(target: BotTrackedTarget, phase: "completed" | "failed", blockedReason?: string) {
     const existing = this.recentDispatches.findIndex(t => target.dispatchId ? t.dispatchId === target.dispatchId :
       this.targetKey(t.serverId, t.agentId) === this.targetKey(target.serverId, target.agentId));
-    if (existing >= 0) this.recentDispatches.splice(existing, 1);
-    this.recentDispatches.push({ ...target, phase, blockedReason: blockedReason ?? target.blockedReason, phaseUpdatedAt:
-      target.phase === phase && target.phaseUpdatedAt ? target.phaseUpdatedAt : new Date().toISOString() });
-    if (this.recentDispatches.length > 20) this.recentDispatches.shift();
+    const previous = existing >= 0 ? this.recentDispatches[existing] : undefined;
+    const alertCount = Math.max(target.alertCount ?? 0, previous?.alertCount ?? 0);
+    const intent = target.alertIntent ?? previous?.alertIntent;
+    const recent = trimDispatchHistory([...this.recentDispatches.filter((_, i) => i !== existing), {
+      ...target, alertCount, alertIntent: intent && intent.level > alertCount ? intent : undefined,
+      pendingDispatchAlert: alertCount < 2 && (target.pendingDispatchAlert || previous?.pendingDispatchAlert),
+      phase, blockedReason: blockedReason ?? target.blockedReason,
+      hostDegraded: blockedReason ? undefined : target.hostDegraded,
+      phaseUpdatedAt: target.phase === phase && target.phaseUpdatedAt ? target.phaseUpdatedAt : new Date().toISOString(),
+    }]);
     if (target.dispatchId) this.milestones.delete(target.dispatchId);
     this.commit((s, seq) => {
-      s.persistedRecentDispatches = [...this.recentDispatches];
+      s.persistedRecentDispatches = recent;
       return { type: "snapshot_stale", seq };
-    });
+    }, Boolean(target.pendingDispatchAlert || intent));
+    this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
   }
 
   updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi) {
@@ -963,6 +1027,8 @@ export class Store {
     const old = this.value.botTargets[key];
     if (!old) return;
     const next = { ...old, ...patch };
+    if (!isHostDegraded({ ...next, hostDegraded: undefined }) && patch.blockedReason !== old.blockedReason &&
+        Object.hasOwn(patch, "blockedReason") && patch.hostDegraded === undefined) next.hostDegraded = undefined;
     if (next.phase !== old.phase) next.phaseUpdatedAt = new Date().toISOString();
     const milestone = next.phase && ["running", "queued", "blocked_permission", "stalled"].includes(next.phase);
     const seen = this.milestones.get(next.dispatchId ?? key) ?? new Set<string>(old.lastStatusTimelinePhase ? [old.lastStatusTimelinePhase] : []);
@@ -1028,6 +1094,10 @@ export class Store {
       this.updateTarget(serverId, agent.id, { phase: "stalled", pendingPermissionsCount: 0,
         queuedBehindRunning: false, queuedIdleSince: target.queuedIdleSince ?? new Date().toISOString(), blockedReason }, paseo);
       return;
+    } else if (target.phase === "stalled" && isHostDegraded(target) && agent.status === "idle" && !running && !agent.archivedAt) {
+      this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : "accepted",
+        blockedReason: undefined, hostDegraded: undefined, pendingPermissionsCount: 0, queuedBehindRunning: false,
+        queuedIdleSince: target.queuedBehindTurn ? new Date().toISOString() : undefined }, paseo);
     } else if (running || target.phase === "blocked_permission") {
       this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : running ? "running" : "accepted",
         ...(running && !target.queuedBehindTurn ? { startedAt: target.startedAt ?? new Date().toISOString() } : {}),
@@ -1052,7 +1122,7 @@ export class Store {
     }
     if (offline) {
       if (target.blockedReason?.includes("确认不明")) return;
-      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用" }, paseo);
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用", hostDegraded: true }, paseo);
       return;
     }
     if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age >= 45_000) {
@@ -1085,32 +1155,48 @@ export class Store {
   degradeTargets(serverId: string | null, reason: string, paseo?: PaseoApi) {
     for (const target of Object.values(this.value.botTargets)) {
       if (this.hostId(target.serverId) !== this.hostId(serverId) || target.phase === "completed" || target.phase === "failed" || target.blockedReason?.includes("确认不明")) continue;
-      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason }, paseo);
+      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason, hostDegraded: true }, paseo);
     }
   }
-  recordDispatchAlerts(alerts: { dispatchId: string; kind: string; hostKey?: string }[], now: number) {
+  reserveDispatchAlerts(alerts: { dispatchId: string; intent: DispatchAlertIntent }[]) {
+    const byId = new Map(alerts.map(({ dispatchId, intent }) => [dispatchId, intent]));
+    this.patchDispatchAlerts(target => {
+      const intent = byId.get(target.dispatchId ?? "");
+      return intent && !target.alertIntent && (target.alertCount ?? 0) + 1 === intent.level
+        ? { ...target, alertIntent: intent } : target;
+    });
+  }
+
+  recordDispatchAlerts(alerts: { dispatchId: string; intent: DispatchAlertIntent }[], now: number) {
     const byId = new Map(alerts.map(alert => [alert.dispatchId, alert]));
     const patch = (target: BotTrackedTarget) => {
-      const alert = byId.get(target.dispatchId ?? "");
-      if (!alert || (target.alertCount ?? 0) >= 2) return target;
-      return { ...target, alertCount: (target.alertCount ?? 0) + 1, lastAlertAt: new Date(now).toISOString(), lastAlertKind: alert.kind, pendingDispatchAlert: false };
+      const alert = byId.get(target.dispatchId ?? "")?.intent;
+      if (!alert || target.alertIntent?.messageId !== alert.messageId || (target.alertCount ?? 0) >= alert.level) return target;
+      return { ...target, alertCount: alert.level, lastAlertAt: new Date(now).toISOString(), lastAlertKind: alert.kind,
+        pendingDispatchAlert: false, alertIntent: undefined };
     };
-    const recent = this.recentDispatches.map(patch);
+    this.patchDispatchAlerts(patch, (s) => {
+      const cooldown = new Map(Object.entries(s.dispatchHostAlertAt).filter(([, at]) => now - at < 120_000));
+      for (const { intent: { hostKey } } of alerts) if (hostKey) cooldown.set(hostKey, now);
+      s.dispatchHostAlertAt = Object.fromEntries(cooldown);
+    });
+  }
+
+  private patchDispatchAlerts(patch: (target: BotTrackedTarget) => BotTrackedTarget, extra?: (s: State) => void) {
+    const recent = trimDispatchHistory(this.recentDispatches.map(patch));
     this.commit((s, seq) => {
       s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, patch(target)]));
       s.persistedRecentDispatches = recent;
-      const cooldown = new Map(Object.entries(s.dispatchHostAlertAt).filter(([, at]) => now - at < 120_000));
-      for (const { hostKey } of alerts) if (hostKey) cooldown.set(hostKey, now);
-      s.dispatchHostAlertAt = Object.fromEntries(cooldown);
+      extra?.(s);
       return { type: "snapshot_stale", seq };
-    });
+    }, true);
     this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
   }
 
   archiveTarget(serverId: string | null, agentId: string, paseo: PaseoApi) {
     const target = this.getBotTarget(serverId, agentId);
     if (target && target.phase !== "completed" && target.phase !== "failed") {
-      const failed = { ...target, phase: "failed" as const, pendingDispatchAlert: !!this.value.botAgentId && target.notifyBot !== false,
+      const failed = { ...target, phase: "failed" as const, hostDegraded: undefined, pendingDispatchAlert: !!this.value.botAgentId && target.notifyBot !== false && (target.alertCount ?? 0) < 2,
         phaseUpdatedAt: new Date().toISOString(), blockedReason: "目标对话已归档，派发未完成" };
       this.rememberFinished(failed, "failed");
       this.untrackBotTarget(serverId, agentId);

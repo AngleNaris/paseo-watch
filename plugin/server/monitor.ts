@@ -514,7 +514,7 @@ export class Monitor {
     } catch (error) {
       if (new HostReadError(error).kind !== "other") {
         this.store.setLocalLiveCounts(0, this.cachedActive.length, { stale: true });
-        this.store.degradeTargets(null, "本机业务读取超时，运行状态待核对");
+        this.store.degradeTargets(null, "本机业务读取超时，运行状态待核对", paseo);
       }
     } finally {
       this.reconciling = false;

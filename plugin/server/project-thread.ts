@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type BotMessageIndexEntry, type WatchProjectSummarySchema, type WatchProjectThreadItemSchema } from "../shared/contracts";
-import { decodeWatchQuote, quoteSnippet } from "../shared/quote";
+import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet } from "../shared/quote";
 import {
   parseWatchForwardMessage, parseWatchReceiptMessage, parseWatchHandoffMessage, parseWatchQuotedReplyMessage,
   WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_HANDOFF_KIND, WATCH_QUOTED_REPLY_KIND, WATCH_QUOTED_REPLY_VERSION, WATCH_DISPATCH_STATUS_KIND,
@@ -30,30 +30,45 @@ function decodeProjectReply(text: string) {
   } catch { /* Plain user text. */ }
 }
 
-export async function readProjectTimeline(paseo: PaseoApi, botId: string): Promise<TimelineRows> {
+export async function readProjectTimeline(paseo: PaseoApi, botId: string, recentLimit?: number) {
   const ref = paseo.agents.ref(botId);
-  return guardedRead(paseo, `project-thread:${botId}`, async signal => {
-    const options = { projection: "projected", limit: 200, wholeTurns: true } as const;
-    let page = await ref.timeline.refetch({ ...options, direction: "tail" });
-    const epoch = page.epoch;
-    const pages: TimelineRows[] = [];
-    const cursors = new Set<number>();
+  const options = { projection: "projected", limit: recentLimit ?? 200, wholeTurns: true } as const;
+  const pages: TimelineRows[] = [];
+  const cursors = new Set<number>();
+  const until = Date.now() + (recentLimit ? 1500 : 8000);
+  type Page = Awaited<ReturnType<typeof ref.timeline.refetch>>;
+  let cursor: Page["startCursor"] = null;
+  let epoch: Page["epoch"] | undefined;
+  try {
     while (true) {
-      signal.throwIfAborted();
+      const remaining = until - Date.now();
+      if (remaining <= 0) throw new Error("历史读取超时");
+      const anchor = cursor;
+      const page: Page = await guardedRead(paseo, `project-thread:${botId}:${options.limit}:${anchor?.epoch ?? ""}:${anchor?.seq ?? "tail"}`,
+        () => ref.timeline.refetch(anchor ? { ...options, direction: "before", cursor: anchor } : { ...options, direction: "tail" }), remaining);
+      epoch ??= page.epoch;
       if (page.error || page.agentId !== botId || page.epoch !== epoch || page.staleCursor || page.gap) {
-        throw new Error("观星 Bot 时间线暂不完整，请刷新后重试");
+        throw new Error("历史游标已失效或存在缺口");
       }
       pages.push(page.entries);
-      if (!page.hasOlder) return pages.reverse().flat();
-      const cursor = page.startCursor;
-      if (!cursor || cursors.has(cursor.seq)) throw new Error("观星 Bot 时间线无法继续分页");
+      if (recentLimit || !page.hasOlder) return { rows: pages.reverse().flat(), partialReason: undefined };
+      cursor = page.startCursor;
+      if (!cursor || cursors.has(cursor.seq)) throw new Error("历史时间线无法继续分页");
       cursors.add(cursor.seq);
-      page = await ref.timeline.refetch({ ...options, direction: "before", cursor });
     }
-  }, 8000);
+  } catch {
+    return { rows: pages.reverse().flat(), partialReason: "观星 Bot 历史暂不完整，请刷新后重试" };
+  }
+}
+
+export function timelineHasSentMessage(rows: TimelineRows, messageId: string) {
+  return rows.some(({ item }) => item.type === "user_message" &&
+    (item.clientMessageId === messageId || item.messageId === messageId));
 }
 
 export function projectTimeline(store: Store, botId: string, rows: TimelineRows, outgoing: ReadonlyMap<string, BotMessageIndexEntry> = new Map()) {
+  const verified = Boolean(botId && store.state.botAgentId === botId);
+  if (!verified) rows = [];
   const projects = new Map<string, Project>();
   const noteProject = (value: unknown, at: string) => {
     const data = record(value);
@@ -76,7 +91,9 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
     return key;
   };
   const dispatches = new Map(store.dispatches().map(item => [item.dispatchId, item]));
-  const known = new Map(store.state.botMessageIndex.map(item => [item.messageId, item]));
+  const known = new Map(store.state.botMessageIndex.filter(item => isWatchBotQuoteSource(item, botId))
+    .map(item => [item.messageId, item]));
+  const trustedCards = new Set([WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_DISPATCH_STATUS_KIND, WATCH_HANDOFF_KIND]);
   const turns = new Map<string, Set<string>>();
   const timeline: ThreadItem[] = [];
   for (const row of rows) {
@@ -100,22 +117,18 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
         : item.messageId ?? `${botId}:${row.seqStart}`;
       if (!messageId || messageId.endsWith(":undefined")) continue;
       const previous = outgoing.get(messageId) ?? known.get(messageId);
-      const projectReply = item.type === "user_message" ? decodeProjectReply(item.text) : undefined;
-      note(projectReply);
+      const envelope = previous?.watchEnvelope;
+      const projectReply = envelope === "project" && item.type === "user_message" ? decodeProjectReply(item.text) : undefined;
       const text = projectReply?.text ?? (item.type === "plugin" ? "" : item.text);
       let card = item.type === "plugin" ? { kind: item.kind, version: item.version, data: item.data as unknown } : undefined;
-      const quote = item.type === "user_message" ? decodeWatchQuote(text) : null;
+      const quote = item.type === "user_message" && envelope === "quote" ? decodeWatchQuote(text) : null;
       const role = item.type === "plugin" ? "card" : item.type === "user_message" ? "user" : "assistant";
       let preview = text;
-      if (item.type === "user_message") {
+      if (item.type === "user_message" && envelope === "notice") {
         const forward = parseWatchForwardMessage(text);
         const receipt = parseWatchReceiptMessage(text);
         const handoff = parseWatchHandoffMessage(text);
-        if (quote) {
-          note(quote.quoteRef);
-          preview = quote.replyText;
-          card = { kind: WATCH_QUOTED_REPLY_KIND, version: WATCH_QUOTED_REPLY_VERSION, data: parseWatchQuotedReplyMessage(text) };
-        } else if (forward || receipt || handoff) {
+        if (forward || receipt || handoff) {
           note(forward ?? receipt ?? handoff);
           preview = forward?.body ?? receipt?.message ?? handoff!.userText;
           card = { kind: forward ? WATCH_FORWARD_KIND : receipt ? WATCH_RECEIPT_KIND : WATCH_HANDOFF_KIND, version: 1, data: forward ?? receipt ?? handoff };
@@ -129,17 +142,22 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
           } catch { /* Not a structured dispatch alert. */ }
         }
       }
+      if (quote && previous?.quoteRef) {
+        preview = quote.replyText;
+        card = { kind: WATCH_QUOTED_REPLY_KIND, version: WATCH_QUOTED_REPLY_VERSION, data: parseWatchQuotedReplyMessage(text) };
+      }
       if (item.type === "plugin") {
         const data = record(item.data);
-        if ([WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_DISPATCH_STATUS_KIND, WATCH_HANDOFF_KIND].includes(item.kind)) note(data);
+        if (item.pluginId === (process.env.PASEO_PLUGIN_ID?.trim() || "paseo-watch") && trustedCards.has(item.kind)) note(data);
         preview = optionalString(data.summary, 48_000) ?? optionalString(data.body, 48_000) ?? optionalString(data.message, 48_000) ?? "";
       }
-      const decision = store.state.decisions.find(entry => entry.sourceMessageId === messageId);
+      const decision = item.type === "assistant_message" ? store.state.decisions.find(entry =>
+        entry.sourceBotId === botId && entry.sourceMessageId === messageId) : undefined;
       note(decision);
       for (const key of previous?.projectKeys ?? []) note({ projectKey: key });
       timeline.push({
-        messageId, turnId, role: card && !quote ? "card" : role, text, card, projectKeys: [...keys],
-        quoteRef: quote?.quoteRef ?? previous?.quoteRef, decisionId: quote?.quoteRef.decisionId ?? decision?.id,
+        messageId, watchBotId: botId, watchEnvelope: envelope, turnId, role: card && !quote ? "card" : role, text, card, projectKeys: [...keys],
+        quoteRef: previous?.quoteRef, decisionId: previous?.quoteRef?.decisionId ?? decision?.id,
         snippetPreview: quoteSnippet(preview), createdAt: at,
       });
     }
@@ -148,6 +166,9 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       keys.forEach(key => set.add(key));
       turns.set(turnId, set);
     }
+  }
+  for (const item of known.values()) if (!item.watchPending) {
+    for (const key of item.projectKeys) noteProject({ projectKey: key }, item.createdAt);
   }
   for (const item of timeline) {
     if (item.turnId) item.projectKeys = [...new Set([...item.projectKeys, ...(turns.get(item.turnId) ?? [])])];
@@ -159,24 +180,42 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
   for (const target of dispatches.values()) noteProject(target, target.phaseUpdatedAt ?? target.dispatchedAt);
   for (const decision of store.state.decisions) {
     const key = noteProject(decision, decision.resolvedAt ?? decision.createdAt);
-    if (key && decision.status === "open") projects.get(key)!.openDecisions++;
+    if (key && (decision.status === "open" || decision.status === "resolving")) projects.get(key)!.openDecisions++;
   }
   const index = timeline.slice(-600).map(({ text: _text, card: _card, ...item }): BotMessageIndexEntry => item);
   return { timeline, index, projects: [...projects.values()].sort((a, b) =>
     b.lastActivityAt.localeCompare(a.lastActivityAt) || a.projectKey.localeCompare(b.projectKey)) };
 }
 
-export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset: number; limit: number }) {
+export function bindDecisionSources(store: Store, botId: string, rows: TimelineRows) {
+  if (store.state.botAgentId !== botId) return;
+  for (const decision of store.state.decisions) {
+    if (decision.sourceMessageId || decision.sourceBotId !== botId || !decision.sourceTurnId) continue;
+    const row = rows.findLast(row => row.turnId === decision.sourceTurnId && row.item.type === "assistant_message");
+    if (row?.item.type !== "assistant_message") continue;
+    const messageId = row.item.messageId ?? (row.seqStart != null ? `${botId}:${row.seqStart}` : undefined);
+    if (messageId) store.bindDecisionSource(decision.id, messageId);
+  }
+}
+
+export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string }) {
   const botId = store.state.botAgentId;
-  const rows = botId ? await readProjectTimeline(paseo, botId) : [];
+  const listOnly = !input.projectKey && !input.beforeMessageId && !input.offset && input.limit <= 1;
+  const result = botId && !listOnly ? await readProjectTimeline(paseo, botId) : { rows: [], partialReason: undefined };
   if (store.state.botAgentId !== botId) throw new Error("观星 Bot 已变更，请刷新");
-  const { timeline, index, projects } = projectTimeline(store, botId ?? "", rows);
-  store.indexBotMessages(index);
+  if (botId) bindDecisionSources(store, botId, result.rows);
+  const { timeline, index, projects } = projectTimeline(store, botId ?? "", result.rows);
+  store.indexBotMessages(index, false, false);
   const matches = input.projectKey ? timeline.filter(item => item.projectKeys.includes(input.projectKey!)) : timeline;
-  const end = Math.max(0, matches.length - input.offset);
+  const offset = input.beforeMessageId ? 0 : input.offset ?? 0;
+  const anchor = input.beforeMessageId ? matches.findIndex(item => item.messageId === input.beforeMessageId) : undefined;
+  const end = anchor === undefined ? Math.max(0, matches.length - offset) : Math.max(0, anchor);
   const items = matches.slice(Math.max(0, end - input.limit), end);
-  const nextOffset = input.offset + items.length;
-  return { ok: true, items, projects, totalCount: matches.length, hasMore: nextOffset < matches.length,
-    nextOffset: nextOffset < matches.length ? nextOffset : undefined,
-    decisions: store.state.decisions.filter(item => item.status === "open" && (!input.projectKey || item.projectKey === input.projectKey)) };
+  const hasMore = end > items.length;
+  const partialReason = result.partialReason ?? (anchor === -1 ? "历史分页锚点不再可用，请刷新" : undefined);
+  return { ok: true, items, projects, totalCount: matches.length, hasMore, watchBotId: botId ?? undefined,
+    partial: partialReason ? true : undefined, partialReason,
+    nextOffset: hasMore && !input.beforeMessageId ? offset + items.length : undefined,
+    nextBeforeMessageId: hasMore ? items[0]?.messageId : undefined,
+    decisions: store.state.decisions.filter(item => (item.status === "open" || item.status === "resolving") && (!input.projectKey || item.projectKey === input.projectKey)) };
 }

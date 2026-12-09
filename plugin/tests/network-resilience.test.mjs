@@ -123,9 +123,12 @@ test("synthetic timeout cannot stack reads and cancels any subsequent pages", as
 test("business read failure degrades tracked running work on both local and remote hosts",async t=>{
   const f=fixture(t),local=api([agent("a",{status:"running"})]);
   f.store.trackBotTarget({agentId:"a",agentTitle:"a",phase:"running"});
+  const wakes = [];
+  f.store.setTargetStalledHandler((paseo, target) => { wakes.push([paseo, target.agentId]); });
   f.store.setLocalLiveCounts(1,1);
   local.agents.list=async()=>{throw Object.assign(Error("daemon timed out"),{code:"DAEMON_REQUEST_TIMEOUT"});};
   await f.monitor.reconcile(local);assert.equal(f.store.getBotTarget(null,"a").phase,"stalled");
+  assert.deepEqual(wakes, [[local, "a"]]);
   assert.equal(f.store.counts().hosts.find(h=>h.serverId==="self").stale,true);
   assert.equal(f.store.counts().running,0);
   const peer=api();peer.agents.list=local.agents.list;

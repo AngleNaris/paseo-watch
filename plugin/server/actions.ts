@@ -278,7 +278,8 @@ export class Actions {
             agentTitle: agent.title || input.agentId, messageId, dispatchId, notifyBot: false, actionKind: "reply", phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
           throw Object.assign(new Error(`消息确认不明（${messageId}），请核对原对话，勿重复派发`), { code: "ACK_UNCERTAIN" });
         }
-        if (trackedAfterSend) this.store.rememberFinished(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend, "failed", String(sendErr));
+        if (trackedAfterSend) this.store.rememberFinished({ ...(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend),
+          pendingDispatchAlert: Boolean(sourceAgentId) }, "failed", String(sendErr));
         if (this.store.getBotTarget(serverId, input.agentId)?.dispatchId === trackedAfterSend?.dispatchId) {
           this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
         }

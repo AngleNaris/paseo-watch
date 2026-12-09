@@ -7,7 +7,7 @@ import { attentionKey, offerAttention, recordAttention, type BotForwardCallback 
 import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 export type { BotForwardCallback } from "./attention";
 import { runningConversationIds } from "./activity";
-import { Store, errorText, type HostLiveSnapshot } from "./store";
+import { Store, errorText, isHostDegraded, type HostLiveSnapshot } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
 import { guardedRead, hasExpiredRead, NetworkBudget } from "./network";
 import { backoff } from "../shared/network";
@@ -488,6 +488,25 @@ export class RemoteHostWatcher {
     this.discoveries.set(serverId, discovery);
     discovery.updateActive(entries);
     const operationGeneration = this.operationGenerations.get(serverId);
+    const byId = new Map(entries.map(agent => [agent.id, agent]));
+    const missing = [];
+    for (const target of Object.values(this.store.state.botTargets)) {
+      if (this.store.hostId(target.serverId) !== serverId) continue;
+      const agent = byId.get(target.agentId);
+      if (agent) this.store.observeTarget(localPaseo, serverId, agent);
+      else if (target.phase === "stalled" && isHostDegraded(target)) missing.push(target);
+      else this.store.stallTarget(serverId, target.agentId, localPaseo, false, true);
+    }
+    // Idle tracked agents may have fallen outside the active page. Check a bounded number
+    // without holding up the successful core snapshot or optional discovery.
+    for (const target of missing.slice(0, 4)) {
+      const ref = remoteApi.agents.ref(target.agentId);
+      void guardedRead(remoteApi, `recover-target:${target.agentId}`, () => ref.refresh(), 1500, signal).then(result => {
+        const live = this.store.getBotTarget(serverId, target.agentId);
+        if (!isStale() && operationGeneration === this.operationGenerations.get(serverId) && live === target && result?.agent?.id === target.agentId)
+          this.store.observeTarget(localPaseo, serverId, result.agent);
+      }).catch(() => {});
+    }
     const release = await this.auxiliaryBudget.acquire(signal).catch(() => null);
     if (!release) return activeSample;
     try {
@@ -535,13 +554,6 @@ export class RemoteHostWatcher {
     }
     const transportStale = isStale;
     isStale = () => transportStale() || !isCurrent();
-    for (const target of Object.values(this.store.state.botTargets)) {
-      if (this.store.hostId(target.serverId) !== serverId) continue;
-      const agent = entries.find(a => a.id === target.agentId);
-      if (agent) this.store.observeTarget(localPaseo, serverId, agent);
-      else this.store.stallTarget(serverId, target.agentId, localPaseo, false, true);
-    }
-
     const hostLastSeen = this.store.hostLastSeen(serverId);
     const firstSeed = !hostLastSeen;
     const runningIds = runningConversationIds(entries, serverId);

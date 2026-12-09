@@ -494,7 +494,10 @@ const decisionFields = {
 };
 export const WatchDecisionRecordSchema = z.object({
   ...decisionFields, id: identifier, options: options.default([]),
-  status: z.enum(["open", "resolved", "superseded", "dismissed"]).default("open"),
+  status: z.enum(["open", "resolving", "resolved", "superseded", "dismissed"]).default("open"),
+  sourceBotId: identifier.optional(), sourceTurnId: identifier.optional(),
+  answerIntent: z.object({ botId: identifier, messageId: identifier, optionId: identifier.optional(),
+    replyText: z.string().optional(), text: z.string(), quoteRef: QuoteRefSchema }).optional(),
   createdAt: z.string(), resolvedAt: z.string().optional(), resolutionNote: z.string().max(1200).optional(),
 });
 export type WatchDecisionRecord = z.infer<typeof WatchDecisionRecordSchema>;
@@ -507,6 +510,7 @@ export const ResolveDecisionSchema = z.strictObject({
   resolutionNote: z.string().trim().max(1200).optional(),
 });
 export const BotMessageIndexEntrySchema = z.object({
+  watchBotId: identifier.optional(), watchEnvelope: z.enum(["project", "quote", "notice"]).optional(), watchPending: z.boolean().optional(),
   messageId: identifier, turnId: identifier.optional(), role: QuoteRoleSchema,
   projectKeys: z.array(projectKey).default([]), quoteRef: QuoteRefSchema.optional(),
   decisionId: identifier.optional(), snippetPreview: z.string().max(640).default(""), createdAt: z.string(),
@@ -522,11 +526,12 @@ export const WatchProjectSummarySchema = z.object({
 });
 export const getProjectThreadRpc = defineRpc({
   name: "watch.get-project-thread",
-  input: z.object({ projectKey: projectKey.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0) }),
+  input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0) }),
   output: z.object({ ok: z.boolean(), error: z.string().optional(),
     projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
     items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(),
-    hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional() }),
+    hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional(), nextBeforeMessageId: identifier.optional(),
+    partial: z.boolean().optional(), partialReason: z.string().optional(), watchBotId: identifier.optional() }),
 });
 export const sendBotReplyRpc = defineRpc({
   name: "watch.send-bot-reply",
