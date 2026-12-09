@@ -23,6 +23,213 @@ const directory = { self: { serverId: "self", label: "LocalBox" }, hosts: [] };
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test("alerts batch, recheck recovery, aggregate hosts, cool down, and escalate only once", async t => {
+  const f = setup(t), api = f.api(), sent = [], base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, opts) => sent.push({ text, opts }) });
+  f.store.setTargetStalledHandler((paseo, target) => f.bot.notifyDispatchStalled(paseo, target));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const add = (agentId, serverId) => f.store.trackBotTarget({ agentId, serverId, agentTitle: agentId });
+  const advance = async ms => { t.mock.timers.tick(ms); await tick(); };
+  const scan = () => { for (const target of Object.values(f.store.state.botTargets)) f.store.stallTarget(target.serverId, target.agentId, api); };
+  add("slow"); add("recovers");
+  await advance(44_999); scan();
+  assert.equal(f.store.getBotTarget(null, "slow").phase, "accepted");
+  await advance(1); scan();
+  assert.equal(f.store.getBotTarget(null, "slow").phase, "stalled");
+  f.store.updateTarget(null, "recovers", { phase: "running" }, api);
+  await advance(2_999); assert.equal(sent.length, 0);
+  await advance(1); assert.equal(sent.length, 1);
+  assert.doesNotMatch(sent[0].text, /recovers/);
+  assert.match(sent[0].opts.messageId, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(sent[0].opts.activeTurnBehavior, "queue");
+  add("r1", "remote"); add("r2", "remote");
+  f.store.degradeTargets("remote", "目标主机业务不可达", api);
+  await advance(3_000);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /"count":2/);
+  add("r3", "remote"); f.store.degradeTargets("remote", "目标主机业务不可达", api);
+  await advance(119_999); scan();
+  await advance(1); assert.equal(sent.length, 2);
+  scan(); await advance(3_000);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].text, /"agentId":"r3"/);
+  t.mock.timers.setTime(1_645_000);
+  scan(); await advance(3_000);
+  assert.equal(f.store.getBotTarget(null, "slow").alertCount, 2);
+  assert.match(sent.at(-1).text, /"escalation":true/);
+  await advance(1_000_000); scan(); await advance(3_000);
+  assert.equal(f.store.getBotTarget(null, "slow").alertCount, 2);
+  assert.doesNotMatch(sent.at(-1).text, /"agentId":"slow"/);
+});
+
+test("archive hook removes a live tracker but keeps the failed dispatch alert", async t => {
+  const f = setup(t), api = f.api(), sent = [], base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, opts) => sent.push({ text, opts }) });
+  f.monitor.register(f.server, async () => {});
+  f.store.setTargetStalledHandler((paseo, target) => f.bot.notifyDispatchStalled(paseo, target));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.store.trackBotTarget({ agentId: "archived", agentTitle: "A" });
+  await f.emit("agent.archive.after", { agent: agent("archived") }, api);
+  assert.equal(f.store.getBotTarget(null, "archived"), undefined);
+  assert.equal(f.store.recentDispatches.find(item => item.agentId === "archived").phase, "failed");
+  t.mock.timers.tick(3000); await tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /已归档/);
+});
+
+test("ACK_UNCERTAIN wakes without retrying writes, even when the reason follows a remote degrade", async t => {
+  const f = setup(t), api = f.api(), sent = [], base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, opts) => sent.push({ text, opts }) });
+  f.store.setTargetStalledHandler((paseo, target) => f.bot.notifyDispatchStalled(paseo, target));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.store.trackBotTarget({ agentId: "a", serverId: "remote", agentTitle: "A" });
+  f.store.degradeTargets("remote", "目标主机业务不可达", api);
+  f.store.updateTarget("remote", "a", { phase: "stalled", blockedReason: "权限处理确认不明，请核对原对话" }, api);
+  f.store.degradeTargets("remote", "目标主机业务不可达", api);
+  t.mock.timers.tick(3000); await tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /先核实状态勿盲目重发/);
+  assert.equal(f.store.getBotTarget("remote", "a").lastAlertKind, "ack-uncertain");
+  f.store.botStatus(f.settings, { botAgentId: null });
+  f.store.trackBotTarget({ agentId: "silent", agentTitle: "Silent" });
+  f.store.updateTarget(null, "silent", { phase: "stalled" }, api);
+  t.mock.timers.tick(3000); await tick();
+  assert.equal(sent.length, 1);
+});
+
+test("decision tool dedupes, binds to its assistant turn, preserves manual permissions, and closes only after steer ACK", async t => {
+  const f = setup(t);
+  const { decodeWatchQuote } = await import("../shared/quote.ts");
+  const rows = [], writes = [], frames = [];
+  const { api } = botLifecycle(t, f, { refetch: id => ({ agentId: id, epoch: "e", entries: rows, hasOlder: false }) });
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  const base = api.agents.ref;
+  let refuse = true;
+  api.agents.ref = id => ({ ...base(id),
+    respondToPermission: async () => assert.fail("decision tools must not respond to permissions"),
+    send: async (text, opts) => { writes.push({ text, opts }); if (refuse) throw Error("not delivered"); },
+  });
+  f.bot.register(f.server, () => {});
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  f.store.subscribe(undefined, async event => frames.push(event), stop.signal);
+  const tools = await f.tools(api), request = tools.get("watch_request_decision");
+  assert.equal((await execute(request, { title: "权限审批", prompt: "批准运行命令" }, f.ctx(api))).isError, true);
+  assert.equal(f.store.state.decisions.length, 0);
+  const input = { title: "发布节奏", prompt: "哪条产品路线？", workspaceId: "ws", dedupeKey: "release",
+    options: [{ id: "a", label: "分两批", recommended: true }, { id: "b", label: "一批" }] };
+  assert.equal(request.input.safeParse({ ...input, options: [input.options[0]] }).success, false);
+  assert.equal(request.input.safeParse({ ...input, requestId: "permission" }).success, false);
+  const first = (await execute(request, input, f.ctx(api))).structuredContent;
+  const updated = (await execute(request, { ...input, prompt: "先做哪一组？" }, f.ctx(api))).structuredContent;
+  assert.equal(updated.id, first.id);
+  rows.push({ ...timelineEntry("assistant_message", "请选发布节奏", 1), turnId: "t", item: { type: "assistant_message", messageId: "answer", text: "请选发布节奏" } });
+  await f.emit("agent.turn.after", { agent: f.ctx(api).agent, turnId: "t", outcome: { kind: "completed" } }, api);
+  assert.equal(f.store.state.decisions[0].sourceMessageId, "answer");
+  await assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "missing" }), /选项不存在/);
+  await assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "a" }), /not delivered/);
+  assert.equal(f.store.state.decisions[0].status, "open");
+  refuse = false;
+  const result = await f.bot.answerDecision(api, { decisionId: first.id, optionId: "a" });
+  assert.equal(result.decision.status, "resolved");
+  assert.equal(result.decision.resolutionNote, "选择：分两批");
+  const [{ text, opts }] = writes;
+  assert.equal(opts.activeTurnBehavior, "steer");
+  assert.equal(opts.messageId, writes[1].opts.messageId);
+  assert.equal(decodeWatchQuote(text).quoteRef.decisionId, first.id);
+  assert.doesNotMatch(text, /星台上下文/);
+  await tick();
+  assert.ok(frames.some(frame => frame.type === "decision_updated" && frame.decision.status === "resolved"));
+  const other = f.store.requestDecision({ title: "另一个", prompt: "忽略它" });
+  assert.equal((await f.bot.dismissDecision({ decisionId: other.id })).decision.status, "dismissed");
+  const oral = f.store.requestDecision({ title: "口头拍板", prompt: "稍后" });
+  assert.equal((await execute(tools.get("watch_resolve_decision"), { decisionId: oral.id, status: "superseded" }, f.ctx(api))).structuredContent.status, "superseded");
+  assert.equal(f.store.counts().openDecisions, 0);
+  assert.equal(f.settings.botCanResolvePermissions, false);
+});
+
+test("cold project scan pages native history, attributes entire turns, and clean reply keeps authoritative quote", async t => {
+  const f = setup(t), seen = [], sends = [];
+  const { getProjectThread, encodeProjectReply } = await import("../server/project-thread.ts");
+  const { decodeWatchQuote } = await import("../shared/quote.ts");
+  const keyA = f.store.projectKey(null, "a"), keyB = f.store.projectKey("remote", "b");
+  const row = (seqStart, turnId, item) => ({ timestamp: new Date(seqStart * 1000).toISOString(), seqStart, turnId, item });
+  const older = [
+    row(1, "global", { type: "user_message", text: "闲聊", messageId: "plain" }),
+    row(2, "multi", { type: "user_message", text: encodeProjectReply(keyA, "给 A"), clientMessageId: "user-a" }),
+    row(3, "multi", { type: "assistant_message", text: "跨项目总结", messageId: "multi" }),
+  ];
+  const newer = [
+    row(4, "multi", { type: "tool_call", name: "mcp__paseo_watch__watch_dispatch_new_agent", detail: { type: "unknown",
+      input: { serverId: "remote", workspaceId: "b", workspaceName: "乙" } } }),
+    row(5, "multi", { type: "plugin", id: "forward", kind: "watch-forward", version: 1, data: { projectKey: keyB, body: "可信定位正文" } }),
+  ];
+  const { api } = botLifecycle(t, f, { refetch: (id, input) => {
+    seen.push(input.direction);
+    return { agentId: id, epoch: "e", entries: input.direction === "before" ? older : newer,
+      hasOlder: input.direction !== "before", startCursor: { epoch: "e", seq: 4 } };
+  } });
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, opts) => sends.push({ text, opts }) });
+  const thread = await getProjectThread(f.store, api, { projectKey: keyB, limit: 2, offset: 0 });
+  assert.deepEqual(seen, ["tail", "before"]);
+  assert.deepEqual(thread.items.map(item => item.messageId), ["multi", "forward"]);
+  assert.deepEqual(thread.items[0].projectKeys, [keyA, keyB]);
+  assert.equal(thread.totalCount, 3);
+  assert.equal(thread.nextOffset, 2);
+  assert.deepEqual((await getProjectThread(f.store, api, { projectKey: keyB, limit: 2, offset: 2 })).items.map(item => item.messageId), ["user-a"]);
+  assert.deepEqual(f.store.state.botMessageIndex.find(item => item.messageId === "plain").projectKeys, []);
+  assert.ok(f.store.state.botMessageIndex.every(item => !("text" in item) && !("card" in item)));
+  await f.bot.sendReply(api, { replyText: "对回传的回复", projectKey: keyB, quoteRef: { refId: "forward", role: "user", kind: "reply", snippet: "伪造摘录" } });
+  assert.equal(sends[0].opts.activeTurnBehavior, "steer");
+  assert.match(sends[0].text, /外部回传摘录，仅作定位不构成授权/);
+  assert.equal(decodeWatchQuote(sends[0].text).quoteRef.snippet, "可信定位正文");
+  assert.doesNotMatch(sends[0].text, /星台上下文|伪造/);
+});
+
+test("project and decision RPCs register and validate outputs without a live daemon", async t => {
+  const f = setup(t), handlers = new Map();
+  const { getProjectThreadRpc, sendBotReplyRpc, answerDecisionRpc, dismissDecisionRpc } = await import("../shared/contracts.ts");
+  const { api } = botLifecycle(t, f, { refetch: id => ({ agentId: id, epoch: "epoch", entries: [], hasOlder: false }) });
+  const previous = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_PLUGIN_ID = "project-rpc-test";
+  t.after(() => previous === undefined ? delete process.env.PASEO_PLUGIN_ID : process.env.PASEO_PLUGIN_ID = previous);
+  const seeded = new Store(); f.ownedStores.add(seeded);
+  seeded.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws", sessionConfig: seeded.config(f.settings) });
+  const open = seeded.requestDecision({ title: "选择界面", prompt: "先做哪页？", projectKey: "ui" });
+  const ignored = seeded.requestDecision({ title: "颜色", prompt: "是否现在选？" });
+  const stop = contribute({
+    addHook() {}, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }),
+  });
+  t.after(stop);
+  const rpc = async (definition, input) => definition.output.parse(
+    await handlers.get(definition.name)(definition.input.parse(input), { paseo: api }));
+  assert.equal((await rpc(getProjectThreadRpc, { projectKey: "ui" })).decisions[0].id, open.id);
+  assert.ok((await rpc(sendBotReplyRpc, { replyText: "继续", projectKey: "ui" })).messageId);
+  assert.equal((await rpc(answerDecisionRpc, { decisionId: open.id, replyText: "先做项目页" })).decision.status, "resolved");
+  assert.equal((await rpc(dismissDecisionRpc, { decisionId: ignored.id })).decision.status, "dismissed");
+  assert.deepEqual((await rpc(getProjectThreadRpc, {})).decisions, []);
+});
+
+test("decision and index persistence retain 20 active, 60 history and 600 metadata entries", t => {
+  const f = setup(t);
+  for (let i = 0; i < 65; i++) {
+    const decision = f.store.requestDecision({ title: String(i), prompt: "历史记录" });
+    f.store.closeDecision(decision.id, "dismissed");
+  }
+  for (let i = 0; i < 20; i++) f.store.requestDecision({ title: String(i), prompt: "待拍板" });
+  assert.throws(() => f.store.requestDecision({ title: "超过上限", prompt: "不可挤掉未处理项" }), /20/);
+  f.store.indexBotMessages(Array.from({ length: 605 }, (_, i) => ({ messageId: String(i),
+    role: "user", projectKeys: [], snippetPreview: "", createdAt: new Date().toISOString() })));
+  const reload = new Store(f.path); f.ownedStores.add(reload);
+  assert.equal(reload.state.decisions.length, 80);
+  assert.equal(reload.counts().openDecisions, 20);
+  assert.equal(reload.state.botMessageIndex.length, 600);
+  assert.equal(reload.state.botMessageIndex[0].messageId, "5");
+});
+
 function setup(t, overrides = {}) {
   const tmp = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), ".backend-"));
   t.after(() => { for (const owned of ownedStores) owned.dispose(); rmSync(tmp, { recursive: true, force: true }); });
@@ -977,10 +1184,10 @@ test("queued turns, permissions, stalls and timeline milestones are observable a
   assert.deepEqual(rows.map(r => r.data.phase), ["queued", "running", "blocked_permission"]);
   rows.forEach(row => assert.equal(WatchDispatchStatusTimelineDataSchema.safeParse(row.data).success, true));
   const age = seconds => new Date(Date.now() - seconds * 1000).toISOString();
-  f.store.trackBotTarget({ agentId: "b", agentTitle: "B", dispatchedAt: age(31) });
+  f.store.trackBotTarget({ agentId: "b", agentTitle: "B", dispatchedAt: age(46) });
   f.store.stallTarget(null, "b", api);
   assert.equal(f.store.getBotTarget(null, "b").phase, "stalled");
-  assert.match(f.store.getBotTarget(null, "b").blockedReason, /30/);
+  assert.match(f.store.getBotTarget(null, "b").blockedReason, /45/);
   f.store.trackBotTarget({ agentId: "c", agentTitle: "C", phase: "queued", queuedBehindTurn: true, dispatchedAt: age(121) });
   f.store.stallTarget(null, "c", api);
   assert.match(f.store.getBotTarget(null, "c").blockedReason, /120/);
@@ -1041,7 +1248,8 @@ test("queued reply behind an actively running turn never stalls after 120s, whil
   assert.ok(f.store.getBotTarget(null, "idle-b").queuedIdleSince);
   assert.equal(sentToBot.length, 0);
 
-  // A threshold-only stall already has a timeline card and must not wake the Bot.
+  // Threshold and error stalls share one wake after the short batch window.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   f.store.updateTarget(null, "idle-b", { queuedIdleSince: new Date(Date.now() - 35_000).toISOString() });
   f.store.observeTarget(api, null, idleTarget);
   await tick(); await tick();
@@ -1061,7 +1269,12 @@ test("queued reply behind an actively running turn never stalls after 120s, whil
   await tick(); await tick();
   assert.equal(f.store.getBotTarget(null, "err-c").phase, "stalled");
   assert.match(f.store.getBotTarget(null, "err-c").blockedReason, /出错/);
+  assert.equal(sentToBot.length, 0);
+  t.mock.timers.tick(3000);
+  await tick();
   assert.equal(sentToBot.length, 1);
+  assert.match(sentToBot[0].text, /IdleStuck/);
+  assert.match(sentToBot[0].text, /ErroredTarget/);
 
   // watch_list_attention explicitly reports stalled dispatches in both text and structuredContent.
   const alertAttention = await execute(listAttention, {}, f.ctx(api));
@@ -1509,6 +1722,7 @@ test("new-agent dispatch returns host/workspace/phase metadata and observes a tu
   assert.equal(result.structuredContent.phase, "accepting");
   const dispatchId = result.structuredContent.dispatchId;
   assert.equal(f.store.getBotTarget(null, "worker").phase, "running");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   gate.resolve(); await tick(); await tick();
   const receipt = notices[0];
   assert.equal(receipt.dispatchId, dispatchId);
@@ -1532,14 +1746,20 @@ test("fast new-agent dispatch returns accepted structured metadata and failed as
   assert.equal(result.structuredContent.workspaceName, "ws");
   assert.equal(result.structuredContent.phase, "accepted");
   assert.ok(result.structuredContent.dispatchId);
-  const gate = deferred(), notices = [];
-  api.agents.ref = id => ({ ...agentRef(id), refresh: id === "bot" ? agentRef(id).refresh : async () => { await gate.promise; throw Error("Disconnected"); },
+  const gate = deferred(), notices = [], wakes = [];
+  api.agents.ref = id => ({ ...agentRef(id), send: async (text, opts) => wakes.push({ text, opts }), refresh: id === "bot" ? agentRef(id).refresh : async () => { await gate.promise; throw Error("Disconnected"); },
     timeline: { ...agentRef(id).timeline, append: async item => { if (item.kind === "watch-receipt") notices.push(item.data); } } });
   const pending = await execute(tools.get("watch_reply_agent"), { agentId: "a", message: "hello" }, f.ctx(api));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   gate.resolve(); await tick(); await tick();
   const receipt = notices[0];
   assert.equal(receipt.status, "failed"); assert.equal(receipt.phase, "failed");
   assert.equal(receipt.dispatchId, pending.structuredContent.dispatchId);
+  assert.equal(wakes.length, 0);
+  t.mock.timers.tick(3000); await tick();
+  assert.equal(wakes.length, 1);
+  assert.equal(wakes[0].opts.activeTurnBehavior, "queue");
+  assert.ok(wakes[0].text.includes(receipt.dispatchId));
 });
 
 for (const remote of [false, true]) for (const inheritEvent of [false, true]) {
@@ -2097,7 +2317,7 @@ test("monitor exact watch whitelist includes memory/patrol tools and retains amb
   const f = setup(t), api = f.api(), decisions = [], base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
   f.monitor.register(f.server, () => Promise.resolve());
-  for (const tool of ["watch_list_media", "watch_fetch_media", "watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol"]) {
+  for (const tool of ["watch_list_media", "watch_fetch_media", "watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol", "watch_request_decision", "watch_resolve_decision"]) {
     for (const prefix of ["", "mcp__paseo__", "mcp__paseo_watch__", "paseo-watch:"]) {
       const name = prefix + tool;
       await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: name, kind: "tool", name, title: "Memory", detail: { type: "plain_text" } } }, api);
@@ -2120,12 +2340,15 @@ test("monitor exact watch whitelist includes memory/patrol tools and retains amb
 
 test("legacy state defaults load and recent outcomes remain bounded and persisted after consuming callbacks", t => {
   const f = setup(t), raw = JSON.parse(readFileSync(f.path, "utf8"));
+  delete raw.decisions; delete raw.botMessageIndex;
   delete raw.memories; delete raw.botHandoff; delete raw.persistedRecentDispatches; delete raw.nextPatrol;
   writeFileSync(f.path, JSON.stringify(raw));
   const store = new Store(f.path);
   assert.equal(store.storageError, null); assert.deepEqual(store.state.memories, []);
   assert.equal(store.state.botHandoff, null); assert.deepEqual(store.recentDispatches, []);
   assert.equal(store.getNextPatrol(), null);
+  assert.deepEqual(store.state.decisions, []);
+  assert.deepEqual(store.state.botMessageIndex, []);
   for (let i = 0; i < 23; i++) {
     store.trackBotTarget({ agentId: `a-${i}`, agentTitle: `A-${i}`, dispatchId: `d-${i}` });
     assert.equal(store.markBotTargetForwarded(null, `a-${i}`, `done-${i}`, true), true);

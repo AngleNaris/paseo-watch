@@ -98,7 +98,7 @@ test("slow host publishes healthy peers before its deadline; timeout aging runs 
   const stalled = deferred(), slow = api(), healthy = api([agent("working", { status: "running" })]);
   slow.agents.list = () => stalled.promise;
   const local = api([], [host("slow"),host("healthy")]); local.hosts.client = async sid => sid === "slow" ? slow : healthy;
-  const target = f.store.trackBotTarget({ serverId: "slow", agentId: "old", agentTitle: "old", phase: "accepted", dispatchedAt: new Date(Date.now()-31_000).toISOString() });
+  const target = f.store.trackBotTarget({ serverId: "slow", agentId: "old", agentTitle: "old", phase: "accepted", dispatchedAt: new Date(Date.now()-46_000).toISOString() });
   const sync = f.remote.syncAll(local); await tick();
   assert.equal(f.remote.getHosts().find(h => h.serverId === "healthy").running, 1);
   healthy.agents.list = async () => ({ entries: [agent("working"),agent("next")].map(agent => ({agent})), pageInfo: {hasMore:false} });

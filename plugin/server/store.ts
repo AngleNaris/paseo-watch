@@ -11,6 +11,7 @@ import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
+  WatchDecisionRecordSchema, BotMessageIndexEntrySchema, watchProjectKey, type WatchDecisionRecord, type BotMessageIndexEntry,
   BotMessageItemSchema, DispatchPoolSchema, type DispatchPool, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
   type ActiveWatchAlertRef, type BotMessageItem, type BotStatus, type HostWatchCounts, type WatchCounts, type WatchEventItem, type WatchSettings, type WatchStreamEvent, type WatchMemoryItem,
 } from "../shared/contracts";
@@ -47,6 +48,11 @@ const botTargetSchema = z.object({
   workspaceId: z.string().nullable().optional(),
   workspaceName: z.string().nullable().optional(),
   pendingPermissionsCount: z.number().optional(),
+  projectKey: z.string().nullable().default(null).optional(),
+  lastAlertKind: z.string().nullable().default(null).optional(),
+  lastAlertAt: z.string().nullable().default(null).optional(),
+  alertCount: z.number().int().min(0).max(2).default(0).optional(),
+  pendingDispatchAlert: z.boolean().default(false).optional(),
 });
 export type BotTrackedTarget = z.infer<typeof botTargetSchema>;
 
@@ -66,6 +72,9 @@ const botPatrolSchema = z.object({
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
+  decisions: z.array(WatchDecisionRecordSchema).default([]),
+  dispatchHostAlertAt: z.record(z.string(), z.number()).default({}),
+  botMessageIndex: z.array(BotMessageIndexEntrySchema).default([]),
   failedReceipts: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), failedAt: z.string(), error: z.string() })).default([]),
   receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number(),
     awaitingConfirmation: z.boolean().optional() })).default([]),
@@ -129,6 +138,7 @@ function defaultStatePath(): string {
 
 function emptyState(): State {
   return {
+    decisions: [], botMessageIndex: [], dispatchHostAlertAt: {},
     failedReceipts: [],
     receiptOutbox: [],
     seq: 0,
@@ -210,6 +220,60 @@ export class Store {
     for (const target of Object.values(this.value.botTargets)) target.dispatchId ??= randomUUID();
     this.recentDispatches.push(...this.value.persistedRecentDispatches.slice(-20));
   }
+  projectKey(serverId?: string | null, workspaceId?: string | null) {
+    return workspaceId ? watchProjectKey(this.hostId(serverId), workspaceId) : undefined;
+  }
+
+  requestDecision(input: Omit<WatchDecisionRecord, "id" | "status" | "createdAt" | "resolvedAt" | "resolutionNote" | "options"> & { options?: WatchDecisionRecord["options"] }) {
+    const old = input.dedupeKey ? this.value.decisions.find(item => item.dedupeKey === input.dedupeKey) : undefined;
+    if (!old && this.value.decisions.filter(item => item.status === "open").length >= 20) {
+      throw new Error("待决策已满（20 项），请先销项");
+    }
+    const decision = WatchDecisionRecordSchema.parse({ ...old, ...input, id: old?.id ?? randomUUID(),
+      createdAt: old?.createdAt ?? new Date().toISOString() });
+    if (old && JSON.stringify(old) === JSON.stringify(decision)) return old;
+    this.writeDecision(decision);
+    return decision;
+  }
+
+  bindDecisionSource(id: string, sourceMessageId: string) {
+    const decision = this.value.decisions.find(item => item.id === id);
+    if (decision && !decision.sourceMessageId) this.writeDecision({ ...decision, sourceMessageId });
+  }
+
+  closeDecision(id: string, status: Exclude<WatchDecisionRecord["status"], "open">, resolutionNote?: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (!current) throw new Error("找不到决策");
+    if (current.status === status) return current;
+    if (current.status !== "open") throw new Error("决策已销项");
+    const decision = WatchDecisionRecordSchema.parse({ ...current, status, resolutionNote, resolvedAt: new Date().toISOString() });
+    this.writeDecision(decision);
+    return decision;
+  }
+
+  private writeDecision(decision: WatchDecisionRecord) {
+    this.commit((s, seq) => {
+      const records = [...s.decisions.filter(item => item.id !== decision.id), decision];
+      s.decisions = [...records.filter(item => item.status === "open"), ...records.filter(item => item.status !== "open").slice(-60)];
+      return { type: "decision_updated", seq, decision };
+    }, true);
+  }
+
+  indexBotMessages(entries: readonly BotMessageIndexEntry[]) {
+    const previous = this.value.botMessageIndex;
+    const index = new Map(previous.map(entry => [entry.messageId, entry]));
+    for (const entry of entries) {
+      if (JSON.stringify(index.get(entry.messageId)) === JSON.stringify(entry)) continue;
+      index.delete(entry.messageId);
+      index.set(entry.messageId, entry);
+    }
+    const next = [...index.values()].slice(-600);
+    if (JSON.stringify(previous) !== JSON.stringify(next)) this.commit((s, seq) => {
+      s.botMessageIndex = next;
+      return { type: "snapshot_stale", seq };
+    });
+  }
+
   get state(): Readonly<State> { return this.value; }
   get localServerId(): string { return this.liveLocalServerId; }
   rememberSelf(id?: string | null) {
@@ -334,6 +398,7 @@ export class Store {
     }
 
     const result = {
+      ...(this.value.decisions.length ? { openDecisions: this.value.decisions.filter(item => item.status === "open").length } : {}),
       running: totalRunning,
       question: totalQuestion,
       permission: totalPermission,
@@ -814,7 +879,9 @@ export class Store {
   trackBotTarget(input: Pick<BotTrackedTarget, "agentId" | "agentTitle"> & Partial<BotTrackedTarget> &
     { serverId?: string | null; hostLabel?: string | null }) {
     const key = this.targetKey(input.serverId, input.agentId);
+    const existing = input.dispatchId ? Object.values(this.value.botTargets).find(target => target.dispatchId === input.dispatchId) : undefined;
     const entry: BotTrackedTarget = {
+      alertCount: existing?.alertCount, lastAlertAt: existing?.lastAlertAt, lastAlertKind: existing?.lastAlertKind,
       ...input,
       serverId: this.hostId(input.serverId),
       ownerBotId: this.value.botAgentId ?? undefined,
@@ -827,6 +894,7 @@ export class Store {
       agentTitle: input.agentTitle,
       dispatchedAt: input.dispatchedAt ?? new Date().toISOString(),
       dispatchId: input.dispatchId ?? randomUUID(),
+      projectKey: input.projectKey ?? this.projectKey(input.serverId, input.workspaceId),
       phase: input.phase ?? "accepted",
       phaseUpdatedAt: input.phaseUpdatedAt ?? input.dispatchedAt ?? new Date().toISOString(),
       awaitingFirstTurn: true,
@@ -890,7 +958,7 @@ export class Store {
     });
   }
 
-  updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi, wakeOnStall = true) {
+  updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi) {
     const key = this.targetKey(serverId, agentId);
     const old = this.value.botTargets[key];
     if (!old) return;
@@ -917,17 +985,16 @@ export class Store {
         await paseo!.agents.ref(botId!).timeline?.append?.({ id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
           kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
           data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
-            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined,
+            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined, projectKey: next.projectKey,
             agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
             summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })) });
       } catch { /* Observability must never fail or wake a dispatch. */ }
     })();
     if (
       paseo &&
-      wakeOnStall && next.phase === "stalled" &&
-      old.phase !== "stalled" &&
+      next.phase === "stalled" &&
+      (old.phase !== "stalled" || old.blockedReason !== next.blockedReason) &&
       next.notifyBot !== false &&
-      !next.blockedReason?.includes("确认不明") &&
       this.targetStalledHandler
     ) {
       void Promise.resolve(this.targetStalledHandler(paseo, next)).catch(() => {});
@@ -977,19 +1044,26 @@ export class Store {
     const target = this.getBotTarget(serverId, agentId);
     if (!target || target.phase === "completed" || target.phase === "failed") return;
     const age = Date.now() - Date.parse(target.phaseUpdatedAt ?? target.dispatchedAt);
+    if (target.phase === "stalled") {
+      if (target.notifyBot !== false && this.targetStalledHandler) {
+        void Promise.resolve(this.targetStalledHandler(paseo, target)).catch(() => {});
+      }
+      if (!offline) return;
+    }
     if (offline) {
+      if (target.blockedReason?.includes("确认不明")) return;
       this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用" }, paseo);
       return;
     }
-    if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age > 30_000) {
-      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 30 秒，尚未开始回合" }, paseo, false);
+    if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age >= 45_000) {
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 45 秒，尚未开始回合" }, paseo);
       return;
     }
     if (target.phase === "queued") {
       if (missing) {
         if (age > 30_000) {
           this.updateTarget(serverId, agentId, { phase: "stalled", queuedBehindRunning: false,
-            blockedReason: "目标对话未在活跃列表中，排队传话未启动" }, paseo, false);
+            blockedReason: "目标对话未在活跃列表中，排队传话未启动" }, paseo);
         }
         return;
       }
@@ -998,22 +1072,56 @@ export class Store {
         const idleAge = Date.now() - Date.parse(target.queuedIdleSince);
         if (Number.isFinite(idleAge) && idleAge > 30_000) {
           this.updateTarget(serverId, agentId, { phase: "stalled",
-            blockedReason: "前方回合已结束且目标已空闲超过 30 秒，排队传话仍未启动" }, paseo, false);
+            blockedReason: "前方回合已结束且目标已空闲超过 30 秒，排队传话仍未启动" }, paseo);
         }
         return;
       }
       if (age > 120_000) {
         this.updateTarget(serverId, agentId, { phase: "stalled",
-          blockedReason: "排队超过 120 秒且未观测到运行中回合" }, paseo, false);
+          blockedReason: "排队超过 120 秒且未观测到运行中回合" }, paseo);
       }
     }
   }
-  degradeTargets(serverId: string | null, reason: string) {
+  degradeTargets(serverId: string | null, reason: string, paseo?: PaseoApi) {
     for (const target of Object.values(this.value.botTargets)) {
       if (this.hostId(target.serverId) !== this.hostId(serverId) || target.phase === "completed" || target.phase === "failed" || target.blockedReason?.includes("确认不明")) continue;
-      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason });
+      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason }, paseo);
     }
   }
+  recordDispatchAlerts(alerts: { dispatchId: string; kind: string; hostKey?: string }[], now: number) {
+    const byId = new Map(alerts.map(alert => [alert.dispatchId, alert]));
+    const patch = (target: BotTrackedTarget) => {
+      const alert = byId.get(target.dispatchId ?? "");
+      if (!alert || (target.alertCount ?? 0) >= 2) return target;
+      return { ...target, alertCount: (target.alertCount ?? 0) + 1, lastAlertAt: new Date(now).toISOString(), lastAlertKind: alert.kind, pendingDispatchAlert: false };
+    };
+    const recent = this.recentDispatches.map(patch);
+    this.commit((s, seq) => {
+      s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, patch(target)]));
+      s.persistedRecentDispatches = recent;
+      const cooldown = new Map(Object.entries(s.dispatchHostAlertAt).filter(([, at]) => now - at < 120_000));
+      for (const { hostKey } of alerts) if (hostKey) cooldown.set(hostKey, now);
+      s.dispatchHostAlertAt = Object.fromEntries(cooldown);
+      return { type: "snapshot_stale", seq };
+    });
+    this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+  }
+
+  archiveTarget(serverId: string | null, agentId: string, paseo: PaseoApi) {
+    const target = this.getBotTarget(serverId, agentId);
+    if (target && target.phase !== "completed" && target.phase !== "failed") {
+      const failed = { ...target, phase: "failed" as const, pendingDispatchAlert: !!this.value.botAgentId && target.notifyBot !== false,
+        phaseUpdatedAt: new Date().toISOString(), blockedReason: "目标对话已归档，派发未完成" };
+      this.rememberFinished(failed, "failed");
+      this.untrackBotTarget(serverId, agentId);
+      if (failed.pendingDispatchAlert && this.targetStalledHandler) {
+        void Promise.resolve(this.targetStalledHandler(paseo, failed)).catch(() => {});
+      }
+      return;
+    }
+    this.untrackBotTarget(serverId, agentId);
+  }
+
   untrackBotTarget(serverId: string | null | undefined, agentId: string) {
     const key = this.targetKey(serverId, agentId);
     const existing = this.value.botTargets[key];

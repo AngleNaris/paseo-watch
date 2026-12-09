@@ -271,9 +271,9 @@ export class Actions {
         const failed = this.store.getBotTarget(serverId, input.agentId);
         const uncertain = new HostReadError(sendErr).kind !== "other";
         if (uncertain) {
-          this.remoteHosts.reportFailure(serverId, sendErr);
+          this.remoteHosts.reportFailure(serverId, sendErr, paseo);
           if (failed?.dispatchId === trackedAfterSend?.dispatchId && failed) {
-            this.store.updateTarget(serverId, input.agentId, { phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
+            this.store.updateTarget(serverId, input.agentId, { phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" }, paseo);
           } else if (!sourceAgentId) this.store.trackBotTarget({ serverId, hostLabel, agentId: input.agentId,
             agentTitle: agent.title || input.agentId, messageId, dispatchId, notifyBot: false, actionKind: "reply", phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
           throw Object.assign(new Error(`消息确认不明（${messageId}），请核对原对话，勿重复派发`), { code: "ACK_UNCERTAIN" });
@@ -400,6 +400,8 @@ export class Actions {
         previousTarget = this.store.getBotTarget(serverId, input.agentId);
         this.store.trackBotTarget({ serverId, hostLabel: resolved.hostLabel, agentId: input.agentId, dispatchId,
           actionKind: "permission", phase: "blocked_permission", blockedReason: "等待权限审批回执",
+          workspaceId: agent.workspaceId ?? event?.workspaceId ?? previousTarget?.workspaceId,
+          workspaceName: event?.workspaceName ?? previousTarget?.workspaceName,
           pendingPermissionsCount: agent.pendingPermissions.length, activeTurnId: agent.activeTurn?.turnId,
           agentTitle: agent.title || input.agentId, initialAttention: agent.attentionTimestamp ?? null,
           approvalTurnId: agent.activeTurn?.turnId ?? previousTarget?.approvalTurnId, messageId: previousTarget?.messageId,
@@ -415,10 +417,10 @@ export class Actions {
     } catch (err) {
       if (createdTracker && createdTracker === this.store.getBotTarget(serverId, input.agentId)) {
         if (new HostReadError(err).kind !== "other") this.store.updateTarget(serverId, input.agentId,
-          { phase: "stalled", blockedReason: "权限处理确认不明，请核对原对话" });
+          { phase: "stalled", blockedReason: "权限处理确认不明，请核对原对话" }, paseo);
         else this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
       }
-      this.remoteHosts.reportFailure(serverId, err);
+      this.remoteHosts.reportFailure(serverId, err, paseo);
       throw err;
     } finally {
       try { await subscription?.release(); } finally { await resolved.release(); }

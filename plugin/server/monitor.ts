@@ -16,7 +16,7 @@ import { BOT_ROLE, BOT_TAG, listActiveAgents, runningConversationIds } from "./a
 export { BOT_ROLE, BOT_TAG };
 
 const WATCH_TOOL_EXACT_RE =
-  /^(?:(?:mcp__)?(?:paseo(?:[_-]watch)?)(?:__|:|\/|\.))?(watch_list_attention|watch_list_media|watch_fetch_media|watch_schedule_patrol|watch_dispatch_status|watch_reply_agent|watch_resolve_permission|watch_dispatch_new_agent|watch_memory_read|watch_memory_save|watch_memory_delete)$/i;
+  /^(?:(?:mcp__)?(?:paseo(?:[_-]watch)?)(?:__|:|\/|\.))?(watch_list_attention|watch_list_media|watch_fetch_media|watch_schedule_patrol|watch_dispatch_status|watch_reply_agent|watch_resolve_permission|watch_dispatch_new_agent|watch_memory_read|watch_memory_save|watch_memory_delete|watch_request_decision|watch_resolve_decision)$/i;
 const NATIVE_DELEGATE = /^(?:(?:mcp__)?paseo(?:__|:|\/|\.))?(?:create_agent|send_agent_prompt|list_hosts|list_workspaces|spawn_agent|send_input|invoke_subagent)$/i;
 const PASSIVE_DETAIL = new Set(["unknown", "plain_text"]);
 
@@ -355,7 +355,7 @@ export class Monitor {
         pendingPermissionsCount: remaining?.length ?? 0, blockedReason: remaining?.length ? "等待权限审批" : undefined,
       }, paseo);
     });
-    server.addHook("agent.archive.after", async ({ agent }) => {
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
       await ready();
       await this.ordered(agent.id, async () => {
         for (const e of this.store.state.events) {
@@ -363,7 +363,7 @@ export class Monitor {
             this.store.mark(e.id, true, "对话已归档");
           }
         }
-        this.store.untrackBotTarget(null, agent.id);
+        this.store.archiveTarget(null, agent.id, paseo);
         this.store.stale();
       });
     });

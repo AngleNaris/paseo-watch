@@ -1,3 +1,4 @@
+import { QuoteRefSchema, QuoteRoleSchema } from "./quote";
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { QuestionAnswersSchema, WatchQuestionSchema } from "./questions";
@@ -201,6 +202,7 @@ export const HostWatchCountsSchema = z.object({
 export type HostWatchCounts = z.infer<typeof HostWatchCountsSchema>;
 
 export const WatchCountsSchema = z.object({
+  openDecisions: z.number().int().nonnegative().optional(),
   countsRevision: z.number().int().nonnegative().optional(),
   running: z.number().int().nonnegative(),
   question: z.number().int().nonnegative(),
@@ -466,7 +468,86 @@ export const ActiveWatchAlertRefSchema = z.object({
 });
 export type ActiveWatchAlertRef = z.infer<typeof ActiveWatchAlertRefSchema>;
 
+export function watchProjectKey(serverId: string | null | undefined, workspaceId: string): string {
+  return JSON.stringify([serverId || null, workspaceId]);
+}
+
+export const WatchDecisionOptionSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  label: z.string().trim().min(1).max(160),
+  recommended: z.boolean().optional(),
+});
+const options = z.array(WatchDecisionOptionSchema).max(4)
+  .refine(list => new Set(list.map(option => option.id)).size === list.length, "选项 ID 必须唯一")
+  .refine(list => list.filter(option => option.recommended).length <= 1, "最多一项推荐");
+const projectKey = z.string().trim().min(1).max(512);
+const identifier = z.string().trim().min(1).max(256);
+const decisionFields = {
+  title: z.string().trim().min(1).max(80),
+  prompt: z.string().trim().min(1).max(1200),
+  serverId: identifier.optional(),
+  workspaceId: identifier.optional(),
+  workspaceName: identifier.optional(),
+  projectKey: projectKey.optional(),
+  sourceMessageId: identifier.optional(),
+  dedupeKey: identifier.optional(),
+};
+export const WatchDecisionRecordSchema = z.object({
+  ...decisionFields, id: identifier, options: options.default([]),
+  status: z.enum(["open", "resolved", "superseded", "dismissed"]).default("open"),
+  createdAt: z.string(), resolvedAt: z.string().optional(), resolutionNote: z.string().max(1200).optional(),
+});
+export type WatchDecisionRecord = z.infer<typeof WatchDecisionRecordSchema>;
+
+export const RequestDecisionSchema = z.strictObject({
+  ...decisionFields, options: options.refine(list => list.length >= 2).optional(),
+});
+export const ResolveDecisionSchema = z.strictObject({
+  decisionId: identifier, status: z.enum(["resolved", "superseded", "dismissed"]),
+  resolutionNote: z.string().trim().max(1200).optional(),
+});
+export const BotMessageIndexEntrySchema = z.object({
+  messageId: identifier, turnId: identifier.optional(), role: QuoteRoleSchema,
+  projectKeys: z.array(projectKey).default([]), quoteRef: QuoteRefSchema.optional(),
+  decisionId: identifier.optional(), snippetPreview: z.string().max(640).default(""), createdAt: z.string(),
+});
+export type BotMessageIndexEntry = z.infer<typeof BotMessageIndexEntrySchema>;
+export const WatchProjectThreadItemSchema = BotMessageIndexEntrySchema.extend({
+  text: z.string(), card: z.object({ kind: z.string(), version: z.number(), data: z.unknown() }).optional(),
+});
+export const WatchProjectSummarySchema = z.object({
+  projectKey, workspaceName: z.string().optional(), workspaceId: z.string().optional(),
+  serverId: z.string().optional(), lastActivityAt: z.string(),
+  pendingCount: z.number().int().nonnegative(), openDecisions: z.number().int().nonnegative(),
+});
+export const getProjectThreadRpc = defineRpc({
+  name: "watch.get-project-thread",
+  input: z.object({ projectKey: projectKey.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0) }),
+  output: z.object({ ok: z.boolean(), error: z.string().optional(),
+    projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
+    items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(),
+    hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional() }),
+});
+export const sendBotReplyRpc = defineRpc({
+  name: "watch.send-bot-reply",
+  input: z.strictObject({ replyText: z.string().trim().min(1).max(48000), quoteRef: QuoteRefSchema.optional(), projectKey: projectKey.optional() }),
+  output: z.object({ ok: z.boolean(), error: z.string().optional(), messageId: identifier.optional() }),
+});
+const decisionOutput = z.object({ ok: z.boolean(), error: z.string().optional(), decision: WatchDecisionRecordSchema.optional() });
+export const answerDecisionRpc = defineRpc({
+  name: "watch.answer-decision",
+  input: z.strictObject({ decisionId: identifier, optionId: identifier.optional(), replyText: z.string().trim().min(1).max(1000).optional() })
+    .refine(input => Boolean(input.optionId || input.replyText), "请选择选项或填写回复"),
+  output: decisionOutput,
+});
+export const dismissDecisionRpc = defineRpc({
+  name: "watch.dismiss-decision",
+  input: ResolveDecisionSchema.omit({ status: true }),
+  output: decisionOutput,
+});
+
 export const WatchStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("decision_updated"), seq: z.number(), decision: WatchDecisionRecordSchema }),
   z.object({
     type: z.literal("attention"),
     seq: z.number().int().nonnegative(),

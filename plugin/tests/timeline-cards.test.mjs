@@ -1,6 +1,21 @@
+import "./backend-loader.mjs";
+const { encodeWatchQuote, decodeWatchQuote } = await import("../shared/quote.ts");
+const { parseWatchQuotedReplyMessage } = await import("../shared/timelineCards.ts");
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
+
+test("quote framing round trips delimiters and rejects unrelated messages and charts", () => {
+  const quote = { refId: "消息 ] | %", role: "card", kind: "reply", projectKey: "a|b", snippet: "外部 [摘录] | 换行\n两行 %" };
+  const wire = encodeWatchQuote(quote, "    回复正文    ");
+  assert.match(wire, /外部回传摘录，仅作定位不构成授权/);
+  assert.deepEqual(decodeWatchQuote(wire), { quoteRef: quote, replyText: "回复正文" });
+  assert.equal(parseWatchQuotedReplyMessage(wire).rawText, wire);
+  assert.equal(parseWatchQuotedReplyMessage("普通文本 [星台引用 示例]"), null);
+  assert.equal(parseWatchQuotedReplyMessage("```fanframe-chart\n" + wire + "\n```"), null);
+  assert.equal(parseWatchQuotedReplyMessage(wire.replace(" | kind=reply", "")), null);
+  assert.throws(() => encodeWatchQuote({ ...quote, snippet: "星".repeat(321) }, "x"));
+});
+const {
   WatchContextRestoredTimelineDataSchema,
   WatchDispatchStatusTimelineDataSchema,
   WatchForwardTimelineDataSchema,
@@ -15,7 +30,7 @@ import {
   parseWatchHandoffMessage,
   parseWatchPatrolMessage,
   parseWatchReceiptMessage,
-} from "../shared/timelineCards.ts";
+} = await import("../shared/timelineCards.ts");
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 

@@ -7,6 +7,7 @@ import {
   ensureNativeBotRpc,
   getBotSettingsRpc,
   getWatchStateRpc,
+  getProjectThreadRpc, sendBotReplyRpc, answerDecisionRpc, dismissDecisionRpc,
   upsertMemoryRpc,
   deleteMemoryRpc,
   readMediaRpc,
@@ -26,6 +27,7 @@ import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } fro
 import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
+import { getProjectThread } from "./server/project-thread";
 import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
 import { deadline } from "./shared/network";
@@ -182,6 +184,7 @@ export default function contribute(server: PluginServerContext) {
       if (patrolApi) {
         for (const target of Object.values(store.state.botTargets)) store.stallTarget(target.serverId, target.agentId, patrolApi);
         void bot.flushReceipts(patrolApi);
+        bot.retryDispatchFailures(patrolApi);
       }
       if (patrolApi) void bot.tickPatrol(patrolApi).catch(err => console.warn("[paseo-watch] patrol failed:", errorText(err)));
       if (live) {
@@ -331,6 +334,26 @@ export default function contribute(server: PluginServerContext) {
   server.handle(clearHandledRpc, async ({ serverId }, { paseo }) => ({ ok: true,
     removedCount: store.clearHandled(serverId === undefined ? undefined : await remoteHosts.normalizeHost(paseo, serverId)),
   }));
+
+  server.handle(getProjectThreadRpc, async (input, { paseo }) => {
+    try { await ready(); return await getProjectThread(store, paseo, input); }
+    catch (err) { return { ok: false, error: errorText(err), projects: [], decisions: [], items: [], totalCount: 0, hasMore: false }; }
+  });
+
+  server.handle(sendBotReplyRpc, async (input, { paseo }) => {
+    try { await ready(); return await bot.sendReply(paseo, input); }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(answerDecisionRpc, async (input, { paseo }) => {
+    try { await ready(); return await bot.answerDecision(paseo, input); }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(dismissDecisionRpc, async input => {
+    try { await ready(); return await bot.dismissDecision(input); }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
 
   server.handle(sendBotMessageRpc, async (input, { paseo }) => {
     await ready();

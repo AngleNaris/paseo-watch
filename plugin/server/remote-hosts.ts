@@ -131,8 +131,8 @@ export class RemoteHostWatcher {
   markSnapshotStale(): void {
     this.lastSyncedAtMs = 0;
   }
-  reportFailure(serverId: string | null, error: unknown) {
-    if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error);
+  reportFailure(serverId: string | null, error: unknown, paseo?: PaseoApi) {
+    if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error, paseo);
   }
 
   invalidateOrigin(origin: PaseoApi): void {
@@ -195,6 +195,7 @@ export class RemoteHostWatcher {
     }
     const match = dir.hosts.find((h) => h.serverId === serverId && h.enabled && h.status === "online");
     if (!match) {
+      this.store.degradeTargets(serverId, "目标主机离线或不可用", localPaseo);
       throw new Error(`远程主机 ${serverId} 当前离线或不可用`);
     }
     const releaseSlot = await this.acquire(serverId);
@@ -208,7 +209,7 @@ export class RemoteHostWatcher {
         this.markSnapshotStale();
       }
     } catch (error) {
-      this.deferHost(serverId, error);
+      this.deferHost(serverId, error, localPaseo);
       try { await readWithTimeout(api?.dispose() ?? Promise.resolve(), 2000).catch(() => {}); }
       finally { releaseSlot(); }
       throw error;
@@ -314,10 +315,9 @@ export class RemoteHostWatcher {
         const failures = this.listBackoff.failures + 1;
         const delay = 5_000 * 2 ** Math.min(failures - 1, 3);
         this.listBackoff = { failures, nextRetryAtMs: Date.now() + delay };
-        for (const sample of this.samples.values()) {
-          sample.snapshot = { ...sample.snapshot, stale: true };
-          this.store.degradeTargets(sample.snapshot.serverId, "主机目录不可达，运行状态待核对");
-        }
+        for (const sample of this.samples.values()) sample.snapshot = { ...sample.snapshot, stale: true };
+        const affected = new Set(Object.values(this.store.state.botTargets).map(target => this.store.hostId(target.serverId)));
+        for (const sid of affected) if (sid) this.store.degradeTargets(sid, "主机目录不可达，运行状态待核对", localPaseo);
         this.publishSnapshots();
         console.warn("[paseo-watch] hosts.list failed:", errorText(err));
       }
@@ -395,13 +395,13 @@ export class RemoteHostWatcher {
     void entry.api.dispose().catch(() => {});
   }
 
-  private deferHost(sid: string, error: unknown, stale = true) {
+  private deferHost(sid: string, error: unknown, paseo?: PaseoApi) {
     const failures = (this.retries.get(sid)?.failures ?? 0) + 1;
     const delay = backoff(failures, 15_000, 60_000);
     this.retries.set(sid, { failures, nextRetryAtMs: Date.now() + delay });
     const sample = this.samples.get(sid);
-    if (sample) sample.snapshot = { ...sample.snapshot, stale, businessHealth: "degraded" };
-    if (stale) this.store.degradeTargets(sid, "目标主机业务不可达，运行状态待核对");
+    if (sample) sample.snapshot = { ...sample.snapshot, stale: true, businessHealth: "degraded" };
+    this.store.degradeTargets(sid, "目标主机业务不可达，运行状态待核对", paseo ?? this.clients.get(sid)?.origin);
     this.publishSnapshots();
     console.warn("[paseo-watch] remote sync deferred:", sid, errorText(error));
   }
@@ -441,7 +441,7 @@ export class RemoteHostWatcher {
             continue;
           }
         }
-        this.deferHost(sid, error);
+        this.deferHost(sid, error, localPaseo);
         return null;
       } finally {
         release();
