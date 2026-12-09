@@ -7,10 +7,11 @@ import test from "node:test";
 import { createRuntime } from "./client-network-runtime.mjs";
 import { createSurface } from "./global-network-runtime.mjs";
 registerHooks({resolve(specifier,context,next){
+  if(context.parentURL?.endsWith("/client/WatchtowerScreen.tsx")&&["react","react-native","@getpaseo/plugin/client","@getpaseo/plugin/client/ui","@tanstack/react-query"].includes(specifier))return {url:new URL("./client-network-runtime.mjs",import.meta.url).href,shortCircuit:true};
   if(context.parentURL?.endsWith("/client/useWatchStore.ts")&&["react","@getpaseo/plugin/client","@tanstack/react-query"].includes(specifier))return {url:new URL("./client-network-runtime.mjs",import.meta.url).href,shortCircuit:true};
   if(context.parentURL?.endsWith("/index.client.tsx")&&specifier.startsWith("./client/")&&!/useWatchStore|watchTypes/.test(specifier))return {url:new URL("./global-network-runtime.mjs",import.meta.url).href,shortCircuit:true};
   return next(specifier,context);
-},load(url,context,next){if(url.endsWith("/index.client.tsx"))return {format:"module",shortCircuit:true,source:ts.transpileModule(readFileSync(new URL(url),"utf8"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext,jsx:ts.JsxEmit.ReactJSX}}).outputText};return next(url,context);}});
+},load(url,context,next){if(/(?:index[.]client|WatchtowerScreen)[.]tsx$/.test(url))return {format:"module",shortCircuit:true,source:ts.transpileModule(readFileSync(new URL(url),"utf8"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext,jsx:ts.JsxEmit.ReactJSX}}).outputText};return next(url,context);}});
 const { useWatchStore, watchStateQueryKey, useWatchStreamSync, watchSnapshotSharing } = await import("../client/useWatchStore.ts");
 const { applyWatchStreamEvent, countWatchEventsForFilter, filterWatchEvents } = await import("../client/watchTypes.ts");
 const { default: contribute } = await import("../index.client.tsx");
@@ -164,4 +165,80 @@ test("archived forwarded completions leave pending queue and unread badge while 
   assert.equal(completedList.length, 1);
   assert.equal(completedList[0].forwardDelivered, true);
   assert.equal(completedList[0].handled, true);
+});
+
+test("native entries register before optional startup and command opens immediately without ensure RPC", async t => {
+  const surface = createSurface(), order = [], commands = new Map(), screens = [], contributedScreens = new Map();
+  surface.onMount = () => { order.push("mount"); throw Error("unsupported DOM"); };
+  const client = new Proxy({
+    paseo: { hosts: { list() { throw Error("directory unavailable"); } } },
+    subscribe() { order.push("subscribe"); throw Error("stream unavailable"); },
+    rpc(contract) { assert.equal(contract.name, "watch.get-state"); return new Promise(() => {}); },
+    openScreen(input) { screens.push(input); },
+    addScreen(def) { contributedScreens.set(def.id, def); order.push(def.id); return () => {}; },
+    addCommandCenterItem(def) { commands.set(def.id, def); order.push(def.id); return () => {}; },
+  }, { get: (obj, key) => key in obj ? obj[key] : def => { order.push(def.id); return () => {}; } });
+  const dispose = contribute(client);
+  t.after(dispose);
+  for (const id of ["watchtower", "watch-queue", "watch-queue-dock", "watchtower-nav", "watch-settings", "open-watchtower"]) {
+    assert.ok(order.indexOf(id) >= 0 && order.indexOf(id) < order.indexOf("mount"), id);
+  }
+  assert.ok(order.indexOf("subscribe") > order.indexOf("mount"));
+  commands.get("open-watchtower").onSelect();
+  assert.equal(screens[0].screenId, "watchtower");
+  assert.ok(!screens[0].params.agentId, "initialization belongs to the destination screen");
+  contributedScreens.get("watch-queue").Component({}).props.onOpenWatch();
+  assert.equal(screens[1].screenId, "watchtower");
+  assert.notEqual(screens[1].params.nonce, screens[0].params.nonce);
+  await tick();
+});
+
+test("settings action reports the original host failure", async t => {
+  const surface = createSurface(), original = Error("host settings unavailable");
+  const dispose = contribute(new Proxy({
+    paseo: { hosts: { list: () => new Promise(() => {}) } },
+    rpc: () => new Promise(() => {}),
+    subscribe: () => () => {},
+    openSettings() { throw original; },
+  }, { get: (obj, key) => key in obj ? obj[key] : () => () => {} }));
+  t.after(dispose);
+  await surface.options.onOpenSettings();
+  assert.deepEqual(surface.reported, ["无法打开观星台设置", original]);
+});
+
+const { WatchtowerScreen } = await import("../client/WatchtowerScreen.tsx");
+const { ensureNativeBotRpc } = await import("../shared/contracts.ts");
+const walk = function* (node) {
+  if (Array.isArray(node)) { for (const child of node) yield* walk(child); }
+  else if (node != null) { yield node; yield* walk(node.props?.children); }
+};
+const content = runtime => [...walk(runtime.result)].filter(node => typeof node === "string").join("");
+const retry = runtime => [...walk(runtime.result)].find(node => node.type === "button")?.props.onPress();
+
+for (const preset of [false, true]) test("watchtower surfaces " + (preset ? "preset navigation failure" : "RPC timeout and resolved navigation failure") + " and retries", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runtime = createRuntime(), hung = deferred(), opened = [];
+  t.after(() => runtime.dispose());
+  let calls = 0, navigationCalls = 0;
+  runtime.rpc.set(ensureNativeBotRpc.name, () => ++calls === 1 && !preset ? hung.promise : Promise.resolve({ ok: true, botAgentId: "fresh-" + calls }));
+  runtime.render(() => WatchtowerScreen({
+    host: { id: "local", label: "本机" }, theme: { colors: {} },
+    params: preset ? { agentId: "stale" } : {},
+    navigation: { openAgent({ agentId }) { if (++navigationCalls === 1) throw Error("original navigation failure"); opened.push(agentId); } },
+  }));
+  assert.match(content(runtime), /正在进入/);
+  await tick();
+  if (!preset) {
+    assert.equal(calls, 1);
+    t.mock.timers.tick(20_000);
+    await tick();
+    assert.match(content(runtime), /初始化观星台超时/);
+    retry(runtime);
+    await tick();
+    hung.resolve({ ok: true, botAgentId: "late" });
+  }
+  assert.match(content(runtime), /original navigation failure/);
+  retry(runtime);
+  await tick();
+  assert.deepEqual(opened, [preset ? "fresh-1" : "fresh-3"]);
 });

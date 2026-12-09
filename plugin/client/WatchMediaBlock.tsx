@@ -1,5 +1,6 @@
+import { registerRichFence, type FenceProps } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -13,7 +14,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } from "../shared/media";
-import { retryRead } from "../shared/network";
+import { deadline, retryRead } from "../shared/network";
 import {
   createWebMediaUrl,
   decodeMediaText,
@@ -24,7 +25,7 @@ import {
   triggerWebDownload,
 } from "./web";
 
-import { parseWatchRichContent, type WatchMediaKind } from "../shared/richContent";
+import { parseForwardedMarkdownImages, parseWatchRichContent, type WatchMediaKind } from "../shared/richContent";
 export { parseWatchRichContent, buildTailPreview, inferMediaKind } from "../shared/richContent";
 export type { WatchMediaKind, WatchRichSegment } from "../shared/richContent";
 
@@ -204,17 +205,7 @@ function MediaInlineButton({
   );
 }
 
-function InlineWatchMedia({
-  src,
-  title,
-  mediaKind,
-  isLocal,
-  serverId,
-  agentId,
-  eventId,
-  theme,
-  requireConsent = false,
-}: {
+type InlineWatchMediaProps = {
   requireConsent?: boolean;
   src: string;
   title?: string;
@@ -224,11 +215,54 @@ function InlineWatchMedia({
   agentId?: string;
   eventId?: string;
   theme: PluginTheme;
-}) {
+};
+type MediaRpc = {
+  inspectMedia: ReturnType<typeof useRpc<typeof inspectMediaRpc.input, typeof inspectMediaRpc.output>>;
+  fetchMedia: ReturnType<typeof useRpc<typeof fetchMediaRpc.input, typeof fetchMediaRpc.output>>;
+  readChunk: ReturnType<typeof useRpc<typeof readMediaChunkRpc.input, typeof readMediaChunkRpc.output>>;
+  cancelMedia: ReturnType<typeof useRpc<typeof cancelMediaRpc.input, typeof cancelMediaRpc.output>>;
+};
+
+function InlineWatchMedia(props: InlineWatchMediaProps) {
   const inspectMedia = useRpc(inspectMediaRpc);
   const fetchMedia = useRpc(fetchMediaRpc);
   const readChunk = useRpc(readMediaChunkRpc);
   const cancelMedia = useRpc(cancelMediaRpc);
+  return <BoundWatchMedia {...props} mediaRpc={{ inspectMedia, fetchMedia, readChunk, cancelMedia }} />;
+}
+
+export function registerWatchMediaFence(client: PluginClientContext, getHostId: () => string | null) {
+  const mediaRpc: MediaRpc = {
+    inspectMedia: input => client.rpc(inspectMediaRpc, input),
+    fetchMedia: input => client.rpc(fetchMediaRpc, input),
+    readChunk: input => client.rpc(readMediaChunkRpc, input),
+    cancelMedia: input => client.rpc(cancelMediaRpc, input),
+  };
+  function MediaFence({ source, agentId, theme }: FenceProps) {
+    const seg = parseWatchRichContent(source).segments[0];
+    if (seg?.kind !== "media") return <Markdown>{source}</Markdown>;
+    return <BoundWatchMedia src={seg.src} title={seg.title} mediaKind={seg.mediaKind} isLocal={seg.isLocal}
+      serverId={seg.serverId} agentId={agentId} theme={theme} mediaRpc={mediaRpc} />;
+  }
+  return registerRichFence("watch-media", async hostId => {
+    const ownHost = getHostId() ?? (await deadline(client.paseo.hosts.list(), 3_000)).self.serverId;
+    return ownHost === hostId ? MediaFence : null;
+  });
+}
+
+function BoundWatchMedia({
+  src,
+  title,
+  mediaKind,
+  isLocal,
+  serverId,
+  agentId,
+  eventId,
+  theme,
+  requireConsent = false,
+  mediaRpc,
+}: InlineWatchMediaProps & { mediaRpc: MediaRpc }) {
+  const { inspectMedia, fetchMedia, readChunk, cancelMedia } = mediaRpc;
   const [consented, setConsented] = useState(!requireConsent);
   const [progress, setProgress] = useState(0);
   const [attempt, setAttempt] = useState(0);
@@ -636,7 +670,10 @@ export const WatchRichContent = memo(function WatchRichContent({
   eventId?: string;
   theme: PluginTheme;
 }) {
-  const { segments } = useMemo(() => parseWatchRichContent(content), [content]);
+  const segments = useMemo(() => {
+    const parsed = parseWatchRichContent(content).segments;
+    return requireConsent ? parsed.flatMap(seg => seg.kind === "markdown" ? parseForwardedMarkdownImages(seg.text) : [seg]) : parsed;
+  }, [content, requireConsent]);
 
   return (
     <View style={styles.richRoot}>

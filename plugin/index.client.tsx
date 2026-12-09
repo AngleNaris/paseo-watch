@@ -6,6 +6,7 @@ import type {
 import { useEffect } from "react";
 import { STARGAZE_SVG_ICON } from "./client/stargazeIcon";
 import { publishWatchStreamEvent } from "./client/useWatchStore";
+import { registerWatchMediaFence } from "./client/WatchMediaBlock";
 import { WatchQueuePanel } from "./client/WatchQueuePanel";
 import { WatchSettingsScreen } from "./client/WatchSettingsScreen";
 import { WatchSidebarItem } from "./client/WatchSidebarItem";
@@ -18,10 +19,11 @@ import {
   notifyAndroidWatchCounts,
   notifyAndroidWatchRoute,
   updateWebTopTabsTheme,
+  reportWatchNavigationError,
+  type WebTopTabsController,
   type WebTopTabsKnownHost,
 } from "./client/web";
 import {
-  ensureNativeBotRpc,
   getWatchStateRpc,
   watchEventsSubscription,
 } from "./shared/contracts";
@@ -31,7 +33,6 @@ import { newerCountsRevision } from "./client/watchTypes";
 
 export default function contribute(client: PluginClientContext) {
   let activeWorkspaceId: string | null = null;
-  let activeBotAgentId: string | null = null;
   let selfServerId: string | null = null;
   let selfHostLabel: string | null = null;
   let knownHosts: WebTopTabsKnownHost[] = [];
@@ -75,125 +76,25 @@ export default function contribute(client: PluginClientContext) {
       updatedAt: now,
     }));
   };
-  let directBotOpener: ((agentId: string) => void) | null = null;
+  let webTopTabs: WebTopTabsController = { update() {}, destroy() {} };
+  let openNonce = 0;
+  const openQueueScreen = () => client.openScreen({ screenId: "watch-queue" });
 
-  const openQueueScreen = () => {
-    client.openScreen({ screenId: "watch-queue" });
+  const openWatchWorkspace = (openScreen = (input: Parameters<typeof client.openScreen>[0]) => client.openScreen(input)) => {
+    return openScreen({ screenId: "watchtower", params: { openNative: "1", nonce: String(++openNonce) } });
   };
 
-  const openWatchWorkspace = async (
-    fallbackOpenScreen?: (resolved?: { workspaceId: string; botAgentId: string }) => void,
-  ) => {
-    // Fast path: when already on WatchQueuePanel and botAgentId is cached, jump directly to native agent with zero watchtower hop/flicker!
-    if (!fallbackOpenScreen && directBotOpener && activeBotAgentId) {
-      directBotOpener(activeBotAgentId);
-      return;
-    }
+  const openWatchSettings = async (report = reportWatchNavigationError) => {
     try {
-      const res = await client.rpc(ensureNativeBotRpc, {});
-      if (res.ok && res.workspaceId && res.botAgentId) {
-        syncWorkspaceSwitchers(res.workspaceId, res.botAgentId);
-        if (!fallbackOpenScreen && directBotOpener) {
-          directBotOpener(res.botAgentId);
-          return;
-        }
-        // Always navigate via this host's own screen/agent route so multi-host installations never cross wires.
-        if (fallbackOpenScreen) {
-          fallbackOpenScreen({ workspaceId: res.workspaceId, botAgentId: res.botAgentId });
-        } else {
-          client.openScreen({
-            screenId: "watchtower",
-            params: {
-              openNative: "1",
-              workspaceId: res.workspaceId,
-              agentId: res.botAgentId,
-              nonce: String(Date.now()),
-            },
-          });
-        }
-        return;
-      }
-    } catch {
-      // Fall through to watchtower redirector so it can surface the error + retry action.
-    }
-    if (fallbackOpenScreen) {
-      fallbackOpenScreen();
-    } else {
-      client.openScreen({
-        screenId: "watchtower",
-        params: { openNative: "1", nonce: String(Date.now()) },
-      });
+      await client.openSettings("watch-settings");
+    } catch (err) {
+      report("无法打开观星台设置", err);
     }
   };
 
-  const openWatchSettings = () => {
-    try {
-      client.openSettings("watch-settings");
-    } catch {
-      // Ignore if host settings screen is temporarily unavailable.
-    }
-  };
-
-  const webTopTabs = mountWebTopTabs({
-    supportsSplit: true,
-    onSelectBot: () => {
-      void openWatchWorkspace();
-    },
-    onSelectQueue: () => {
-      openQueueScreen();
-    },
-    onOpenSettings: openWatchSettings,
-    onSplitModeChange: (ctx) => {
-      if (ctx.splitActive && ctx.mode === "bot" && ctx.botWorkspaceId) {
-        try {
-          client.openPanel("watch-queue-dock", {
-            workspaceId: ctx.botWorkspaceId,
-            location: "explorer",
-          });
-        } catch {
-          // Host explorer panel may still be mounting; retry on next layout sync.
-        }
-      }
-    },
-  });
-
-  void client.paseo.hosts
-    .list()
-    .then((dir) => {
-      if (disposed) return;
-      selfServerId = dir.self.serverId ?? null;
-      flushEarlyEvents();
-      const selfMeta = dir.self as { label?: string | null; hostname?: string | null };
-      selfHostLabel = selfMeta.label?.trim() || selfMeta.hostname?.trim() || selfServerId;
-      if (knownHosts.length === 0) {
-        const list: WebTopTabsKnownHost[] = [];
-        if (selfServerId) {
-          list.push({ serverId: selfServerId, hostLabel: selfHostLabel || selfServerId });
-        }
-        for (const h of dir.hosts) {
-          if (h.enabled && h.status === "online" && h.serverId && h.serverId !== selfServerId) {
-            list.push({ serverId: h.serverId, hostLabel: h.label?.trim() || h.serverId });
-          }
-        }
-        knownHosts = list;
-      }
-      webTopTabs.update({
-        serverId: selfServerId,
-        hostLabel: selfHostLabel,
-        botWorkspaceId: activeWorkspaceId,
-        unreadCount,
-        knownHosts,
-      });
-      if (lastCounts) {
-        pushAndroidCounts(lastCounts);
-      }
-    })
-    .catch(() => {});
-
-  const syncWorkspaceSwitchers = (workspaceId: string | null, botAgentId: string | null) => {
-    if (disposed) return;
+  const syncWorkspaceSwitchers = (workspaceId: string | null | undefined) => {
+    if (disposed || workspaceId === undefined) return;
     activeWorkspaceId = workspaceId;
-    activeBotAgentId = botAgentId;
     webTopTabs.update({
       serverId: selfServerId,
       hostLabel: selfHostLabel,
@@ -274,10 +175,7 @@ export default function contribute(client: PluginClientContext) {
           pushAndroidCounts(state.counts);
         }
         notifyAndroidWatchRoute(selfServerId, state.botStatus.botWorkspaceId ?? activeWorkspaceId, unreadCount);
-        syncWorkspaceSwitchers(
-          state.botStatus.botWorkspaceId ?? activeWorkspaceId,
-          state.botStatus.botAgentId ?? activeBotAgentId,
-        );
+        syncWorkspaceSwitchers(state.botStatus.botWorkspaceId);
       } catch {
         summaryHealth.stale = true;
         lastSummaryAt = Date.now();
@@ -308,10 +206,7 @@ export default function contribute(client: PluginClientContext) {
     if (ev.type === "bot_status") {
       summaryGeneration++;
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
-      syncWorkspaceSwitchers(
-        ev.botStatus.botWorkspaceId ?? activeWorkspaceId,
-        ev.botStatus.botAgentId ?? activeBotAgentId,
-      );
+      syncWorkspaceSwitchers(ev.botStatus.botWorkspaceId);
       return;
     }
     if (ev.type === "counts") {
@@ -334,18 +229,21 @@ export default function contribute(client: PluginClientContext) {
   };
   const subscribe = () => {
     if (disposed) return;
-    subHandle?.();
     const closed = () => {
       if (disposed || subscriptionTimer || subscriptionFailures >= 6) return;
       summaryHealth.stale = true;
       subscriptionTimer = setTimeout(() => { subscriptionTimer = null; subscribe(); refreshStateSummary(); }, backoff(++subscriptionFailures, 500, 15_000));
     };
-    subHandle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, onEvent, { onClosed: closed });
-    void subHandle.ready?.then(() => { subscriptionFailures = 0; refreshStateSummary(); }, closed);
+    try {
+      subHandle?.();
+      subHandle = undefined;
+      subHandle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, onEvent, { onClosed: closed });
+      void subHandle.ready?.then(() => { subscriptionFailures = 0; refreshStateSummary(); }, closed);
+    } catch (err) {
+      console.warn("[paseo-watch] background subscription unavailable:", err);
+      closed();
+    }
   };
-  subscribe();
-  const summaryPoll = setInterval(refreshStateSummary, 15_000);
-  refreshStateSummary();
 
   function BoundWatchSidebarItem(props: PluginSidebarItemProps) {
     useEffect(() => {
@@ -364,25 +262,10 @@ export default function contribute(client: PluginClientContext) {
     return (
       <WatchSidebarItem
         {...props}
-        onOpenWatch={() => {
-          void openWatchWorkspace((resolved) => {
-            props.openScreen({
-              screenId: "watchtower",
-              params: {
-                openNative: "1",
-                ...(resolved ? { workspaceId: resolved.workspaceId, agentId: resolved.botAgentId } : {}),
-                nonce: String(Date.now()),
-              },
-            });
-          });
-        }}
+        onOpenWatch={() => openWatchWorkspace(input => props.openScreen(input))}
       />
     );
   }
-
-  const registerDirectBotOpener = (fn: ((agentId: string) => void) | null) => {
-    directBotOpener = fn;
-  };
 
   function BoundWatchQueuePanel(
     props: Parameters<typeof WatchQueuePanel>[0],
@@ -390,8 +273,8 @@ export default function contribute(client: PluginClientContext) {
     return (
       <WatchQueuePanel
         {...props}
+        onOpenWatch={() => openWatchWorkspace()}
         onOpenSettings={openWatchSettings}
-        onRegisterDirectBotOpener={registerDirectBotOpener}
       />
     );
   }
@@ -420,7 +303,8 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanups = [
-    contributeWatchTimelineCards(client),
+    registerWatchMediaFence(client, () => selfServerId),
+    contributeWatchTimelineCards(client, () => selfServerId),
     client.addScreen({
       id: "watch-queue",
       title: "待关注",
@@ -471,6 +355,65 @@ export default function contribute(client: PluginClientContext) {
     }),
   ];
 
+  try {
+    webTopTabs = mountWebTopTabs({
+      supportsSplit: true,
+      onSelectBot: () => openWatchWorkspace(),
+      onSelectQueue: openQueueScreen,
+      onOpenSettings: openWatchSettings,
+      onSplitModeChange: (ctx) => {
+        if (ctx.splitActive && ctx.mode === "bot" && ctx.botWorkspaceId) {
+          try {
+            client.openPanel("watch-queue-dock", {
+              workspaceId: ctx.botWorkspaceId,
+              location: "explorer",
+            });
+          } catch {
+            // Host explorer panel may still be mounting; retry on next layout sync.
+          }
+        }
+      },
+    });
+  } catch (err) {
+    console.warn("[paseo-watch] Web enhancement unavailable:", err);
+  }
+
+  void Promise.resolve().then(() => client.paseo.hosts.list())
+    .then((dir) => {
+      if (disposed) return;
+      selfServerId = dir.self.serverId ?? null;
+      flushEarlyEvents();
+      const selfMeta = dir.self as { label?: string | null; hostname?: string | null };
+      selfHostLabel = selfMeta.label?.trim() || selfMeta.hostname?.trim() || selfServerId;
+      if (knownHosts.length === 0) {
+        const list: WebTopTabsKnownHost[] = [];
+        if (selfServerId) {
+          list.push({ serverId: selfServerId, hostLabel: selfHostLabel || selfServerId });
+        }
+        for (const h of dir.hosts) {
+          if (h.enabled && h.status === "online" && h.serverId && h.serverId !== selfServerId) {
+            list.push({ serverId: h.serverId, hostLabel: h.label?.trim() || h.serverId });
+          }
+        }
+        knownHosts = list;
+      }
+      webTopTabs.update({
+        serverId: selfServerId,
+        hostLabel: selfHostLabel,
+        botWorkspaceId: activeWorkspaceId,
+        unreadCount,
+        knownHosts,
+      });
+      if (lastCounts) {
+        pushAndroidCounts(lastCounts);
+      }
+    })
+    .catch(err => console.warn("[paseo-watch] hosts.list failed:", err));
+
+  subscribe();
+  const summaryPoll = setInterval(refreshStateSummary, 15_000);
+  refreshStateSummary();
+
   return () => {
     disposed = true;
     lifetime.abort();
@@ -480,11 +423,12 @@ export default function contribute(client: PluginClientContext) {
       clearTimeout(summaryTimer);
       summaryTimer = null;
     }
-    clearAndroidWatchCounts(registeredAndroidCountsKey ?? selfServerId);
-    registeredAndroidCountsKey = null;
-    disposeWatchImageLightbox();
-    webTopTabs.destroy();
-    subHandle?.();
+    for (const cleanup of [
+      () => clearAndroidWatchCounts(registeredAndroidCountsKey ?? selfServerId),
+      () => webTopTabs.destroy(), disposeWatchImageLightbox, () => subHandle?.(),
+    ]) {
+      try { cleanup(); } catch (err) { console.warn("[paseo-watch] optional cleanup failed:", err); }
+    }
     for (const cleanup of cleanups) {
       cleanup();
     }

@@ -194,6 +194,44 @@ test("real frames: deep host layout never oscillates; streaming and host style r
   });
   assert.deepEqual(reactResult,{rebuilt:0,attributes:0,menu:1,settings:1,outline:"none",clearance:true,overflow:false});
   t.diagnostic(`Production WatchQueuePanel, 24 loading/data updates: ${JSON.stringify(reactResult)}`);
+  await page.clock.install();
+  await page.addScriptTag({content:await queuePanelFixture({watchtower:true})});
+  await page.getByText("正在进入 验收主机 观星台对话…").waitFor();
+  const evidence = process.env.WATCH_OPEN_QA_DIR;
+  if (evidence) await page.screenshot({path:join(evidence,"loading.png")});
+  await page.clock.fastForward(20_001);
+  await page.getByText("初始化观星台超时，请重试").waitFor();
+  const retry = page.getByRole("button",{name:"重试打开对话"});
+  await retry.focus();
+  assert.deepEqual(await retry.evaluate(el => {
+    const style = getComputedStyle(el);
+    return {outline:style.outlineStyle,shadow:style.boxShadow};
+  }),{outline:"none",shadow:"none"});
+  if (evidence) await page.screenshot({path:join(evidence,"retry.png")});
+  await retry.press("Enter");
+  await retry.waitFor({state:"detached"});
+  assert.deepEqual(await page.evaluate(() => openedAgents), ["bot"]);
+
+  // A late host-layout exception must restore the host chrome and exact Bot row.
+  assert.deepEqual(await page.evaluate(async () => {
+    const row=document.createElement("div");
+    row.dataset.testid="sidebar-workspace-row-local:bot";
+    document.body.append(row);
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    const hidden=getComputedStyle(row).display==="none";
+    const query=document.querySelectorAll;
+    document.querySelectorAll=function(selector) {
+      if (selector==='[data-testid^="sidebar-workspace-row-"]') throw Error("host DOM changed");
+      return query.call(this, selector);
+    };
+    window.__paseoWatchSharedTabs.render();
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    document.querySelectorAll=query;
+    const restored=getComputedStyle(row).display!=="none" && !document.querySelector("#paseo-watch-web-top-tabs");
+    return {hidden,restored};
+  }),{hidden:true,restored:true});
   assert.deepEqual(errors, []);
   t.diagnostic(`Dynamic samples ${samples.length}: ${JSON.stringify(samples.slice(0,3))}`);
 });

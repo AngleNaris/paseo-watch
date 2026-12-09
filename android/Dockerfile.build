@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 FROM eclipse-temurin:17-jdk AS toolchain
 ARG GRADLE_VERSION=8.10.2
 ARG SDK_TOOLS=11076708
@@ -10,14 +11,35 @@ RUN curl -fsSL --retry 3 "https://services.gradle.org/distributions/gradle-${GRA
 RUN mkdir -p "$ANDROID_HOME/cmdline-tools" && curl -fsSL --retry 3 "https://dl.google.com/android/repository/commandlinetools-linux-${SDK_TOOLS}_latest.zip" -o /tmp/tools.zip && \
     unzip -q /tmp/tools.zip -d /tmp/sdk-tools && mv /tmp/sdk-tools/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest" && rm /tmp/tools.zip && \
     yes | sdkmanager --licenses >/dev/null && sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-FROM toolchain AS dependencies
+FROM toolchain AS build
 WORKDIR /project
 COPY settings.gradle.kts build.gradle.kts gradle.properties ./
 COPY app/build.gradle.kts app/proguard-rules.pro ./app/
-RUN --mount=type=cache,target=/root/.gradle gradle --no-daemon :app:dependencies
-FROM dependencies AS build
-ARG GRADLE_BUILD_FLAGS=""
 COPY app/src ./app/src
-RUN --mount=type=cache,target=/root/.gradle --mount=type=cache,id=paseo-watch-debug-key,target=/root/.android gradle --no-daemon ${GRADLE_BUILD_FLAGS} :app:testDebugUnitTest :app:assembleDebug
+RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
+    gradle --no-daemon --no-build-cache :app:testReleaseUnitTest :app:assembleRelease && \
+    awk -F '"' '/<testsuite / { tests += $4; skipped += $6 } END { printf "Android unit tests: %d (%d skipped)\n", tests, skipped; if (!tests) exit 1 }' \
+        app/build/test-results/testReleaseUnitTest/TEST-*.xml
+
+FROM toolchain AS sign
+COPY --from=build /project/app/build/outputs/apk/release/app-release-unsigned.apk /tmp/app-release-unsigned.apk
+COPY verify-release-apk.sh /usr/local/bin/verify-release-apk
+RUN --mount=type=secret,id=android_keystore,required=true \
+    --mount=type=secret,id=android_store_password,required=true \
+    --mount=type=secret,id=android_key_password,required=true \
+    --mount=type=secret,id=android_key_alias,required=true \
+    set -eu; \
+    tools="$ANDROID_HOME/build-tools/35.0.0"; \
+    version=$("$tools/aapt" dump badging /tmp/app-release-unsigned.apk | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p"); \
+    echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; \
+    mkdir /out; \
+    apk="/out/paseo-watch-v${version}-android.apk"; \
+    "$tools/apksigner" sign --ks /run/secrets/android_keystore \
+      --ks-key-alias "$(cat /run/secrets/android_key_alias)" \
+      --ks-pass file:/run/secrets/android_store_password \
+      --key-pass file:/run/secrets/android_key_password \
+      --v4-signing-enabled false --out "$apk" /tmp/app-release-unsigned.apk; \
+    sh /usr/local/bin/verify-release-apk "$apk" "$version"
+
 FROM scratch AS apk
-COPY --from=build /project/app/build/outputs/apk/debug/app-debug.apk /app-debug.apk
+COPY --from=sign /out/ /

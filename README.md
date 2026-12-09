@@ -67,16 +67,31 @@ node --test tests/*.test.mjs
 
 ### Android APK 构建（无需本机安装 Android SDK）
 
-```bash
-# 仅构建 Debug APK
-docker build -f android/Dockerfile.build --output type=local,dest=android/app/build/outputs/apk/debug android
-```
-
-输出产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`，通过 USB 调试安装：
+发行版使用独立签名密钥。先在项目外用 JDK 17 的 `keytool` 创建 PKCS12 密钥库，命令会交互式询问密码。已有正式密钥时继续使用原密钥，不要新建。
 
 ```bash
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+keytool -genkeypair -keystore /private/path/paseo-watch.p12 -storetype PKCS12 -alias paseo-watch -keyalg RSA -keysize 3072 -validity 10000
 ```
+
+在本地终端设置 `ANDROID_KEYSTORE_PATH`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD` 和 `ANDROID_KEY_ALIAS`，密码不要写进命令历史。PKCS12 的两个密码通常相同。备份密钥库和别名，密码在密码管理器中单独保存，之后每个版本都需要同一把密钥才能覆盖升级。
+
+```bash
+docker buildx build --no-cache-filter sign \
+  --secret id=android_keystore,src="$ANDROID_KEYSTORE_PATH" \
+  --secret id=android_store_password,env=ANDROID_STORE_PASSWORD \
+  --secret id=android_key_password,env=ANDROID_KEY_PASSWORD \
+  --secret id=android_key_alias,env=ANDROID_KEY_ALIAS \
+  --output type=local,dest=android/app/build/distribution \
+  -f android/Dockerfile.build android
+```
+
+构建会运行 Release 单测，并在导出前检查 APK 签名、对齐、包名和应用标签。产物为 `android/app/build/distribution/paseo-watch-v<version>-android.apk`，手机应用名为「观星台」。旧 APK 如果使用不同证书，Android 不允许覆盖安装。请先确认需要保留的数据，再卸载旧版并安装正式版。
+
+### GitHub Release 的 Android 附件
+
+发布前，在仓库的 Actions Secrets 中配置正式密钥库的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD` 和 `ANDROID_KEY_ALIAS`。Base64 不是加密，请仅在本地处理并放入 Secret。下一版递增 Android `versionCode`，并使 Git 标签 `v<version>`、Android `versionName` 和 `plugin/package.json` 版本一致。
+
+从包含此工作流的标签发布 GitHub Release 后，Actions 会验证并为该 Release 上传 APK。当前流程要求 Release 发布后仍可添加附件，不能用于启用了不可变发布的仓库。已有旧标签不需要移动。`v*-store` 不参与此流程，APK 也不会写入 Git、插件 npm 包或商店分支。
 
 ## 数据与隐私说明
 
@@ -91,12 +106,12 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 获取工具返回本机缓存绝对路径、类型、大小和 `block`。Bot 将 `block` 原样放入回复，即可内联显示：
 
 ````text
-```fanframe-media
+```watch-media
 {"path":"C:/absolute/path/to/media-cache/example.mp4","title":"任务视频"}
 ```
 ````
 
-`dsh-media` 使用同一格式。图片支持缩略图与放大灯箱；音视频使用原生控件播放、拖动；PDF 使用本地 Blob 嵌入；文本以纯文本显示前 64 KiB；图片、视频、音频、PDF、文本与 zip/docx/xlsx 全 6 类媒体均提供一键下载按钮（含图片灯箱下载与转发卡片「加载并下载」）。自动转发或事件卡片中的文件必须点按加载后才读取。
+旧版 Watch 缓存消息兼容 `fanframe-media` 和 `dsh-media`。普通 Markdown 图片仍由 Paseo 处理。与 FanFrame 共装时，观星台媒体和图表可以在同一回复中内嵌，未安装 FanFrame 时媒体预览不依赖它。图片支持缩略图与放大灯箱；音视频使用原生控件播放、拖动；PDF 使用本地 Blob 嵌入；文本以纯文本显示前 64 KiB；图片、视频、音频、PDF、文本与 zip/docx/xlsx 全 6 类媒体均提供一键下载按钮（含图片灯箱下载与转发卡片「加载并下载」）。自动转发或事件卡片中的文件必须点按加载后才读取。
 
 远端需要安装同版观星台并保持在线，且对端目录权限允许读取目标文件；旧版缺少 `watch.media.inspect` 时会明确报错。文件通过现有 Paseo relay/host route 以 512 KiB 分片传输，不执行远端 shell 命令；服务端传输适配器直接基于 Node 内置 WebSocket 复用 Paseo host-route 协议，零外部包依赖，认证凭据仅供本机握手，不进入工具返回值。
 

@@ -462,7 +462,7 @@ test("memory & handle hardening: botTargets TTL/cap, archive untrack, guardedRea
   // 2. agent.archive.after untracks botTargets
   const hooks = new Map();
   const monitor = new Monitor(store, () => WatchSettingsSchema.parse({}));
-  monitor.register({ addHook: (name, fn) => hooks.set(name, fn) }, Promise.resolve());
+  monitor.register({ addHook: (name, fn) => hooks.set(name, fn) }, () => Promise.resolve());
   await hooks.get("agent.archive.after")({ agent: agent("fresh-running") }, { paseo: api() });
   assert.equal(store.getBotTarget(null, "fresh-running"), undefined);
 

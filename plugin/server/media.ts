@@ -2,11 +2,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdir, open, realpath, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { resolvePaseoHome } from "./paseo-home";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PaseoApi } from "./paseo-types";
-import { localMediaEndpoint, openPeerMedia } from "./peer-rpc";
+import { localMediaEndpoint, openPeerMedia, PeerMediaUnavailableError, type OpenPeerMedia } from "./peer-rpc";
 import type { z } from "zod";
 import { inspectMediaRpc, readMediaChunkRpc, mediaInfo, mediaTarget, parseMediaReferences, type MediaKind } from "../shared/media";
 import type { WatchSettings } from "../shared/contracts";
@@ -75,8 +75,8 @@ export class WatchMedia {
   private partials = new Set<string>();
   private reserved = 0;
   constructor(private store: Store, private settings: () => WatchSettings, private remote: RemoteHostWatcher,
-    readonly directory = join(process.env.PASEO_HOME || join(homedir(), ".paseo"), "paseo-watch-bot", "media-cache"),
-    private peer = openPeerMedia, private limits = { capacity: CACHE_LIMIT, ttl: CACHE_TTL },
+    readonly directory = join(resolvePaseoHome(), "paseo-watch-bot", "media-cache"),
+    private peer: OpenPeerMedia | null = openPeerMedia, private limits = { capacity: CACHE_LIMIT, ttl: CACHE_TTL },
     private network = { chunkMs: 10_000, transferMs: 120_000, retryBaseMs: 250 }) {
     this.timer = setInterval(() => { void this.exclusive(async () => { await this.init(); await this.prune(); }).catch(() => {}); }, 60_000);
     // Shared RN timer types are numeric; this module always runs in the Node server.
@@ -238,6 +238,7 @@ export class WatchMedia {
       const closePeer = async () => { const current = peer; peer = undefined; await current?.close().catch(() => {}); };
       const connect = async () => {
         if (!target.serverId || peer) return;
+        if (!this.peer) throw new PeerMediaUnavailableError("当前宿主未提供远程媒体传输");
         const pending = this.peer(target.serverId);
         let expired = false;
         // A late channel creation must be closed even if its owner has already timed out.
@@ -256,7 +257,7 @@ export class WatchMedia {
           } catch (error) {
             signal.throwIfAborted();
             const message = error instanceof Error ? error.message : String(error);
-            if (attempt >= 2 || !/timeout|timed out|超时|network|connection|socket|transport|econn|offline|temporar/i.test(message + String((error as { code?: string })?.code ?? ""))) throw error;
+            if (error instanceof PeerMediaUnavailableError || attempt >= 2 || !/timeout|timed out|超时|network|connection|socket|transport|econn|offline|temporar/i.test(message + String((error as { code?: string })?.code ?? ""))) throw error;
             // Retire the timed-out transport before opening a replacement. Completed chunks stay on disk.
             await closePeer();
             await pause(backoff(attempt + 1, this.network.retryBaseMs, 2000), signal);
@@ -297,7 +298,7 @@ export class WatchMedia {
         const entry: Entry = { ...info, kind, mime, path: destination, version: version(s), created: Date.now(), source: { ...request, serverId: target.serverId } };
         await writeFile(destination + ".json", JSON.stringify(entry), { mode: 0o600 });
         this.entries.set(destination, entry);
-        return { ...mediaInfo.parse(entry), localUrl: await this.endpoint(entry.path), block: "```fanframe-media\n" + JSON.stringify({ path: entry.path, title: entry.title }) + "\n```" };
+        return { ...mediaInfo.parse(entry), localUrl: await this.endpoint(entry.path), block: "```watch-media\n" + JSON.stringify({ path: entry.path, title: entry.title }) + "\n```" };
       } catch (err) {
         if (destination) { this.entries.delete(destination); await rm(destination + ".part", { force: true }); await rm(destination, { force: true }); await rm(destination + ".json", { force: true }); }
         throw err;

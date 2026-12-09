@@ -24,3 +24,6 @@ export function useMutation(options){const owner=runtime;const cell=slot(()=>({o
 };}
 export function useRpc(contract){const owner=runtime;return useMemo(()=>input=>{const handler=owner.rpc.get(contract.name);if(!handler)throw Error(`unmocked RPC ${contract.name}`);return handler(input);},[contract.name]);}
 export function useSubscription(contract,input,onEvent){runtime.subscription={contract,input,onEvent};return {status:runtime.status};}
+
+export const Platform={OS:"web"}, StyleSheet={create:x=>x};
+export const View="div", Text="span", Pressable="button", Loading="loading", Icon="icon";

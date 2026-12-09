@@ -1,3 +1,4 @@
+import { hasRichMarkerOwner } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   type PluginClientContext,
@@ -47,7 +48,7 @@ import {
 } from "../shared/timelineCards";
 import { getCategoryPresentation, getMemoryCategoryLabel } from "./watchTypes";
 import { WatchRichContent } from "./WatchMediaBlock";
-import { parseWatchRichContent } from "../shared/richContent";
+import { transformWatchMedia } from "../shared/timeline-media";
 import { z } from "zod";
 
 const NO_OUTLINE_WEB =
@@ -95,7 +96,7 @@ function sanitizePatrolBody(body: string, reason?: string): string {
 function compactOneLine(raw: string | undefined, maxChars = 64): string {
   if (!raw) return "";
   const withoutMedia = raw
-    .replace(/```(?:fanframe|dsh)-media[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*/gi, " [媒体] ")
+    .replace(/```(?:watch|fanframe|dsh)-media[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*/gi, " [媒体] ")
     .replace(/```[\s\S]*?```/g, " [代码] ");
   const collapsed = withoutMedia
     .replace(/[#>*`_~\[\]]+/g, " ")
@@ -872,8 +873,8 @@ function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
   return value;
 }
 
-export function contributeWatchTimelineCards(client: PluginClientContext): () => void {
-  const mediaCheckCache = new Map<string, boolean>();
+export function contributeWatchTimelineCards(client: PluginClientContext, getHostId: () => string | null = () => null): () => void {
+  const mediaCheckCache = new Map<string, CachedTransformOutput>();
   const userCardCache = new Map<string, CachedTransformOutput>();
 
   const removeMediaTransformer = client.addTimelineTransformer({
@@ -882,31 +883,11 @@ export function contributeWatchTimelineCards(client: PluginClientContext): () =>
     transform: ({ item }) => {
       const text = item.text ?? "";
       if (!text) return undefined;
-      let hasMedia = mediaCheckCache.get(text);
-      if (hasMedia === undefined) {
-        // Fast guard avoids full rich-content regex parsing on ordinary prose replies.
-        const maybeMedia =
-          text.includes("fanframe-media") ||
-          text.includes("dsh-media") ||
-          text.includes("![");
-        hasMedia = cacheSet(
-          mediaCheckCache,
-          text,
-          maybeMedia ? parseWatchRichContent(text).hasMedia : false,
-        );
+      if (/\[\[fanframe-viz:/i.test(text)) {
+        return transformWatchMedia(text, info => hasRichMarkerOwner(info, getHostId()));
       }
-      return hasMedia
-        ? {
-            items: [
-              {
-                type: "plugin",
-                kind: "watch-rich-message",
-                version: 1,
-                data: { text },
-              },
-            ],
-          }
-        : undefined;
+      if (mediaCheckCache.has(text)) return mediaCheckCache.get(text);
+      return cacheSet(mediaCheckCache, text, transformWatchMedia(text));
     },
   });
   const removeMediaRenderer = client.addTimelineRenderer({

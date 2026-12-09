@@ -66,8 +66,8 @@ import {
 
 export interface WatchQueuePanelProps extends PluginScreenProps {
   dockMode?: boolean;
-  onOpenSettings?: () => void;
-  onRegisterDirectBotOpener?: (fn: ((agentId: string) => void) | null) => void;
+  onOpenWatch?: () => void;
+  onOpenSettings?: (report: (title: string, err: unknown) => void) => void;
 }
 
 function formatAttachmentSize(bytes: number): string {
@@ -91,8 +91,8 @@ export function WatchQueuePanel({
   layout,
   navigation,
   dockMode = false,
+  onOpenWatch,
   onOpenSettings,
-  onRegisterDirectBotOpener,
 }: WatchQueuePanelProps) {
   const toast = useToast();
   const getWatchState = useRpc(getWatchStateRpc);
@@ -236,19 +236,6 @@ export function WatchQueuePanel({
     disableWebScrollAnchoring(scrollRef.current);
   }, []);
 
-  useEffect(() => {
-    if (!onRegisterDirectBotOpener || dockMode) return;
-    if (navigation?.openAgent) {
-      onRegisterDirectBotOpener((agentId: string) => {
-        navigation.openAgent({ agentId, serverId: host.id, focusHost: true });
-      });
-    } else {
-      onRegisterDirectBotOpener(null);
-    }
-    return () => {
-      onRegisterDirectBotOpener(null);
-    };
-  }, [dockMode, host.id, navigation, onRegisterDirectBotOpener]);
 
   // Allow pasting screenshots/files directly into the inline card reply composer on web.
   useEffect(() => {
@@ -677,17 +664,6 @@ export function WatchQueuePanel({
     [navigation],
   );
 
-  const handleOpenNativeBot = useCallback(async () => {
-    try {
-      const res = await ensureNativeBotMutation.mutateAsync({});
-      if (res.botAgentId && navigation?.openAgent) {
-        navigation.openAgent({ agentId: res.botAgentId });
-      }
-    } catch (err) {
-      toast.error(extractErrorMessage(err, "打开观星 Bot 失败"));
-    }
-  }, [ensureNativeBotMutation, navigation, toast]);
-
   const handleSaveMemory = useCallback(
     async (input: {
       key: string;
@@ -749,7 +725,10 @@ export function WatchQueuePanel({
           icon="Settings"
           size={toolbarIconSize}
           tooltip="观星台设置（自动转发 / 默认模型 / 记忆 / 媒体目录）"
-          onPress={onOpenSettings}
+          onPress={() => onOpenSettings((title, err) => {
+            const reason = extractErrorMessage(err, "");
+            toast.error(reason ? title + "：" + reason : title);
+          })}
         />
       ) : null}
 
@@ -837,9 +816,7 @@ export function WatchQueuePanel({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="切换到星台对话"
-              onPress={() => {
-                void handleOpenNativeBot();
-              }}
+              onPress={onOpenWatch}
               style={({ pressed }) => [
                 styles.viewTab,
                 {
@@ -1490,8 +1467,10 @@ export function WatchQueuePanel({
                         accessibilityRole="button"
                         onPress={() => {
                           if (isCurrent) return;
-                          setPersonaOpen(false);
-                          navigateWatchHostSurface(h.serverId, "watchtower");
+                          void navigateWatchHostSurface(h.serverId, "watchtower").then(
+                            () => setPersonaOpen(false),
+                            err => toast.error("无法切换到 " + h.hostLabel + "：" + extractErrorMessage(err, "跳转失败")),
+                          );
                         }}
                         style={[
                           styles.providerChip,
