@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type BotMessageIndexEntry, type WatchProjectSummarySchema, type WatchProjectThreadItemSchema } from "../shared/contracts";
-import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet } from "../shared/quote";
+import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID } from "../shared/quote";
 import {
   parseWatchForwardMessage, parseWatchReceiptMessage, parseWatchHandoffMessage, parseWatchQuotedReplyMessage,
   WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_HANDOFF_KIND, WATCH_QUOTED_REPLY_KIND, WATCH_QUOTED_REPLY_VERSION, WATCH_DISPATCH_STATUS_KIND,
@@ -30,7 +30,8 @@ function decodeProjectReply(text: string) {
   } catch { /* Plain user text. */ }
 }
 
-export async function readProjectTimeline(paseo: PaseoApi, botId: string, recentLimit?: number) {
+export async function readProjectTimeline(paseo: PaseoApi, botId: string, recentLimit?: number,
+  stopAt?: (rows: TimelineRows) => boolean) {
   const ref = paseo.agents.ref(botId);
   const options = { projection: "projected", limit: recentLimit ?? 200, wholeTurns: true } as const;
   const pages: TimelineRows[] = [];
@@ -40,7 +41,7 @@ export async function readProjectTimeline(paseo: PaseoApi, botId: string, recent
   let cursor: Page["startCursor"] = null;
   let epoch: Page["epoch"] | undefined;
   try {
-    while (true) {
+    for (let pageCount = 0; pageCount < 100; pageCount++) {
       const remaining = until - Date.now();
       if (remaining <= 0) throw new Error("历史读取超时");
       const anchor = cursor;
@@ -52,13 +53,22 @@ export async function readProjectTimeline(paseo: PaseoApi, botId: string, recent
       }
       pages.push(page.entries);
       if (recentLimit || !page.hasOlder) return { rows: pages.reverse().flat(), partialReason: undefined };
+      if (stopAt?.(page.entries)) return { rows: pages.reverse().flat(), partialReason: "已定位目标历史" };
       cursor = page.startCursor;
       if (!cursor || cursors.has(cursor.seq)) throw new Error("历史时间线无法继续分页");
       cursors.add(cursor.seq);
     }
+    throw new Error("超过历史分页上限");
   } catch {
     return { rows: pages.reverse().flat(), partialReason: "观星 Bot 历史暂不完整，请刷新后重试" };
   }
+}
+
+export function timelineMessageId(botId: string, row: TimelineRows[number]) {
+  const { item } = row;
+  if (item.type === "plugin") return item.id;
+  if (item.type === "user_message") return item.clientMessageId ?? item.messageId ?? `${botId}:${row.seqStart}`;
+  if (item.type === "assistant_message") return item.messageId ?? `${botId}:${row.seqStart}`;
 }
 
 export function timelineHasSentMessage(rows: TimelineRows, messageId: string) {
@@ -112,16 +122,19 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
         note(decisionId ? store.state.decisions.find(item => item.id === decisionId) : undefined);
       }
     } else if (item.type === "user_message" || item.type === "assistant_message" || item.type === "plugin") {
-      const messageId = item.type === "plugin" ? item.id : item.type === "user_message"
-        ? item.clientMessageId ?? item.messageId ?? `${botId}:${row.seqStart}`
-        : item.messageId ?? `${botId}:${row.seqStart}`;
+      const messageId = timelineMessageId(botId, row);
       if (!messageId || messageId.endsWith(":undefined")) continue;
-      const previous = outgoing.get(messageId) ?? known.get(messageId);
-      const envelope = previous?.watchEnvelope;
+      const signed = item.type === "user_message" && WATCH_REPLY_ID.test(messageId);
+      const authenticated = signed && store.verifyReply(botId, messageId, item.text);
+      const previous = signed && !authenticated ? undefined : outgoing.get(messageId) ?? known.get(messageId);
+      const envelope = authenticated && item.type === "user_message"
+        ? item.text.startsWith("[星台引用 ") ? "quote" : item.text.startsWith("[星台项目 ") ? "project" : undefined
+        : previous?.watchEnvelope;
       const projectReply = envelope === "project" && item.type === "user_message" ? decodeProjectReply(item.text) : undefined;
       const text = projectReply?.text ?? (item.type === "plugin" ? "" : item.text);
       let card = item.type === "plugin" ? { kind: item.kind, version: item.version, data: item.data as unknown } : undefined;
       const quote = item.type === "user_message" && envelope === "quote" ? decodeWatchQuote(text) : null;
+      const quoteRef = authenticated ? quote?.quoteRef : previous?.quoteRef;
       const role = item.type === "plugin" ? "card" : item.type === "user_message" ? "user" : "assistant";
       let preview = text;
       if (item.type === "user_message" && envelope === "notice") {
@@ -142,7 +155,7 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
           } catch { /* Not a structured dispatch alert. */ }
         }
       }
-      if (quote && previous?.quoteRef) {
+      if (quote && quoteRef) {
         preview = quote.replyText;
         card = { kind: WATCH_QUOTED_REPLY_KIND, version: WATCH_QUOTED_REPLY_VERSION, data: parseWatchQuotedReplyMessage(text) };
       }
@@ -154,10 +167,12 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       const decision = item.type === "assistant_message" ? store.state.decisions.find(entry =>
         entry.sourceBotId === botId && entry.sourceMessageId === messageId) : undefined;
       note(decision);
+      note(projectReply);
+      note(quoteRef);
       for (const key of previous?.projectKeys ?? []) note({ projectKey: key });
       timeline.push({
         messageId, watchBotId: botId, watchEnvelope: envelope, turnId, role: card && !quote ? "card" : role, text, card, projectKeys: [...keys],
-        quoteRef: previous?.quoteRef, decisionId: previous?.quoteRef?.decisionId ?? decision?.id,
+        quoteRef, decisionId: quoteRef?.decisionId ?? decision?.id,
         snippetPreview: quoteSnippet(preview), createdAt: at,
       });
     }

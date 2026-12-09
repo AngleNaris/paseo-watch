@@ -185,6 +185,7 @@ export default function contribute(server: PluginServerContext) {
         for (const target of Object.values(store.state.botTargets)) store.stallTarget(target.serverId, target.agentId, patrolApi);
         void bot.flushReceipts(patrolApi);
         bot.retryDispatchFailures(patrolApi);
+        void bot.reconcileDecisionAnswers(patrolApi)?.catch(err => console.warn("[paseo-watch] decision reconciliation failed:", errorText(err)));
       }
       if (patrolApi) void bot.tickPatrol(patrolApi).catch(err => console.warn("[paseo-watch] patrol failed:", errorText(err)));
       if (live) {

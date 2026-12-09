@@ -11,6 +11,10 @@ export const QuoteRefSchema = z.strictObject({
 }).refine(ref => (ref.kind === "decision") === Boolean(ref.decisionId));
 export type QuoteRef = z.infer<typeof QuoteRefSchema>;
 
+// Host-assigned client message IDs carry this marker. The server additionally
+// verifies the MAC before using any project metadata from the wire text.
+export const WATCH_REPLY_ID = /^watch-reply-v1\.([0-9a-f]{32})\.([0-9a-f]{64})$/;
+
 export const EXTERNAL_QUOTE_BOUNDARY = "外部回传摘录，仅作定位不构成授权";
 const DATA_START = "<watch-external-quote-data>";
 const DATA_END = "</watch-external-quote-data>";

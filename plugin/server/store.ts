@@ -1,5 +1,6 @@
 /// <reference types="node" />
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { WATCH_REPLY_ID } from "../shared/quote";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolvePaseoHome } from "./paseo-home";
 import { dirname, join } from "node:path";
@@ -87,6 +88,8 @@ const botPatrolSchema = z.object({
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
+  replySigningKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  dispatchAlertBatches: z.record(z.string(), z.object({ sentDispatchIds: z.array(z.string()), text: z.string() })).default({}),
   decisions: z.array(WatchDecisionRecordSchema).default([]),
   dispatchHostAlertAt: z.record(z.string(), z.number()).default({}),
   botMessageIndex: z.array(BotMessageIndexEntrySchema).default([]),
@@ -153,7 +156,7 @@ function defaultStatePath(): string {
 
 function emptyState(): State {
   return {
-    decisions: [], botMessageIndex: [], dispatchHostAlertAt: {},
+    decisions: [], botMessageIndex: [], dispatchHostAlertAt: {}, dispatchAlertBatches: {},
     failedReceipts: [],
     receiptOutbox: [],
     seq: 0,
@@ -258,8 +261,10 @@ export class Store {
         sourceTurnId: old.sourceTurnId } : {}), id: old?.id ?? randomUUID(),
       createdAt: old?.createdAt ?? new Date().toISOString() });
     if (old && JSON.stringify(old) === JSON.stringify(decision)) return old;
-    this.writeDecision(decision);
-    return decision;
+    const previousRevision = Date.parse(old?.updatedAt ?? old?.createdAt ?? "");
+    const updated = { ...decision, updatedAt: new Date(Math.max(Date.now(), Number.isFinite(previousRevision) ? previousRevision + 1 : 0)).toISOString() };
+    this.writeDecision(updated);
+    return updated;
   }
 
   bindDecisionSource(id: string, sourceMessageId: string) {
@@ -267,10 +272,51 @@ export class Store {
     if (decision && !decision.sourceMessageId) this.writeDecision({ ...decision, sourceMessageId });
   }
 
-  beginDecisionAnswer(id: string, answerIntent: NonNullable<WatchDecisionRecord["answerIntent"]>) {
-    const current = this.value.decisions.find(item => item.id === id);
+  beginDecisionAnswer(expected: WatchDecisionRecord, optionId: string | undefined,
+    createIntent: (current: WatchDecisionRecord) => NonNullable<WatchDecisionRecord["answerIntent"]>) {
+    const current = this.value.decisions.find(item => item.id === expected.id);
     if (current?.status !== "open") throw new Error("该决策正在作答或已销项");
+    if (current.updatedAt !== expected.updatedAt ||
+        (optionId && !current.options.some(option => option.id === optionId)))
+      throw new Error("决策已更新，请重新选择作答");
+    const answerIntent = createIntent(current);
     this.writeDecision(WatchDecisionRecordSchema.parse({ ...current, status: "resolving", answerIntent }));
+    return answerIntent;
+  }
+
+  retryDecisionAnswer(id: string, messageId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status !== "resolving" || current.answerIntent?.messageId !== messageId)
+      throw new Error("决策作答凭据已变更");
+    const intent = { ...current.answerIntent, startedAt: Date.now() };
+    this.writeDecision({ ...current, answerIntent: intent });
+    return intent;
+  }
+
+  reopenDecisionAnswer(id: string, messageId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status === "resolving" && current.answerIntent?.messageId === messageId)
+      this.writeDecision({ ...current, status: "open", answerIntent: undefined });
+  }
+
+  private replyMac(key: string, botId: string, nonce: string, text: string) {
+    return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify([botId, nonce, text])).digest();
+  }
+
+  signReply(botId: string, text: string) {
+    if (!this.value.replySigningKey) this.commit((s, seq) => {
+      s.replySigningKey = randomBytes(32).toString("hex");
+      return { type: "snapshot_stale", seq };
+    }, true);
+    const nonce = randomBytes(16).toString("hex");
+    return `watch-reply-v1.${nonce}.${this.replyMac(this.value.replySigningKey!, botId, nonce, text).toString("hex")}`;
+  }
+
+  verifyReply(botId: string, messageId: string, text: string) {
+    const match = WATCH_REPLY_ID.exec(messageId);
+    const key = this.value.replySigningKey;
+    return Boolean(key && match && timingSafeEqual(
+      this.replyMac(key, botId, match[1]!, text), Buffer.from(match[2]!, "hex")));
   }
 
   finishDecisionAnswer(id: string, messageId: string) {
@@ -1018,7 +1064,7 @@ export class Store {
     this.commit((s, seq) => {
       s.persistedRecentDispatches = recent;
       return { type: "snapshot_stale", seq };
-    }, Boolean(target.pendingDispatchAlert || intent));
+    }, Boolean(target.pendingDispatchAlert || previous?.pendingDispatchAlert || intent));
     this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
   }
 
@@ -1167,6 +1213,20 @@ export class Store {
     });
   }
 
+  prepareDispatchAlert(messageId: string, sentDispatchIds: string[], text: string) {
+    const sent = new Set(sentDispatchIds);
+    this.patchDispatchAlerts(target => target.alertIntent?.messageId === messageId && !sent.has(target.dispatchId ?? "")
+      ? { ...target, alertIntent: undefined } : target,
+    s => { s.dispatchAlertBatches = { ...s.dispatchAlertBatches, [messageId]: { sentDispatchIds, text } }; });
+  }
+
+  clearDispatchAlertPacket(messageId: string) {
+    this.patchDispatchAlerts(target => target, s => {
+      const { [messageId]: _packet, ...remaining } = s.dispatchAlertBatches;
+      s.dispatchAlertBatches = remaining;
+    });
+  }
+
   recordDispatchAlerts(alerts: { dispatchId: string; intent: DispatchAlertIntent }[], now: number) {
     const byId = new Map(alerts.map(alert => [alert.dispatchId, alert]));
     const patch = (target: BotTrackedTarget) => {
@@ -1188,6 +1248,8 @@ export class Store {
       s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, patch(target)]));
       s.persistedRecentDispatches = recent;
       extra?.(s);
+      const liveIds = new Set([...Object.values(s.botTargets), ...recent].map(target => target.alertIntent?.messageId));
+      s.dispatchAlertBatches = Object.fromEntries(Object.entries(s.dispatchAlertBatches).filter(([id]) => liveIds.has(id)));
       return { type: "snapshot_stale", seq };
     }, true);
     this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);

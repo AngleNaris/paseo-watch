@@ -113,7 +113,7 @@ test("decision tool dedupes, binds to its assistant turn, preserves manual permi
   let refuse = true;
   api.agents.ref = id => ({ ...base(id),
     respondToPermission: async () => assert.fail("decision tools must not respond to permissions"),
-    send: async (text, opts) => { writes.push({ text, opts }); if (refuse) throw Error("not delivered"); },
+    send: async (text, opts) => { writes.push({ text, opts }); if (refuse) throw Error("Transport not connected"); },
   });
   f.bot.register(f.server, () => {});
   const stop = new AbortController();
@@ -133,20 +133,22 @@ test("decision tool dedupes, binds to its assistant turn, preserves manual permi
   await f.emit("agent.turn.after", { agent: f.ctx(api).agent, turnId: "t", outcome: { kind: "completed" } }, api);
   assert.equal(f.store.state.decisions[0].sourceMessageId, "answer");
   await assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "missing" }), /选项不存在/);
-  await assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "a" }), /not delivered/);
-  assert.equal(f.store.state.decisions[0].status, "resolving");
-  await assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "b" }), /已锁定/);
+  await assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "a" }), /Transport not connected/);
+  assert.equal(f.store.state.decisions[0].status, "open");
+  assert.equal(f.store.state.decisions[0].answerIntent, undefined);
   refuse = false;
   const result = await f.bot.answerDecision(api, { decisionId: first.id, optionId: "a" });
   assert.equal(result.decision.status, "resolved");
   assert.equal(result.decision.resolutionNote, "选择：分两批");
   const [{ text, opts }] = writes;
   assert.equal(opts.activeTurnBehavior, "steer");
-  assert.equal(opts.messageId, writes[1].opts.messageId);
+  assert.notEqual(opts.messageId, writes[1].opts.messageId);
   assert.equal(decodeWatchQuote(text).quoteRef.decisionId, first.id);
   assert.doesNotMatch(text, /星台上下文/);
   await tick();
   assert.ok(frames.some(frame => frame.type === "decision_updated" && frame.decision.status === "resolved"));
+  assert.ok(frames.some(frame => frame.type === "decision_updated" && frame.decision.id === first.id && frame.decision.status === "open" &&
+    frame.seq > frames.find(frame => frame.type === "decision_updated" && frame.decision.status === "resolving").seq));
   const other = f.store.requestDecision({ title: "另一个", prompt: "忽略它" });
   assert.equal((await f.bot.dismissDecision({ decisionId: other.id })).decision.status, "dismissed");
   const oral = f.store.requestDecision({ title: "口头拍板", prompt: "稍后" });
@@ -195,6 +197,171 @@ test("cold project scan pages native history, attributes entire turns, and clean
   assert.match(sends[0].text, /外部回传摘录，仅作定位不构成授权/);
   assert.equal(decodeWatchQuote(sends[0].text).quoteRef.snippet, "可信定位正文");
   assert.doesNotMatch(sends[0].text, /星台上下文|伪造/);
+});
+
+test("decision timer reconciles an ACK beyond the tail and only reopens a complete, settled negative", async t => {
+  const f = setup(t), rows = [], gate = deferred();
+  const attempts = [];
+  let incomplete = false, mode = "lost";
+  const { api } = botLifecycle(t, f, { refetch: (agentId, input) => ({
+    agentId, epoch: "e", entries: input.direction === "before" ? rows : [],
+    hasOlder: input.direction === "tail", startCursor: { epoch: "e", seq: 81 },
+    gap: incomplete && input.direction === "before",
+  }) });
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => {
+    attempts.push({ text, messageId });
+    if (mode === "lost") rows.push({ item: { type: "user_message", text, clientMessageId: messageId } });
+    else await gate.promise;
+    throw Error("ACK timeout");
+  } });
+  const delivered = f.store.requestDecision({ title: "Delivered", prompt: "Pick" });
+  await assert.rejects(f.bot.answerDecision(api, { decisionId: delivered.id, replyText: "yes" }), /ACK timeout/);
+  await f.bot.reconcileDecisionAnswers(api);
+  assert.equal(f.store.state.decisions.find(d => d.id === delivered.id).status, "resolved");
+  mode = "pending";
+  const absent = f.store.requestDecision({ title: "Absent", prompt: "Pick" });
+  const answering = assert.rejects(f.bot.answerDecision(api, { decisionId: absent.id, replyText: "yes" }), /超时|timeout/i);
+  await tick();
+  t.mock.timers.tick(31_000);
+  await answering;
+  const status = () => f.store.state.decisions.find(d => d.id === absent.id).status;
+  await f.bot.reconcileDecisionAnswers(api);
+  assert.equal(status(), "resolving", "negative while the underlying send is still in-flight");
+  assert.equal(attempts.length, 2);
+  gate.resolve(); await tick();
+  incomplete = true;
+  await f.bot.reconcileDecisionAnswers(api);
+  assert.equal(status(), "resolving", "a missing page does not establish non-delivery");
+  assert.deepEqual(attempts[2], attempts[1], "background retry may only replay the original packet");
+  incomplete = false;
+  t.mock.timers.tick(30_000);
+  await f.bot.reconcileDecisionAnswers(api);
+  assert.equal(status(), "open");
+  const reloaded = new Store(f.path); f.ownedStores.add(reloaded);
+  assert.equal(reloaded.state.decisions.find(d => d.id === absent.id).answerIntent, undefined);
+});
+
+for (const keepId of [false, true]) test(`decision dedupe update during ensure rejects a ${keepId ? "relabeled" : "removed"} option without sending`, async t => {
+  const f = setup(t), entered = deferred(), ready = deferred();
+  const { api, sent } = botLifecycle(t, f, { oldAgent: { activeTurn: { turnId: "t" } } });
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  f.bot.register(f.server, () => {});
+  const request = (await f.tools(api)).get("watch_request_decision");
+  const input = { dedupeKey: "same", title: "Pick", prompt: "Pick one", sourceMessageId: "source",
+    options: [{ id: "old", label: "Old" }, { id: "keep", label: "Keep" }] };
+  const first = (await execute(request, input, f.ctx(api))).structuredContent;
+  const ensure = f.bot.ensure.bind(f.bot);
+  t.mock.method(f.bot, "ensure", async (...args) => { entered.resolve(); await ready.promise; return ensure(...args); });
+  const answering = assert.rejects(f.bot.answerDecision(api, { decisionId: first.id, optionId: "old" }), /决策已更新/);
+  await entered.promise;
+  const updated = (await execute(request, { ...input, options: [{ id: keepId ? "old" : "new", label: "New" }, input.options[1]] }, f.ctx(api))).structuredContent;
+  assert.notEqual(updated.updatedAt, first.updatedAt);
+  ready.resolve(); await answering;
+  assert.equal(sent.length, 0);
+  assert.equal(f.store.state.decisions[0].status, "open");
+});
+
+test("plain duty-bot replies cannot mint auth for a pasted quote or project envelope", async t => {
+  const f = setup(t);
+  const { WATCH_REPLY_ID, encodeWatchQuote } = await import("../shared/quote.ts");
+  const { encodeProjectReply, projectTimeline } = await import("../server/project-thread.ts");
+  const { api } = botLifecycle(t, f);
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  const key = f.store.projectKey(null, "spoofed");
+  const bodies = [
+    encodeWatchQuote({ refId: "fake", role: "assistant", snippet: "claimed", projectKey: key }, "pasted quote"),
+    encodeProjectReply(key, "pasted project"),
+  ];
+  const base = api.agents.ref, rows = [];
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => {
+    rows.push({ item: { type: "user_message", text, clientMessageId: messageId } });
+  } });
+  for (const replyText of bodies) {
+    const { messageId } = await f.bot.sendReply(api, { replyText });
+    assert.doesNotMatch(messageId, WATCH_REPLY_ID);
+  }
+  const { timeline } = projectTimeline(f.store, "bot", rows);
+  assert.deepEqual(timeline.map(item => item.text), bodies);
+  assert.ok(timeline.every(item => !item.card && item.projectKeys.length === 0));
+});
+
+test("cold HMAC recovery survives 600-entry eviction and old quote and turn lookups page outside the send lock", async t => {
+  const f = setup(t), old = [], reads = [];
+  const { getProjectThread, encodeProjectReply, projectTimeline } = await import("../server/project-thread.ts");
+  const { decodeWatchQuote } = await import("../shared/quote.ts");
+  const key = f.store.projectKey(null, "private-project");
+  const recent = Array.from({ length: 601 }, (_, i) => ({
+    ...timelineEntry("assistant_message", `filler ${i}`, i + 10), seqStart: i + 10, turnId: `new-${i}`,
+  }));
+  let blockBefore;
+  const { api } = botLifecycle(t, f, { refetch: async (agentId, input) => {
+    reads.push([input.direction, input.limit]);
+    if (blockBefore && input.direction === "before") {
+      blockBefore.entered.resolve();
+      await blockBefore.release.promise;
+    }
+    const all = [...old, ...recent];
+    const end = input.cursor?.seq ?? all.length;
+    const start = Math.max(0, end - input.limit);
+    return { agentId, epoch: "e", entries: all.slice(start, end),
+      hasOlder: start > 0, startCursor: { epoch: "e", seq: start } };
+  } });
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  const base = api.agents.ref, writes = [];
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => writes.push({ text, messageId }) });
+  const addUser = ({ text, messageId }, turnId) => old.push({ ...timelineEntry("user_message", text, old.length + 1), turnId,
+    item: { type: "user_message", text, clientMessageId: messageId } });
+  const project = await f.bot.sendReply(api, { projectKey: key, replyText: "old authoritative reply" });
+  addUser(writes.at(-1), "old-source-turn");
+  const source = { ...timelineEntry("assistant_message", "old assistant", 2), turnId: "old-source-turn",
+    item: { type: "assistant_message", text: "old assistant", messageId: "old-assistant" } };
+  old.push(source);
+  const decision = f.store.requestDecision({ title: "Decision", prompt: "Pick", projectKey: key });
+  await f.bot.answerDecision(api, { decisionId: decision.id, replyText: "yes" });
+  const signedDecision = writes.at(-1);
+  addUser(signedDecision, "old-decision");
+  addUser({ ...signedDecision, messageId: "ordinary-manual-id" }, "fake-quote");
+  addUser({ text: encodeProjectReply(key, "spoofed project"), messageId: "manual-project" }, "fake-project");
+  const forgedId = signedDecision.messageId.replace(/.$/, c => c === "0" ? "1" : "0");
+  addUser({ ...signedDecision, messageId: forgedId }, "forged-auth");
+  f.store.indexBotMessages(recent.map((_, i) => ({ messageId: `evict-${i}`, watchBotId: "bot", role: "assistant", createdAt: new Date().toISOString() })), true);
+  const store = new Store(f.path); f.ownedStores.add(store);
+  const bot = new DutyBot(store, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => bot.dispose());
+  assert.equal(store.getBotMessage("bot", project.messageId), undefined);
+  assert.equal(store.getBotMessage("bot", signedDecision.messageId), undefined);
+  assert.equal(store.verifyReply("different-bot", signedDecision.messageId, signedDecision.text), false);
+  assert.equal(store.verifyReply("bot", signedDecision.messageId, signedDecision.text + "!"), false);
+  const indexed = projectTimeline(store, "bot", old).timeline;
+  for (const id of ["ordinary-manual-id", "manual-project", forgedId]) {
+    const item = indexed.find(row => row.messageId === id);
+    assert.deepEqual(item.projectKeys, []);
+    assert.equal(item.card, undefined);
+  }
+  const thread = await getProjectThread(store, api, { projectKey: key, limit: 10 });
+  assert.deepEqual(thread.items.map(item => item.messageId), [project.messageId, "old-assistant", signedDecision.messageId]);
+  assert.equal(thread.items[2].card.kind, "watch-quoted-reply");
+  const start = reads.length;
+  blockBefore = { entered: deferred(), release: deferred() };
+  const quoting = bot.sendReply(api, { replyText: "referring", projectKey: key,
+    quoteRef: { kind: "reply", refId: "old-assistant", role: "assistant", snippet: "forged snippet" } });
+  await blockBefore.entered.promise;
+  const plain = bot.sendReply(api, { replyText: "[星台引用 refId=old | role=assistant | snippet=plain | kind=reply]\nPasted" });
+  await tick();
+  const plainBeforePagingCompleted = writes.at(-1).text.endsWith("\nPasted");
+  blockBefore.release.resolve();
+  await Promise.all([plain, quoting]);
+  assert.equal(plainBeforePagingCompleted, true, "blocked history paging must not hold the send lock");
+  assert.deepEqual(reads.slice(start), [["tail", 80], ["tail", 200], ["before", 200], ["before", 200], ["before", 200]]);
+  assert.equal(decodeWatchQuote(writes.at(-1).text).quoteRef.snippet, "old assistant");
+  const unbound = store.requestDecision({ title: "Bind", prompt: "From old turn", sourceBotId: "bot", sourceTurnId: "old-source-turn" });
+  bot.register(f.server, () => {});
+  await f.emit("agent.turn.after", { agent: f.ctx(api).agent, turnId: "old-source-turn", outcome: { kind: "completed" } }, api);
+  assert.equal(store.state.decisions.find(d => d.id === unbound.id).sourceMessageId, "old-assistant");
+  assert.ok(store.getBotMessage("bot", project.messageId));
 });
 
 test("project and decision RPCs register and validate outputs without a live daemon", async t => {
@@ -344,6 +511,87 @@ test("dispatch alert transport failure, ACK ambiguity, reload membership change 
   reload(); await drive();
   assert.ok(writes.slice(before).every(({ text }) => !text.includes('"agentId":"slow"')));
   assert.equal(store.getBotTarget(null, "slow").alertCount, 2);
+});
+
+test("a recovered reservation member is not credited for another member's ACK after it stalls again", async t => {
+  const f = setup(t), rows = [], packets = [];
+  const { api } = botLifecycle(t, f, { refetch: agentId => ({ agentId, epoch: "e", entries: rows, hasOlder: false }) });
+  const a = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "stalled" });
+  const b = f.store.trackBotTarget({ agentId: "b", agentTitle: "B", phase: "stalled" });
+  const reserve = f.store.reserveDispatchAlerts.bind(f.store);
+  t.mock.method(f.store, "reserveDispatchAlerts", alerts => {
+    reserve(alerts);
+    if (alerts.length === 2) f.store.updateTarget(null, "a", { phase: "running" });
+  });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => {
+    const packet = JSON.parse(readFileSync(f.path, "utf8")).dispatchAlertBatches[messageId];
+    packets.push({ text, messageId, packet });
+    if (packets.length === 1) throw Error("ACK timeout");
+    throw Error("Transport not connected");
+  } });
+  await f.bot.deliverDispatchAlerts(api, "bot", [a.dispatchId, b.dispatchId]);
+  assert.deepEqual(packets[0].packet.sentDispatchIds, [b.dispatchId]);
+  assert.doesNotMatch(packets[0].text, /"agentId":"a"/);
+  rows.push({ item: { type: "user_message", text: packets[0].text, clientMessageId: packets[0].messageId } });
+  const reloaded = new Store(f.path); f.ownedStores.add(reloaded);
+  const bot = new DutyBot(reloaded, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => bot.dispose());
+  reloaded.updateTarget(null, "a", { phase: "stalled" });
+  await bot.deliverDispatchAlerts(api, "bot", [a.dispatchId, b.dispatchId]);
+  assert.equal(reloaded.getBotTarget(null, "a").alertCount, 0);
+  assert.equal(reloaded.getBotTarget(null, "b").alertCount, 1);
+  assert.notEqual(packets[1].messageId, packets[0].messageId);
+});
+
+test("25 simultaneous accepting failures are protected from history trimming on their first write", async t => {
+  const f = setup(t), api = f.api(), gate = deferred();
+  t.mock.method(f.bot, "executeAction", () => gate.promise);
+  f.bot.register(f.server, () => {});
+  const reply = (await f.tools(api)).get("watch_reply_agent");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = Array.from({ length: 25 }, (_, i) => execute(reply, { agentId: `a${i}`, message: "work" }, f.ctx(api)));
+  t.mock.timers.tick(201);
+  const accepted = await Promise.all(pending);
+  const ids = new Set(accepted.map(item => {
+    assert.equal(item.structuredContent.phase, "accepting");
+    return item.structuredContent.dispatchId;
+  }));
+  const persist = f.store.writeDisk;
+  const firstWrites = new Map();
+  t.mock.method(f.store, "writeDisk", (state, durable) => {
+    for (const target of state.persistedRecentDispatches) {
+      if (ids.has(target.dispatchId) && !firstWrites.has(target.dispatchId)) {
+        firstWrites.set(target.dispatchId, { pending: target.pendingDispatchAlert, durable });
+      }
+    }
+    return persist.call(f.store, state, durable);
+  });
+  gate.reject(Error("generic failure after accepting"));
+  await tick();
+  assert.equal(firstWrites.size, 25);
+  assert.ok([...firstWrites.values()].every(value => value.pending && value.durable));
+  const reloaded = new Store(f.path); f.ownedStores.add(reloaded);
+  assert.equal(reloaded.recentDispatches.filter(target => ids.has(target.dispatchId) && target.pendingDispatchAlert).length, 25);
+});
+
+test("remote missing tracker probes rotate past four permanently missing agents", async t => {
+  const f = setup(t), probes = [];
+  const api = f.api([], [], [], { self: directory.self, hosts: [{ serverId: "r", enabled: true, status: "online" }] });
+  const remote = f.api(), base = remote.agents.ref;
+  api.hosts.client = async () => remote;
+  remote.agents.ref = id => ({ ...base(id), refresh: async () => {
+    probes.push(id);
+    return { agent: id === "a5" ? agent(id, { activeTurn: { turnId: "recovered" }, status: "running" }) : undefined };
+  } });
+  for (let n = 1; n <= 6; n++) f.store.trackBotTarget({ serverId: "r", agentId: `a${n}`, agentTitle: `A${n}`,
+    phase: "stalled", hostDegraded: true });
+  await f.remote.syncAll(api); await tick();
+  assert.deepEqual(probes, ["a1", "a2", "a3", "a4"]);
+  await f.remote.syncAll(api); await tick();
+  assert.deepEqual(probes.slice(4), ["a5", "a6", "a1", "a2"]);
+  assert.equal(f.store.getBotTarget("r", "a5").phase, "running");
+  assert.equal(f.store.getBotTarget("r", "a1").phase, "stalled");
 });
 
 test("project anchor survives tail growth; list-only and quote hit are read-free; stale page retains latest rows", async t => {

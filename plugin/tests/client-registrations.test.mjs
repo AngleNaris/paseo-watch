@@ -135,16 +135,20 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       assert.deepEqual(project({ type: "user_message", sourceAgentId: "bot", text: text + trailer }), plain);
       assert.deepEqual(project({ type: "tool_call", agentMessage: { event: "message", sender: { kind: "agent_message", agentId: "bot" }, text: text + trailer } }), plain);
     }
-    const quotedItem = transforms.get("user_message")({
-      item: { type: "user_message", text: "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行" },
-      phase: "complete",
+    const transformUser = (text, clientMessageId) => transforms.get("user_message")({
+      item: { type: "user_message", text, clientMessageId }, phase: "complete",
     })?.items[0];
+    const signedId = `watch-reply-v1.${"a".repeat(32)}.${"b".repeat(64)}`;
+    const quoteWire = "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行";
+    const quotedItem = transformUser(quoteWire, signedId);
     assert.equal(quotedItem?.kind, "watch-quoted-reply");
     assert.equal(quotedItem?.data?.replyText, "按方案 B 执行");
-    const projectReplyItem = transforms.get("user_message")({
-      item: { type: "user_message", text: '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端' },
-      phase: "complete",
-    })?.items[0];
+    assert.equal(transformUser(quoteWire, "ordinary-client-message"), undefined, "same body must not hit authenticated cache");
+    assert.equal(transformUser(quoteWire, "duty-bot-manual-message"), undefined);
+    assert.equal(transformUser(quoteWire, "watch-reply-v1.fake"), undefined);
+    const projectWire = '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端';
+    assert.equal(transformUser(projectWire, "native-message"), undefined);
+    const projectReplyItem = transformUser(projectWire, signedId);
     assert.equal(projectReplyItem?.kind, "watch-project-reply");
     assert.equal(projectReplyItem?.data?.text, "继续推进前端");
     const dispatchAlertItem = transforms.get("user_message")({

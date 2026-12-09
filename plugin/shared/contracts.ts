@@ -497,8 +497,8 @@ export const WatchDecisionRecordSchema = z.object({
   status: z.enum(["open", "resolving", "resolved", "superseded", "dismissed"]).default("open"),
   sourceBotId: identifier.optional(), sourceTurnId: identifier.optional(),
   answerIntent: z.object({ botId: identifier, messageId: identifier, optionId: identifier.optional(),
-    replyText: z.string().optional(), text: z.string(), quoteRef: QuoteRefSchema }).optional(),
-  createdAt: z.string(), resolvedAt: z.string().optional(), resolutionNote: z.string().max(1200).optional(),
+    replyText: z.string().optional(), text: z.string(), quoteRef: QuoteRefSchema, startedAt: z.number().optional() }).optional(),
+  createdAt: z.string(), updatedAt: z.string().optional(), resolvedAt: z.string().optional(), resolutionNote: z.string().max(1200).optional(),
 });
 export type WatchDecisionRecord = z.infer<typeof WatchDecisionRecordSchema>;
 

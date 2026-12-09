@@ -26,7 +26,7 @@ import {
   scrollToWatchMessageInDom,
   stabilizeCardToggleScroll,
 } from "./web";
-import { isWatchBotQuoteSource, quoteSnippet, type QuoteRef } from "../shared/quote";
+import { isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID, type QuoteRef } from "../shared/quote";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
@@ -1414,9 +1414,11 @@ export function contributeWatchTimelineCards(
       <WatchRichContent content={item.data.text} agentId={agentId} theme={theme} />
     ),
   });
-  function transformNotice(raw: string): CachedTransformOutput {
+  function transformTimelineItem(raw: string, messageId?: string): CachedTransformOutput {
     const text = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
     if (!text) return undefined;
+    if ((text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) &&
+        (!messageId || !WATCH_REPLY_ID.test(messageId))) return undefined;
     if (userCardCache.has(text)) {
       return userCardCache.get(text);
     }
@@ -1534,14 +1536,14 @@ export function contributeWatchTimelineCards(
   const removeTransformer = client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
-    transform: ({ item }) => transformNotice(item.text),
+    transform: ({ item }) => transformTimelineItem(item.text, item.clientMessageId ?? item.messageId),
   });
   // Paseo projects agent-message tool calls into native bubbles AFTER running plugin transforms.
   const removeAgentTransformer = client.addTimelineTransformer({
     id: "paseo-watch-agent-notices",
     query: { itemType: "tool_call" },
     transform: ({ item }) => item.agentMessage?.event === "message"
-      ? transformNotice(item.agentMessage.text)
+      ? transformTimelineItem(item.agentMessage.text)
       : undefined,
   });
   const removeTextRenderer = client.addTimelineRenderer({

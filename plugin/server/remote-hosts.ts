@@ -37,6 +37,7 @@ const REMOTE_READ_MS = 30_000;
 const DISCOVERY_READ_MS = 25_000;
 
 export class RemoteHostWatcher {
+  private missingCursors = new Map<string, string>();
   private directory: WatchHost[] = [];
   private discoveries = new Map<string, HostDiscovery>();
   private clients = new Map<string, CachedRemoteClient>();
@@ -151,6 +152,7 @@ export class RemoteHostWatcher {
     this.retries.delete(serverId);
     this.auxiliaryRetries.delete(serverId);
     this.operationGenerations.delete(serverId);
+    this.missingCursors.delete(serverId);
     this.discoveries.delete(serverId);
     this.remoteHostLabels.delete(serverId);
     this.hostBudgets.delete(serverId);
@@ -499,7 +501,14 @@ export class RemoteHostWatcher {
     }
     // Idle tracked agents may have fallen outside the active page. Check a bounded number
     // without holding up the successful core snapshot or optional discovery.
-    for (const target of missing.slice(0, 4)) {
+    missing.sort((a, b) => a.agentId < b.agentId ? -1 : a.agentId === b.agentId ? 0 : 1);
+    const cursor = this.missingCursors.get(serverId);
+    const next = cursor === undefined ? 0 : missing.findIndex(target => target.agentId > cursor);
+    const start = Math.max(0, next);
+    const probes = [...missing.slice(start), ...missing.slice(0, start)].slice(0, 4);
+    if (probes.length) this.missingCursors.set(serverId, probes.at(-1)!.agentId);
+    else this.missingCursors.delete(serverId);
+    for (const target of probes) {
       const ref = remoteApi.agents.ref(target.agentId);
       void guardedRead(remoteApi, `recover-target:${target.agentId}`, () => ref.refresh(), 1500, signal).then(result => {
         const live = this.store.getBotTarget(serverId, target.agentId);
@@ -739,6 +748,7 @@ export class RemoteHostWatcher {
     this.retries.clear();
     this.auxiliaryRetries.clear();
     this.operationGenerations.clear();
+    this.missingCursors.clear();
     this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
     this.discoveries.clear();
     this.syncGen++;
