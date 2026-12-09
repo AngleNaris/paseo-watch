@@ -754,11 +754,16 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   mediaOpenBtn: {
+    display: "flex",
+    flexDirection: "row",
     width: 24,
     height: 24,
+    padding: 0,
+    margin: 0,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    ...(Platform.OS === "web" ? ({ boxSizing: "border-box", lineHeight: 0 } as unknown as ViewStyle) : {}),
   },
   mediaDownloadBtn: {
     height: 24,

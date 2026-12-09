@@ -1,4 +1,4 @@
-import { Linking, Platform } from "react-native";
+import { Alert, Linking, Platform } from "react-native";
 import type {
   ActiveWatchAlertRef,
   HostWatchCounts,
@@ -199,7 +199,7 @@ const CARD_STYLE_ID = "paseo-watch-card-motion-style";
 const HOST_MENU_ID = "paseo-watch-host-dropdown";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 22;
+const SHARED_MANAGER_REVISION = 24;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -229,7 +229,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "4";
+const CARD_STYLE_REV = "5";
 
 export function ensureWatchCardStyles(): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
@@ -257,6 +257,8 @@ export function ensureWatchCardStyles(): void {
     `@media (pointer: coarse) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 1; } }`,
     `@media (prefers-reduced-motion: reduce) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { transition: none !important; } }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
+    `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] button, [data-testid="paseo-watch-dock-actions"] [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
+    `[data-testid="pw-icon-btn"] svg, [data-testid="paseo-watch-dock-actions"] svg, [data-testid="paseo-watch-media-card"] button svg, [data-testid="paseo-watch-media-card"] [role="button"] svg, [data-testid="pw-mem-actions"] svg, [data-testid="pw-dispatch-pool"] button svg, [data-testid="pw-dispatch-pool"] [role="button"] svg { display: block; flex-shrink: 0; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea { resize: vertical; scrollbar-width: thin; }`,
   ].join("\n");
   if (!existing) host.appendChild(el);
@@ -307,6 +309,7 @@ export function reportWatchNavigationError(title: string, error: unknown): void 
   const message = title + "：" + (error instanceof Error ? error.message : String(error));
   console.warn("[paseo-watch]", message);
   if (Platform.OS === "web" && typeof window !== "undefined") window.alert?.(message);
+  else if (Platform.OS !== "web") Alert.alert(title, error instanceof Error ? error.message : String(error));
 }
 
 export async function navigateWatchHostSurface(
@@ -1053,7 +1056,7 @@ export function openWatchImageLightbox(options: {
       fontWeight: "600",
       whiteSpace: "nowrap",
     });
-    const svg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${svgPath}</svg>`;
+    const svg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block;flex-shrink:0">${svgPath}</svg>`;
     btn.innerHTML = textLabel ? `${svg}<span>${textLabel}</span>` : svg;
     btn.addEventListener("click", (e) => {
       e.stopPropagation?.();
@@ -1526,13 +1529,23 @@ function hideBotWorkspacesFromSidebar(workspaceKeys: Set<string>): void {
   for (const node of hidden) setAttrIfChanged(node, ATTR_HIDDEN_WS, "1");
 }
 
-function visibleWindowControls(): DomElement | null {
-  const ctrls = document.querySelectorAll('[data-testid="desktop-window-controls"]');
-  for (let i = 0; i < ctrls.length; i += 1) {
-    const c = ctrls[i];
-    if (c && isVisibleOnScreen(c)) return c;
-  }
-  return null;
+function visibleRightHeaderObstructions(): DomElement[] {
+  const result: DomElement[] = [];
+  const seen = new Set<DomElement>();
+  const collect = (selector: string, excludeOwnHeader: boolean) => {
+    const nodes = document.querySelectorAll(selector);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const el = nodes[i];
+      if (!el || seen.has(el)) continue;
+      if (isInsideInactiveRoute(el) || !isVisibleOnScreen(el)) continue;
+      if (excludeOwnHeader && el.closest?.(`[${ATTR_HEADER}="1"]`)) continue;
+      seen.add(el);
+      result.push(el);
+    }
+  };
+  collect('[data-testid="desktop-window-controls"]', false);
+  collect('[data-testid="workspace-explorer-toggle"]', true);
+  return result;
 }
 
 function findVisibleDockHeader(): DomElement | null {
@@ -1544,30 +1557,47 @@ function findVisibleDockHeader(): DomElement | null {
   return null;
 }
 
-function calcDesktopWindowControlsClearance(headerRow: DomElement, controls: DomElement | null): number {
-  if (!controls) return 0;
-  const ctrlRect = controls.getBoundingClientRect();
-  const headerRect = headerRow.getBoundingClientRect();
-  const overlapsVert = ctrlRect.bottom > headerRect.top + 1 && ctrlRect.top < headerRect.bottom - 1;
-  const overlapsHoriz = ctrlRect.left < headerRect.right - 1 && ctrlRect.right > headerRect.left + 1;
-  if (!overlapsVert || !overlapsHoriz) return 0;
+function calcRightHeaderObstructionSpace(
+  el: DomElement,
+  obstructions: readonly DomElement[],
+): number {
+  if (obstructions.length === 0) return 0;
+  const elRect = el.getBoundingClientRect();
+  if (elRect.width <= 0 || elRect.height <= 0) return 0;
+  let maxDesired = 0;
+  for (let i = 0; i < obstructions.length; i += 1) {
+    const ctrl = obstructions[i];
+    if (!ctrl || isDescendantOf(ctrl, el)) continue;
+    const ctrlRect = ctrl.getBoundingClientRect();
+    if (ctrlRect.width <= 0 || ctrlRect.height <= 0) continue;
+    const overlapsVert = ctrlRect.bottom > elRect.top + 1 && ctrlRect.top < elRect.bottom - 1;
+    const overlapsHoriz = ctrlRect.left < elRect.right - 1 && ctrlRect.right > elRect.left + 1;
+    const onRightSide = ctrlRect.left >= elRect.left + elRect.width * 0.4;
+    if (!overlapsVert || !overlapsHoriz || !onRightSide) continue;
+    const desired = Math.max(0, Math.ceil(elRect.right - ctrlRect.left) + 10);
+    if (desired > maxDesired) maxDesired = desired;
+  }
+  return maxDesired;
+}
+
+function calcDesktopWindowControlsClearance(
+  headerRow: DomElement,
+  obstructions: readonly DomElement[],
+): number {
+  const desiredRightSpace = calcRightHeaderObstructionSpace(headerRow, obstructions);
+  if (desiredRightSpace <= 0) return 0;
   const currentPadRight = Number.parseFloat(window.getComputedStyle(headerRow).paddingRight || "0") || 0;
-  const desiredRightSpace = Math.max(0, Math.ceil(headerRect.right - ctrlRect.left) + 10);
   return Math.max(0, desiredRightSpace - Math.ceil(currentPadRight));
 }
 
 function calcPaddingRightForControls(
   el: DomElement,
-  controls: DomElement | null,
+  obstructions: readonly DomElement[],
   basePadPx: number,
 ): number {
-  if (!controls) return basePadPx;
-  const ctrlRect = controls.getBoundingClientRect();
-  const elRect = el.getBoundingClientRect();
-  const overlapsVert = ctrlRect.bottom > elRect.top + 1 && ctrlRect.top < elRect.bottom - 1;
-  const overlapsHoriz = ctrlRect.left < elRect.right - 1 && ctrlRect.right > elRect.left + 1;
-  if (!overlapsVert || !overlapsHoriz) return basePadPx;
-  return Math.max(basePadPx, Math.ceil(elRect.right - ctrlRect.left) + 10);
+  const desiredRightSpace = calcRightHeaderObstructionSpace(el, obstructions);
+  if (desiredRightSpace <= 0) return basePadPx;
+  return Math.max(basePadPx, desiredRightSpace);
 }
 
 function findVisibleDesktopSidebar(vw: number, vh: number): { el: DomElement; width: number } | null {
@@ -1678,6 +1708,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   styleEl.id = STYLE_ID;
   styleEl.textContent = [
     `#${BAR_ID}, #${BAR_ID} *, #${HOST_MENU_ID}, #${HOST_MENU_ID} * { box-sizing: border-box; font-family: inherit; }`,
+    `#${BAR_ID} svg, [data-testid="paseo-watch-dock-header"] svg { display: block; flex-shrink: 0; }`,
     `#${BAR_ID} button, #${HOST_MENU_ID} button { border: none; outline: none; cursor: pointer; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }`,
     `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible { outline: none !important; box-shadow: none !important; }`,
     `#${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus-visible { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; border-color: var(--pw-accent, currentColor) !important; }`,
@@ -1692,7 +1723,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; }`,
     `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; } }`,
-    `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; color: var(--pw-muted); }`,
+    `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); }`,
     `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height) !important; line-height: var(--pw-tab-height) !important; background: transparent; color: var(--pw-muted); font-weight: 400; }`,
     `#${BAR_ID} [aria-selected="true"] { background: var(--pw-focus-bg) !important; color: var(--pw-fg); font-weight: 600; }`,
@@ -1706,7 +1737,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"][data-collapsed="1"] { color: var(--pw-fg); border-color: var(--pw-border); }`,
     `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"] [data-testid="paseo-watch-dock-toggle-badge"] { font-size: 11px; font-weight: 600; color: var(--pw-accent); }`,
     `#${BAR_ID} [data-testid="paseo-watch-dock-toggle"] [data-testid="paseo-watch-dock-toggle-badge"][hidden] { display: none !important; }`,
-    `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height); display: none; align-items: center; justify-content: center; border-width: 1px; border-style: solid; padding: 0; margin: 0; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height); display: none; align-items: center; justify-content: center; border-width: 1px; border-style: solid; padding: 0; margin: 0; line-height: 0; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"]:hover { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { color: var(--pw-fg); }`,
     `html[${ATTR_WIDE}="1"] #${BAR_ID} [data-testid="paseo-watch-split-title"] { display: block !important; }`,
@@ -1917,6 +1948,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
+    width: "14px",
+    height: "14px",
+    lineHeight: "0",
     flex: "0 0 auto",
   });
   const DOCK_HIDE_SVG =
@@ -2412,23 +2446,31 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let lastWatchedPath = "";
   let resizeObserver: { observe: (t: DomElement) => void; disconnect: () => void } | null = null;
   let observedResizeHeader: DomElement | null = null;
-  let observedControls: DomElement | null = null;
+  let observedObstructions: DomElement[] = [];
   let observedSplitContainer: DomElement | null = null;
   let observedDockHeader: DomElement | null = null;
   let lastNotifiedSplitKey = "";
   let lastRedirectedQueuePath = "";
   let lastDockEnsureAt = 0;
 
+  const sameElementList = (a: readonly DomElement[], b: readonly DomElement[]): boolean => {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  };
+
   const observeLayout = (
     row: DomElement | null,
-    controls: DomElement | null,
+    obstructions: readonly DomElement[],
     splitContainer: DomElement | null,
     dockHeader: DomElement | null,
   ) => {
     if (
       !resizeObserver ||
       (row === observedResizeHeader &&
-        controls === observedControls &&
+        sameElementList(obstructions, observedObstructions) &&
         splitContainer === observedSplitContainer &&
         dockHeader === observedDockHeader)
     ) {
@@ -2437,11 +2479,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     resizeObserver.disconnect();
     if (document.documentElement) resizeObserver.observe(document.documentElement);
     if (row) resizeObserver.observe(row);
-    if (controls) resizeObserver.observe(controls);
+    for (let i = 0; i < obstructions.length; i += 1) {
+      resizeObserver.observe(obstructions[i]!);
+    }
     if (splitContainer) resizeObserver.observe(splitContainer);
     if (dockHeader) resizeObserver.observe(dockHeader);
     observedResizeHeader = row;
-    observedControls = controls;
+    observedObstructions = [...obstructions];
     observedSplitContainer = splitContainer;
     observedDockHeader = dockHeader;
   };
@@ -2480,7 +2524,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     observer?.disconnect();
     resizeObserver?.disconnect();
     observedResizeHeader = null;
-    observedControls = null;
+    observedObstructions = [];
     observedSplitContainer = null;
     observedDockHeader = null;
     if (pollId) window.clearInterval(pollId);
@@ -2560,7 +2604,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         removeAttrIfPresent(rootEl, ATTR_DOCK_HIDDEN);
         restoreHeaderSiblings();
         mountedRow = null;
-        observeLayout(null, null, null, null);
+        observeLayout(null, [], null, null);
         if (bar.parentElement) {
           bar.remove();
         }
@@ -2584,10 +2628,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           : findVisibleHeaderRow(mode);
       headerNeedsLookup = false;
       mountedRow = headerRow;
-      // Resolve window controls & visible dock header independently of headerRow so non-maximized
-      // windows (e.g. when AdaptiveWorkspaceChrome switches to CompactWorkspaceHeader) never lose
-      // right-edge clearance on paseo-watch-dock-header.
-      const controls = visibleWindowControls();
       const splitInfo = measureSplitContainer();
       const hasDockMounted = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]').length > 0;
 
@@ -2618,9 +2658,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           headerRow.appendChild(bar);
         }
         syncHeaderSiblings(headerRow);
-        // ScreenHeader already pads its safe area. Only reserve uncovered pixels on our own flex item.
-        const margin = `${calcDesktopWindowControlsClearance(headerRow, controls)}px`;
-        if (bar.style.marginRight !== margin) bar.style.marginRight = margin;
       } else {
         restoreHeaderSiblings();
         if (bar.parentElement) {
@@ -2630,11 +2667,21 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         scheduleHeaderRecovery();
       }
 
+      // Resolve right-edge host obstructions (Windows/Linux desktop-window-controls & macOS floating workspace-explorer-toggle)
+      // after syncHeaderSiblings tags our own headerRow so hidden inline toggles inside headerRow are excluded on frame 1,
+      // and independently of headerRow so non-maximized windows never lose right-edge clearance on paseo-watch-dock-header.
+      const obstructions = visibleRightHeaderObstructions();
+      if (headerRow) {
+        // ScreenHeader already pads its safe area. Only reserve uncovered pixels on our own flex item.
+        const margin = `${calcDesktopWindowControlsClearance(headerRow, obstructions)}px`;
+        if (bar.style.marginRight !== margin) bar.style.marginRight = margin;
+      }
+
       const liveDockHeader = findVisibleDockHeader();
-      observeLayout(headerRow, controls, splitInfo.containerEl, liveDockHeader);
+      observeLayout(headerRow, obstructions, splitInfo.containerEl, liveDockHeader);
       if (rootEl) {
         const dockPadRight = liveDockHeader
-          ? calcPaddingRightForControls(liveDockHeader, controls, 12)
+          ? calcPaddingRightForControls(liveDockHeader, obstructions, 12)
           : 12;
         setCssVariableIfChanged(rootEl, "--pw-dock-padding-right", `${dockPadRight}px`);
       }
@@ -2837,8 +2884,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // A retained screen can disappear with its entire header still parented inside it,
     // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
     // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
-    const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
-    const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
+    const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
+    const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
     const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]';
     const anchors = `${headerAnchors},${sidebarRows}`;
     const LEAF_CONTENT_TAGS = new Set(["SPAN", "P", "A", "CODE", "PRE", "LI", "SVG", "PATH", "IMG", "TEXTAREA", "INPUT", "BUTTON", "LABEL", "BR", "HR"]);

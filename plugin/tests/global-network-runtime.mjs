@@ -12,3 +12,5 @@ export function updateWebTopTabsTheme(){}
 export function reportWatchNavigationError(title, err){surface.reported=[title,err];}
 
 export const registerWatchMediaFence=()=>()=>{};
+
+export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{};

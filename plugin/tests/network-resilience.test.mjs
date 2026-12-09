@@ -12,7 +12,8 @@ const { Actions } = await import("../server/actions.ts");
 const { DutyBot } = await import("../server/bot.ts");
 const { WatchMedia } = await import("../server/media.ts");
 const { WatchSettingsSchema, WatchCountsSchema, WatchStreamEventSchema } = await import("../shared/contracts.ts");
-const { listActiveAgents } = await import("../server/activity.ts");
+const { BOT_ROLE, BOT_TAG, listActiveAgents } = await import("../server/activity.ts");
+const { formatWatchReceiptMessage } = await import("../shared/timelineCards.ts");
 const { retryRead } = await import("../shared/network.ts");
 const {
   WatchCacheGate,
@@ -347,15 +348,17 @@ test("unknown agent creation acknowledgement keeps the preallocated durable agen
   const tracked=new Store(f.path).getBotTarget(null,request.agentId);assert.equal(tracked.phase,"stalled");assert.equal(tracked.dispatchId,request.requestId);assert.ok(tracked.messageId);
 });
 
-test("receipt outbox persists failures, retries with one message ID and removes only acknowledged receipts", async t => {
+test("receipt outbox persists failures, retries with one card ID and removes only acknowledged receipts", async t => {
   const f=fixture(t), local=api(), ids=[];let fails=true;
-  local.agents.ref=()=>({send:async(_,options)=>{ids.push(options.messageId);if(fails)throw Error("offline");}});
+  local.agents.ref=id=>({id,refresh:async()=>({agent:agent(id,{metadata:{[BOT_ROLE]:BOT_TAG}})}),
+    send:async()=>assert.fail("receipt must not enter the prompt queue"),
+    timeline:{append:async item=>{ids.push(item.id);if(fails)throw Error("offline");}}});
   const id="7f905ff1-16a7-4702-b084-d0bcf67abc26";
-  f.store.enqueueReceipt(id,"bot","receipt");await f.bot.flushReceipts(local);
+  f.store.enqueueReceipt(id,"bot",formatWatchReceiptMessage({tool:"watch_reply_agent",status:"accepted",message:"receipt"}));await f.bot.flushReceipts(local);
   assert.equal(new Store(f.path).state.receiptOutbox[0].attempts,1);
   await f.bot.flushReceipts(local);assert.equal(ids.length,1);
   f.store.updateReceipt(id,{attempts:1,nextAttemptAt:0});fails=false;
-  await f.bot.flushReceipts(local);assert.deepEqual(ids,[id,id]);assert.equal(new Store(f.path).state.receiptOutbox.length,0);
+  await f.bot.flushReceipts(local);assert.deepEqual(ids,[`watch-receipt:${id}`,`watch-receipt:${id}`]);assert.equal(new Store(f.path).state.receiptOutbox.length,0);
 });
 
 test("exhausted receipt retries move to bounded durable failure records and free queue capacity",async t=>{

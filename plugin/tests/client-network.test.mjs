@@ -175,6 +175,7 @@ test("native entries register before optional startup and command opens immediat
     subscribe() { order.push("subscribe"); throw Error("stream unavailable"); },
     rpc(contract) { assert.equal(contract.name, "watch.get-state"); return new Promise(() => {}); },
     openScreen(input) { screens.push(input); },
+    addComposerItem() { return () => {}; },
     addScreen(def) { contributedScreens.set(def.id, def); order.push(def.id); return () => {}; },
     addCommandCenterItem(def) { commands.set(def.id, def); order.push(def.id); return () => {}; },
   }, { get: (obj, key) => key in obj ? obj[key] : def => { order.push(def.id); return () => {}; } });
@@ -190,6 +191,12 @@ test("native entries register before optional startup and command opens immediat
   contributedScreens.get("watch-queue").Component({}).props.onOpenWatch();
   assert.equal(screens[1].screenId, "watchtower");
   assert.notEqual(screens[1].params.nonce, screens[0].params.nonce);
+  const navigationError = Error("host router unavailable");
+  client.openScreen = () => { throw navigationError; };
+  commands.get("open-watchtower").onSelect();
+  assert.deepEqual(surface.reported, ["无法打开观星台", navigationError]);
+  commands.get("open-watch-queue").onSelect();
+  assert.deepEqual(surface.reported, ["无法打开待关注队列", navigationError]);
   await tick();
 });
 
@@ -219,12 +226,12 @@ for (const preset of [false, true]) test("watchtower surfaces " + (preset ? "pre
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const runtime = createRuntime(), hung = deferred(), opened = [];
   t.after(() => runtime.dispose());
-  let calls = 0, navigationCalls = 0;
+  let calls = 0;
   runtime.rpc.set(ensureNativeBotRpc.name, () => ++calls === 1 && !preset ? hung.promise : Promise.resolve({ ok: true, botAgentId: "fresh-" + calls }));
   runtime.render(() => WatchtowerScreen({
     host: { id: "local", label: "本机" }, theme: { colors: {} },
     params: preset ? { agentId: "stale" } : {},
-    navigation: { openAgent({ agentId }) { if (++navigationCalls === 1) throw Error("original navigation failure"); opened.push(agentId); } },
+    navigation: { openAgent({ agentId }) { opened.push(agentId); if (opened.length === 1) throw Error("original navigation failure"); } },
   }));
   assert.match(content(runtime), /正在进入/);
   await tick();
@@ -240,5 +247,5 @@ for (const preset of [false, true]) test("watchtower surfaces " + (preset ? "pre
   assert.match(content(runtime), /original navigation failure/);
   retry(runtime);
   await tick();
-  assert.deepEqual(opened, [preset ? "fresh-1" : "fresh-3"]);
+  assert.deepEqual(opened, preset ? ["fresh-1", "fresh-2"] : ["fresh-2", "fresh-3"]);
 });

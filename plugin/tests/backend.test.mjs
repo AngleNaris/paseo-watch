@@ -75,20 +75,21 @@ async function approvalFixture(t, remote = false) {
   let listener, releases = 0;
   const base = dest.agents.ref;
   dest.agents.ref = id => ({ ...base(id), pendingPermissions: a.pendingPermissions,
-    send: async text => { receipts.push(text); },
     respondToPermission: async ({ requestId, response }) => {
       sends.push({ requestId, decision: response.behavior });
       a.pendingPermissions = a.pendingPermissions.filter(p => p.id !== requestId);
       if (remote) listener({ event: { type: "permission_resolved", requestId, resolution: response } });
       else f.monitor.noteResolution(null, id, requestId, response.behavior);
-    }, timeline: { ...base(id).timeline, subscribe(fn) {
+    }, timeline: { ...base(id).timeline, append: async item => { if (item.kind === "watch-receipt") receipts.push(item.data.rawText); }, subscribe(fn) {
       listener = fn; subscribed.resolve();
       return { ready: prep.ready, release: async () => { releases++; } };
     } },
   });
   if (remote) {
     const local = api.agents.ref;
-    api.agents.ref = id => ({ ...local(id), send: async text => { receipts.push(text); } });
+    api.agents.ref = id => ({ ...local(id), timeline: { ...local(id).timeline,
+      append: async item => { if (item.kind === "watch-receipt") receipts.push(item.data.rawText); },
+    } });
   }
   const add = () => f.store.add({ serverId: sid, agentId: a.id, agentTitle: a.title, workspaceId: "ws", workspaceName: null,
     provider: "codex", category: "permission", summary: "review request", permission: { requestId: "p", resolved: false } }, 20);
@@ -487,7 +488,9 @@ test("delivery waits for acknowledgement, throttles, retries with the same messa
   assert.equal(new Set(sends).size, 6);
 });
 
-test("busy Bot queues interleaved callbacks, receipts, patrol and automatic events in arrival order", async t => {
+const receiptText = message => formatWatchReceiptMessage({ tool: "watch_reply_agent", status: "accepted", message });
+
+test("busy Bot queues callbacks, patrol and automatic events, but appends receipts without another prompt", async t => {
   const f = setup(t, { autoForwardToBot: true }), api = f.api(), gate = deferred();
   const active = { turnId: "executing-tool" };
   Object.assign(f.ctx(api).agent, { status: "running", activeTurn: active });
@@ -499,31 +502,35 @@ test("busy Bot queues interleaved callbacks, receipts, patrol and automatic even
     notices.push({ text, id: options.messageId });
     if (notices.length === 1) await gate.promise;
   });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), timeline: { ...base(id).timeline,
+    append: async item => notices.push({ text: item.data.message, id: item.id, kind: item.kind }),
+  } });
   const payload = { agentId: "worker", agentTitle: "Worker", category: "completed",
     summary: "worker done", forwardKey: "turn:first", hostLabel: "LocalBox", serverId: null };
   f.store.trackBotTarget({ agentId: "worker", agentTitle: "Worker" });
   const pending = [f.bot.forwardReplyToBot(api, payload)];
-  f.store.enqueueReceipt("r1", "bot", "receipt one");
+  f.store.enqueueReceipt("r1", "bot", receiptText("receipt one"));
   pending.push(f.bot.flushReceipts(api));
   f.store.setNextPatrol(overduePatrol());
   pending.push(f.bot.tickPatrol(api));
   const eventId = f.store.add({ agentId: "another", agentTitle: "Another", category: "failed", summary: "check failure" });
   const event = { ...payload, agentId: "another", category: "failed", eventId, automatic: true };
   pending.push(f.bot.forwardReplyToBot(api, event), f.bot.forwardReplyToBot(api, event));
-  f.store.enqueueReceipt("r2", "bot", "receipt two");
+  f.store.enqueueReceipt("r2", "bot", receiptText("receipt two"));
   pending.push(f.bot.flushReceipts(api));
   await tick();
-  assert.equal(notices.length, 1);
+  assert.equal(notices.filter(n => n.kind === "watch-receipt").length, 2);
   gate.resolve();
   await Promise.all(pending);
   assert.equal(f.ctx(api).agent.activeTurn, active);
   assert.equal(notices.length, 5);
   assert.equal(new Set(notices.map(n => n.id)).size, 5);
-  assert.equal(parseWatchForwardMessage(notices[0].text).agentId, "worker");
-  assert.equal(notices[1].text, "receipt one");
-  assert.ok(parseWatchPatrolMessage(notices[2].text));
-  assert.ok(notices[3].text.includes(eventId));
-  assert.equal(notices[4].text, "receipt two");
+  assert.ok(notices.some(n => parseWatchForwardMessage(n.text)?.agentId === "worker"));
+  assert.deepEqual(notices.find(n => n.id === "watch-receipt:r1"), { text: "receipt one", id: "watch-receipt:r1", kind: "watch-receipt" });
+  assert.ok(notices.some(n => parseWatchPatrolMessage(n.text)));
+  assert.ok(notices.some(n => n.text.includes(eventId)));
+  assert.deepEqual(notices.find(n => n.id === "watch-receipt:r2"), { text: "receipt two", id: "watch-receipt:r2", kind: "watch-receipt" });
   assert.equal(f.store.state.receiptOutbox.length, 0);
 });
 
@@ -544,7 +551,7 @@ test("absent duty bot starts once per backoff and leaves undelivered events pend
   assert.equal(starts, 2); assert.equal(sends.length, 2);
 });
 
-test("goal CRUD, recovery priority and scoped automatic command guidance survive a store reload", async t => {
+test("goal CRUD survives reload and automatic notices point to fresh memory without copying goals", async t => {
   const f = setup(t, { autoForwardToBot: true }), api = f.api(), notices = [];
   f.bot.register(f.server, () => {});
   const tools = await f.tools(api), run = (name, input) => execute(tools.get("watch_memory_" + name), input, f.ctx(api));
@@ -560,12 +567,12 @@ test("goal CRUD, recovery priority and scoped automatic command guidance survive
   cold.bot.register({ addHook: (name, fn) => hooks.set(name, fn) }, () => {});
   const opened = await hooks.get("agent.open.before")({ request: { agentId: "bot", labels: {}, metadata: { [BOT_ROLE]: BOT_TAG },
     tools: [], appendSystemPrompt: [] } }, { paseo: api });
-  assert.match(opened.appendSystemPrompt.find(p => p.startsWith("[项目任务目标]")), /verify parser coverage/);
+  assert.match(opened.appendSystemPrompt.join("\n"), /\[项目任务目标\][\s\S]*verify parser coverage/);
   captureForwards(api, msg => notices.push(msg));
   await cold.emit("agent.permission.before", { agent: agent("project"), request: permission("p") }, api);
   assert.equal(notices.length, 1);
-  for (const word of ["verify parser coverage", "preserve compatibility", "watch_reply_agent", "watch_dispatch_new_agent", "不可信", "篡改", "敏感权限", "秘密", "待审"]) assert.ok(notices[0].includes(word), word);
-  assert.doesNotMatch(notices[0], /unrelated objective/);
+  for (const word of ["watch_memory_read", "watch_reply_agent", "watch_dispatch_new_agent", "不可信", "篡改", "敏感权限", "秘密", "待审"]) assert.ok(notices[0].includes(word), word);
+  assert.doesNotMatch(notices[0], /\[项目任务目标\]|verify parser coverage|unrelated objective/);
 });
 
 test("a settings subscription immediately drains unhandled local attention through the live API", async t => {
@@ -1034,28 +1041,15 @@ test("queued reply behind an actively running turn never stalls after 120s, whil
   assert.ok(f.store.getBotTarget(null, "idle-b").queuedIdleSince);
   assert.equal(sentToBot.length, 0);
 
-  // Backdate queuedIdleSince past 30s grace window -> real stall triggers timeline milestone + one-shot Bot notice + watch_list_attention visibility.
+  // A threshold-only stall already has a timeline card and must not wake the Bot.
   f.store.updateTarget(null, "idle-b", { queuedIdleSince: new Date(Date.now() - 35_000).toISOString() });
   f.store.observeTarget(api, null, idleTarget);
   await tick(); await tick();
   const stalledB = f.store.getBotTarget(null, "idle-b");
   assert.equal(stalledB.phase, "stalled");
   assert.match(stalledB.blockedReason, /空闲超过 30 秒/);
-  assert.equal(sentToBot.length, 1);
-  assert.ok(sentToBot[0].opts.messageId);
-  const parsedStallCard = parseWatchForwardMessage(sentToBot[0].text);
-  assert.ok(parsedStallCard);
-  assert.equal(parsedStallCard.category, "failed");
-  assert.equal(parsedStallCard.categoryLabel, "派发暂未启动");
-  assert.equal(parsedStallCard.agentTitle, "IdleStuck");
-  assert.equal(parsedStallCard.body.includes("不可信的外部代理数据"), false);
-  assert.equal(parsedStallCard.body.includes("watch_dispatch_status"), false);
-
-  // Repeated ticks / re-calling notifyDispatchStalled must NEVER resend (persisted receipt dedup), and target remains tracked.
   f.store.stallTarget(null, "idle-b", api);
-  await f.bot.notifyDispatchStalled(api, stalledB);
-  assert.equal(sentToBot.length, 1);
-  assert.ok(f.store.getBotTarget(null, "idle-b"));
+  assert.equal(sentToBot.length, 0);
 
   // 3. Target errored while queued: stalls immediately + surfaces in watch_list_attention alongside idle-b.
   f.store.trackBotTarget({
@@ -1067,7 +1061,7 @@ test("queued reply behind an actively running turn never stalls after 120s, whil
   await tick(); await tick();
   assert.equal(f.store.getBotTarget(null, "err-c").phase, "stalled");
   assert.match(f.store.getBotTarget(null, "err-c").blockedReason, /出错/);
-  assert.equal(sentToBot.length, 2);
+  assert.equal(sentToBot.length, 1);
 
   // watch_list_attention explicitly reports stalled dispatches in both text and structuredContent.
   const alertAttention = await execute(listAttention, {}, f.ctx(api));
@@ -1079,7 +1073,7 @@ test("queued reply behind an actively running turn never stalls after 120s, whil
   // 4. Transient host degradeTargets must NOT send Bot stall spam.
   f.store.degradeTargets(null, "本机业务读取超时，运行状态待核对");
   await tick();
-  assert.equal(sentToBot.length, 2);
+  assert.equal(sentToBot.length, 1);
 });
 
 test("dispatch status filters current/recent records, accepting wins until ack, and finished ring is capped", async t => {
@@ -1100,10 +1094,12 @@ test("dispatch status filters current/recent records, accepting wins until ack, 
   assert.equal(f.store.recentDispatches[0].dispatchId, "done-5");
 });
 
-test("slow perform exposes accepting and uses shared receipt formatter with stable dispatchId", async t => {
+test("slow perform exposes accepting and appends a non-waking receipt with stable dispatchId", async t => {
   const f = setup(t), a = agent("a"), api = f.api([a]), gate = deferred(), notices = [];
   const base = api.agents.ref;
-  api.agents.ref = id => ({ ...base(id), send: async text => id === "bot" ? notices.push(text) : gate.promise });
+  api.agents.ref = id => ({ ...base(id), send: async () => id === "bot" ? assert.fail("receipt must not wake the Bot") : gate.promise,
+    timeline: { ...base(id).timeline, append: async item => { if (item.kind === "watch-receipt") notices.push(item.data); } },
+  });
   f.bot.register(f.server, () => {});
   const tools = await f.tools(api);
   const outcome = await execute(tools.get("watch_reply_agent"), { agentId: "a", message: "hello" }, f.ctx(api));
@@ -1112,7 +1108,7 @@ test("slow perform exposes accepting and uses shared receipt formatter with stab
   assert.equal(f.store.dispatches().find(d => d.dispatchId === dispatchId).phase, "accepting");
   gate.resolve(); await tick(); await tick();
   assert.equal(f.store.pendingDispatches.size, 0);
-  const receipt = parseWatchReceiptMessage(notices[0]);
+  const receipt = notices[0];
   assert.equal(receipt.dispatchId, dispatchId); assert.equal(receipt.status, "accepted");
   assert.equal(receipt.agentId, "a"); assert.equal(receipt.phase, "accepted");
   assert.equal(receipt.hostLabel, "LocalBox");
@@ -1504,7 +1500,9 @@ test("new-agent dispatch returns host/workspace/phase metadata and observes a tu
     return gate.promise;
   } }) } });
   const botRef = api.agents.ref;
-  api.agents.ref = id => ({ ...botRef(id), address: { agentId: id, serverId: "self" }, send: async text => notices.push(text) });
+  api.agents.ref = id => ({ ...botRef(id), address: { agentId: id, serverId: "self" },
+    timeline: { ...botRef(id).timeline, append: async item => { if (item.kind === "watch-receipt") notices.push(item.data); } },
+  });
   f.bot.register(f.server, () => {});
   const tools = await f.tools(api);
   const result = await execute(tools.get("watch_dispatch_new_agent"), { workspaceId: "ws", title: "Worker", prompt: "do it" }, f.ctx(api));
@@ -1512,7 +1510,7 @@ test("new-agent dispatch returns host/workspace/phase metadata and observes a tu
   const dispatchId = result.structuredContent.dispatchId;
   assert.equal(f.store.getBotTarget(null, "worker").phase, "running");
   gate.resolve(); await tick(); await tick();
-  const receipt = parseWatchReceiptMessage(notices[0]);
+  const receipt = notices[0];
   assert.equal(receipt.dispatchId, dispatchId);
   assert.equal(receipt.phase, "running"); assert.equal(receipt.workspaceName, "ws");
   assert.equal(receipt.hostLabel, "LocalBox"); assert.equal(receipt.agentId, "worker");
@@ -1536,10 +1534,10 @@ test("fast new-agent dispatch returns accepted structured metadata and failed as
   assert.ok(result.structuredContent.dispatchId);
   const gate = deferred(), notices = [];
   api.agents.ref = id => ({ ...agentRef(id), refresh: id === "bot" ? agentRef(id).refresh : async () => { await gate.promise; throw Error("Disconnected"); },
-    send: async text => notices.push(text) });
+    timeline: { ...agentRef(id).timeline, append: async item => { if (item.kind === "watch-receipt") notices.push(item.data); } } });
   const pending = await execute(tools.get("watch_reply_agent"), { agentId: "a", message: "hello" }, f.ctx(api));
   gate.resolve(); await tick(); await tick();
-  const receipt = parseWatchReceiptMessage(notices[0]);
+  const receipt = notices[0];
   assert.equal(receipt.status, "failed"); assert.equal(receipt.phase, "failed");
   assert.equal(receipt.dispatchId, pending.structuredContent.dispatchId);
 });
@@ -1941,7 +1939,7 @@ function botLifecycle(t, f, options = {}) {
   api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
     models: [{ id: "model" }], modes: [{ id: "default" }] }] }) };
   const ref = id => ({ id,
-    refresh: async () => ({ agent: records.get(id) }),
+    refresh: async () => records.has(id) ? { agent: records.get(id) } : null,
     archive: async () => { order.push(`archive:${id}`); records.get(id).archivedAt = "now"; },
     send: async text => { sent.push({ id, text }); },
     timeline: {
@@ -1974,7 +1972,7 @@ function botLifecycle(t, f, options = {}) {
 const timelineEntry = (type, text, i = 0) => ({ timestamp: `2026-12-01T00:00:${String(i).padStart(2, "0")}Z`,
   item: type === "error" ? { type, message: text } : { type, text } });
 
-test("reset waits for an in-flight patrol delivery before archiving the Bot", async t => {
+test("reset does not wait for an in-flight patrol and late completion cannot clear a new patrol", async t => {
   const f = setup(t), lifecycle = botLifecycle(t, f), gate = deferred(), base = lifecycle.api.agents.ref;
   let sends = 0;
   lifecycle.api.agents.ref = id => ({ ...base(id), send: async () => { sends++; await gate.promise; } });
@@ -1982,10 +1980,11 @@ test("reset waits for an in-flight patrol delivery before archiving the Bot", as
   const patrol = f.bot.tickPatrol(lifecycle.api);
   await tick(); assert.equal(sends, 1);
   const reset = f.bot.reset(lifecycle.api);
-  await tick(); assert.equal(lifecycle.order.some(item => item.startsWith("archive:")), false);
-  gate.resolve(); await patrol; await reset;
+  await reset;
+  const next = f.store.setNextPatrol({ ...overduePatrol(), reason: "new schedule" });
+  gate.resolve(); await patrol;
   assert.equal(lifecycle.order.includes("archive:bot"), true);
-  assert.equal(f.store.state.botAgentId, null); assert.equal(f.store.getNextPatrol(), null);
+  assert.equal(f.store.state.botAgentId, null); assert.deepEqual(f.store.getNextPatrol(), next);
 });
 
 test("memory CRUD trims and validates, preserves identity, filters/sorts, emits stale, and reloads", async t => {
@@ -2295,6 +2294,259 @@ test("persona/config changes both capture a handoff, while busy bots cannot be r
   assert.equal(lifecycle.order.some(item => item.startsWith("archive")), false);
 });
 
+test("Bot and workspace snapshot timeouts preserve IDs and do not create replacements", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const kind of ["agent", "workspace"]) {
+    const f = setup(t), lifecycle = botLifecycle(t, f), gate = deferred();
+    const group = kind === "agent" ? lifecycle.api.agents : lifecycle.api.workspaces;
+    const base = group.ref;
+    group.ref = id => ({ ...base(id), refresh: () => gate.promise });
+    lifecycle.api.workspaces.open = async () => { assert.fail("workspace must not be created"); };
+    const work = assert.rejects(f.bot.ensureNative(lifecycle.api), /暂不可验证/);
+    await tick();
+    t.mock.timers.tick(4_000);
+    await work;
+    assert.equal(f.store.state.botAgentId, "bot");
+    assert.equal(f.store.state.botWorkspaceId, "bot-ws");
+    assert.deepEqual(lifecycle.order, []);
+    gate.resolve(null);
+    await tick();
+  }
+});
+
+test("retirement rechecks live state after history and commits neither handoff nor pointer on failure", async t => {
+  for (const mode of ["turn", "running", "approval", "new-message", "unknown", "archive-error"]) {
+    const f = setup(t), history = deferred(), capturing = deferred();
+    const lifecycle = botLifecycle(t, f, { refetch: () => { capturing.resolve(); return history.promise; } });
+    const base = lifecycle.api.agents.ref;
+    let readFails = false, archives = 0;
+    lifecycle.api.agents.ref = id => ({ ...base(id),
+      refresh: async () => { if (readFails) throw Error("disconnected"); return base(id).refresh(); },
+      archive: async () => { archives++; throw Error("archive rejected"); },
+    });
+    const rebuilding = f.bot.ensureNative(lifecycle.api, true);
+    await capturing.promise;
+    const snapshot = { ...lifecycle.records.get("bot") };
+    if (mode === "turn") snapshot.activeTurn = { turnId: "new-user-turn" };
+    if (mode === "running") snapshot.status = "running";
+    if (mode === "approval") snapshot.pendingPermissions = [permission("new-request")];
+    if (mode === "new-message") snapshot.lastUserMessageAt = "2026-12-01T02:00:00Z";
+    lifecycle.records.set("bot", snapshot);
+    if (mode === "unknown") readFails = true;
+    history.resolve({ entries: [timelineEntry("user_message", "keep only if retired")] });
+    await assert.rejects(rebuilding, /当前正在运行|待人工确认|收到新消息|暂不可验证|archive rejected/);
+    assert.equal(archives, mode === "archive-error" ? 1 : 0, mode);
+    assert.equal(f.store.state.botAgentId, "bot", mode);
+    assert.equal(f.store.state.botHandoff, null, mode);
+    assert.equal(lifecycle.records.size, 1, mode);
+  }
+});
+
+test("a Bot confirmation queued after recreation never joins a pre-recreation confirmation", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f), gate = deferred();
+  const base = lifecycle.api.agents.ref;
+  let first = true;
+  lifecycle.api.agents.ref = id => ({ ...base(id), refresh: async () => {
+    if (first) { first = false; await gate.promise; }
+    return base(id).refresh();
+  } });
+  const before = f.bot.ensureNative(lifecycle.api);
+  const rebuild = f.bot.ensureNative(lifecycle.api, true);
+  const after = f.bot.ensureNative(lifecycle.api);
+  gate.resolve();
+  const [old, fresh, latest] = await Promise.all([before, rebuild, after]);
+  assert.equal(old.botAgentId, "bot");
+  assert.notEqual(fresh.botAgentId, old.botAgentId);
+  assert.equal(latest.botAgentId, fresh.botAgentId);
+});
+
+test("open hook replaces its owned prompt, preserves repeated host prose and exposes each tool once", async t => {
+  const f = setup(t, { botPersona: "Night watch persona" });
+  const lifecycle = botLifecycle(t, f);
+  f.bot.register(f.server, () => {});
+  f.store.saveBotHandoff({ previousBotId: "older", reason: "old", capturedAt: "2026-12-01", turnCount: 1,
+    turns: [{ role: "user", text: "prior context" }], summary: "prior context" });
+  f.store.upsertMemory({ key: "goal", category: "goal", content: "old objective" });
+  const open = request => f.hooks.get("agent.open.before")[0]({ request }, { paseo: lifecycle.api });
+  const visualization = { name: "fanframe_visualize" };
+  const foreign = "[paseo-watch:bot-instructions]\nUnpaired instructions from host";
+  const request = { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {},
+    tools: [visualization, visualization], appendSystemPrompt: [foreign, "fanframe guidance", "fanframe guidance"] };
+  const once = await open(request);
+  f.store.upsertMemory({ key: "goal", category: "goal", content: "new objective" });
+  const owned = once.appendSystemPrompt.at(-1);
+  const twice = await open({ ...once, appendSystemPrompt: [...request.appendSystemPrompt, owned,
+    "before\n" + owned + "\nafter"] });
+  const prompt = twice.appendSystemPrompt.join("\n");
+  for (const value of ["Night watch persona", "[重建恢复上下文]", "[项目任务目标]", "new objective"]) {
+    assert.equal(prompt.split(value).length, 2, value);
+  }
+  assert.doesNotMatch(prompt, /old objective/);
+  assert.ok(twice.appendSystemPrompt.includes(foreign));
+  assert.deepEqual(twice.appendSystemPrompt.slice(0, -1), [...request.appendSystemPrompt, "before\nafter"]);
+  assert.equal(twice.appendSystemPrompt.filter(part => part.endsWith("[/paseo-watch:bot-instructions]")).length, 1);
+  for (let index = 0; index < 12; index++) {
+    f.store.upsertMemory({ key: "large-" + index, category: "goal", content: "目标".repeat(340) });
+  }
+  const fenced = (await open(request)).appendSystemPrompt.at(-1);
+  const goalLines = fenced.split("[项目任务目标]\n")[1].split("\n[/paseo-watch:bot-instructions]")[0].trim().split("\n");
+  assert.ok(goalLines.length > 0 && goalLines.length < 13);
+  assert.ok(goalLines.join("\n").length <= 2400);
+  assert.ok(goalLines.every(line => typeof JSON.parse(line).content === "string"));
+  assert.equal(twice.tools.filter(tool => tool.name === visualization.name).length, 1);
+  assert.equal(new Set(twice.tools.map(tool => tool.name)).size, twice.tools.length);
+  assert.deepEqual(twice.mcpServers, {});
+});
+
+test("open hook is idempotent with literal fence lines inside persona", async t => {
+  const persona = "Persona begins\n[paseo-watch:bot-instructions]\nPersona middle\n[/paseo-watch:bot-instructions]\nPersona ends";
+  const f = setup(t, { botPersona: persona });
+  const { api } = botLifecycle(t, f);
+  f.bot.register(f.server, () => {});
+  const open = request => f.hooks.get("agent.open.before")[0]({ request }, { paseo: api });
+  const first = await open({ agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] });
+  assert.equal(first.appendSystemPrompt[0].includes(persona), true);
+  assert.deepEqual((await open(first)).appendSystemPrompt, first.appendSystemPrompt);
+});
+
+test("open hook preserves a host quotation containing both bare marker lines", async t => {
+  const f = setup(t);
+  const { api } = botLifecycle(t, f);
+  f.bot.register(f.server, () => {});
+  const open = request => f.hooks.get("agent.open.before")[0]({ request }, { paseo: api });
+  const host = "before\r\n[paseo-watch:bot-instructions]\r\nhost instructions must survive\r\n[/paseo-watch:bot-instructions]\r\nafter";
+  const first = await open({ agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [host] });
+  assert.equal(first.appendSystemPrompt[0], host);
+  assert.deepEqual((await open(first)).appendSystemPrompt, first.appendSystemPrompt);
+});
+
+for (const outcome of ["present", "absent", "unknown"]) {
+  test(`SDK receipt append timeout checks the stable card ID before charging a retry (${outcome})`, async t => {
+    const f = setup(t);
+    const { api } = botLifecycle(t, f);
+    const ref = api.agents.ref;
+    const timeout = Object.assign(Error("No response to agent.timeline.append.request after 60000ms"), { code: "DAEMON_REQUEST_TIMEOUT" });
+    const read = Object.assign(Error("Timeout waiting for message (60000ms)"), { code: "DAEMON_REQUEST_TIMEOUT" });
+    const history = [], requests = [], patches = [];
+    let writes = 0;
+    api.agents.ref = id => ({ ...ref(id), timeline: {
+      append: async item => { writes++; if (outcome !== "absent") history.push({ item }); throw timeout; },
+      refetch: async options => {
+        assert.equal(id, "bot");
+        requests.push(options.direction);
+        if (outcome === "unknown" && requests.length === 1) throw read;
+        if (outcome === "present" && options.direction === "tail") {
+          return { agentId: id, epoch: "1", entries: [], hasOlder: true, startCursor: { epoch: "1", seq: 5 } };
+        }
+        return { agentId: id, epoch: "1", entries: history, hasOlder: false };
+      },
+    } });
+    const update = f.store.updateReceipt.bind(f.store);
+    f.store.updateReceipt = (id, patch) => { patches.push(patch); update(id, patch); };
+    f.store.enqueueReceipt("stable", "bot", receiptText("timeout receipt"));
+    f.store.updateReceipt("stable", { attempts: 5, nextAttemptAt: 0 });
+    patches.length = 0;
+    await f.bot.flushReceipts(api);
+    assert.equal(writes, 1);
+    if (outcome === "unknown") {
+      assert.deepEqual(f.store.state.receiptOutbox.map(r => [r.attempts, r.awaitingConfirmation]), [[5, true]]);
+      const pending = f.store.state.receiptOutbox[0];
+      f.store.updateReceipt(pending.id, { ...pending, nextAttemptAt: 0 });
+      await f.bot.flushReceipts(api);
+      assert.equal(writes, 1);
+      assert.deepEqual(requests, ["tail", "tail"]);
+      assert.ok(patches.filter(Boolean).every(patch => patch.attempts === 5));
+    } else if (outcome === "present") {
+      assert.deepEqual(requests, ["tail", "before"]);
+      assert.deepEqual(patches, [undefined]);
+    }
+    assert.equal(f.store.state.receiptOutbox.length, 0);
+    assert.equal(f.store.state.failedReceipts.length, outcome === "absent" ? 1 : 0);
+  });
+}
+
+for (const outcome of ["present", "absent", "unavailable", "missing-agent"]) {
+  test(`after replacing the Bot, an ambiguous receipt is reconciled against its original timeline (${outcome})`, async t => {
+    const f = setup(t);
+    const { api, records } = botLifecycle(t, f);
+    const ref = api.agents.ref;
+    const timeout = Object.assign(Error("No response to agent.timeline.append.request after 60000ms"), { code: "DAEMON_REQUEST_TIMEOUT" });
+    const reads = [], writes = [];
+    let persistedCard;
+    api.agents.ref = id => {
+      const original = ref(id);
+      return { ...original, timeline: {
+        append: async item => {
+          if (item.kind !== "watch-receipt") return original.timeline.append(item);
+          writes.push(id);
+          if (outcome === "present" || outcome === "unavailable") persistedCard = item;
+          throw timeout;
+        },
+        refetch: async options => {
+          if (options.projection !== "canonical") return original.timeline.refetch(options);
+          reads.push(id);
+          if (reads.length === 1 || outcome === "unavailable") throw Error("timeline network timeout");
+          if (!records.has(id)) throw Error("agent not found");
+          return { agentId: id, epoch: "1", entries: persistedCard ? [{ item: persistedCard }] : [], hasOlder: false };
+        },
+      } };
+    };
+    f.store.enqueueReceipt("old-receipt", "bot", receiptText("old bot receipt"));
+    await f.bot.flushReceipts(api);
+    assert.equal(f.store.state.receiptOutbox[0].awaitingConfirmation, true);
+    assert.equal(f.store.state.receiptOutbox[0].attempts, 0);
+    const replacement = await f.bot.ensureNative(api, true);
+    assert.notEqual(replacement.botAgentId, "bot");
+    if (outcome === "missing-agent") records.delete("bot");
+    f.store.updateReceipt("old-receipt", { attempts: 0, nextAttemptAt: 0 });
+    await f.bot.flushReceipts(api);
+    assert.deepEqual(reads, ["bot", "bot"]);
+    assert.deepEqual(writes, ["bot"]);
+    assert.deepEqual(f.store.state.receiptOutbox.map(({ attempts, awaitingConfirmation }) => [attempts, awaitingConfirmation]),
+      outcome === "unavailable" ? [[0, true]] : []);
+    if (outcome === "absent" || outcome === "missing-agent") {
+      assert.equal(f.store.state.failedReceipts.length, 1);
+      assert.match(f.store.state.failedReceipts[0].error, /会话已更换/);
+    } else {
+      assert.deepEqual(f.store.state.failedReceipts, []);
+    }
+  });
+}
+
+test("a background receipt does not wake the Bot or block a manual send through the real SDK", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f), gate = deferred(), base = lifecycle.api.agents.ref;
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  const { DaemonClient } = await import("@getpaseo/client/internal/daemon-client");
+  const sdk = Object.create(DaemonClient.prototype);
+  const sends = [];
+  const cards = [];
+  sdk.sendRequest = async ({ message }) => { sends.push(message); return { accepted: true }; };
+  await assert.rejects(sdk.sendAgentMessage("bot", "invalid", { activeTurnBehavior: "queue" }), /needs an agent sender/);
+  lifecycle.api.agents.ref = id => ({ ...base(id),
+    timeline: { ...base(id).timeline, append: async item => { cards.push(item); await gate.promise; } },
+    send: (text, options) => sdk.sendAgentMessage(id, text, options),
+  });
+  f.store.enqueueReceipt("r", "bot", receiptText("receipt one"));
+  const receipt = f.bot.flushReceipts(lifecycle.api);
+  await tick();
+  assert.equal(sends.length, 0);
+  assert.equal(cards[0].kind, "watch-receipt");
+  const user = await f.bot.send(lifecycle.api, { prompt: "user first message" });
+  gate.resolve();
+  await receipt;
+  assert.equal(user.ok, true, user.error);
+  assert.equal(sends[0].type, "send_agent_message_request");
+  assert.equal(sends[0].sourceAgentId, undefined);
+  assert.equal(sends[0].activeTurnBehavior, "steer");
+  assert.equal(sends[0].messageId, user.userMessage.id);
+  assert.match(sends[0].text, /user first message/);
+  f.store.enqueueReceipt("stale", "retired", "old receipt");
+  await f.bot.flushReceipts(lifecycle.api);
+  assert.equal(sends.length, 1);
+  assert.equal(cards.length, 1);
+  assert.equal(f.store.state.receiptOutbox.length, 0);
+});
+
 test("handoff accepts old/new context, receipt and forward markers; legacy Bot titles remain readable", async t => {
   const f = setup(t);
   const receipt = formatWatchReceiptMessage({ tool: "watch_reply_agent", status: "accepted", message: "已发送" });
@@ -2333,8 +2585,8 @@ test("prompt bounds recovered dispatches/turns and memory; recovery is limited t
   const hook = f.hooks.get("agent.open.before")[0];
   const request = { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] };
   const opened = await hook({ request }, { paseo: api });
-  const recovery = opened.appendSystemPrompt.find(p => p.startsWith("[重建恢复上下文]"));
-  const memory = opened.appendSystemPrompt.find(p => p.startsWith("[观星台持久化记忆]"));
+  const prompt = opened.appendSystemPrompt.join("\n");
+  const [recovery, memory] = prompt.split("[重建恢复上下文]")[1].split("[观星台持久化记忆]");
   assert.ok(recovery.length < 7200); assert.ok(memory.length <= 2500);
   assert.ok(memory.includes(f.store.listMemories()[0].key));
   const recent = recovery.split("最近派发：")[1];
@@ -2584,15 +2836,15 @@ test("reconciliation recovers a missed native handoff and leaves its reopened ca
   assert.equal(card().handled, false);
 });
 
-test("first settings read failure reaches the RPC caller and concurrent retries recover once", async t => {
-  const f = setup(t), handles = new Map(), first = deferred(), second = deferred();
+test("failed initial settings read neither rejects Bot open nor blocks concurrent settings recovery", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f), handles = new Map(), first = deferred(), second = deferred();
   const { ensureNativeBotRpc, getBotSettingsRpc } = await import("../shared/contracts.ts");
-  const oldHome = process.env.PASEO_HOME;
-  process.env.PASEO_HOME = dirname(f.path);
-  t.after(() => { if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome; });
+  const state = new Store();
+  f.ownedStores.add(state);
+  state.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
   let reads = 0;
   const dispose = contribute({
-    addHook() {},
+    ...f.server,
     handle(def, handler) { handles.set(def.name, handler); },
     registerSettings: () => ({
       read() { return ++reads === 1 ? first.promise : second.promise; },
@@ -2600,9 +2852,9 @@ test("first settings read failure reaches the RPC caller and concurrent retries 
     }),
   });
   t.after(dispose);
-  const failed = handles.get(ensureNativeBotRpc.name)({}, { paseo: {} });
+  const opened = f.tools(lifecycle.api);
   first.reject(Error("host settings permission denied"));
-  assert.equal((await failed).error, "host settings permission denied");
+  assert.ok((await opened).has("watch_list_attention"));
   const get = () => handles.get(getBotSettingsRpc.name)({ includeProviders: false }, { paseo: {} });
   const pending = [get(), get()];
   second.resolve({ status: "ready", values: { ...f.settings, botPersona: "已恢复" } });
@@ -2626,4 +2878,271 @@ test("a hung workspace open times out and releases serialized Bot initialization
   await rejected;
   assert.ok((await f.bot.ensureNative(api)).botAgentId);
   assert.equal(calls, 2);
+});
+
+test("late native create acknowledgement reconciles the persisted original ID even after plugin recreation", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f), ack = deferred();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const base = lifecycle.api.workspaces.ref;
+  lifecycle.api.workspaces.ref = id => ({
+    ...base(id), agents: { create: async input => {
+      const ref = await base(id).agents.create(input);
+      await ack.promise;
+      return ref;
+    } },
+  });
+  const first = assert.rejects(f.bot.ensureNative(lifecycle.api, true), /超时/);
+  await tick();
+  const pendingId = JSON.parse(readFileSync(f.path, "utf8")).pendingBot.id;
+  assert.ok(lifecycle.records.has(pendingId));
+  t.mock.timers.tick(20_000);
+  await first;
+  const reopened = new Store(f.path);
+  f.ownedStores.add(reopened);
+  const replacement = new DutyBot(reopened, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => replacement.dispose());
+  assert.deepEqual(await replacement.ensureNative(lifecycle.api, true), { workspaceId: "bot-ws", botAgentId: pendingId });
+  ack.resolve();
+  await tick();
+  assert.equal(reopened.state.pendingBot, null);
+  assert.deepEqual(lifecycle.order.filter(item => item.startsWith("create:")), ["create:" + pendingId]);
+});
+
+test("three 8s receipts, a stalled patrol and recovery card never occupy the foreground Bot lock", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ref = lifecycle.api.agents.ref, workspaceRef = lifecycle.api.workspaces.ref;
+  const cards = [], patrolSend = deferred(), writes = deferred();
+  const append = async item => { cards.push(item.kind); await writes.promise; };
+  lifecycle.api.agents.ref = id => ({ ...ref(id), send: () => patrolSend.promise,
+    timeline: { ...ref(id).timeline, append } });
+  lifecycle.api.workspaces.ref = id => ({
+    ...workspaceRef(id), agents: { create: async input => {
+      const created = await workspaceRef(id).agents.create(input);
+      return { ...created, timeline: { ...created.timeline, append } };
+    } },
+  });
+  for (let i = 0; i < 3; i++) f.store.enqueueReceipt("slow:" + i, "bot", receiptText("slow " + i));
+  f.store.upsertMemory({ key: "restored", category: "goal", content: "restore context" });
+  f.store.setNextPatrol(overduePatrol());
+  const flushing = f.bot.flushReceipts(lifecycle.api);
+  const patrol = assert.rejects(f.bot.tickPatrol(lifecycle.api), /超时/);
+  await tick();
+  assert.equal(cards.filter(kind => kind === "watch-receipt").length, 3);
+  let result;
+  const foreground = f.bot.ensureNative(lifecycle.api, true).then(value => { result = value; });
+  await tick();
+  assert.ok(result?.botAgentId && result.botAgentId !== "bot");
+  assert.ok(cards.includes("watch-context-restored"));
+  await foreground;
+  assert.deepEqual(await f.bot.ensureNative(lifecycle.api), result);
+  t.mock.timers.tick(8_000);
+  await Promise.all([patrol, flushing]);
+  assert.equal(f.store.state.receiptOutbox.length, 3);
+  writes.resolve();
+  patrolSend.resolve();
+  await tick();
+});
+
+test("agent.open.before falls back safely when the first settings read never responds", async t => {
+  const f = setup(t), lifecycle = botLifecycle(t, f), read = deferred();
+  const persisted = new Store();
+  f.ownedStores.add(persisted);
+  persisted.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dispose = contribute({ ...f.server, handle() {}, registerSettings: () => ({
+    read: () => read.promise, subscribe: () => () => {},
+  }) });
+  t.after(dispose);
+  const opened = f.tools(lifecycle.api);
+  await tick();
+  t.mock.timers.tick(1_500);
+  assert.ok((await opened).has("watch_list_attention"));
+  read.resolve({ status: "ready", values: f.settings });
+  await tick();
+});
+
+test("archived or orphaned pending Bot clears durably on normal open, forced open and reset", async t => {
+  for (const stale of ["archived", "missing-workspace", "both-missing"]) {
+    for (const action of ["open", "force", "reset"]) {
+      const f = setup(t), { api, records, order } = botLifecycle(t, f);
+      const config = f.store.config(f.settings);
+      f.store.botStatus(f.settings, { botAgentId: null, pendingBot: { id: "stale", workspaceId: "bot-ws", config, requested: config } });
+      if (stale !== "both-missing") records.set("stale", agent("stale", { workspaceId: "bot-ws",
+        metadata: { [BOT_ROLE]: BOT_TAG }, archivedAt: stale === "archived" ? "now" : null }));
+      const base = api.workspaces.ref;
+      let workspaceOpens = 0;
+      if (stale !== "archived") api.workspaces.ref = id => id === "bot-ws"
+        ? { ...base(id), refresh: async () => null } : base(id);
+      api.workspaces.open = async () => { workspaceOpens++; return { id: "new-ws", setTitle: async () => {} }; };
+      if (action === "reset") {
+        assert.equal((await f.bot.reset(api)).botAgentId, null);
+        assert.equal(order.length, 0);
+        assert.equal(workspaceOpens, 0);
+      }
+      if (action === "reset") assert.equal(JSON.parse(readFileSync(f.path, "utf8")).pendingBot, null);
+      const opened = await f.bot.ensureNative(api, action === "force");
+      assert.notEqual(opened.botAgentId, "stale");
+      assert.equal(opened.workspaceId, stale === "archived" ? "bot-ws" : "new-ws");
+      assert.equal(JSON.parse(readFileSync(f.path, "utf8")).pendingBot, null);
+    }
+  }
+});
+
+test("creation retries after reload with the same idempotency key and payload through the installed SDK", async t => {
+  const f = setup(t), { api } = botLifecycle(t, f);
+  const { createPaseoApi } = await import("@getpaseo/client");
+  const calls = [];
+  const sdk = createPaseoApi({
+    getLastServerInfoMessage: () => ({ serverId: "self" }),
+    findWorkspace: async id => workspace(id),
+    createAgent: async input => {
+      calls.push(input);
+      if (calls.length === 1) throw Error("ack lost before snapshot");
+      return agent(input.agentId, { workspaceId: input.workspaceId, metadata: input.metadata });
+    },
+  });
+  t.after(() => sdk.dispose());
+  api.workspaces = sdk.workspaces;
+  await assert.rejects(f.bot.ensureNative(api, true), /ack lost/);
+  const reopened = new Store(f.path);
+  f.ownedStores.add(reopened);
+  const config = { ...f.settings, botProvider: "claude", botModel: "changed-model" };
+  const replacement = new DutyBot(reopened, () => config, f.monitor, f.actions, f.remote);
+  t.after(() => replacement.dispose());
+  const result = await replacement.ensureNative(api);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].agentId, result.botAgentId);
+  assert.equal(calls[0].idempotencyKey, "paseo-watch:bot:" + result.botAgentId);
+  assert.equal(calls[1].idempotencyKey, calls[0].idempotencyKey);
+  assert.deepEqual(calls[1].config, calls[0].config);
+});
+
+for (const failure of ["timeout", "rejection"]) {
+  test(`archive ${failure} rechecks on reopen/reset and commits handoff only after confirmation`, async t => {
+    const f = setup(t), { api, records, sent } = botLifecycle(t, f, { entries: [timelineEntry("user_message", "keep after archive")] });
+    const late = deferred(), recheck = deferred();
+    const original = api.agents.ref;
+    let archives = 0, reads = 0;
+    api.agents.ref = id => id !== "bot" ? original(id) : { ...original(id),
+      refresh: () => { reads++; return original(id).refresh(); },
+      archive: async () => {
+        archives++;
+        if (archives === 1 && failure === "timeout") { await late.promise; return; }
+        if (archives === 2) await recheck.promise;
+        throw Error("archive rejected");
+      },
+    };
+    if (failure === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+    const first = assert.rejects(f.bot.ensureNative(api, true), failure === "timeout" ? /归档观星 Bot 超时/ : /archive rejected/);
+    if (failure === "timeout") { await tick(); t.mock.timers.tick(8_000); }
+    await first;
+    const readsAfterFirst = reads;
+    assert.equal(JSON.parse(readFileSync(f.path, "utf8")).archivingBot.id, "bot");
+    const reopened = new Store(f.path);
+    f.ownedStores.add(reopened);
+    const bot = new DutyBot(reopened, () => f.settings, f.monitor, f.actions, f.remote);
+    t.after(() => bot.dispose());
+    const second = assert.rejects(failure === "timeout" ? bot.ensureNative(api) : bot.reset(api), /archive rejected/);
+    await tick();
+    const duringRetry = reopened.state;
+    recheck.resolve();
+    await second;
+    assert.equal(archives, 2);
+    assert.equal(reads, readsAfterFirst + 1);
+    assert.equal(duringRetry.botHandoff, null);
+    assert.equal(duringRetry.archivingBot.id, "bot");
+    assert.equal(reopened.state.botHandoff, null);
+    assert.equal(reopened.state.botAgentId, "bot");
+    assert.equal(reopened.state.archivingBot.id, "bot");
+    if (failure === "timeout") { records.get("bot").archivedAt = "late"; late.resolve(); }
+    else records.delete("bot");
+    const opened = await bot.ensureNative(api);
+    assert.notEqual(opened.botAgentId, "bot");
+    assert.equal(reads, readsAfterFirst + 2);
+    assert.equal(archives, 2);
+    assert.equal(reopened.state.archivingBot, null);
+    assert.equal(reopened.state.botHandoff.turns[0].text, "keep after archive");
+    assert.equal(sent.length, 0);
+  });
+}
+
+for (const inFlight of [false, true]) {
+  test(`automatic forward and patrol cannot wake an archiving Bot (refresh in flight: ${inFlight})`, async t => {
+    const f = setup(t, { autoForwardToBot: true });
+    const { api, sent } = botLifecycle(t, f);
+    const ref = api.agents.ref, ready = deferred();
+    let reads = 0;
+    api.agents.ref = id => ({ ...ref(id), refresh: async () => { reads++; await ready.promise; return ref(id).refresh(); } });
+    const mark = () => f.store.botStatus(f.settings, { archivingBot: { id: "bot", handoff: null } });
+    if (!inFlight) mark();
+    const event = { agentId: "worker", agentTitle: "Worker", category: "failed", summary: "failed" };
+    const eventId = f.store.add(event);
+    const patrol = f.store.setNextPatrol(overduePatrol());
+    const pending = Promise.all([f.bot.forwardReplyToBot(api, { ...event, eventId, automatic: true, forwardKey: "turn:failed" }), f.bot.tickPatrol(api)]);
+    await tick();
+    assert.equal(reads, inFlight ? 2 : 0);
+    if (inFlight) mark();
+    ready.resolve();
+    await pending;
+    assert.deepEqual(sent, []);
+    assert.equal(f.store.getNextPatrol(), patrol);
+    assert.notEqual(f.store.state.events[0].forwardDelivered, true);
+  });
+}
+
+for (const [provider, status, failure, recreate] of [
+  ["claude", "running", "reject", false], ["better-paseo-antigravity", "idle", "timeout", false],
+  ["claude", "idle", "reject", true], ["better-paseo-antigravity", "running", "timeout", true],
+]) test(`open RPC preserves ${status} ${provider} after settings ${failure} (recreate=${recreate})`, async t => {
+  const f = setup(t), { api, order } = botLifecycle(t, f, { oldAgent: { provider, status } });
+  const { ensureNativeBotRpc } = await import("../shared/contracts.ts");
+  const state = new Store(), reads = deferred(), handles = new Map();
+  f.ownedStores.add(state);
+  const config = { provider, model: "persisted", modeId: "default", thinkingOptionId: "" };
+  state.botStatus({ ...f.settings, botProvider: provider }, { botAgentId: "bot", botWorkspaceId: "bot-ws",
+    botConfig: config, sessionConfig: config });
+  if (failure === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(contribute({
+    ...f.server, handle(def, handler) { handles.set(def.name, handler); },
+    registerSettings: () => ({ read: () => reads.promise, subscribe: () => () => {} }),
+  }));
+  const opening = handles.get(ensureNativeBotRpc.name)({ recreate }, { paseo: api });
+  await tick();
+  if (failure === "timeout") t.mock.timers.tick(1500);
+  else reads.reject(Error("settings unavailable"));
+  const opened = await opening;
+  assert.equal(opened.ok, true, opened.error);
+  assert.equal(opened.botAgentId, "bot");
+  assert.deepEqual(order, []);
+  const current = new Store();
+  f.ownedStores.add(current);
+  for (const key of ["botConfig", "sessionConfig", "botConfigBase"]) assert.deepEqual(current.state[key], state.state[key], key);
+  if (failure === "timeout") reads.resolve({ status: "ready", values: f.settings });
+});
+
+for (const succeeds of [true, false]) test(`slow receipt counts only its final ${succeeds ? "success" : "rejection"} after repeated scans`, async t => {
+  const f = setup(t), { api } = botLifecycle(t, f), append = deferred();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const base = api.agents.ref;
+  let writes = 0;
+  api.agents.ref = id => ({ ...base(id), timeline: { append: () => { writes++; return append.promise; } } });
+  f.store.enqueueReceipt("slow-success", "bot", receiptText("slow success"));
+  const scan = f.bot.flushReceipts(api);
+  await tick();
+  t.mock.timers.tick(8_000);
+  await scan;
+  for (let i = 0; i < 14; i++) {
+    t.mock.timers.tick(5_000);
+    await f.bot.flushReceipts(api);
+    assert.equal(writes, 1);
+    assert.equal(f.store.state.receiptOutbox[0].attempts, 0);
+    assert.equal(f.store.state.failedReceipts.length, 0);
+  }
+  if (succeeds) append.resolve();
+  else append.reject(Error("definitive append rejection"));
+  await tick();
+  assert.equal(f.store.state.receiptOutbox.length, succeeds ? 0 : 1);
+  if (!succeeds) assert.equal(f.store.state.receiptOutbox[0].attempts, 1);
+  assert.equal(writes, 1);
 });

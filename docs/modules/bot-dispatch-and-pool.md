@@ -36,7 +36,8 @@
 ## 异步受理、入站排队、回执与停滞检测
 
 - **观星 Bot 入站多消息排队防打断（`queueNotice`，`plugin/server/bot.ts`）**：
-  - 凡由系统送入观星 Bot 自身的入站消息——包括派发回调、自动转发（`deliverForward`）、停滞通知（`notifyDispatchStalled`）、定时巡检（`tickPatrol`）与后台异步回执（`flushReceipts`）——全部统一走 `queueNotice(ref, text, messageId)`，携带 `sourceAgentId: ref.id`、幂等 `messageId` 与 `activeTurnBehavior: "queue"`，确保多条通知并发到达时按序排队而不打断 Bot 正在进行的当前回合。
+  - 派发回调、自动转发、明确异常告警和预约巡检用 `queueNotice` 发送，使用 Bot 来源和稳定消息 ID 排队，不打断当前回合。真人 RPC 使用不带代理来源的 `steer`。仅因等待时长触发的停滞写状态卡片，不唤醒模型。
+  - 后台回执与恢复上下文使用不唤醒的时间线卡片，不持有 Bot 初始化锁。回执扫描最多等 8 秒，同一回执的宿主写入未落锤时后续扫描跳过，不重发、不扣次数。巡检亦单独限时，发送完成后只清除仍属于原会话的同一预约。
   - 用户主动经 `watch.send-bot-message` 发给观星 Bot 的指令仍使用 `activeTurnBehavior: "steer"`（即时引导当前回合）。
 - **200ms 快速竞态与后台回执（`DutyBot.perform`）**：
   - `watch_reply_agent`、`watch_resolve_permission`、`watch_dispatch_new_agent` 并发上限为 `pendingJobs < 32`。

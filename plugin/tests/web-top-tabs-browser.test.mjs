@@ -194,6 +194,74 @@ test("real frames: deep host layout never oscillates; streaming and host style r
   });
   assert.deepEqual(reactResult,{rebuilt:0,attributes:0,menu:1,settings:1,outline:"none",clearance:true,overflow:false});
   t.diagnostic(`Production WatchQueuePanel, 24 loading/data updates: ${JSON.stringify(reactResult)}`);
+  const handoffPage = await browser.newPage({ viewport: { width: 920, height: 844 } });
+  handoffPage.on("pageerror", error => errors.push(error.message));
+  await handoffPage.setContent('<div data-testid="workspace-explorer-sidebar"></div>');
+  await handoffPage.addScriptTag({content:await queuePanelFixture({standalone:true})});
+  await handoffPage.evaluate(() => {
+    window.queueFixtureState = { botStatus: { botAgentId: "retired" }, counts: { hosts: [] }, unreadCount: 1,
+      events: [{ id: "event", agentId: "worker", agentTitle: "Worker", category: "completed", handled: false }] };
+    window.queueFixtureComposers = { retired: [{ setPrompt() { throw Error("stale composer was used"); }, focus: async () => {} }] };
+    window.queueFixtureCalls = 0;
+    updateQueueFixture({ state: queueFixtureState, ensureNativeBotMutation: { mutateAsync: async () =>
+      ++queueFixtureCalls === 1 ? { ok: false, error: "snapshot unknown" } : { ok: true, botAgentId: "confirmed" }
+    } });
+  });
+  const handoff = handoffPage.getByRole("button", { name: "转交观星 Bot" });
+  await handoff.click({ timeout: 5_000 }).catch(async error => {
+    throw new Error(`${error.message}\n${await handoffPage.locator("body").innerText()}\n${errors.join("\n")}`);
+  });
+  assert.deepEqual(await handoffPage.evaluate(() => [queueFixtureError, queueFixtureOpened]), ["snapshot unknown", []]);
+  await handoff.click({ timeout: 5_000 });
+  assert.deepEqual(await handoffPage.evaluate(() => [queueFixtureCalls, queueFixtureOpened]), [2, [
+    { agentId: "confirmed", serverId: "local", focusHost: true },
+  ]]);
+  await handoffPage.waitForFunction(() => window.queueFixtureSourceUnmounted, undefined, { timeout: 5_000 });
+  assert.equal(await handoff.count(), 0);
+  assert.equal(await handoffPage.getByRole("textbox", { name: "目标 Bot 输入框" }).count(), 0);
+  await handoffPage.evaluate(() => queueFixtureMountTarget());
+  const composer = handoffPage.getByRole("textbox", { name: "目标 Bot 输入框" });
+  const expectedDraft = "已有草稿\n[处理事件：Worker | agentId=worker | eventId=event]\n";
+  await handoffPage.waitForFunction(expected => document.querySelector('[aria-label="目标 Bot 输入框"]')?.value === expected, expectedDraft, { timeout: 5_000 });
+  assert.equal(await composer.inputValue(), expectedDraft);
+  assert.deepEqual(await handoffPage.evaluate(() => [queueFixturePromptUpdates, queueFixtureSelectionReplacements]), [1, 0]);
+  await handoffPage.close();
+  for (const mode of ["direct", "unmount", "round-trip"]) {
+    const source = await browser.newPage({ viewport: { width: 920, height: 844 } });
+    source.on("pageerror", error => errors.push(error.message));
+    await source.setContent('<div data-testid="workspace-explorer-sidebar"></div>');
+    await source.addScriptTag({ content: await queuePanelFixture() });
+    await source.evaluate(mode => {
+      window.queueFixtureComposers = {};
+      if (mode === "direct") queueFixtureMountTarget(false);
+      updateQueueFixture({
+        state: { botStatus: { botAgentId: mode === "direct" ? "confirmed" : "retired" }, counts: { hosts: [] }, unreadCount: 1,
+          events: [{ id: "event", agentId: "worker", agentTitle: "Worker", category: "completed", handled: false }] },
+        ensureNativeBotMutation: { mutateAsync: () => new Promise(resolve => { window.finishEnsure = resolve; }) },
+      });
+    }, mode);
+    await source.getByRole("button", { name: "转交观星 Bot" }).click();
+    await source.waitForFunction(() => typeof window.finishEnsure === "function");
+    if (mode === "unmount") await source.evaluate(() => queueFixtureUnmount());
+    if (mode === "round-trip") {
+      for (const id of ["remote", "local"]) await source.evaluate(async id => {
+        queueFixtureSwitchHost(id);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, id);
+    }
+    await source.evaluate(async mode => {
+      finishEnsure({ ok: true, botAgentId: "confirmed" });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if (mode !== "direct") queueFixtureMountTarget();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, mode);
+    assert.deepEqual(await source.evaluate(() => queueFixtureOpened), [], mode);
+    assert.deepEqual(await source.evaluate(() => [queueFixturePromptUpdates, queueFixtureSelectionReplacements]),
+      mode === "direct" ? [1, 0] : [0, 0], mode);
+    assert.equal(await source.getByRole("textbox", { name: "目标 Bot 输入框" }).inputValue(),
+      mode === "direct" ? expectedDraft : "已有草稿", mode);
+    await source.close();
+  }
   await page.clock.install();
   await page.addScriptTag({content:await queuePanelFixture({watchtower:true})});
   await page.getByText("正在进入 验收主机 观星台对话…").waitFor();
@@ -234,4 +302,316 @@ test("real frames: deep host layout never oscillates; streaming and host style r
   }),{hidden:true,restored:true});
   assert.deepEqual(errors, []);
   t.diagnostic(`Dynamic samples ${samples.length}: ${JSON.stringify(samples.slice(0,3))}`);
+});
+
+test("macOS floating workspace-explorer-toggle and Windows window controls keep dock actions and top tabs overlap-free", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 120000,
+}, async t => {
+  let server, browserServer, browser, browserProfile;
+  const ownedPids = new Set();
+  const ports = [];
+  const captureTree = async () => {
+    if (!browserServer) return;
+    ownedPids.add(browserServer.process().pid);
+    const ps = await processTree();
+    for (let old = -1; old !== ownedPids.size;) {
+      old = ownedPids.size;
+      for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+    }
+  };
+  t.after(async () => {
+    const cleanupErrors = [];
+    const clean = async fn => { try { await fn(); } catch (error) { cleanupErrors.push(error.message); } };
+    await clean(captureTree);
+    await clean(() => browser?.close());
+    await clean(() => browserServer?.close());
+    await clean(async () => { if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } });
+    for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+    await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+    await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false, "Chromium profile survived"); });
+    await clean(async () => assert.deepEqual((await processTree()).filter(p => ownedPids.has(p.ProcessId)), [], "owned Chromium process survived"));
+    assert.deepEqual(cleanupErrors, []);
+    t.diagnostic(`Cleanup verified: PIDs ${[...ownedPids].join(",")}; ports ${ports.join(",")} released`);
+  });
+
+  const macosFixture = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#121518;color:#edf0f5;font:13px -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+.shell,.workspace-row{display:flex;min-width:0;height:100%;position:relative}.workspace-row,.main-column{flex:1;min-width:0}
+[data-testid=desktop-sidebar]{flex:0 0 240px;background:#181c20;border-right:1px solid #2e353f;padding:10px 12px}
+.row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;height:36px;padding:0 12px;background:#181c20;border-bottom:1px solid #2e353f}
+[data-testid=workspace-pane-main]{display:flex;flex-direction:column;min-width:0;height:100%;border-right:1px solid #2e353f}
+.messages{padding:16px;flex:1;overflow:auto}
+#file-explorer-gesture-host-bot{width:420px;flex-shrink:0;min-width:0;height:100%;display:flex;background:#181c20}
+[data-testid=workspace-explorer-sidebar]{display:flex;flex-direction:column;flex:1;min-width:0;height:100%}
+[data-testid=paseo-watch-queue-dock]{min-width:0;height:100%}
+#macos-floating-explorer-toggle{position:absolute;top:0;right:4px;width:32px;height:36px;display:flex;align-items:center;justify-content:center;border:none;background:transparent;color:#949eae;z-index:100;cursor:pointer}
+[data-testid=desktop-window-controls]{position:fixed;top:0;right:0;width:138px;height:35px;display:none;align-items:center;justify-content:space-around;background:#252b33;color:#edf0f5;z-index:20}
+@media(max-width:1000px){[data-testid=desktop-sidebar]{display:none}}
+</style><div class="shell"><aside data-testid="desktop-sidebar">Paseo</aside><div class="workspace-row">
+<div class="main-column"><div data-testid="workspace-pane-main">
+<div><header data-testid="composer-dock-header"><div class="row"><button type="button" data-testid="menu-button">菜单</button><span data-testid="plugin-surface-title">观星台</span><button type="button" data-testid="workspace-explorer-toggle" id="inline-explorer-toggle" aria-expanded="true">Inline</button></div></header><div>原生 Agent Tab</div></div>
+<main class="messages"><p>macOS 顶栏回归测试夹具</p></main>
+</div></div>
+<aside id="file-explorer-gesture-host-bot"><div data-testid="workspace-explorer-sidebar"></div></aside>
+<button type="button" id="macos-floating-explorer-toggle" data-testid="workspace-explorer-toggle" aria-label="Toggle Explorer" aria-expanded="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg></button>
+</div></div>
+<div data-testid="desktop-window-controls"><span>−</span><span>□</span><span>×</span></div>
+<script src="/web.js"></script><script>
+try { localStorage.removeItem('paseo-watch:dock-collapsed'); } catch {}
+window.tabs=watchApi.mountWebTopTabs({serverId:'local',hostLabel:'MacBook Pro',supportsSplit:true,onSelectBot(){},onSelectQueue(){},onOpenSettings(){}});
+tabs.update({botWorkspaceId:'bot',unreadCount:5});
+</script>`;
+
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+  const js = `const exports={},require=()=>({Platform:{OS:'web'}});${outputText};window.watchApi=exports;`;
+  server = createServer((req, res) => res.writeHead(200, { "content-type": req.url === "/web.js" ? "application/javascript" : "text/html; charset=utf-8" }).end(req.url === "/web.js" ? js : macosFixture));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  ports.push(server.address().port);
+  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+  browserProfile = browserServer.process().spawnargs.find(arg => arg.startsWith("--user-data-dir="))?.slice("--user-data-dir=".length);
+  ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+  browser = await chromium.connect(browserServer.wsEndpoint());
+  await captureTree();
+
+  const page = await browser.newPage({ viewport: { width: 1440, height: 844 }, deviceScaleFactor: 2 });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", msg => { if (msg.type() === "error") errors.push(msg.text()); });
+  const settle = () => page.evaluate(() => new Promise(resolve => {
+    let n = 0; const tick = () => ++n === 8 ? resolve() : requestAnimationFrame(tick); requestAnimationFrame(tick);
+  }));
+  await page.goto(`http://127.0.0.1:${ports[0]}/h/local/workspace/bot`);
+  await page.addScriptTag({ content: await queuePanelFixture() });
+  await settle();
+
+  // 1. macOS non-fullscreen split expanded: dock actions (including CheckCheck & RefreshCw) must stay strictly clear of floating PanelRight toggle
+  //    AND every single-icon header button's SVG must be geometrically centered within <= 0.5px (KFL ALN-21).
+  await page.evaluate(() => {
+    updateQueueFixture({
+      state: {
+        botStatus: {},
+        counts: { hosts: [] },
+        unreadCount: 5,
+        events: [{ id: "handled-1", agentId: "worker", agentTitle: "Worker", category: "completed", handled: true }],
+      },
+    });
+  });
+  await settle();
+  const macSplit = await page.evaluate(() => {
+    const measureIconButtons = (buttons) => buttons.map(btn => {
+      const svg = btn.querySelector("svg");
+      const br = btn.getBoundingClientRect();
+      const sr = svg ? svg.getBoundingClientRect() : null;
+      const cxBtn = br.left + br.width / 2;
+      const cyBtn = br.top + br.height / 2;
+      const cxIcon = sr ? sr.left + sr.width / 2 : NaN;
+      const cyIcon = sr ? sr.top + sr.height / 2 : NaN;
+      const style = getComputedStyle(btn);
+      return {
+        label: btn.getAttribute("aria-label") || btn.getAttribute("data-testid") || "",
+        icon: svg?.getAttribute("data-icon") || null,
+        hasSvg: Boolean(svg && sr && sr.width > 0 && sr.height > 0),
+        btnW: Math.round(br.width * 100) / 100,
+        btnH: Math.round(br.height * 100) / 100,
+        svgW: sr ? Math.round(sr.width * 100) / 100 : 0,
+        svgH: sr ? Math.round(sr.height * 100) / 100 : 0,
+        dx: Math.round((cxIcon - cxBtn) * 100) / 100,
+        dy: Math.round((cyIcon - cyBtn) * 100) / 100,
+        clipped: Boolean(sr && (sr.left < br.left || sr.right > br.right || sr.top < br.top || sr.bottom > br.bottom)),
+        outline: style.outlineStyle,
+        shadow: style.boxShadow,
+      };
+    });
+    const toggle = document.getElementById("macos-floating-explorer-toggle");
+    const toggleRect = toggle.getBoundingClientRect();
+    const bar = document.getElementById("paseo-watch-web-top-tabs");
+    const actions = document.querySelector('[data-testid="paseo-watch-dock-actions"]');
+    const buttons = [...actions.querySelectorAll("button")];
+    const topIconButtons = [
+      bar.querySelector("button:first-child"),
+      bar.querySelector('[data-testid="paseo-watch-dock-toggle"]'),
+      bar.querySelector('[data-testid="paseo-watch-split-settings"]'),
+    ].filter(Boolean);
+    const iconMetrics = measureIconButtons([...topIconButtons, ...buttons]);
+    const refreshBtn = actions.querySelector('[aria-label="刷新待关注队列"]');
+    const refreshRect = refreshBtn.getBoundingClientRect();
+    const overlapsAny = buttons.some(btn => {
+      const r = btn.getBoundingClientRect();
+      return r.right > toggleRect.left && r.left < toggleRect.right && r.bottom > toggleRect.top && r.top < toggleRect.bottom;
+    });
+    const minGap = Math.min(...buttons.map(btn => toggleRect.left - btn.getBoundingClientRect().right));
+    refreshBtn.focus();
+    const refreshStyle = getComputedStyle(refreshBtn);
+    return {
+      split: watchApi.isWebSplitMode(),
+      dockButtonCount: buttons.length,
+      iconMetrics,
+      overlapsAny,
+      minGap: Math.round(minGap),
+      refreshGap: Math.round(toggleRect.left - refreshRect.right),
+      barMarginRight: bar.style.marginRight,
+      dockPadRight: getComputedStyle(document.documentElement).getPropertyValue("--pw-dock-padding-right").trim(),
+      refreshOutline: refreshStyle.outlineStyle,
+      refreshShadow: refreshStyle.boxShadow,
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    };
+  });
+  assert.equal(macSplit.split, true, JSON.stringify(macSplit));
+  assert.equal(macSplit.dockButtonCount, 4, `expected all 4 dock icon buttons (SlidersHorizontal, Settings, CheckCheck, RefreshCw): ${JSON.stringify(macSplit)}`);
+  for (const m of macSplit.iconMetrics) {
+    assert.equal(m.hasSvg, true, `icon button missing SVG: ${JSON.stringify(m)}`);
+    assert.ok(Math.abs(m.dx) <= 0.5, `icon horizontal drift > 0.5px: ${JSON.stringify(m)}`);
+    assert.ok(Math.abs(m.dy) <= 0.5, `icon vertical drift > 0.5px: ${JSON.stringify(m)}`);
+    assert.equal(m.clipped, false, `icon clipped by button box: ${JSON.stringify(m)}`);
+    assert.equal(m.outline, "none", `unexpected button outline: ${JSON.stringify(m)}`);
+    assert.equal(m.shadow, "none", `unexpected button box-shadow: ${JSON.stringify(m)}`);
+  }
+  assert.equal(macSplit.overlapsAny, false, JSON.stringify(macSplit));
+  assert.ok(macSplit.minGap >= 8 && macSplit.refreshGap >= 8, `macOS split dock actions overlapped PanelRight: ${JSON.stringify(macSplit)}`);
+  assert.equal(macSplit.barMarginRight, "0px", JSON.stringify(macSplit));
+  assert.equal(macSplit.refreshOutline, "none", JSON.stringify(macSplit));
+  assert.equal(macSplit.refreshShadow, "none", JSON.stringify(macSplit));
+  assert.equal(macSplit.overflow, false, JSON.stringify(macSplit));
+
+  // 2. macOS non-fullscreen right dock collapsed: #paseo-watch-web-top-tabs rightmost button must stay strictly clear of floating PanelRight toggle.
+  await page.locator('[data-testid="paseo-watch-dock-toggle"]').click();
+  await settle();
+  const macCollapsed = await page.evaluate(() => {
+    const toggle = document.getElementById("macos-floating-explorer-toggle");
+    const toggleRect = toggle.getBoundingClientRect();
+    const bar = document.getElementById("paseo-watch-web-top-tabs");
+    const visibleButtons = [...bar.querySelectorAll("button")].filter(b => {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(b).display !== "none";
+    });
+    const rightmostBtn = visibleButtons.reduce((a, b) => a.getBoundingClientRect().right >= b.getBoundingClientRect().right ? a : b);
+    const rightRect = rightmostBtn.getBoundingClientRect();
+    const overlaps = rightRect.right > toggleRect.left && rightRect.left < toggleRect.right && rightRect.bottom > toggleRect.top && rightRect.top < toggleRect.bottom;
+    rightmostBtn.focus();
+    const style = getComputedStyle(rightmostBtn);
+    return {
+      split: watchApi.isWebSplitMode(),
+      collapsed: watchApi.isWebDockCollapsed(),
+      overlaps,
+      gap: Math.round(toggleRect.left - rightRect.right),
+      barGap: Math.round(toggleRect.left - bar.getBoundingClientRect().right),
+      outline: style.outlineStyle,
+      shadow: style.boxShadow,
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    };
+  });
+  assert.equal(macCollapsed.split, false, JSON.stringify(macCollapsed));
+  assert.equal(macCollapsed.collapsed, true, JSON.stringify(macCollapsed));
+  assert.equal(macCollapsed.overlaps, false, JSON.stringify(macCollapsed));
+  assert.ok(macCollapsed.gap >= 8 && macCollapsed.barGap >= 8, `macOS collapsed top tabs overlapped PanelRight: ${JSON.stringify(macCollapsed)}`);
+  assert.equal(macCollapsed.outline, "none", JSON.stringify(macCollapsed));
+  assert.equal(macCollapsed.shadow, "none", JSON.stringify(macCollapsed));
+  assert.equal(macCollapsed.overflow, false, JSON.stringify(macCollapsed));
+
+  // 3. macOS non-fullscreen narrow desktop non-split (820px): top tabs bar still clears floating PanelRight toggle.
+  await page.setViewportSize({ width: 820, height: 844 });
+  await settle();
+  const macNarrow = await page.evaluate(() => {
+    const toggle = document.getElementById("macos-floating-explorer-toggle");
+    const toggleRect = toggle.getBoundingClientRect();
+    const bar = document.getElementById("paseo-watch-web-top-tabs");
+    const barRect = bar.getBoundingClientRect();
+    return {
+      split: watchApi.isWebSplitMode(),
+      barGap: Math.round(toggleRect.left - barRect.right),
+      overlaps: barRect.right > toggleRect.left && barRect.left < toggleRect.right && barRect.bottom > toggleRect.top && barRect.top < toggleRect.bottom,
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    };
+  });
+  assert.equal(macNarrow.split, false, JSON.stringify(macNarrow));
+  assert.equal(macNarrow.overlaps, false, JSON.stringify(macNarrow));
+  assert.ok(macNarrow.barGap >= 8, `macOS narrow top bar overlapped PanelRight: ${JSON.stringify(macNarrow)}`);
+  assert.equal(macNarrow.overflow, false, JSON.stringify(macNarrow));
+
+  // 4. Restore 1440px, re-expand dock, and verify macOS fullscreen (floating toggle hidden) resets clearance cleanly.
+  await page.setViewportSize({ width: 1440, height: 844 });
+  await settle();
+  await page.locator('[data-testid="paseo-watch-dock-toggle"]').click();
+  await settle();
+  await page.evaluate(() => {
+    document.getElementById("macos-floating-explorer-toggle").style.display = "none";
+  });
+  await settle();
+  const macFullscreen = await page.evaluate(() => ({
+    split: watchApi.isWebSplitMode(),
+    dockPadRight: getComputedStyle(document.documentElement).getPropertyValue("--pw-dock-padding-right").trim(),
+    barMarginRight: document.getElementById("paseo-watch-web-top-tabs").style.marginRight,
+  }));
+  assert.deepEqual(macFullscreen, { split: true, dockPadRight: "12px", barMarginRight: "0px" });
+
+  // 5. Windows non-fullscreen: desktop-window-controls visible, inline workspace-explorer-toggle hidden inside headerRow -> zero regression.
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="desktop-window-controls"]').style.display = "flex";
+  });
+  await settle();
+  const winSplit = await page.evaluate(() => {
+    const controls = document.querySelector('[data-testid="desktop-window-controls"]').getBoundingClientRect();
+    const inlineToggle = document.getElementById("inline-explorer-toggle");
+    const actions = document.querySelector('[data-testid="paseo-watch-dock-actions"]');
+    const refreshRect = actions.querySelector('[aria-label="刷新待关注队列"]').getBoundingClientRect();
+    return {
+      split: watchApi.isWebSplitMode(),
+      inlineHidden: getComputedStyle(inlineToggle).display === "none",
+      refreshGap: Math.round(controls.left - refreshRect.right),
+      barMarginRight: document.getElementById("paseo-watch-web-top-tabs").style.marginRight,
+    };
+  });
+  assert.equal(winSplit.split, true, JSON.stringify(winSplit));
+  assert.equal(winSplit.inlineHidden, true, JSON.stringify(winSplit));
+  assert.ok(winSplit.refreshGap >= 8, `Windows split dock actions overlapped window controls: ${JSON.stringify(winSplit)}`);
+  assert.equal(winSplit.barMarginRight, "0px", JSON.stringify(winSplit));
+
+  await page.locator('[data-testid="paseo-watch-dock-toggle"]').click();
+  await settle();
+  const winCollapsed = await page.evaluate(() => {
+    const controls = document.querySelector('[data-testid="desktop-window-controls"]').getBoundingClientRect();
+    const settingsRect = document.querySelector('[data-testid="paseo-watch-split-settings"]').getBoundingClientRect();
+    return {
+      split: watchApi.isWebSplitMode(),
+      settingsGap: Math.round(controls.left - settingsRect.right),
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    };
+  });
+  assert.equal(winCollapsed.split, false, JSON.stringify(winCollapsed));
+  assert.ok(winCollapsed.settingsGap >= 8, `Windows collapsed top tabs overlapped window controls: ${JSON.stringify(winCollapsed)}`);
+  assert.equal(winCollapsed.overflow, false, JSON.stringify(winCollapsed));
+
+  // 6. Standalone non-dock 28x28 IconTooltipButtons (SlidersHorizontal, Settings, CheckCheck, RefreshCw) also stay strictly centered.
+  await page.evaluate(() => {
+    window.queueFixtureStandalone();
+  });
+  await settle();
+  const standaloneIcons = await page.evaluate(() => {
+    const actions = document.querySelector('[data-testid="paseo-watch-dock-actions"]');
+    return [...actions.querySelectorAll("button")].map(btn => {
+      const svg = btn.querySelector("svg");
+      const br = btn.getBoundingClientRect();
+      const sr = svg ? svg.getBoundingClientRect() : null;
+      return {
+        label: btn.getAttribute("aria-label") || "",
+        icon: svg?.getAttribute("data-icon") || null,
+        btnW: Math.round(br.width * 100) / 100,
+        btnH: Math.round(br.height * 100) / 100,
+        dx: sr ? Math.round(((sr.left + sr.width / 2) - (br.left + br.width / 2)) * 100) / 100 : NaN,
+        dy: sr ? Math.round(((sr.top + sr.height / 2) - (br.top + br.height / 2)) * 100) / 100 : NaN,
+      };
+    });
+  });
+  assert.equal(standaloneIcons.length, 4, JSON.stringify(standaloneIcons));
+  for (const m of standaloneIcons) {
+    assert.equal(m.btnW, 28, JSON.stringify(m));
+    assert.equal(m.btnH, 28, JSON.stringify(m));
+    assert.ok(Math.abs(m.dx) <= 0.5, `standalone 28x28 icon horizontal drift > 0.5px: ${JSON.stringify(m)}`);
+    assert.ok(Math.abs(m.dy) <= 0.5, `standalone 28x28 icon vertical drift > 0.5px: ${JSON.stringify(m)}`);
+  }
+
+  assert.deepEqual(errors, []);
+  t.diagnostic(`macOS/Windows header clearance verified: ${JSON.stringify({ macSplit, macCollapsed, macNarrow, winSplit, winCollapsed, standaloneIcons })}`);
 });

@@ -3,6 +3,7 @@ import {
   useComposers,
   useRpc,
 } from "@getpaseo/plugin/client";
+import { appendBotHandoffDraft, stageBotHandoffDraft } from "./BotHandoffDraft";
 import {
   Icon,
   Loading,
@@ -10,7 +11,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -36,6 +37,7 @@ import {
   type WatchMemoryCategory,
   type WatchMemoryItem,
 } from "../shared/contracts";
+import { confirmNativeBot } from "./confirmNativeBot";
 import { EventCard } from "./EventCard";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
@@ -52,6 +54,7 @@ import {
 import {
   bindWebPasteFiles,
   disableWebScrollAnchoring,
+  ensureWatchCardStyles,
   isWebTopTabsMounted,
   navigateWatchHostSurface,
   notifyAndroidActiveWatchEvents,
@@ -130,7 +133,7 @@ export function WatchQueuePanel({
     eventId: null,
     gen: 0,
   });
-  const pendingBotPromptRef = useRef<{ botAgentId: string; text: string } | null>(null);
+  const botHandoffAttempt = useRef(0);
   const [resolvingMap, setResolvingMap] = useState<Record<string, "allow" | "deny">>({});
   const [dismissingMap, setDismissingMap] = useState<Record<string, boolean>>({});
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
@@ -150,17 +153,19 @@ export function WatchQueuePanel({
     [botAgentId],
   );
   const botComposers = useComposers(botSelector);
+  const currentBot = useRef({ botAgentId, composer: botComposers[0] });
+  const handoffSource = useRef({ mounted: false, generation: 0 });
+  useLayoutEffect(() => {
+    handoffSource.current.mounted = true;
+    return () => {
+      handoffSource.current.mounted = false;
+      handoffSource.current.generation++;
+    };
+  }, [host.id]);
+  useLayoutEffect(() => {
+    currentBot.current = { botAgentId, composer: botComposers[0] };
+  }, [botAgentId, botComposers]);
 
-  useEffect(() => {
-    const pending = pendingBotPromptRef.current;
-    if (!pending || !botAgentId || pending.botAgentId !== botAgentId) return;
-    const composer = botComposers[0];
-    if (!composer) return;
-    pendingBotPromptRef.current = null;
-    composer.insertText(pending.text);
-    void composer.focus().catch(() => {});
-    toast.show("已填入观星 Bot 输入框", { variant: "info" });
-  }, [botAgentId, botComposers, toast]);
 
   useEffect(() => {
     draftSessionRef.current = {
@@ -233,6 +238,7 @@ export function WatchQueuePanel({
   );
 
   useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
     disableWebScrollAnchoring(scrollRef.current);
   }, []);
 
@@ -516,32 +522,37 @@ export function WatchQueuePanel({
 
   const handleHandToNativeBot = useCallback(
     async (event: WatchEventItem) => {
+      const attempt = ++botHandoffAttempt.current;
+      const { generation } = handoffSource.current;
+      const isCurrent = () => handoffSource.current.mounted && handoffSource.current.generation === generation &&
+        attempt === botHandoffAttempt.current;
+      let cancelDraft: (() => void) | undefined;
       try {
-        let targetBotId = botAgentId;
-        if (!targetBotId) {
-          const ensured = await ensureNativeBotMutation.mutateAsync({});
-          targetBotId = ensured.botAgentId;
-        }
+        const { botAgentId: targetBotId } = await confirmNativeBot(ensureNativeBotMutation.mutateAsync);
+        if (!isCurrent()) return;
         const hostPrefix = event.hostLabel ? `${event.hostLabel} / ` : "";
         const serverPart = event.serverId ? ` | serverId=${event.serverId}` : "";
         const promptSnippet = `[处理事件：${hostPrefix}${event.agentTitle} | agentId=${event.agentId}${serverPart} | eventId=${event.id}]\n`;
-        const targetComposer = targetBotId && targetBotId === botAgentId ? botComposers[0] : undefined;
+        const targetComposer = targetBotId === currentBot.current.botAgentId ? currentBot.current.composer : undefined;
         if (targetComposer) {
-          targetComposer.insertText(promptSnippet);
-          await targetComposer.focus().catch(() => {});
-          toast.show("已填入观星 Bot 输入框", { variant: "info" });
+          await appendBotHandoffDraft(targetComposer, promptSnippet);
+          if (isCurrent()) toast.show("已填入观星 Bot 输入框", { variant: "info" });
           return;
         }
         if (targetBotId && navigation?.openAgent) {
-          pendingBotPromptRef.current = { botAgentId: targetBotId, text: promptSnippet };
-          navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
-          toast.show("已切换到星台对话", { variant: "info" });
+          cancelDraft = stageBotHandoffDraft(host.id, targetBotId, promptSnippet);
+          await navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
+          if (isCurrent()) toast.show("已切换到星台对话", { variant: "info" });
+        } else {
+          throw new Error("当前客户端不支持直接跳转到原生对话。");
         }
       } catch (err) {
+        cancelDraft?.();
+        if (!isCurrent()) return;
         toast.error(extractErrorMessage(err, "转交观星 Bot 失败"));
       }
     },
-    [botAgentId, botComposers, ensureNativeBotMutation, host.id, navigation, toast],
+    [ensureNativeBotMutation, host.id, navigation, toast],
   );
 
   const handleSavePersona = useCallback(
@@ -576,14 +587,18 @@ export function WatchQueuePanel({
             : "Bot 设定已保存（下次重建生效）",
           { variant: "success" },
         );
-        if ((recreateBot || providerChanged) && res.botAgentId && navigation?.openAgent) {
-          navigation.openAgent({ agentId: res.botAgentId, serverId: host.id, focusHost: true });
+        if ((recreateBot || providerChanged) && navigation?.openAgent) {
+          const { botAgentId: targetBotId } = await confirmNativeBot(ensureNativeBotMutation.mutateAsync);
+          if (draftSessionRef.current.hostId === host.id) {
+            await navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
+          }
         }
       } catch (err) {
         toast.error(extractErrorMessage(err, "保存设定失败"));
       }
     },
     [
+      ensureNativeBotMutation,
       host.id,
       modeDraft,
       modelDraft,
@@ -1782,8 +1797,12 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   iconAction: {
+    display: "flex",
+    flexDirection: "row",
     width: 28,
     height: 28,
+    padding: 0,
+    margin: 0,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
@@ -1872,6 +1891,9 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   attachmentRemove: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
     padding: 2,
   },
   inlineFooter: {

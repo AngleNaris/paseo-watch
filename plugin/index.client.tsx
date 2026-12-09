@@ -4,6 +4,7 @@ import type {
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
+import { BotHandoffDraft, clearBotHandoffDraft } from "./client/BotHandoffDraft";
 import { STARGAZE_SVG_ICON } from "./client/stargazeIcon";
 import { publishWatchStreamEvent } from "./client/useWatchStore";
 import { registerWatchMediaFence } from "./client/WatchMediaBlock";
@@ -78,10 +79,14 @@ export default function contribute(client: PluginClientContext) {
   };
   let webTopTabs: WebTopTabsController = { update() {}, destroy() {} };
   let openNonce = 0;
-  const openQueueScreen = () => client.openScreen({ screenId: "watch-queue" });
+  const openQueueScreen = () => {
+    try { client.openScreen({ screenId: "watch-queue" }); }
+    catch (err) { reportWatchNavigationError("无法打开待关注队列", err); }
+  };
 
   const openWatchWorkspace = (openScreen = (input: Parameters<typeof client.openScreen>[0]) => client.openScreen(input)) => {
-    return openScreen({ screenId: "watchtower", params: { openNative: "1", nonce: String(++openNonce) } });
+    try { return openScreen({ screenId: "watchtower", params: { openNative: "1", nonce: String(++openNonce) } }); }
+    catch (err) { reportWatchNavigationError("无法打开观星台", err); }
   };
 
   const openWatchSettings = async (report = reportWatchNavigationError) => {
@@ -303,6 +308,8 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanups = [
+    client.addComposerItem({ id: "watch-bot-handoff-draft", Component: BotHandoffDraft }),
+    clearBotHandoffDraft,
     registerWatchMediaFence(client, () => selfServerId),
     contributeWatchTimelineCards(client, () => selfServerId),
     client.addScreen({

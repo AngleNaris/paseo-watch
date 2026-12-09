@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { ensureNativeBotRpc, type WatchState } from "../shared/contracts";
-import { deadline } from "../shared/network";
+import { confirmNativeBot } from "./confirmNativeBot";
 import { watchStateQueryKey } from "./useWatchStore";
 import { extractErrorMessage } from "./watchTypes";
 
@@ -43,18 +43,14 @@ export function WatchtowerScreen({
         if (!current.navigation?.openAgent) {
           throw new Error("当前客户端不支持直接跳转到原生对话，请前往待关注队列。");
         }
-        let agentId = attempt === 0 ? presetAgentId : undefined;
-        if (!agentId) {
-          const res = await deadline(current.ensureNativeBot({}), 20_000, signal, undefined, "初始化观星台超时，请重试");
-          if (!res.ok || !res.botAgentId) throw new Error(res.error ?? "打开观星台原生对话失败");
-          agentId = res.botAgentId;
-          for (const full of [true, false]) {
-            current.queryClient.setQueryData<WatchState>(watchStateQueryKey(host.id, full), prev =>
-              prev ? { ...prev, botStatus: res.botStatus } : prev,
-            );
-          }
+        const res = await confirmNativeBot(current.ensureNativeBot, signal);
+        if (signal.aborted) return;
+        for (const full of [true, false]) {
+          current.queryClient.setQueryData<WatchState>(watchStateQueryKey(host.id, full), prev =>
+            prev ? { ...prev, botStatus: res.botStatus } : prev,
+          );
         }
-        if (!signal.aborted) await current.navigation.openAgent({ agentId });
+        await current.navigation.openAgent({ agentId: res.botAgentId, serverId: host.id, focusHost: true });
       } catch (err) {
         if (!signal.aborted) setError(extractErrorMessage(err, "打开观星台原生对话失败"));
       }

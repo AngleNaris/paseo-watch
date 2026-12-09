@@ -964,7 +964,11 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   iconBtn: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
     padding: 4,
+    ...(Platform.OS === "web" ? ({ boxSizing: "border-box", lineHeight: 0 } as unknown as ViewStyle) : {}),
   },
   itemContent: {
     fontSize: 12.5,

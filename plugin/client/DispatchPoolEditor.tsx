@@ -1202,11 +1202,16 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   iconOnlyBtn: {
+    display: "flex",
+    flexDirection: "row",
     width: 28,
     height: 28,
+    padding: 0,
+    margin: 0,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    ...(Platform.OS === "web" ? ({ boxSizing: "border-box", lineHeight: 0 } as unknown as ViewStyle) : {}),
   },
   hostPickerRow: {
     borderWidth: 1,

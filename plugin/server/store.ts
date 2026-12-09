@@ -67,7 +67,8 @@ export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
   failedReceipts: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), failedAt: z.string(), error: z.string() })).default([]),
-  receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number() })).default([]),
+  receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number(),
+    awaitingConfirmation: z.boolean().optional() })).default([]),
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
     manuallyReopened: z.boolean().optional(),
@@ -77,6 +78,8 @@ const schema = z.object({
   monitorHosts: z.record(z.string(), z.string()).default({}),
   lastSeenAt: z.string().nullable().default(null),
   botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
+  pendingBot: z.object({ id: z.string(), workspaceId: z.string(), config: configSchema, requested: configSchema }).nullable().default(null),
+  archivingBot: z.object({ id: z.string(), handoff: botHandoffSchema.nullable() }).nullable().default(null),
   botWorkspaceId: z.string().nullable().default(null),
   botPersonaOverride: z.string().nullable().default(null),
   botPersonaBase: z.string().optional(),
@@ -136,6 +139,8 @@ function emptyState(): State {
     lastSeenAt: null,
     botMessages: [],
     botAgentId: null,
+    pendingBot: null,
+    archivingBot: null,
     botWorkspaceId: null,
     botPersonaOverride: null,
     dispatchPool: [],
@@ -749,7 +754,7 @@ export class Store {
     }
     this.commit((s, seq) => { s.receiptOutbox = [...s.receiptOutbox, { id, botId, text, attempts: 0, nextAttemptAt: 0 }]; return { type: "snapshot_stale", seq }; });
   }
-  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number }) {
+  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number; awaitingConfirmation?: boolean }) {
     this.commit((s, seq) => { s.receiptOutbox = s.receiptOutbox.flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []); return { type: "snapshot_stale", seq }; });
   }
   failReceipt(id: string, botId: string, text: string, error: string) {
@@ -885,7 +890,7 @@ export class Store {
     });
   }
 
-  updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi) {
+  updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi, wakeOnStall = true) {
     const key = this.targetKey(serverId, agentId);
     const old = this.value.botTargets[key];
     if (!old) return;
@@ -919,7 +924,7 @@ export class Store {
     })();
     if (
       paseo &&
-      next.phase === "stalled" &&
+      wakeOnStall && next.phase === "stalled" &&
       old.phase !== "stalled" &&
       next.notifyBot !== false &&
       !next.blockedReason?.includes("确认不明") &&
@@ -977,14 +982,14 @@ export class Store {
       return;
     }
     if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age > 30_000) {
-      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 30 秒，尚未开始回合" }, paseo);
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 30 秒，尚未开始回合" }, paseo, false);
       return;
     }
     if (target.phase === "queued") {
       if (missing) {
         if (age > 30_000) {
           this.updateTarget(serverId, agentId, { phase: "stalled", queuedBehindRunning: false,
-            blockedReason: "目标对话未在活跃列表中，排队传话未启动" }, paseo);
+            blockedReason: "目标对话未在活跃列表中，排队传话未启动" }, paseo, false);
         }
         return;
       }
@@ -993,13 +998,13 @@ export class Store {
         const idleAge = Date.now() - Date.parse(target.queuedIdleSince);
         if (Number.isFinite(idleAge) && idleAge > 30_000) {
           this.updateTarget(serverId, agentId, { phase: "stalled",
-            blockedReason: "前方回合已结束且目标已空闲超过 30 秒，排队传话仍未启动" }, paseo);
+            blockedReason: "前方回合已结束且目标已空闲超过 30 秒，排队传话仍未启动" }, paseo, false);
         }
         return;
       }
       if (age > 120_000) {
         this.updateTarget(serverId, agentId, { phase: "stalled",
-          blockedReason: "排队超过 120 秒且未观测到运行中回合" }, paseo);
+          blockedReason: "排队超过 120 秒且未观测到运行中回合" }, paseo, false);
       }
     }
   }
@@ -1145,7 +1150,7 @@ export class Store {
     });
     return message;
   }
-  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig">> = {}) {
+  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}) {
     const status = this.status(settings);
     if (patch.botAgentId !== undefined) status.botAgentId = patch.botAgentId;
     if (patch.botWorkspaceId !== undefined) status.botWorkspaceId = patch.botWorkspaceId;
@@ -1159,7 +1164,7 @@ export class Store {
       if (patch.botPersonaOverride !== undefined) s.botPersonaBase = settings.botPersona;
       if (patch.botConfig) s.botConfigBase = this.defaults(settings);
       return { type: "bot_status", seq, botStatus: status };
-    }, patch.botPersonaOverride != null);
+    }, patch.botPersonaOverride != null || patch.pendingBot !== undefined || patch.archivingBot !== undefined);
     return status;
   }
 }

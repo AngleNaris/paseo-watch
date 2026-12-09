@@ -10,6 +10,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const resolveDir = fileURLToPath(new URL("../", import.meta.url));
   const rnShim = `
     export const Platform = { OS: "web" };
+    export const Alert = { alert() {} };
     export const Linking = { openURL: async () => {} };
     export const StyleSheet = { create: (x) => x, hairlineWidth: 1 };
     export const View = () => null;
@@ -105,6 +106,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       return () => {};
     },
     addTimelineRenderer: (def) => record("timelineRenderer", def),
+    addComposerItem: (def) => record("composerItem", def),
     addScreen: (def) => record("screen", def),
     addWorkspacePanel: (def) => record("workspacePanel", def),
     addSidebarHeaderItem: (def) => record("sidebarHeaderItem", def),

@@ -134,8 +134,9 @@ export default function contribute(server: PluginServerContext) {
   const ready = () => {
     if (loadedSettings) return Promise.resolve();
     if (settingsRead) return settingsRead;
-    settingsRead = Promise.resolve().then(() => settings.read()).then(state => {
+    settingsRead = guardedRead(settings, "initial-settings", () => settings.read(), 1_500).then(state => {
       if (!loadedSettings) apply(state);
+      if (!loadedSettings) console.warn("[paseo-watch] settings not ready, using defaults");
     }).finally(() => { settingsRead = null; });
     return settingsRead;
   };
@@ -152,7 +153,7 @@ export default function contribute(server: PluginServerContext) {
   const monitor = new Monitor(store, () => values, forwardToBot);
   const actions = new Actions(store, monitor, remoteHosts, () => values);
   const media = new WatchMedia(store, () => values, remoteHosts);
-  const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts, media);
+  const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts, media, () => !loadedSettings);
   botRef = bot;
   store.setTargetStalledHandler((paseo, target) => bot.notifyDispatchStalled(paseo, target));
 
@@ -353,7 +354,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(ensureNativeBotRpc, async ({ recreate }, { paseo }) => {
     try {
-      await ready();
+      await ready().catch(err => console.warn("[paseo-watch] Bot ensure settings fallback:", errorText(err)));
       const { workspaceId, botAgentId } = await bot.ensureNative(paseo, Boolean(recreate));
       return { ok: true, workspaceId, botAgentId, botStatus: store.status(values) };
     } catch (err) {
