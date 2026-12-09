@@ -1,6 +1,7 @@
 /// <reference types="node" />
 import type { PaseoApi } from "./server/paseo-types";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { verifyTimelineRepliesRpc } from "./shared/timeline-reply-origin";
 import {
   clearHandledRpc,
   dismissEventRpc,
@@ -339,6 +340,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getProjectThreadRpc, async (input, { paseo }) => {
     try { await ready(); return await getProjectThread(store, paseo, input); }
     catch (err) { return { ok: false, error: errorText(err), projects: [], decisions: [], items: [], totalCount: 0, hasMore: false }; }
+  });
+
+  server.handle(verifyTimelineRepliesRpc, async ({ candidates }) => {
+    await ready();
+    const botId = store.state.botAgentId;
+    return { verified: botId ? candidates.flatMap(({ messageId, text }, index) =>
+      (text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) &&
+      store.verifyReply(botId, messageId, text) ? [index] : []) : [] };
   });
 
   server.handle(sendBotReplyRpc, async (input, { paseo }) => {

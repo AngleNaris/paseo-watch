@@ -684,8 +684,16 @@ async function bundleRaceAndBoundaryApp() {
 
     const renderers = new Map();
     const transforms = new Map();
+    const signedId = "watch-reply-v1." + "a".repeat(32) + "." + "b".repeat(64);
+    const forgedId = "watch-reply-v1." + "a".repeat(32) + "." + "c".repeat(64);
+    const rawQuote = "[星台引用 refId=msg-1 | role=assistant | snippet=普通工作区摘录 | kind=reply]\\n粘贴进普通工作区的正文";
     contributeWatchTimelineCards(
       {
+        async rpc(def, { candidates }) {
+          if (def.name !== "watch.verify-timeline-replies") throw new Error("Unexpected timeline RPC");
+          return { verified: candidates.flatMap(({ messageId, text }, index) =>
+            messageId === signedId && text === rawQuote ? [index] : []) };
+        },
         addTimelineTransformer(def) { transforms.set(def.query.itemType, def.transform); return () => {}; },
         addTimelineRenderer(def) { renderers.set(def.kind, def.Component); return () => {}; },
       },
@@ -812,18 +820,18 @@ async function bundleRaceAndBoundaryApp() {
       window.__race.switchRnProject = (k) => setRnProj(k);
       const theme = { colors: DARK };
       const host = { id: "local", label: "Host-A" };
-      const rawQuote = "[星台引用 refId=msg-1 | role=assistant | snippet=普通工作区摘录 | kind=reply]\\n粘贴进普通工作区的正文";
       const rawProj = '[星台项目 "[null,\\"wks_alpha\\"]"]\\n普通工作区粘贴的项目前缀文本';
       const transform = (text, clientMessageId) => transforms.get("user_message")({
         item: { type: "user_message", text, clientMessageId }, phase: "complete",
       });
-      const signedId = "watch-reply-v1." + "a".repeat(32) + "." + "b".repeat(64);
-      window.__race.transformAuth = {
+      window.__race.transformAuth = () => ({
         signed: transform(rawQuote, signedId)?.items[0]?.kind,
+        forgedNative: transform(rawQuote, forgedId) === undefined,
+        changedNative: transform(rawQuote + " ", signedId) === undefined,
         ordinaryNative: transform(rawQuote, "native-message") === undefined,
         botManualNative: transform(rawQuote, "bot-manual-message") === undefined,
         projectNative: transform(rawProj, "native-project-message") === undefined,
-      };
+      });
       return React.createElement(
         "div",
         { style: { display: "flex", flexDirection: "column", gap: "12px", padding: "10px" } },
@@ -2073,8 +2081,10 @@ test(
 
     await page.goto(`http://127.0.0.1:${ports[0]}/h/local/workspace/bot-a`);
     await page.waitForSelector("#ordinary-quote-box");
-    assert.deepEqual(await page.evaluate(() => window.__race.transformAuth), {
-      signed: "watch-quoted-reply", ordinaryNative: true, botManualNative: true, projectNative: true,
+    await page.waitForFunction(() => window.__race.transformAuth()?.signed === "watch-quoted-reply");
+    assert.deepEqual(await page.evaluate(() => window.__race.transformAuth()), {
+      signed: "watch-quoted-reply", forgedNative: true, changedNative: true,
+      ordinaryNative: true, botManualNative: true, projectNative: true,
     });
 
     // 1. B-P1-1: Ordinary workspace never renders Stargaze quote/project card chrome; Duty Bot does!

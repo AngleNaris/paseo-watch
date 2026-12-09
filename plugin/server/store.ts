@@ -1213,10 +1213,10 @@ export class Store {
     });
   }
 
-  prepareDispatchAlert(messageId: string, sentDispatchIds: string[], text: string) {
+  prepareDispatchAlert(messageId: string, sentDispatchIds: string[], text: string, reservedId = messageId) {
     const sent = new Set(sentDispatchIds);
-    this.patchDispatchAlerts(target => target.alertIntent?.messageId === messageId && !sent.has(target.dispatchId ?? "")
-      ? { ...target, alertIntent: undefined } : target,
+    this.patchDispatchAlerts(target => target.alertIntent?.messageId === reservedId
+      ? { ...target, alertIntent: sent.has(target.dispatchId ?? "") ? { ...target.alertIntent, messageId } : undefined } : target,
     s => { s.dispatchAlertBatches = { ...s.dispatchAlertBatches, [messageId]: { sentDispatchIds, text } }; });
   }
 

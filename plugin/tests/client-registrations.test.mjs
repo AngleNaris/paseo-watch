@@ -94,9 +94,16 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     return () => {};
   };
 
+  const signedId = `watch-reply-v1.${"a".repeat(32)}.${"b".repeat(64)}`;
+  const projectId = `watch-reply-v1.${"b".repeat(32)}.${"c".repeat(64)}`;
+  const quoteWire = "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行";
+  const projectWire = '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端';
+  const issued = new Map([[signedId, quoteWire], [projectId, projectWire]]);
   const client = {
     paseo: { hosts: { list: async () => ({ self: { serverId: "local", label: "local" }, hosts: [] }) } },
-    rpc: async () => ({ ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", model: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] }),
+    rpc: async (def, input) => def.name === "watch.verify-timeline-replies" ? {
+      verified: input.candidates.flatMap(({ messageId, text }, index) => issued.get(messageId) === text ? [index] : []),
+    } : ({ ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", model: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] }),
     subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
     openScreen() {},
     openPanel() {},
@@ -138,17 +145,25 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     const transformUser = (text, clientMessageId) => transforms.get("user_message")({
       item: { type: "user_message", text, clientMessageId }, phase: "complete",
     })?.items[0];
-    const signedId = `watch-reply-v1.${"a".repeat(32)}.${"b".repeat(64)}`;
-    const quoteWire = "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行";
+    const forgedId = `watch-reply-v1.${"a".repeat(32)}.${"c".repeat(64)}`;
+    const changedWire = quoteWire + " ";
+    const initialTransform = transforms.get("user_message");
+    assert.equal(transformUser(quoteWire, signedId), undefined, "not trusted until the asynchronous server attestation");
+    assert.equal(transformUser(projectWire, projectId), undefined);
+    assert.equal(transformUser(quoteWire, forgedId), undefined);
+    assert.equal(transformUser(changedWire, signedId), undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(transforms.get("user_message"), initialTransform, "refresh the host projection once proofs arrive");
     const quotedItem = transformUser(quoteWire, signedId);
     assert.equal(quotedItem?.kind, "watch-quoted-reply");
     assert.equal(quotedItem?.data?.replyText, "按方案 B 执行");
     assert.equal(transformUser(quoteWire, "ordinary-client-message"), undefined, "same body must not hit authenticated cache");
     assert.equal(transformUser(quoteWire, "duty-bot-manual-message"), undefined);
     assert.equal(transformUser(quoteWire, "watch-reply-v1.fake"), undefined);
-    const projectWire = '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端';
+    assert.equal(transformUser(quoteWire, forgedId), undefined, "matching format without a proof stays native");
+    assert.equal(transformUser(changedWire, signedId), undefined, "even whitespace changes invalidate the original body");
     assert.equal(transformUser(projectWire, "native-message"), undefined);
-    const projectReplyItem = transformUser(projectWire, signedId);
+    const projectReplyItem = transformUser(projectWire, projectId);
     assert.equal(projectReplyItem?.kind, "watch-project-reply");
     assert.equal(projectReplyItem?.data?.text, "继续推进前端");
     const dispatchAlertItem = transforms.get("user_message")({

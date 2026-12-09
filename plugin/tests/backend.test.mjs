@@ -389,6 +389,33 @@ test("project and decision RPCs register and validate outputs without a live dae
   assert.deepEqual((await rpc(getProjectThreadRpc, {})).decisions, []);
 });
 
+test("timeline reply verification accepts only the exact server-signed ID and body for reply and decision sends", async t => {
+  const f = setup(t), handlers = new Map(), candidates = [];
+  const { sendBotReplyRpc, answerDecisionRpc } = await import("../shared/contracts.ts");
+  const { verifyTimelineRepliesRpc } = await import("../shared/timeline-reply-origin.ts");
+  const { api } = botLifecycle(t, f);
+  const seeded = new Store(); f.ownedStores.add(seeded);
+  seeded.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws", sessionConfig: seeded.config(f.settings) });
+  const decision = seeded.requestDecision({ title: "选择", prompt: "哪一项？", projectKey: "project" });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => candidates.push({ messageId, text }) });
+  t.after(contribute({
+    addHook() {}, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }),
+  }));
+  const rpc = async (definition, input) => definition.output.parse(
+    await handlers.get(definition.name)(definition.input.parse(input), { paseo: api }));
+  assert.equal((await rpc(sendBotReplyRpc, { replyText: "继续", projectKey: "project" })).ok, true);
+  assert.equal((await rpc(answerDecisionRpc, { decisionId: decision.id, replyText: "同意" })).ok, true);
+  assert.equal(candidates.length, 2);
+  const [reply, answer] = candidates;
+  const forged = { ...reply, messageId: reply.messageId.replace(/.$/, c => c === "0" ? "1" : "0") };
+  const modified = { ...answer, text: answer.text + " " };
+  assert.deepEqual(await rpc(verifyTimelineRepliesRpc, { candidates: [
+    forged, reply, modified, { ...answer, messageId: "manual-paste" }, answer,
+  ] }), { verified: [1, 4] });
+});
+
 test("decision and index persistence retain 20 active, 60 history and 600 metadata entries", t => {
   const f = setup(t);
   for (let i = 0; i < 65; i++) {
@@ -542,6 +569,40 @@ test("a recovered reservation member is not credited for another member's ACK af
   assert.equal(reloaded.getBotTarget(null, "a").alertCount, 0);
   assert.equal(reloaded.getBotTarget(null, "b").alertCount, 1);
   assert.notEqual(packets[1].messageId, packets[0].messageId);
+});
+
+test("a missing ACK packet is rebuilt for the still-eligible subset only after complete negative reconciliation", async t => {
+  const f = setup(t), packets = [];
+  let incomplete = false;
+  const { api } = botLifecycle(t, f, { refetch: agentId => ({
+    agentId, epoch: "e", entries: [], hasOlder: false, gap: incomplete,
+  }) });
+  const a = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "stalled" });
+  const b = f.store.trackBotTarget({ agentId: "b", agentTitle: "B", phase: "stalled" });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => {
+    const packet = JSON.parse(readFileSync(f.path, "utf8")).dispatchAlertBatches[messageId];
+    packets.push({ text, messageId, packet });
+    if (packets.length === 1) throw Error("ACK timeout");
+  } });
+  const scan = () => f.bot.deliverDispatchAlerts(api, "bot", [a.dispatchId, b.dispatchId]);
+  await scan();
+  assert.deepEqual(packets[0].packet.sentDispatchIds, [a.dispatchId, b.dispatchId]);
+  f.store.updateTarget(null, "a", { phase: "running" });
+  incomplete = true;
+  await scan();
+  assert.equal(packets.length, 1, "a partial history cannot authorize a different packet");
+  incomplete = false;
+  await scan();
+  assert.equal(packets.length, 2);
+  assert.notEqual(packets[1].messageId, packets[0].messageId);
+  assert.deepEqual(packets[1].packet.sentDispatchIds, [b.dispatchId]);
+  assert.equal(packets[1].packet.text, packets[1].text);
+  assert.match(packets[1].text, /"agentId":"b"/);
+  assert.doesNotMatch(packets[1].text, /"agentId":"a"/);
+  assert.equal(f.store.getBotTarget(null, "a").alertCount, 0);
+  assert.equal(f.store.getBotTarget(null, "a").alertIntent, undefined);
+  assert.equal(f.store.getBotTarget(null, "b").alertCount, 1);
 });
 
 test("25 simultaneous accepting failures are protected from history trimming on their first write", async t => {

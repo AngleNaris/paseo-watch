@@ -197,6 +197,7 @@ export class DutyBot {
   private opChain: Promise<unknown> = Promise.resolve();
   private decisionReconcile?: Promise<void>;
   private structuredSends = new Set<string>();
+  private dispatchAlertSends = new Set<string>();
   private retryForwards = new Map<string, number>();
   private nextBotStart = 0;
   private patrolTimer?: ReturnType<typeof setTimeout>;
@@ -388,54 +389,64 @@ export class DutyBot {
     if (fresh.length) this.store.reserveDispatchAlerts(fresh.map(({ target, kind, hostKey }) => ({
       dispatchId: target.dispatchId!, intent: { botId, messageId: freshId, level: ((target.alertCount ?? 0) + 1) as 1 | 2, kind, hostKey },
     })));
-    const batches = new Map<string, string[]>();
+    const batches = new Set<string>();
     for (const alert of eligible) {
       const id = alert.target.dispatchId!;
       const intent = this.trackedDispatch(id)?.alertIntent;
       if (!intent) continue;
-      batches.set(intent.messageId, [...(batches.get(intent.messageId) ?? []), id]);
+      batches.add(intent.messageId);
     }
-    for (const [messageId, batchIds] of batches) {
+    for (const messageId of batches) {
       if (!this.canWakeBot(botId)) return;
       const batch = this.store.dispatches().flatMap(target => target.alertIntent?.messageId === messageId && target.dispatchId
         ? [{ dispatchId: target.dispatchId, intent: target.alertIntent }] : []);
       const origin = batch[0]?.intent.botId;
       if (!origin) continue;
-      if (messageId !== freshId && await this.reconcileDispatchAlert(paseo, origin, messageId, batch)) {
-        continue;
-      }
+      const wasSending = this.dispatchAlertSends.has(messageId);
+      const delivery = messageId === freshId ? "absent" : await this.reconcileDispatchAlert(paseo, origin, messageId, batch);
+      if (delivery === "delivered" || wasSending || this.dispatchAlertSends.has(messageId)) continue;
       if (origin !== botId || !this.canWakeBot(botId)) continue;
-      const active = batchIds.flatMap(id => this.alertFor(id) ?? []);
+      const active = batch.flatMap(({ dispatchId }) => this.alertFor(dispatchId) ?? []);
       if (!active.length) continue;
-      await this.sendDispatchAlert(paseo, botId, ref, messageId, active, batch);
+      const prepared = this.store.state.dispatchAlertBatches[messageId];
+      const activeIds = new Set(active.map(({ target }) => target.dispatchId!));
+      const sameMembers = prepared && prepared.sentDispatchIds.length === activeIds.size && prepared.sentDispatchIds.every(id => activeIds.has(id));
+      if (delivery !== "absent" && !sameMembers) continue;
+      const retryId = prepared && !sameMembers
+        ? noticeId(botId, JSON.stringify(["alert-retry", messageId, [...activeIds].sort()]))
+        : messageId;
+      await this.sendDispatchAlert(paseo, botId, ref, retryId, active,
+        retryId === messageId ? batch : batch.filter(({ dispatchId }) => activeIds.has(dispatchId))
+          .map(({ dispatchId, intent }) => ({ dispatchId, intent: { ...intent, messageId: retryId } })), messageId);
     }
   }
 
   private async reconcileDispatchAlert(paseo: PaseoApi, botId: string, messageId: string,
     batch: Parameters<Store["recordDispatchAlerts"]>[0]) {
-    const { rows } = await readProjectTimeline(paseo, botId, undefined, page => timelineHasSentMessage(page, messageId));
+    const { rows, partialReason } = await readProjectTimeline(paseo, botId, undefined, page => timelineHasSentMessage(page, messageId));
     const row = rows.find(({ item }) => item.type === "user_message" &&
       (item.clientMessageId === messageId || item.messageId === messageId));
-    if (row?.item.type !== "user_message") return false;
+    if (row?.item.type !== "user_message") return partialReason ? "unknown" : "absent";
     const packet = this.store.state.dispatchAlertBatches[messageId];
     let ids = packet?.sentDispatchIds;
     if (!ids) {
       // Older reservations did not distinguish reserved members from the wire payload.
       try {
-        if (!row.item.text.startsWith("[星台派发异常] ")) return false;
+        if (!row.item.text.startsWith("[星台派发异常] ")) return "unknown";
         const groups = JSON.parse(row.item.text.slice(row.item.text.lastIndexOf("\n") + 1)) as
           { targets: { dispatchId: string }[] }[];
         ids = groups.flatMap(group => group.targets.map(target => target.dispatchId));
-      } catch { return false; }
+      } catch { return "unknown"; }
       this.store.prepareDispatchAlert(messageId, ids, row.item.text);
     }
     const sent = new Set(ids);
     this.store.recordDispatchAlerts(batch.filter(({ dispatchId }) => sent.has(dispatchId)), Date.now());
-    return true;
+    return "delivered";
   }
 
   private async sendDispatchAlert(paseo: PaseoApi, botId: string, ref: PaseoAgentHandle, messageId: string,
-    eligible: NonNullable<ReturnType<DutyBot["alertFor"]>>[], batch: Parameters<Store["recordDispatchAlerts"]>[0]) {
+    eligible: NonNullable<ReturnType<DutyBot["alertFor"]>>[], batch: Parameters<Store["recordDispatchAlerts"]>[0],
+    reservedId = messageId) {
     const groups = new Map<string, typeof eligible>();
     for (const alert of eligible) {
       const key = alert.hostKey ?? alert.key;
@@ -456,10 +467,12 @@ export class DutyBot {
     const prepared = this.store.state.dispatchAlertBatches[messageId];
     const packet = prepared ?? { sentDispatchIds: eligible.map(({ target }) => target.dispatchId!), text: notice };
     try {
-      await guardedRead(this, `dispatch-alert:${messageId}`, () => {
+      await guardedRead(this, `dispatch-alert:${messageId}`, async () => {
         if (eligible.some(({ target }) => this.alertFor(target.dispatchId!)?.target !== target)) throw new Error("值班 Bot 暂不可用");
-        if (!prepared) this.store.prepareDispatchAlert(messageId, packet.sentDispatchIds, packet.text);
-        return this.queueBotNotice(botId, ref, packet.text, messageId);
+        if (!prepared) this.store.prepareDispatchAlert(messageId, packet.sentDispatchIds, packet.text, reservedId);
+        this.dispatchAlertSends.add(messageId);
+        try { await this.queueBotNotice(botId, ref, packet.text, messageId); }
+        finally { this.dispatchAlertSends.delete(messageId); }
       }, 8000);
     } catch (error) {
       const failure = sendFailureKind(error);

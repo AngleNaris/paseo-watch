@@ -27,6 +27,7 @@ import {
   stabilizeCardToggleScroll,
 } from "./web";
 import { isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID, type QuoteRef } from "../shared/quote";
+import { verifyTimelineRepliesRpc } from "../shared/timeline-reply-origin";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
@@ -1418,7 +1419,7 @@ export function contributeWatchTimelineCards(
     const text = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
     if (!text) return undefined;
     if ((text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) &&
-        (!messageId || !WATCH_REPLY_ID.test(messageId))) return undefined;
+        !isVerifiedReply(messageId, raw)) return undefined;
     if (userCardCache.has(text)) {
       return userCardCache.get(text);
     }
@@ -1533,11 +1534,66 @@ export function contributeWatchTimelineCards(
     }
     return cacheSet(userCardCache, text, undefined);
   }
-  const removeTransformer = client.addTimelineTransformer({
+  const registerUserTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
     transform: ({ item }) => transformTimelineItem(item.text, item.clientMessageId ?? item.messageId),
   });
+  let authDisposed = false;
+  let verifying = false;
+  const replyProofs = new Map<string, boolean>();
+  const pendingProofs = new Map<string, { messageId: string; text: string }>();
+  let removeTransformer = registerUserTransformer();
+
+  function isVerifiedReply(messageId: string | undefined, raw: string) {
+    // The prefix only selects candidates. A cache hit binds the host ID and
+    // the original bytes, before any display normalization or card caching.
+    if (!messageId || !WATCH_REPLY_ID.test(messageId) || raw.length > 52_000) return false;
+    const key = JSON.stringify([messageId, raw]);
+    if (replyProofs.has(key)) return replyProofs.get(key) === true;
+    if (!authDisposed && !pendingProofs.has(key) && pendingProofs.size < 256) {
+      pendingProofs.set(key, { messageId, text: raw });
+      if (!verifying) {
+        verifying = true;
+        void Promise.resolve().then(syncReplyProofs);
+      }
+    }
+    return false;
+  }
+
+  async function syncReplyProofs() {
+    if (authDisposed) return;
+    let refresh = false;
+    // Drain a bounded snapshot of newly visible candidates. Exact pairs stay
+    // pending during the RPC so repeated render passes cannot enqueue them.
+    const snapshot = [...pendingProofs];
+    for (let start = 0; start < snapshot.length && !authDisposed; start += 16) {
+      const batch = snapshot.slice(start, start + 16);
+      try {
+        const result = await client.rpc(verifyTimelineRepliesRpc, { candidates: batch.map(([, item]) => item) });
+        if (authDisposed) return;
+        const verified = new Set(result.verified);
+        batch.forEach(([key], index) => {
+          const trusted = verified.has(index);
+          replyProofs.set(key, trusted);
+          refresh ||= trusted;
+        });
+        while (replyProofs.size > 600) replyProofs.delete(replyProofs.keys().next().value!);
+      } catch { /* No attestation means native rendering. Try again on a later refresh. */ }
+      finally { for (const [key] of batch) pendingProofs.delete(key); }
+    }
+    verifying = false;
+    if (refresh && !authDisposed) {
+      // Host memoizes by source row. Refresh the existing registration so
+      // rows rendered before authentication are projected again.
+      removeTransformer();
+      removeTransformer = registerUserTransformer();
+    }
+    if (pendingProofs.size && !verifying && !authDisposed) {
+      verifying = true;
+      void Promise.resolve().then(syncReplyProofs);
+    }
+  }
   // Paseo projects agent-message tool calls into native bubbles AFTER running plugin transforms.
   const removeAgentTransformer = client.addTimelineTransformer({
     id: "paseo-watch-agent-notices",
@@ -1669,6 +1725,9 @@ export function contributeWatchTimelineCards(
     removeReceiptRenderer();
     removeAgentTransformer();
     removeTextRenderer();
+    authDisposed = true;
+    pendingProofs.clear();
+    replyProofs.clear();
     removeTransformer();
   };
 }
