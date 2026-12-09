@@ -1220,8 +1220,9 @@ export class Store {
     s => { s.dispatchAlertBatches = { ...s.dispatchAlertBatches, [messageId]: { sentDispatchIds, text } }; });
   }
 
-  clearDispatchAlertPacket(messageId: string) {
-    this.patchDispatchAlerts(target => target, s => {
+  releaseUnsentDispatchAlert(messageId: string) {
+    this.patchDispatchAlerts(target => target.alertIntent?.messageId === messageId
+      ? { ...target, alertIntent: undefined, pendingDispatchAlert: target.phase === "failed" || target.pendingDispatchAlert } : target, s => {
       const { [messageId]: _packet, ...remaining } = s.dispatchAlertBatches;
       s.dispatchAlertBatches = remaining;
     });

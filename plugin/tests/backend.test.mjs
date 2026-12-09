@@ -413,7 +413,7 @@ test("timeline reply verification accepts only the exact server-signed ID and bo
   const modified = { ...answer, text: answer.text + " " };
   assert.deepEqual(await rpc(verifyTimelineRepliesRpc, { candidates: [
     forged, reply, modified, { ...answer, messageId: "manual-paste" }, answer,
-  ] }), { verified: [1, 4] });
+  ] }), { botId: "bot", verified: [1, 4] });
 });
 
 test("decision and index persistence retain 20 active, 60 history and 600 metadata entries", t => {
@@ -522,13 +522,15 @@ test("dispatch alert transport failure, ACK ambiguity, reload membership change 
   assert.equal(store.dispatches().find(item => item.agentId === "failed").pendingDispatchAlert, true);
   assert.equal(store.getBotTarget(null, "slow").alertCount ?? 0, 0);
   reload();
-  store.trackBotTarget({ agentId: "new", agentTitle: "N", phase: "stalled" });
   mode = "uncertain"; await drive();
   assert.equal(writes[1].messageId, initial);
   assert.equal(store.getBotTarget(null, "slow").alertCount, 0);
-  reload(); mode = "delivered"; await drive();
-  assert.equal(writes[3].messageId, initial);
-  assert.match(writes[3].text, /"agentId":"failed"/);
+  reload();
+  store.trackBotTarget({ agentId: "new", agentTitle: "N", phase: "stalled" });
+  mode = "delivered"; await drive();
+  const retry = writes.slice(2).find(item => item.messageId === initial);
+  assert.ok(retry);
+  assert.match(retry.text, /"agentId":"failed"/);
   assert.equal(store.dispatches().find(item => item.agentId === "failed")?.pendingDispatchAlert ?? false, false);
   t.mock.timers.setTime(time + 600_000);
   reload(); mode = "ok"; await drive();
@@ -538,6 +540,43 @@ test("dispatch alert transport failure, ACK ambiguity, reload membership change 
   reload(); await drive();
   assert.ok(writes.slice(before).every(({ text }) => !text.includes('"agentId":"slow"')));
   assert.equal(store.getBotTarget(null, "slow").alertCount, 2);
+});
+
+test("a definite before-send disconnect releases the durable reservation despite incomplete history", async t => {
+  const f = setup(t), writes = [];
+  let reads = 0, mode = "closed", store = f.store, bot = f.bot;
+  const { api } = botLifecycle(t, f, { refetch: agentId => {
+    reads++;
+    return { agentId, epoch: "e", entries: [], gap: true };
+  } });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async (text, { messageId }) => {
+    writes.push(messageId);
+    if (mode === "closed") throw Error("Transport not connected");
+    if (mode === "ambiguous") throw Error("ACK timeout");
+  } });
+  const a = store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "stalled" });
+  const scan = dispatchId => bot.deliverDispatchAlerts(api, "bot", [dispatchId]);
+  await scan(a.dispatchId);
+  assert.equal(writes.length, 1);
+  store = new Store(f.path); f.ownedStores.add(store);
+  assert.equal(store.getBotTarget(null, "a").alertIntent, undefined);
+  assert.equal(store.state.dispatchAlertBatches[writes[0]], undefined);
+  bot = new DutyBot(store, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => bot.dispose());
+  mode = "ok";
+  await scan(a.dispatchId);
+  assert.equal(reads, 0, "a fresh reservation must not need timeline reads");
+  assert.equal(writes.length, 2);
+  assert.equal(store.getBotTarget(null, "a").alertCount, 1);
+
+  const b = store.trackBotTarget({ agentId: "b", agentTitle: "B", phase: "stalled" });
+  mode = "ambiguous"; await scan(b.dispatchId);
+  const ambiguousId = writes.at(-1);
+  mode = "closed"; await scan(b.dispatchId);
+  assert.equal(writes.at(-1), ambiguousId);
+  assert.equal(store.getBotTarget(null, "b").alertIntent.messageId, ambiguousId, "a later refusal cannot clear a prior ambiguous send");
+  assert.ok(store.state.dispatchAlertBatches[ambiguousId]);
 });
 
 test("a recovered reservation member is not credited for another member's ACK after it stalls again", async t => {

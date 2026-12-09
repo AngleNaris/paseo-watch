@@ -691,7 +691,7 @@ async function bundleRaceAndBoundaryApp() {
       {
         async rpc(def, { candidates }) {
           if (def.name !== "watch.verify-timeline-replies") throw new Error("Unexpected timeline RPC");
-          return { verified: candidates.flatMap(({ messageId, text }, index) =>
+          return { botId: "bot-1", verified: candidates.flatMap(({ messageId, text }, index) =>
             messageId === signedId && text === rawQuote ? [index] : []) };
         },
         addTimelineTransformer(def) { transforms.set(def.query.itemType, def.transform); return () => {}; },

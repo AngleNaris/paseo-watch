@@ -516,7 +516,7 @@ export default function contribute(client: PluginClientContext) {
     client.addComposerItem({ id: "watch-bot-handoff-draft", Component: BotHandoffDraft }),
     clearBotHandoffDraft,
     registerWatchMediaFence(client, () => selfServerId),
-    contributeWatchTimelineCards(client, () => selfServerId, () => activeBotAgentId),
+    contributeWatchTimelineCards(client, () => selfServerId, () => activeBotAgentId, () => activeWorkspaceId),
     client.addScreen({
       id: "watch-queue",
       title: "待关注",

@@ -1964,6 +1964,24 @@ function parsePathServerId(pathname: string): string | null {
   }
 }
 
+export function getWebTimelineConversation() {
+  if (Platform.OS !== "web" || typeof window === "undefined") return undefined;
+  try {
+    const { pathname, searchParams } = new URL(window.location.href);
+    const hostId = parsePathServerId(pathname);
+    const route = /\/h\/[^/]+\/(agent|workspace)\/([^/]+)/.exec(pathname);
+    const open = searchParams.get("open");
+    const workspaceId = route?.[1] === "workspace" ? decodeURIComponent(route[2]!) : undefined;
+    return {
+      hostId,
+      agentId: route?.[1] === "agent" ? decodeURIComponent(route[2]!) :
+        route?.[1] === "workspace" && open?.startsWith("agent:") ? open.slice(6) : undefined,
+      // Opaque encoded segments are not directly comparable with a workspace ID.
+      workspaceId: workspaceId?.startsWith("b64_") ? undefined : workspaceId,
+    };
+  } catch { return undefined; }
+}
+
 function setAttrIfChanged(el: DomElement, name: string, value: string): void {
   const getter = (el as unknown as { getAttribute?: (n: string) => string | null }).getAttribute;
   if (getter && getter.call(el, name) === value) return;

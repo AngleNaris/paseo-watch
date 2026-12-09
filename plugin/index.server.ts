@@ -345,7 +345,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(verifyTimelineRepliesRpc, async ({ candidates }) => {
     await ready();
     const botId = store.state.botAgentId;
-    return { verified: botId ? candidates.flatMap(({ messageId, text }, index) =>
+    return { botId: botId ?? undefined, verified: botId ? candidates.flatMap(({ messageId, text }, index) =>
       (text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) &&
       store.verifyReply(botId, messageId, text) ? [index] : []) : [] };
   });

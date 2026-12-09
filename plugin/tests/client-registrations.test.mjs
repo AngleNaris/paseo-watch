@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 // Regression test for Paseo host validation (`typeof Component === "function"`):
 // React.memo(...) returns an ExoticComponent object (`typeof === "object"`), which
 // makes Paseo reject the renderer with "Timeline renderer <kind>/<v> is not a component".
-test("every component registered with Paseo host (timeline renderers, screens, panels, sidebar, settings) is a plain function", async () => {
+test("every component registered with Paseo host (timeline renderers, screens, panels, sidebar, settings) is a plain function", async t => {
   const resolveDir = fileURLToPath(new URL("../", import.meta.url));
   const rnShim = `
     export const Platform = { OS: "web" };
@@ -99,17 +99,24 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const quoteWire = "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行";
   const projectWire = '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端';
   const issued = new Map([[signedId, quoteWire], [projectId, projectWire]]);
+  let proofRequests = 0;
+  let projectOnRefresh;
   const client = {
     paseo: { hosts: { list: async () => ({ self: { serverId: "local", label: "local" }, hosts: [] }) } },
-    rpc: async (def, input) => def.name === "watch.verify-timeline-replies" ? {
-      verified: input.candidates.flatMap(({ messageId, text }, index) => issued.get(messageId) === text ? [index] : []),
-    } : ({ ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", model: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] }),
+    rpc: async (def, input) => {
+      if (def.name === "watch.verify-timeline-replies") {
+        proofRequests++;
+        return { botId: "bot-1", verified: input.candidates.flatMap(({ messageId, text }, index) => issued.get(messageId) === text ? [index] : []) };
+      }
+      return { ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", modelId: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] };
+    },
     subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
     openScreen() {},
     openPanel() {},
     openSettings() {},
     addTimelineTransformer: def => {
       transforms.set(def.query.itemType, def.transform);
+      if (def.query.itemType === "user_message") projectOnRefresh?.();
       return () => {};
     },
     addTimelineRenderer: (def) => record("timelineRenderer", def),
@@ -142,8 +149,8 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       assert.deepEqual(project({ type: "user_message", sourceAgentId: "bot", text: text + trailer }), plain);
       assert.deepEqual(project({ type: "tool_call", agentMessage: { event: "message", sender: { kind: "agent_message", agentId: "bot" }, text: text + trailer } }), plain);
     }
-    const transformUser = (text, clientMessageId) => transforms.get("user_message")({
-      item: { type: "user_message", text, clientMessageId }, phase: "complete",
+    const transformUser = (text, clientMessageId, agentId) => transforms.get("user_message")({
+      item: { type: "user_message", text, clientMessageId, agentId }, phase: "complete",
     })?.items[0];
     const forgedId = `watch-reply-v1.${"a".repeat(32)}.${"c".repeat(64)}`;
     const changedWire = quoteWire + " ";
@@ -166,6 +173,40 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     const projectReplyItem = transformUser(projectWire, projectId);
     assert.equal(projectReplyItem?.kind, "watch-project-reply");
     assert.equal(projectReplyItem?.data?.text, "继续推进前端");
+    await t.test("641 signed rows settle after host refresh and do not reverify an unchanged timeline window", async () => {
+      const ids = Array.from({ length: 641 }, (_, i) => `watch-reply-v1.${(i + 1).toString(16).padStart(32, "0")}.${"d".repeat(64)}`);
+      for (const id of ids) issued.set(id, quoteWire);
+      const before = proofRequests;
+      const projectAll = () => ids.map(id => transformUser(quoteWire, id));
+      let refreshes = 0;
+      projectOnRefresh = () => { if (++refreshes <= 6) projectAll(); };
+      try {
+        projectAll();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(refreshes, 3, "the host refreshes only after each admitted window of proof requests");
+        assert.equal(proofRequests - before, Math.ceil(ids.length / 16));
+        for (let pass = 0; pass < 4; pass++) assert.ok(projectAll().every(item => item?.kind === "watch-quoted-reply"));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(refreshes, 3);
+        assert.equal(proofRequests - before, Math.ceil(ids.length / 16));
+      } finally { projectOnRefresh = undefined; }
+    });
+    await t.test("a cached exact ID/body pair does not convert in another conversation", () => {
+      const originalWindow = globalThis.window;
+      try {
+        assert.equal(transformUser(quoteWire, signedId, "bot-1")?.kind, "watch-quoted-reply");
+        assert.equal(transformUser(quoteWire, signedId, "ordinary-agent"), undefined);
+        globalThis.window = { location: { href: "http://paseo.local/h/local/agent/ordinary-agent" } };
+        assert.equal(transformUser(quoteWire, signedId), undefined);
+        globalThis.window.location.href = "http://paseo.local/h/local/workspace/ws?open=agent%3Aordinary-agent";
+        assert.equal(transformUser(quoteWire, signedId), undefined);
+        globalThis.window.location.href = "http://paseo.local/h/local/workspace/ws?open=agent%3Abot-1";
+        assert.equal(transformUser(quoteWire, signedId)?.kind, "watch-quoted-reply");
+      } finally {
+        if (originalWindow === undefined) delete globalThis.window;
+        else globalThis.window = originalWindow;
+      }
+    });
     const dispatchAlertItem = transforms.get("user_message")({
       item: { type: "user_message", text: '[星台派发异常] 边界说明\n[{"host":"mac","reason":"停滞","count":1,"targets":[{"agentTitle":"Mac Wave 2"}]}]' },
       phase: "complete",

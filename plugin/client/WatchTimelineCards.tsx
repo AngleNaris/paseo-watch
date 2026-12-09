@@ -23,6 +23,7 @@ import {
   blurActiveWebElement,
   ensureWatchCardStyles,
   findClosestWatchMessageId,
+  getWebTimelineConversation,
   scrollToWatchMessageInDom,
   stabilizeCardToggleScroll,
 } from "./web";
@@ -1373,6 +1374,8 @@ const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
 });
 
 const MAX_TRANSFORM_CACHE = 512;
+const MAX_REPLY_PROOFS = 8_192;
+const MAX_REPLY_PROOF_CHARS = 8 * 1024 * 1024;
 type CachedTransformOutput = ReturnType<
   Parameters<PluginClientContext["addTimelineTransformer"]>[0]["transform"]
 >;
@@ -1390,6 +1393,7 @@ export function contributeWatchTimelineCards(
   client: PluginClientContext,
   getHostId: () => string | null = () => null,
   getBotAgentId?: () => string | null,
+  getBotWorkspaceId?: () => string | null,
 ): () => void {
   const mediaCheckCache = new Map<string, CachedTransformOutput>();
   const userCardCache = new Map<string, CachedTransformOutput>();
@@ -1415,11 +1419,21 @@ export function contributeWatchTimelineCards(
       <WatchRichContent content={item.data.text} agentId={agentId} theme={theme} />
     ),
   });
-  function transformTimelineItem(raw: string, messageId?: string): CachedTransformOutput {
+  function transformTimelineItem(raw: string, messageId?: string, itemAgentId?: string): CachedTransformOutput {
     const text = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
     if (!text) return undefined;
-    if ((text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) &&
-        !isVerifiedReply(messageId, raw)) return undefined;
+    if (text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) {
+      const route = getWebTimelineConversation();
+      const hostId = getHostId();
+      const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const botWorkspaceId = getBotWorkspaceId?.();
+      const agentId = itemAgentId || route?.agentId;
+      if ((route?.hostId && hostId && route.hostId !== hostId) ||
+          (itemAgentId && route?.agentId && itemAgentId !== route.agentId) ||
+          (agentId && botId && agentId !== botId) ||
+          (!agentId && route?.workspaceId && botWorkspaceId && route.workspaceId !== botWorkspaceId) ||
+          !isVerifiedReply(messageId, raw, agentId, botId)) return undefined;
+    }
     if (userCardCache.has(text)) {
       return userCardCache.get(text);
     }
@@ -1537,21 +1551,31 @@ export function contributeWatchTimelineCards(
   const registerUserTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
-    transform: ({ item }) => transformTimelineItem(item.text, item.clientMessageId ?? item.messageId),
+    transform: ({ item }) => transformTimelineItem(item.text, item.clientMessageId ?? item.messageId,
+      "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined),
   });
   let authDisposed = false;
   let verifying = false;
-  const replyProofs = new Map<string, boolean>();
+  const replyProofs = new Map<string, string | null>();
   const pendingProofs = new Map<string, { messageId: string; text: string }>();
+  let replyProofChars = 0;
   let removeTransformer = registerUserTransformer();
 
-  function isVerifiedReply(messageId: string | undefined, raw: string) {
+  function isVerifiedReply(messageId: string | undefined, raw: string, agentId?: string, botId?: string | null) {
     // The prefix only selects candidates. A cache hit binds the host ID and
     // the original bytes, before any display normalization or card caching.
     if (!messageId || !WATCH_REPLY_ID.test(messageId) || raw.length > 52_000) return false;
     const key = JSON.stringify([messageId, raw]);
-    if (replyProofs.has(key)) return replyProofs.get(key) === true;
-    if (!authDisposed && !pendingProofs.has(key) && pendingProofs.size < 256) {
+    if (replyProofs.has(key)) {
+      const issuer = replyProofs.get(key);
+      return Boolean(issuer && (!agentId || issuer === agentId) && (!botId || issuer === botId));
+    }
+    // Bound admission, not retention. Evicting a proof for a still-visible row
+    // makes the registration refresh immediately request it again.
+    if (!authDisposed && !pendingProofs.has(key) && pendingProofs.size < 256 &&
+        replyProofs.size + pendingProofs.size < MAX_REPLY_PROOFS &&
+        replyProofChars + key.length <= MAX_REPLY_PROOF_CHARS) {
+      replyProofChars += key.length;
       pendingProofs.set(key, { messageId, text: raw });
       if (!verifying) {
         verifying = true;
@@ -1574,13 +1598,16 @@ export function contributeWatchTimelineCards(
         if (authDisposed) return;
         const verified = new Set(result.verified);
         batch.forEach(([key], index) => {
-          const trusted = verified.has(index);
-          replyProofs.set(key, trusted);
-          refresh ||= trusted;
+          const issuer = verified.has(index) ? result.botId ?? null : null;
+          replyProofs.set(key, issuer);
+          refresh ||= issuer !== null;
         });
-        while (replyProofs.size > 600) replyProofs.delete(replyProofs.keys().next().value!);
       } catch { /* No attestation means native rendering. Try again on a later refresh. */ }
-      finally { for (const [key] of batch) pendingProofs.delete(key); }
+      finally {
+        for (const [key] of batch) {
+          if (pendingProofs.delete(key) && !replyProofs.has(key)) replyProofChars -= key.length;
+        }
+      }
     }
     verifying = false;
     if (refresh && !authDisposed) {

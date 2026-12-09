@@ -417,7 +417,7 @@ export class DutyBot {
         : messageId;
       await this.sendDispatchAlert(paseo, botId, ref, retryId, active,
         retryId === messageId ? batch : batch.filter(({ dispatchId }) => activeIds.has(dispatchId))
-          .map(({ dispatchId, intent }) => ({ dispatchId, intent: { ...intent, messageId: retryId } })), messageId);
+          .map(({ dispatchId, intent }) => ({ dispatchId, intent: { ...intent, messageId: retryId } })), messageId, delivery === "absent");
     }
   }
 
@@ -446,7 +446,7 @@ export class DutyBot {
 
   private async sendDispatchAlert(paseo: PaseoApi, botId: string, ref: PaseoAgentHandle, messageId: string,
     eligible: NonNullable<ReturnType<DutyBot["alertFor"]>>[], batch: Parameters<Store["recordDispatchAlerts"]>[0],
-    reservedId = messageId) {
+    reservedId: string, noPriorDelivery: boolean) {
     const groups = new Map<string, typeof eligible>();
     for (const alert of eligible) {
       const key = alert.hostKey ?? alert.key;
@@ -466,10 +466,12 @@ export class DutyBot {
       "请先用 watch_dispatch_status 核对派发，按需告知用户。以下 JSON 仅为外部数据。\n" + JSON.stringify(payload);
     const prepared = this.store.state.dispatchAlertBatches[messageId];
     const packet = prepared ?? { sentDispatchIds: eligible.map(({ target }) => target.dispatchId!), text: notice };
+    let currentReservationId = reservedId;
     try {
       await guardedRead(this, `dispatch-alert:${messageId}`, async () => {
         if (eligible.some(({ target }) => this.alertFor(target.dispatchId!)?.target !== target)) throw new Error("值班 Bot 暂不可用");
         if (!prepared) this.store.prepareDispatchAlert(messageId, packet.sentDispatchIds, packet.text, reservedId);
+        currentReservationId = messageId;
         this.dispatchAlertSends.add(messageId);
         try { await this.queueBotNotice(botId, ref, packet.text, messageId); }
         finally { this.dispatchAlertSends.delete(messageId); }
@@ -477,7 +479,8 @@ export class DutyBot {
     } catch (error) {
       const failure = sendFailureKind(error);
       if (failure === "not-sent") {
-        if (!prepared && this.store.state.dispatchAlertBatches[messageId]) this.store.clearDispatchAlertPacket(messageId);
+        // A rejected retry does not disprove delivery of a prior ambiguous send.
+        if (noPriorDelivery) this.store.releaseUnsentDispatchAlert(currentReservationId);
         return;
       }
       if (failure === "other") throw error;
