@@ -4,43 +4,79 @@ import type {
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
-import { BotHandoffDraft, clearBotHandoffDraft } from "./client/BotHandoffDraft";
+import {
+  BotHandoffDraft,
+  appendBotHandoffDraft,
+  clearBotHandoffDraft,
+  stageBotHandoffDraft,
+} from "./client/BotHandoffDraft";
 import { STARGAZE_SVG_ICON } from "./client/stargazeIcon";
 import { publishWatchStreamEvent } from "./client/useWatchStore";
 import { registerWatchMediaFence } from "./client/WatchMediaBlock";
+import { WatchProjectThread } from "./client/WatchProjectThread";
 import { WatchQueuePanel } from "./client/WatchQueuePanel";
 import { WatchSettingsScreen } from "./client/WatchSettingsScreen";
 import { WatchSidebarItem } from "./client/WatchSidebarItem";
 import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
 import { WatchtowerScreen } from "./client/WatchtowerScreen";
 import {
+  clearActiveQuoteDraft,
+  getActiveProjectFilter,
+  getActiveQuoteDraft,
+  getCachedProjects,
+  resolveProjectDisplayName,
+  setActiveProjectFilter,
+  setActiveQuoteDraft,
+  setCachedProjects,
+  subscribeActiveQuoteDraft,
+  subscribeCachedProjects,
+  subscribeLocateBotMessage,
+  subscribeProjectFilter,
+} from "./client/watchCollabBus";
+import {
   clearAndroidWatchCounts,
   disposeWatchImageLightbox,
+  isWebPlatform,
+  locateWebWatchMessage,
   mountWebTopTabs,
   notifyAndroidWatchCounts,
   notifyAndroidWatchRoute,
+  refreshWebActiveProjectThread,
+  setWebQuoteDraft,
   updateWebTopTabsTheme,
   reportWatchNavigationError,
   type WebTopTabsController,
   type WebTopTabsKnownHost,
+  type WebTopTabsProject,
 } from "./client/web";
 import {
+  getProjectThreadRpc,
   getWatchStateRpc,
+  sendBotReplyRpc,
   watchEventsSubscription,
 } from "./shared/contracts";
 import type { WatchStreamEvent } from "./shared/contracts";
+import { encodeWatchQuote, type QuoteRef } from "./shared/quote";
 import { backoff, deadline } from "./shared/network";
 import { newerCountsRevision } from "./client/watchTypes";
 
 export default function contribute(client: PluginClientContext) {
   let activeWorkspaceId: string | null = null;
+  let activeBotAgentId: string | null = null;
   let selfServerId: string | null = null;
   let selfHostLabel: string | null = null;
   let knownHosts: WebTopTabsKnownHost[] = [];
+  let cachedProjects: WebTopTabsProject[] = [];
   let lastCounts: Parameters<typeof notifyAndroidWatchCounts>[0] = null;
   let registeredAndroidCountsKey: string | null = null;
   let unreadCount = 0;
+  let openDecisions = 0;
   let disposed = false;
+  let syncingQuoteFromWeb = false;
+  let projectCatalogInFlight = false;
+  let lastProjectCatalogAt = 0;
+  let nonWebPill: ReturnType<PluginClientContext["addComposerPill"]> | null = null;
+  let nonWebPillKey = "";
   const lifetime = new AbortController();
   const pendingStreamEvents: WatchStreamEvent[] = [];
   let latestAppliedSeq = 0;
@@ -97,6 +133,139 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const openProjectScreen = (projectKey?: string | null) => {
+    try {
+      client.openScreen({
+        screenId: "watch-project",
+        ...(projectKey ? { params: { projectKey } } : {}),
+      });
+    } catch (err) {
+      reportWatchNavigationError("无法打开项目视图", err);
+    }
+  };
+
+  const fillQuoteIntoNativeComposer = (quoteRef: QuoteRef, draftText?: string) => {
+    const wire = encodeWatchQuote(quoteRef, draftText?.trim() || "");
+    const targetBotId = activeBotAgentId;
+    if (targetBotId && typeof client.composers === "function") {
+      const targetComposer = client.composers({ agentId: targetBotId })[0];
+      if (targetComposer) {
+        void appendBotHandoffDraft(targetComposer, wire);
+        return;
+      }
+      if (selfServerId) {
+        stageBotHandoffDraft(selfServerId, targetBotId, wire);
+        void openWatchWorkspace();
+        return;
+      }
+    }
+    if (typeof client.composers === "function") {
+      const focused = client.composers({ focused: true })[0];
+      if (focused) {
+        void appendBotHandoffDraft(focused, wire);
+      }
+    }
+  };
+
+  const syncNonWebComposerPill = () => {
+    if (disposed || isWebPlatform() || typeof client.addComposerPill !== "function") return;
+    if (!activeWorkspaceId || !activeBotAgentId) {
+      nonWebPill?.remove();
+      nonWebPill = null;
+      nonWebPillKey = "";
+      return;
+    }
+    const quote = getActiveQuoteDraft();
+    const activeProject = getActiveProjectFilter(selfServerId);
+    const pillKey = `${activeWorkspaceId}:${activeBotAgentId}`;
+    const label = quote
+      ? `已引用`
+      : activeProject
+        ? resolveProjectDisplayName(activeProject, selfServerId) ?? "项目视图"
+        : "项目视图";
+    const items: Array<{
+      kind: "item";
+      id: string;
+      title: string;
+      icon?: string;
+      behavior: { kind: "action"; onPress: () => void };
+    }> = [];
+    if (quote) {
+      items.push({
+        kind: "item",
+        id: "fill-quote",
+        title: "将引用填入输入框",
+        icon: "CornerDownLeft",
+        behavior: {
+          kind: "action",
+          onPress: () => {
+            const ref = quote.quoteRef;
+            clearActiveQuoteDraft(selfServerId);
+            fillQuoteIntoNativeComposer(ref);
+          },
+        },
+      });
+      items.push({
+        kind: "item",
+        id: "clear-quote",
+        title: "取消当前引用",
+        icon: "X",
+        behavior: { kind: "action", onPress: () => clearActiveQuoteDraft(selfServerId) },
+      });
+    }
+    items.push({
+      kind: "item",
+      id: "open-project-thread",
+      title: activeProject ? "打开项目聚焦视图" : "按项目筛选对话",
+      icon: "Folder",
+      behavior: { kind: "action", onPress: () => openProjectScreen(activeProject) },
+    });
+    const button = {
+      title: "观星协作",
+      label,
+      icon: quote ? "Quote" : "Folder",
+      visible: Boolean(quote || cachedProjects.length > 0 || activeProject),
+      behavior: { kind: "menu" as const, items },
+    };
+    if (nonWebPill && nonWebPillKey === pillKey) {
+      nonWebPill.update(button);
+      return;
+    }
+    nonWebPill?.remove();
+    nonWebPillKey = pillKey;
+    nonWebPill = client.addComposerPill({
+      id: "watch-quote-project-pill",
+      workspaceId: activeWorkspaceId,
+      agentId: activeBotAgentId,
+      button,
+    });
+  };
+
+  const refreshProjectCatalog = (force = false) => {
+    if (disposed || projectCatalogInFlight) return;
+    if (!force && Date.now() - lastProjectCatalogAt < 5000) return;
+    projectCatalogInFlight = true;
+    lastProjectCatalogAt = Date.now();
+    void client
+      .rpc(getProjectThreadRpc, { limit: 1, offset: 0 })
+      .then((res) => {
+        if (disposed || !res.ok) return;
+        cachedProjects = res.projects;
+        openDecisions = res.decisions.filter((d) => d.status === "open").length;
+        if (selfServerId) setCachedProjects(selfServerId, res.projects);
+        webTopTabs.update({
+          projects: cachedProjects,
+          openDecisions,
+          activeProjectKey: getActiveProjectFilter(selfServerId),
+        });
+        syncNonWebComposerPill();
+      })
+      .catch(() => {})
+      .finally(() => {
+        projectCatalogInFlight = false;
+      });
+  };
+
   const syncWorkspaceSwitchers = (workspaceId: string | null | undefined) => {
     if (disposed || workspaceId === undefined) return;
     activeWorkspaceId = workspaceId;
@@ -105,8 +274,12 @@ export default function contribute(client: PluginClientContext) {
       hostLabel: selfHostLabel,
       botWorkspaceId: workspaceId,
       unreadCount,
+      openDecisions,
       knownHosts,
+      projects: cachedProjects,
+      activeProjectKey: getActiveProjectFilter(selfServerId),
     });
+    syncNonWebComposerPill();
   };
 
   let summaryInFlight: Promise<void> | null = null;
@@ -169,6 +342,8 @@ export default function contribute(client: PluginClientContext) {
         summaryHealth.stale = state.stale ?? false;
         latestAppliedSeq = Math.max(latestAppliedSeq, state.latestSeq);
         unreadCount = state.unreadCount;
+        openDecisions = state.counts.openDecisions ?? openDecisions;
+        activeBotAgentId = state.botStatus.botAgentId ?? activeBotAgentId;
         if (state.localHostLabel && !selfHostLabel) {
           selfHostLabel = state.localHostLabel;
         }
@@ -179,7 +354,7 @@ export default function contribute(client: PluginClientContext) {
           knownHosts = hostsFromCounts(state.counts);
           pushAndroidCounts(state.counts);
         }
-        notifyAndroidWatchRoute(selfServerId, state.botStatus.botWorkspaceId ?? activeWorkspaceId, unreadCount);
+        notifyAndroidWatchRoute(selfServerId, state.botStatus.botWorkspaceId ?? activeWorkspaceId, unreadCount + openDecisions);
         syncWorkspaceSwitchers(state.botStatus.botWorkspaceId);
       } catch {
         summaryHealth.stale = true;
@@ -211,7 +386,16 @@ export default function contribute(client: PluginClientContext) {
     if (ev.type === "bot_status") {
       summaryGeneration++;
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
+      activeBotAgentId = ev.botStatus.botAgentId ?? activeBotAgentId;
       syncWorkspaceSwitchers(ev.botStatus.botWorkspaceId);
+      return;
+    }
+    if (ev.type === "decision_updated") {
+      latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
+      summaryGeneration++;
+      refreshProjectCatalog(true);
+      refreshWebActiveProjectThread();
+      refreshStateSummary();
       return;
     }
     if (ev.type === "counts") {
@@ -223,8 +407,9 @@ export default function contribute(client: PluginClientContext) {
       countsRevision = revision;
       lastCounts = ev.counts;
       if (ev.activeEvents) unreadCount = ev.activeEvents.length;
+      if (typeof ev.counts.openDecisions === "number") openDecisions = ev.counts.openDecisions;
       knownHosts = hostsFromCounts(ev.counts);
-      webTopTabs.update({ knownHosts, unreadCount });
+      webTopTabs.update({ knownHosts, unreadCount, openDecisions });
       pushAndroidCounts(ev.counts);
       return;
     }
@@ -307,6 +492,17 @@ export default function contribute(client: PluginClientContext) {
     return <WatchtowerScreen {...props} onOpenQueuePanel={undefined} />;
   }
 
+  function BoundWatchProjectThread(
+    props: Parameters<typeof WatchProjectThread>[0],
+  ) {
+    return (
+      <WatchProjectThread
+        {...props}
+        onBackToAll={() => openWatchWorkspace()}
+      />
+    );
+  }
+
   const cleanups = [
     client.addComposerItem({ id: "watch-bot-handoff-draft", Component: BotHandoffDraft }),
     clearBotHandoffDraft,
@@ -328,6 +524,11 @@ export default function contribute(client: PluginClientContext) {
       id: "watchtower",
       title: "观星台",
       Component: BoundWatchtowerScreen,
+    }),
+    client.addScreen({
+      id: "watch-project",
+      title: "项目视图",
+      Component: BoundWatchProjectThread,
     }),
     client.addSidebarHeaderItem({
       id: "watchtower-nav",
@@ -368,7 +569,36 @@ export default function contribute(client: PluginClientContext) {
       onSelectBot: () => openWatchWorkspace(),
       onSelectQueue: openQueueScreen,
       onOpenSettings: openWatchSettings,
+      onSelectProject: (projectKey) => {
+        setActiveProjectFilter(selfServerId, projectKey);
+      },
+      onRefreshProjects: () => refreshProjectCatalog(true),
+      onLoadProjectThread: async (input) => {
+        const res = await client.rpc(getProjectThreadRpc, {
+          ...(input.projectKey ? { projectKey: input.projectKey } : {}),
+          limit: input.limit ?? 100,
+          offset: input.offset ?? 0,
+        });
+        if (res.ok && res.projects.length > 0) {
+          cachedProjects = res.projects;
+          if (selfServerId) setCachedProjects(selfServerId, res.projects);
+        }
+        return res;
+      },
+      onSendBotReply: (input) => client.rpc(sendBotReplyRpc, input),
+      onFillQuoteDraft: (quoteRef, draftText) => fillQuoteIntoNativeComposer(quoteRef, draftText),
+      onQuoteDraftChange: (draft) => {
+        syncingQuoteFromWeb = true;
+        try {
+          setActiveQuoteDraft(draft);
+        } finally {
+          syncingQuoteFromWeb = false;
+        }
+      },
       onSplitModeChange: (ctx) => {
+        if (ctx.mode === "bot" && activeBotAgentId) {
+          refreshProjectCatalog(false);
+        }
         if (ctx.splitActive && ctx.mode === "bot" && ctx.botWorkspaceId) {
           try {
             client.openPanel("watch-queue-dock", {
@@ -384,6 +614,37 @@ export default function contribute(client: PluginClientContext) {
   } catch (err) {
     console.warn("[paseo-watch] Web enhancement unavailable:", err);
   }
+
+  cleanups.push(
+    subscribeActiveQuoteDraft(() => {
+      if (disposed) return;
+      syncNonWebComposerPill();
+      if (syncingQuoteFromWeb) return;
+      const draft = getActiveQuoteDraft();
+      if (!draft || !draft.hostId || !selfServerId || draft.hostId === selfServerId) {
+        setWebQuoteDraft(draft);
+      }
+    }),
+    subscribeProjectFilter(() => {
+      if (disposed) return;
+      webTopTabs.update({ activeProjectKey: getActiveProjectFilter(selfServerId) });
+      syncNonWebComposerPill();
+    }),
+    subscribeCachedProjects(() => {
+      if (disposed || !selfServerId) return;
+      const list = getCachedProjects(selfServerId);
+      if (list.length > 0) {
+        cachedProjects = [...list];
+        webTopTabs.update({ projects: cachedProjects });
+        syncNonWebComposerPill();
+      }
+    }),
+    subscribeLocateBotMessage((req) => {
+      if (disposed) return;
+      if (req.hostId && selfServerId && req.hostId !== selfServerId) return;
+      locateWebWatchMessage(req.messageId, req.projectKey ?? null);
+    }),
+  );
 
   void Promise.resolve().then(() => client.paseo.hosts.list())
     .then((dir) => {
@@ -432,6 +693,7 @@ export default function contribute(client: PluginClientContext) {
     }
     for (const cleanup of [
       () => clearAndroidWatchCounts(registeredAndroidCountsKey ?? selfServerId),
+      () => nonWebPill?.remove(),
       () => webTopTabs.destroy(), disposeWatchImageLightbox, () => subHandle?.(),
     ]) {
       try { cleanup(); } catch (err) { console.warn("[paseo-watch] optional cleanup failed:", err); }

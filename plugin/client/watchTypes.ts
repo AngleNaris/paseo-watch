@@ -267,6 +267,12 @@ export function applyWatchStreamEvent(
         countsRevision: incomingRevision,
       };
     }
+    case "decision_updated": {
+      return {
+        ...prev,
+        latestSeq,
+      };
+    }
     case "snapshot_stale": {
       return {
         ...prev,

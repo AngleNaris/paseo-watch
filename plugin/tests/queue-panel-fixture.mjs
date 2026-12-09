@@ -24,6 +24,13 @@ const ICON_PATHS={
   Paperclip:'<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
   Check:'<path d="M20 6 9 17l-5-5"/>',
   X:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  Folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  Quote:'<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
+  CornerUpLeft:'<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+  CornerDownLeft:'<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
+  Send:'<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
+  ArrowLeft:'<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  AlertTriangle:'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
 };
 export const Icon=({name,color,size=14})=>React.createElement('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:color||'currentColor',strokeWidth:2,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true,'data-icon':name,dangerouslySetInnerHTML:{__html:ICON_PATHS[name]||'<circle cx="12" cy="12" r="8"/>'}});
 export const Loading=()=>React.createElement('span',null,'加载中');
@@ -38,7 +45,7 @@ export const getWatchStateRpc={name:'watch.get-state'};
 export const EventCard=({event,onFocusBot})=>React.createElement('button',{onClick:()=>onFocusBot(event)},'转交观星 Bot'),WatchMemoryPanel=()=>null;
 const listeners=new Set(),subscribe=fn=>(listeners.add(fn),()=>listeners.delete(fn));
 const base={botStatus:{},counts:{hosts:[]},events:[],unreadCount:3};
-let snapshot={state:base,isLoading:false,isFetching:false,subscription:{status:'open'},refetch:async()=>{},replyMutation:{},resolvePermissionMutation:{},dismissEventMutation:{},clearHandledMutation:{},ensureNativeBotMutation:{},saveBotPersonaMutation:{},upsertMemoryMutation:{},deleteMemoryMutation:{}};
+let snapshot={state:base,decisions:[],projects:[],isLoading:false,isFetching:false,subscription:{status:'open'},refetch:async()=>{},replyMutation:{},resolvePermissionMutation:{},dismissEventMutation:{},clearHandledMutation:{},ensureNativeBotMutation:{},saveBotPersonaMutation:{},upsertMemoryMutation:{},deleteMemoryMutation:{},answerDecisionMutation:{},dismissDecisionMutation:{},sendBotReplyMutation:{}};
 export const useWatchStore=()=>useSyncExternalStore(subscribe,()=>snapshot);
 window.updateQueueFixture=patch=>{snapshot={...snapshot,...patch};for(const fn of listeners)fn()};`;
   const entry = watchtower ? `import React from "react";import{createRoot}from"react-dom/client";import{WatchtowerScreen}from"./client/WatchtowerScreen";

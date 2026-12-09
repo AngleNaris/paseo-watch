@@ -117,7 +117,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const dispose = contribute(client);
   try {
     const timelineRenderers = registrations.filter((r) => r.slot === "timelineRenderer");
-    assert.equal(timelineRenderers.length, 9);
+    assert.equal(timelineRenderers.length, 11);
     const trailer = '\n\n<paseo-message kind="agent-message" source-agent-id="bot" message-id="m1" length="120"/>';
     for (const [header, kind] of [
       ["星台回传 · 目标对话有新进展", "watch-forward"],
@@ -135,9 +135,28 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       assert.deepEqual(project({ type: "user_message", sourceAgentId: "bot", text: text + trailer }), plain);
       assert.deepEqual(project({ type: "tool_call", agentMessage: { event: "message", sender: { kind: "agent_message", agentId: "bot" }, text: text + trailer } }), plain);
     }
+    const quotedItem = transforms.get("user_message")({
+      item: { type: "user_message", text: "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行" },
+      phase: "complete",
+    })?.items[0];
+    assert.equal(quotedItem?.kind, "watch-quoted-reply");
+    assert.equal(quotedItem?.data?.replyText, "按方案 B 执行");
+    const projectReplyItem = transforms.get("user_message")({
+      item: { type: "user_message", text: '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端' },
+      phase: "complete",
+    })?.items[0];
+    assert.equal(projectReplyItem?.kind, "watch-project-reply");
+    assert.equal(projectReplyItem?.data?.text, "继续推进前端");
+    const dispatchAlertItem = transforms.get("user_message")({
+      item: { type: "user_message", text: '[星台派发异常] 边界说明\n[{"host":"mac","reason":"停滞","count":1,"targets":[{"agentTitle":"Mac Wave 2"}]}]' },
+      phase: "complete",
+    })?.items[0];
+    assert.equal(dispatchAlertItem?.kind, "watch-text-notice");
+    assert.equal(dispatchAlertItem?.data?.label, "派发异常");
     assert.equal(transforms.get("tool_call")({ item: { agentMessage: { event: "message", text: "普通消息" } } }), undefined);
     assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watch-queue"));
     assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watchtower"));
+    assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watch-project"));
     assert.ok(registrations.some((r) => r.slot === "workspacePanel" && r.id === "watch-queue-dock"));
     assert.ok(registrations.some((r) => r.slot === "sidebarHeaderItem" && r.id === "watchtower-nav"));
     assert.ok(registrations.some((r) => r.slot === "settingsScreen" && r.id === "watch-settings"));

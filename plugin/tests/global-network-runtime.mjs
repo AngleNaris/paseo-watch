@@ -1,7 +1,7 @@
 export let surface;
 export function createSurface(){surface={counts:[],updates:[],routes:[]};return surface;}
 export const STARGAZE_SVG_ICON="mock-icon";
-export const WatchQueuePanel=()=>null, WatchSettingsScreen=()=>null, WatchSidebarItem=()=>null, WatchtowerScreen=()=>null;
+export const WatchQueuePanel=()=>null, WatchSettingsScreen=()=>null, WatchSidebarItem=()=>null, WatchtowerScreen=()=>null, WatchProjectThread=()=>null;
 export const contributeWatchTimelineCards=()=>()=>{};
 export function mountWebTopTabs(options){surface.options=options;surface.onMount?.();return {update:value=>surface.updates.push(value),destroy:()=>{}};}
 export function notifyAndroidWatchCounts(counts,meta){surface.counts.push(counts);return meta.serverId;}
@@ -10,7 +10,23 @@ export function clearAndroidWatchCounts(){}
 export function disposeWatchImageLightbox(){}
 export function updateWebTopTabsTheme(){}
 export function reportWatchNavigationError(title, err){surface.reported=[title,err];}
+export function isWebPlatform(){return true;}
+export function setWebQuoteDraft(){}
+export function locateWebWatchMessage(){return false;}
+export function refreshWebActiveProjectThread(){}
 
 export const registerWatchMediaFence=()=>()=>{};
 
-export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{};
+export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{}, appendBotHandoffDraft=async()=>{}, stageBotHandoffDraft=()=>()=>{};
+export function getActiveQuoteDraft(){return null;}
+export function setActiveQuoteDraft(){}
+export function clearActiveQuoteDraft(){}
+export function subscribeActiveQuoteDraft(){return ()=>{};}
+export function getActiveProjectFilter(){return null;}
+export function setActiveProjectFilter(){}
+export function subscribeProjectFilter(){return ()=>{};}
+export function getCachedProjects(){return [];}
+export function setCachedProjects(){}
+export function subscribeCachedProjects(){return ()=>{};}
+export function resolveProjectDisplayName(key){return key;}
+export function subscribeLocateBotMessage(){return ()=>{};}

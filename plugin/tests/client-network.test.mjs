@@ -20,7 +20,7 @@ const tick=()=>new Promise(r=>setImmediate(r));
 const snapshot=(seq=0,revision=0)=>({latestSeq:seq,countsRevision:revision,counts:{running:revision,countsRevision:revision},events:[],botMessages:[],providers:[],unreadCount:0,botStatus:{}});
 
 test("all mutation success callbacks remain bound to their source host after a host switch",async t=>{
-  const names=["replyMutation","resolvePermissionMutation","dismissEventMutation","clearHandledMutation","updateBotConfigMutation","ensureNativeBotMutation","saveBotPersonaMutation","upsertMemoryMutation","deleteMemoryMutation"];
+  const names=["replyMutation","resolvePermissionMutation","dismissEventMutation","clearHandledMutation","updateBotConfigMutation","ensureNativeBotMutation","saveBotPersonaMutation","upsertMemoryMutation","deleteMemoryMutation","answerDecisionMutation","dismissDecisionMutation","sendBotReplyMutation"];
   for(let i=0;i<names.length;i++){
     const runtime=createRuntime();t.after(()=>runtime.dispose());let host="origin";const pending=deferred();
     // Obtain the actual contract names from the live hook boundaries rather than mirroring names.

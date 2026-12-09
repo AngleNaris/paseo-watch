@@ -33,6 +33,7 @@ const NO_OUTLINE_WEB =
 import {
   getWatchStateRpc,
   type ProviderOption,
+  type WatchDecisionRecord,
   type WatchEventItem,
   type WatchMemoryCategory,
   type WatchMemoryItem,
@@ -40,7 +41,12 @@ import {
 import { confirmNativeBot } from "./confirmNativeBot";
 import { EventCard } from "./EventCard";
 import { IconTooltipButton } from "./IconTooltipButton";
+import {
+  WatchDecisionCard,
+  type WatchDecisionAnswerPayload,
+} from "./WatchDecisionCard";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import { requestLocateBotMessage } from "./watchCollabBus";
 import { useWatchStore } from "./useWatchStore";
 import {
   type ActiveTurnBehavior,
@@ -101,6 +107,7 @@ export function WatchQueuePanel({
   const getWatchState = useRpc(getWatchStateRpc);
   const {
     state,
+    decisions = [],
     isLoading,
     isFetching,
     loadError,
@@ -114,6 +121,8 @@ export function WatchQueuePanel({
     saveBotPersonaMutation,
     upsertMemoryMutation,
     deleteMemoryMutation,
+    answerDecisionMutation,
+    dismissDecisionMutation,
   } = useWatchStore(host.id);
 
   const [filter, setFilter] = useState<EventFilterKey>("pending");
@@ -339,6 +348,26 @@ export function WatchQueuePanel({
     () => monitoredHosts.find((h) => h.authoritative)?.serverId ?? host.id,
     [host.id, monitoredHosts],
   );
+  const openDecisions = useMemo(
+    () => decisions.filter((item) => item.status === "open"),
+    [decisions],
+  );
+  const hostScopedDecisions = useMemo(() => {
+    if (hostFilter === "all") return openDecisions;
+    return openDecisions.filter((item) => (item.serverId ?? localServerId) === hostFilter);
+  }, [hostFilter, localServerId, openDecisions]);
+  const visibleDecisions = useMemo(
+    () => (filter === "pending" || filter === "all" ? hostScopedDecisions : []),
+    [filter, hostScopedDecisions],
+  );
+  const totalAttentionCount = unreadCount + openDecisions.length;
+  const hostLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of monitoredHosts) {
+      map.set(h.serverId, h.hostLabel);
+    }
+    return map;
+  }, [monitoredHosts]);
   const hostScopedEvents = useMemo(() => {
     if (hostFilter === "all") return events;
     return events.filter((item) => {
@@ -635,6 +664,55 @@ export function WatchQueuePanel({
     [handleHandToNativeBot],
   );
 
+  const handleAnswerDecision = useCallback(
+    async (decision: WatchDecisionRecord, payload: WatchDecisionAnswerPayload) => {
+      if (!answerDecisionMutation?.mutateAsync) {
+        throw new Error("当前环境暂不支持决策回复");
+      }
+      const res = await answerDecisionMutation.mutateAsync({
+        decisionId: decision.id,
+        ...(payload.optionId ? { optionId: payload.optionId } : {}),
+        ...(payload.replyText ? { replyText: payload.replyText } : {}),
+      });
+      if (!res.ok) {
+        throw new Error(res.error ?? "提交决策回复失败，请重试");
+      }
+      toast.show("已回复观星 Bot 并销项", { variant: "success" });
+    },
+    [answerDecisionMutation, toast],
+  );
+
+  const handleDismissDecision = useCallback(
+    async (decision: WatchDecisionRecord) => {
+      if (!dismissDecisionMutation?.mutateAsync) {
+        throw new Error("当前环境暂不支持忽略决策");
+      }
+      const res = await dismissDecisionMutation.mutateAsync({
+        decisionId: decision.id,
+      });
+      if (!res.ok) {
+        throw new Error(res.error ?? "销项失败，请重试");
+      }
+      toast.show("已忽略该待拍板项", { variant: "info" });
+    },
+    [dismissDecisionMutation, toast],
+  );
+
+  const handleLocateDecisionSource = useCallback(
+    (decision: WatchDecisionRecord) => {
+      if (!decision.sourceMessageId) return;
+      requestLocateBotMessage({
+        hostId: host.id,
+        messageId: decision.sourceMessageId,
+        projectKey: decision.projectKey,
+      });
+      if (!dockMode && onOpenWatch) {
+        onOpenWatch();
+      }
+    },
+    [dockMode, host.id, onOpenWatch],
+  );
+
   const handleAnswerQuestion = useCallback(
     async (item: WatchEventItem, answers: Record<string, string>) => {
       const result = await replyMutation.mutateAsync({
@@ -798,18 +876,19 @@ export function WatchQueuePanel({
             <Text style={[styles.dockHeaderTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
               待关注
             </Text>
-            {unreadCount > 0 ? (
+            {totalAttentionCount > 0 ? (
               <View
                 style={[
                   styles.dockCountBadge,
                   {
                     backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.border,
+                    borderColor:
+                      openDecisions.length > 0 ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
               >
                 <Text style={[styles.dockCountText, { color: theme.colors.foreground }]}>
-                  {unreadCount > 99 ? "99+" : String(unreadCount)}
+                  {totalAttentionCount > 99 ? "99+" : String(totalAttentionCount)}
                 </Text>
               </View>
             ) : null}
@@ -863,7 +942,7 @@ export function WatchQueuePanel({
                   { color: theme.colors.foreground, fontWeight: "600" },
                 ]}
               >
-                {unreadCount > 0 ? `待关注 (${unreadCount})` : "待关注"}
+                {totalAttentionCount > 0 ? `待关注 (${totalAttentionCount})` : "待关注"}
               </Text>
             </View>
           </View>
@@ -1196,7 +1275,7 @@ export function WatchQueuePanel({
               </Text>
             </Pressable>
           </View>
-        ) : filteredEvents.length === 0 ? (
+        ) : filteredEvents.length === 0 && visibleDecisions.length === 0 ? (
           <View style={styles.emptyState}>
             <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
@@ -1208,6 +1287,59 @@ export function WatchQueuePanel({
           </View>
         ) : (
           <>
+            {visibleDecisions.length > 0 ? (
+              <View
+                testID="pw-decision-section"
+                style={[
+                  styles.decisionSection,
+                  {
+                    borderBottomColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.decisionSectionHeader,
+                    {
+                      paddingHorizontal: layout.compact ? 10 : 12,
+                      borderBottomColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="Bot" size={12} color={theme.colors.accent} />
+                  <Text style={[styles.decisionSectionTitle, { color: theme.colors.accent }]}>
+                    {`待拍板 · ${visibleDecisions.length}`}
+                  </Text>
+                </View>
+                <View
+                  style={[
+                    styles.decisionList,
+                    {
+                      paddingHorizontal: layout.compact ? 10 : 12,
+                    },
+                  ]}
+                >
+                  {visibleDecisions.map((decision) => (
+                    <WatchDecisionCard
+                      key={decision.id}
+                      decision={decision}
+                      hostId={host.id}
+                      hostLabel={
+                        decision.serverId && decision.serverId !== localServerId
+                          ? hostLabelMap.get(decision.serverId) ?? decision.serverId
+                          : null
+                      }
+                      theme={theme}
+                      compact={layout.compact}
+                      onAnswer={handleAnswerDecision}
+                      onDismiss={handleDismissDecision}
+                      onLocateSource={handleLocateDecisionSource}
+                    />
+                  ))}
+                </View>
+              </View>
+            ) : null}
             {visibleEvents.map((event) => {
               const replyOpen = inlineReplyEventId === event.id;
               return (
@@ -2083,5 +2215,24 @@ const styles = StyleSheet.create({
   loadMoreText: {
     fontSize: 12,
     fontWeight: "500",
+  },
+  decisionSection: {
+    borderBottomWidth: 1,
+  },
+  decisionSectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 30,
+    borderBottomWidth: 1,
+  },
+  decisionSectionTitle: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    lineHeight: 16,
+  },
+  decisionList: {
+    paddingVertical: 9,
+    gap: 8,
   },
 });

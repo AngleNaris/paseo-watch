@@ -2,21 +2,31 @@ import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  answerDecisionRpc,
   clearHandledRpc,
   deleteMemoryRpc,
+  dismissDecisionRpc,
   dismissEventRpc,
   ensureNativeBotRpc,
+  getProjectThreadRpc,
   getWatchStateRpc,
   replyAgentRpc,
   resolvePermissionRpc,
   saveBotPersonaRpc,
+  sendBotReplyRpc,
   updateBotConfigRpc,
   upsertMemoryRpc,
   watchEventsSubscription,
+  type WatchDecisionRecord,
   type WatchEventItem,
   type WatchState,
   type WatchStreamEvent,
 } from "../shared/contracts";
+import {
+  setCachedProjects,
+  upsertOpenDecisionList,
+  type WatchProjectSummary,
+} from "./watchCollabBus";
 import { applyWatchStreamEvent, upsertEventInList, WatchCacheGate } from "./watchTypes";
 import { backoff, deadline } from "../shared/network";
 const PENDING_SNAPSHOT_GRACE_MS = 60_000;
@@ -61,8 +71,23 @@ export function watchSnapshotSharing(hostId: string) {
 export function watchStateQueryKey(hostId: string, includeProviders: boolean) {
   return ["paseo-watch", "state", hostId, includeProviders ? "full" : "lite"] as const;
 }
+export function watchProjectMetaQueryKey(hostId: string) {
+  return ["paseo-watch", "project-meta", hostId] as const;
+}
+export function watchProjectThreadQueryKey(hostId: string, projectKey: string | null) {
+  return ["paseo-watch", "project-thread", hostId, projectKey ?? "__all__"] as const;
+}
+export interface WatchProjectMetaSnapshot {
+  projects: WatchProjectSummary[];
+  decisions: WatchDecisionRecord[];
+}
 export function captureWatchMutation(hostId: string) {
-  return { hostId, queryKey: watchStateQueryKey(hostId, true), liteQueryKey: watchStateQueryKey(hostId, false) };
+  return {
+    hostId,
+    queryKey: watchStateQueryKey(hostId, true),
+    liteQueryKey: watchStateQueryKey(hostId, false),
+    projectMetaKey: watchProjectMetaQueryKey(hostId),
+  };
 }
 
 type StreamBusListener = (event: WatchStreamEvent) => void;
@@ -106,9 +131,21 @@ export function useWatchStreamBusSync(hostId: string): void {
             staleTimer = null;
             void queryClient.invalidateQueries({ queryKey: liteKey });
             void queryClient.invalidateQueries({ queryKey: fullKey });
+            void queryClient.invalidateQueries({ queryKey: watchProjectMetaQueryKey(hostId) });
           }, 350);
         }
         return;
+      }
+      if (streamEvent.type === "decision_updated") {
+        const metaKey = watchProjectMetaQueryKey(hostId);
+        queryClient.setQueryData<WatchProjectMetaSnapshot>(metaKey, (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            decisions: upsertOpenDecisionList(prev.decisions, streamEvent.decision),
+          };
+        });
+        void queryClient.invalidateQueries({ queryKey: metaKey });
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
         applyWatchStreamEvent(prev, streamEvent),
@@ -177,9 +214,21 @@ export function useWatchStreamSync(hostId: string) {
             staleTimerRef.current = null;
             void queryClient.invalidateQueries({ queryKey: fullKey });
             void queryClient.invalidateQueries({ queryKey: liteKey });
+            void queryClient.invalidateQueries({ queryKey: watchProjectMetaQueryKey(hostId) });
           }, 350);
         }
         return;
+      }
+      if (streamEvent.type === "decision_updated") {
+        const metaKey = watchProjectMetaQueryKey(hostId);
+        queryClient.setQueryData<WatchProjectMetaSnapshot>(metaKey, (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            decisions: upsertOpenDecisionList(prev.decisions, streamEvent.decision),
+          };
+        });
+        void queryClient.invalidateQueries({ queryKey: metaKey });
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
         applyWatchStreamEvent(prev, streamEvent),
@@ -242,8 +291,10 @@ export function useWatchStore(hostId: string) {
   const queryClient = useQueryClient();
   const queryKey = useMemo(() => watchStateQueryKey(hostId, true), [hostId]);
   const liteQueryKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
+  const projectMetaKey = useMemo(() => watchProjectMetaQueryKey(hostId), [hostId]);
 
   const getWatchState = useRpc(getWatchStateRpc);
+  const getProjectThread = useRpc(getProjectThreadRpc);
   const replyAgent = useRpc(replyAgentRpc);
   const resolvePermission = useRpc(resolvePermissionRpc);
   const dismissEvent = useRpc(dismissEventRpc);
@@ -253,6 +304,9 @@ export function useWatchStore(hostId: string) {
   const saveBotPersona = useRpc(saveBotPersonaRpc);
   const upsertMemory = useRpc(upsertMemoryRpc);
   const deleteMemory = useRpc(deleteMemoryRpc);
+  const answerDecision = useRpc(answerDecisionRpc);
+  const dismissDecision = useRpc(dismissDecisionRpc);
+  const sendBotReply = useRpc(sendBotReplyRpc);
 
   const stateQuery = useQuery({
     queryKey,
@@ -261,6 +315,27 @@ export function useWatchStore(hostId: string) {
     staleTime: 10_000,
     structuralSharing: watchSnapshotSharing(hostId),
   });
+
+  const projectMetaQuery = useQuery({
+    queryKey: projectMetaKey,
+    queryFn: async (): Promise<WatchProjectMetaSnapshot> => {
+      const res = await getProjectThread({ limit: 1, offset: 0 });
+      if (!res.ok) {
+        throw new Error(res.error ?? "读取项目与决策列表失败");
+      }
+      return {
+        projects: res.projects,
+        decisions: res.decisions.filter((item) => item.status === "open"),
+      };
+    },
+    staleTime: 10_000,
+  });
+
+  useEffect(() => {
+    if (projectMetaQuery.data?.projects) {
+      setCachedProjects(hostId, projectMetaQuery.data.projects);
+    }
+  }, [hostId, projectMetaQuery.data?.projects]);
 
   const patchEventInCache = useCallback(
     (updated: WatchEventItem | undefined, source: ReturnType<typeof captureWatchMutation>) => {
@@ -417,17 +492,67 @@ export function useWatchStore(hostId: string) {
     },
   });
 
+  const patchDecisionInCache = useCallback(
+    (decision: WatchDecisionRecord | undefined, source: ReturnType<typeof captureWatchMutation>) => {
+      if (!decision) return;
+      queryClient.setQueryData<WatchProjectMetaSnapshot>(source.projectMetaKey, (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          decisions: upsertOpenDecisionList(prev.decisions, decision),
+        };
+      });
+    },
+    [queryClient],
+  );
+
+  const answerDecisionMutation = useMutation({
+    mutationFn: answerDecision,
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source || !result.ok) return;
+      patchDecisionInCache(result.decision, source);
+      void queryClient.invalidateQueries({ queryKey: source.projectMetaKey });
+      void queryClient.invalidateQueries({ queryKey: source.queryKey });
+      void queryClient.invalidateQueries({ queryKey: source.liteQueryKey });
+    },
+  });
+
+  const dismissDecisionMutation = useMutation({
+    mutationFn: dismissDecision,
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source || !result.ok) return;
+      patchDecisionInCache(result.decision, source);
+      void queryClient.invalidateQueries({ queryKey: source.projectMetaKey });
+      void queryClient.invalidateQueries({ queryKey: source.queryKey });
+      void queryClient.invalidateQueries({ queryKey: source.liteQueryKey });
+    },
+  });
+
+  const sendBotReplyMutation = useMutation({
+    mutationFn: sendBotReply,
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: (result, _vars, source) => {
+      if (!source || !result.ok) return;
+      void queryClient.invalidateQueries({ queryKey: source.projectMetaKey });
+    },
+  });
+
   const refetch = useCallback(() => {
     if (subscription.status === "error" || subscription.status === "closed") {
       subscription.reconnect();
     }
+    void projectMetaQuery.refetch();
     return stateQuery.refetch();
-  }, [stateQuery, subscription]);
+  }, [projectMetaQuery, stateQuery, subscription]);
 
   return {
     state: stateQuery.data,
+    decisions: projectMetaQuery.data?.decisions ?? [],
+    projects: projectMetaQuery.data?.projects ?? [],
     isLoading: stateQuery.isLoading,
-    isFetching: stateQuery.isFetching,
+    isFetching: stateQuery.isFetching || projectMetaQuery.isFetching,
     loadError: stateQuery.error,
     subscription,
     refetch,
@@ -440,5 +565,8 @@ export function useWatchStore(hostId: string) {
     saveBotPersonaMutation,
     upsertMemoryMutation,
     deleteMemoryMutation,
+    answerDecisionMutation,
+    dismissDecisionMutation,
+    sendBotReplyMutation,
   };
 }

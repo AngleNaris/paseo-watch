@@ -5,10 +5,26 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
-import { blurActiveWebElement, ensureWatchCardStyles, stabilizeCardToggleScroll } from "./web";
+import { IconTooltipButton } from "./IconTooltipButton";
+import {
+  getCachedProjects,
+  requestLocateBotMessage,
+  resolveProjectDisplayName,
+  setActiveProjectFilter,
+  setActiveQuoteDraft,
+  subscribeCachedProjects,
+} from "./watchCollabBus";
+import {
+  blurActiveWebElement,
+  ensureWatchCardStyles,
+  findClosestWatchMessageId,
+  scrollToWatchMessageInDom,
+  stabilizeCardToggleScroll,
+} from "./web";
+import { quoteSnippet, type QuoteRef } from "../shared/quote";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
@@ -22,6 +38,8 @@ import {
   WATCH_MEMORY_NOTICE_VERSION,
   WATCH_PATROL_KIND,
   WATCH_PATROL_VERSION,
+  WATCH_QUOTED_REPLY_KIND,
+  WATCH_QUOTED_REPLY_VERSION,
   WATCH_RECEIPT_KIND,
   WATCH_RECEIPT_VERSION,
   WatchContextRestoredTimelineDataSchema,
@@ -30,10 +48,12 @@ import {
   WatchHandoffTimelineDataSchema,
   WatchMemoryNoticeTimelineDataSchema,
   WatchPatrolTimelineDataSchema,
+  WatchQuotedReplyTimelineDataSchema,
   WatchReceiptTimelineDataSchema,
   parseWatchForwardMessage,
   parseWatchHandoffMessage,
   parseWatchPatrolMessage,
+  parseWatchQuotedReplyMessage,
   parseWatchReceiptMessage,
   type WatchContextRestoredTimelineData,
   type WatchDispatchPhase,
@@ -42,6 +62,7 @@ import {
   type WatchHandoffTimelineData,
   type WatchMemoryNoticeTimelineData,
   type WatchPatrolTimelineData,
+  type WatchQuotedReplyTimelineData,
   type WatchReceiptStatus,
   type WatchReceiptTimelineData,
   type WatchToolName,
@@ -365,6 +386,77 @@ function OriginMetaRow({
  * Every Stargaze timeline card starts collapsed to a single ~32px bar so Bot replies
  * stand out clearly even when several notifications arrive in sequence.
  */
+const WATCH_PROJECT_REPLY_KIND = "watch-project-reply";
+const WATCH_PROJECT_REPLY_VERSION = 1;
+const WatchProjectReplyTimelineDataSchema = z.object({
+  projectKey: z.string().min(1),
+  text: z.string().min(1),
+});
+type WatchProjectReplyTimelineData = z.infer<typeof WatchProjectReplyTimelineDataSchema>;
+
+function parseWatchProjectReplyMessage(raw: string): WatchProjectReplyTimelineData | null {
+  const match = /^\[星台项目 ("[^\r\n]+")\]\r?\n([\s\S]+)$/.exec(raw);
+  if (!match) return null;
+  try {
+    const projectKey = JSON.parse(match[1]!);
+    const text = match[2]!.trim();
+    if (typeof projectKey === "string" && projectKey.trim() && text) {
+      return { projectKey: projectKey.trim(), text };
+    }
+  } catch {
+    // Plain user text.
+  }
+  return null;
+}
+
+function parseWatchDispatchAlertNotice(raw: string): { label: string; title: string; body: string } | null {
+  if (!raw.startsWith("[星台派发异常]")) return null;
+  const lastLine = raw.slice(raw.lastIndexOf("\n") + 1).trim();
+  try {
+    const groups = JSON.parse(lastLine) as Array<{
+      host?: string;
+      reason?: string;
+      count?: number;
+      targets?: Array<{ agentTitle?: string; agentId?: string; kind?: string; escalation?: boolean }>;
+    }>;
+    if (Array.isArray(groups) && groups.length > 0) {
+      const titles: string[] = [];
+      const lines: string[] = [];
+      for (const group of groups) {
+        const host = group.host || "本机";
+        const reason = group.reason || "派发异常";
+        const targets = Array.isArray(group.targets) ? group.targets : [];
+        const names = targets
+          .map((t) => t.agentTitle || (t.agentId ? shortId(t.agentId) : "目标对话"))
+          .filter(Boolean);
+        if (names.length > 0) titles.push(...names);
+        lines.push(`${host}（${targets.length || group.count || 1} 项）：${reason}${names.length ? ` · ${names.join("、")}` : ""}`);
+      }
+      return {
+        label: "派发异常",
+        title: titles.slice(0, 2).join("、") || "派发状态异常",
+        body: lines.join("\n"),
+      };
+    }
+  } catch {
+    // Fall back to sanitized text.
+  }
+  return {
+    label: "派发异常",
+    title: "派发状态异常",
+    body: sanitizeTimelineText(raw.replace(/^\[星台派发异常\]\s*/, "")),
+  };
+}
+
+interface CardQuoteMeta {
+  hostId: string | null;
+  role: QuoteRef["role"];
+  snippet: string;
+  projectKey?: string;
+  projectLabel?: string;
+  sourceLabel?: string;
+}
+
 function CollapsibleTimelineStrip({
   testID,
   icon,
@@ -377,6 +469,7 @@ function CollapsibleTimelineStrip({
   accessibilityLabel,
   theme,
   compact,
+  quoteMeta,
   children,
 }: {
   testID: string;
@@ -390,6 +483,7 @@ function CollapsibleTimelineStrip({
   accessibilityLabel: string;
   theme: PluginTheme;
   compact: boolean;
+  quoteMeta?: CardQuoteMeta;
   children: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -406,6 +500,28 @@ function CollapsibleTimelineStrip({
     setExpanded((prev) => !prev);
   }, [expanded]);
 
+  const handleQuoteCard = useCallback(() => {
+    if (!quoteMeta) return;
+    const refId = findClosestWatchMessageId(cardRef.current);
+    if (!refId) return;
+    const clean = quoteSnippet(quoteMeta.snippet || title);
+    if (!clean) return;
+    setActiveQuoteDraft({
+      hostId: quoteMeta.hostId,
+      quoteRef: {
+        refId,
+        role: quoteMeta.role,
+        kind: "reply",
+        snippet: clean,
+        ...(quoteMeta.projectKey ? { projectKey: quoteMeta.projectKey } : {}),
+      },
+      sourceLabel: quoteMeta.sourceLabel ?? title,
+      projectLabel:
+        quoteMeta.projectLabel ??
+        resolveProjectDisplayName(quoteMeta.projectKey, quoteMeta.hostId),
+    });
+  }, [quoteMeta, title]);
+
   const padH = compact ? 9 : 11;
 
   return (
@@ -421,64 +537,92 @@ function CollapsibleTimelineStrip({
         },
       ]}
     >
-      <Pressable
-        testID="pw-timeline-strip-toggle"
-        accessibilityRole="button"
-        accessibilityLabel={`${expanded ? "收起" : "展开"}${accessibilityLabel}`}
-        aria-expanded={expanded}
-        onHoverIn={() => setActive(true)}
-        onHoverOut={() => setActive(false)}
-        onFocus={() => setActive(true)}
-        onBlur={() => setActive(false)}
-        onPress={handleToggle}
+      <View
         style={[
-          styles.stripButton,
-          NO_OUTLINE_WEB,
+          styles.stripHeaderWrap,
           {
-            paddingHorizontal: padH,
             backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
           },
         ]}
       >
-        <View style={styles.stripLeft}>
-          <Icon name={icon} size={12} color={iconColor} />
-          <Text style={[styles.stripTag, { color: iconColor }]} numberOfLines={1}>
-            {tag}
-          </Text>
-          <Text
-            style={[styles.stripPrimary, { color: theme.colors.foreground }]}
-            numberOfLines={1}
-          >
-            {title}
-            {snippet && snippet !== title ? (
-              <Text style={[styles.stripSnippet, { color: theme.colors.foregroundMuted }]}>
-                {` · ${snippet}`}
+        <Pressable
+          testID="pw-timeline-strip-toggle"
+          accessibilityRole="button"
+          accessibilityLabel={`${expanded ? "收起" : "展开"}${accessibilityLabel}`}
+          aria-expanded={expanded}
+          onHoverIn={() => setActive(true)}
+          onHoverOut={() => setActive(false)}
+          onFocus={() => setActive(true)}
+          onBlur={() => setActive(false)}
+          onPress={handleToggle}
+          style={[
+            styles.stripButton,
+            NO_OUTLINE_WEB,
+            {
+              backgroundColor: "transparent",
+              paddingLeft: padH,
+              paddingRight: quoteMeta && Platform.OS === "web" ? 4 : padH,
+            },
+          ]}
+        >
+          <View style={styles.stripLeft}>
+            <Icon name={icon} size={12} color={iconColor} />
+            <Text style={[styles.stripTag, { color: iconColor }]} numberOfLines={1}>
+              {tag}
+            </Text>
+            <Text
+              style={[styles.stripPrimary, { color: theme.colors.foreground }]}
+              numberOfLines={1}
+            >
+              {title}
+              {snippet && snippet !== title ? (
+                <Text style={[styles.stripSnippet, { color: theme.colors.foregroundMuted }]}>
+                  {` · ${snippet}`}
+                </Text>
+              ) : null}
+            </Text>
+          </View>
+
+          <View style={styles.stripRight}>
+            {trailingMeta ? (
+              <Text style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}>
+                {trailingMeta}
               </Text>
             ) : null}
-          </Text>
-        </View>
+            {clock ? (
+              <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
+            ) : null}
+            <View
+              testID={expanded ? "pw-chevron-open" : "pw-chevron-closed"}
+              style={styles.chevronWrap}
+            >
+              <Icon
+                name="ChevronDown"
+                size={12}
+                color={active || expanded ? theme.colors.foreground : theme.colors.foregroundMuted}
+              />
+            </View>
+          </View>
+        </Pressable>
 
-        <View style={styles.stripRight}>
-          {trailingMeta ? (
-            <Text style={[styles.subtleTiming, { color: theme.colors.foregroundMuted }]}>
-              {trailingMeta}
-            </Text>
-          ) : null}
-          {clock ? (
-            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>{clock}</Text>
-          ) : null}
+        {quoteMeta && Platform.OS === "web" ? (
           <View
-            testID={expanded ? "pw-chevron-open" : "pw-chevron-closed"}
-            style={styles.chevronWrap}
+            testID="pw-card-quote-actions"
+            style={[styles.cardQuoteSlot, { paddingRight: padH - 3 }]}
           >
-            <Icon
-              name="ChevronDown"
-              size={12}
-              color={active || expanded ? theme.colors.foreground : theme.colors.foregroundMuted}
+            <IconTooltipButton
+              theme={theme}
+              icon="Quote"
+              tooltip="引用此卡片"
+              testID="pw-card-quote-btn"
+              size={22}
+              iconSize={11}
+              backgroundColor={theme.colors.surface0}
+              onPress={handleQuoteCard}
             />
           </View>
-        </View>
-      </Pressable>
+        ) : null}
+      </View>
 
       <WatchCollapsible open={expanded}>
         <View
@@ -504,6 +648,7 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
   timestamp,
   theme,
   layout,
+  host,
 }: PluginTimelineItemProps<WatchReceiptTimelineData>) {
   const data = item.data;
   const toolInfo = getToolPresentation(data.tool);
@@ -529,6 +674,14 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
       accessibilityLabel={`${toolInfo.label}回执：${targetDisplay || statusText}`}
       theme={theme}
       compact={layout.compact}
+      quoteMeta={{
+        hostId: host?.id ?? null,
+        role: "card",
+        snippet: cleanMessage,
+        projectKey: data.projectKey,
+        projectLabel: data.workspaceName,
+        sourceLabel: targetDisplay || toolInfo.label,
+      }}
     >
       <View style={styles.detailHeaderRow}>
         <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
@@ -563,6 +716,7 @@ const WatchForwardCard = memo(function WatchForwardCard({
   timestamp,
   theme,
   layout,
+  host,
 }: PluginTimelineItemProps<WatchForwardTimelineData>) {
   const data = item.data;
   const presentation = getCategoryPresentation(data.category, theme);
@@ -583,6 +737,14 @@ const WatchForwardCard = memo(function WatchForwardCard({
       accessibilityLabel={`${sourceShort}${categoryShort}：${data.agentTitle}`}
       theme={theme}
       compact={layout.compact}
+      quoteMeta={{
+        hostId: host?.id ?? null,
+        role: "card",
+        snippet: cleanBody,
+        projectKey: data.projectKey,
+        projectLabel: data.workspaceName,
+        sourceLabel: data.agentTitle,
+      }}
     >
       <View style={styles.detailHeaderRow}>
         <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
@@ -616,6 +778,7 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
   timestamp,
   theme,
   layout,
+  host,
 }: PluginTimelineItemProps<WatchDispatchStatusTimelineData>) {
   const data = item.data;
   const phaseInfo = getDispatchPhasePresentation(data.phase, theme);
@@ -639,6 +802,14 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
       accessibilityLabel={`${getActionKindLabel(data.actionKind)}状态：${data.agentTitle}`}
       theme={theme}
       compact={layout.compact}
+      quoteMeta={{
+        hostId: host?.id ?? null,
+        role: "card",
+        snippet: cleanSummary || data.agentTitle,
+        projectKey: data.projectKey,
+        projectLabel: data.workspaceName,
+        sourceLabel: data.agentTitle,
+      }}
     >
       <View style={styles.detailHeaderRow}>
         <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
@@ -859,6 +1030,220 @@ const WatchPatrolCard = memo(function WatchPatrolCard({
   );
 });
 
+const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
+  item,
+  theme,
+  layout,
+  host,
+}: PluginTimelineItemProps<WatchQuotedReplyTimelineData>) {
+  const data = item.data;
+  const quoteRef = data.quoteRef;
+  const [hovered, setHovered] = useState(false);
+  const [expandedFallback, setExpandedFallback] = useState(false);
+  const hostId = host?.id ?? null;
+  const cachedProjects = useSyncExternalStore(
+    subscribeCachedProjects,
+    () => getCachedProjects(hostId),
+    () => getCachedProjects(hostId),
+  );
+  const projectLabel =
+    cachedProjects.find((p) => p.projectKey === quoteRef.projectKey)?.workspaceName?.trim() ||
+    resolveProjectDisplayName(quoteRef.projectKey, hostId);
+  const roleLabel =
+    quoteRef.kind === "decision"
+      ? "回应决策"
+      : quoteRef.role === "card"
+        ? "引用回传"
+        : "引用原话";
+
+  useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles();
+  }, []);
+
+  const handleJump = useCallback(() => {
+    blurActiveWebElement();
+    const located = scrollToWatchMessageInDom(quoteRef.refId);
+    if (!located) {
+      setExpandedFallback((prev) => !prev);
+    }
+  }, [quoteRef.refId]);
+
+  const handleOpenProjectView = useCallback(() => {
+    if (!quoteRef.projectKey) return;
+    setActiveProjectFilter(hostId, quoteRef.projectKey);
+    requestLocateBotMessage({
+      hostId,
+      messageId: quoteRef.refId,
+      projectKey: quoteRef.projectKey,
+    });
+  }, [hostId, quoteRef.projectKey, quoteRef.refId]);
+
+  return (
+    <View
+      testID="paseo-watch-quoted-reply-card"
+      style={[
+        styles.quotedCardWrap,
+        {
+          paddingVertical: layout.compact ? 2 : 3,
+        },
+      ]}
+    >
+      <Pressable
+        testID="pw-quote-jump-box"
+        accessibilityRole="button"
+        accessibilityLabel={`回跳定位引用原话：${compactOneLine(quoteRef.snippet, 48)}`}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        onFocus={() => setHovered(true)}
+        onBlur={() => setHovered(false)}
+        onPress={handleJump}
+        style={({ pressed }) => [
+          styles.quoteBox,
+          NO_OUTLINE_WEB,
+          {
+            backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface1,
+            borderColor: hovered ? theme.colors.accent : theme.colors.border,
+            opacity: pressed ? 0.8 : 1,
+          },
+        ]}
+      >
+        <View style={styles.quoteBoxHeader}>
+          <View style={styles.quoteBoxHeaderLeft}>
+            <Icon name="Quote" size={11} color={theme.colors.accent} />
+            <Text style={[styles.quoteRoleLabel, { color: theme.colors.accent }]}>
+              {roleLabel}
+            </Text>
+            {projectLabel ? (
+              <View style={styles.quoteProjectBadge}>
+                <Icon name="Folder" size={10} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={[styles.quoteProjectText, { color: theme.colors.foregroundMuted }]}
+                  numberOfLines={1}
+                >
+                  {projectLabel}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          <View style={styles.quoteJumpCue}>
+            <Icon
+              name="CornerUpLeft"
+              size={11}
+              color={hovered ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text
+              style={[
+                styles.quoteJumpText,
+                { color: hovered ? theme.colors.foreground : theme.colors.foregroundMuted },
+              ]}
+            >
+              定位
+            </Text>
+          </View>
+        </View>
+        <Text
+          style={[styles.quoteSnippetText, { color: theme.colors.foregroundMuted }]}
+          numberOfLines={expandedFallback ? undefined : 2}
+        >
+          {quoteRef.snippet || "(无摘录)"}
+        </Text>
+      </Pressable>
+
+      {expandedFallback ? (
+        <View
+          testID="pw-quote-virtualized-fallback"
+          style={[
+            styles.quoteFallbackBar,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text style={[styles.quoteFallbackHint, { color: theme.colors.foregroundMuted }]}>
+            原消息当前未加载在可视区，已原地展开完整摘录。
+          </Text>
+          {quoteRef.projectKey ? (
+            <Pressable
+              testID="pw-quote-open-project-btn"
+              accessibilityRole="button"
+              onPress={handleOpenProjectView}
+              style={({ pressed }) => [
+                styles.quoteFallbackBtn,
+                NO_OUTLINE_WEB,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <Icon name="Folder" size={11} color={theme.colors.accent} />
+              <Text style={[styles.quoteFallbackBtnText, { color: theme.colors.foreground }]}>
+                查看所属项目视图
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      <View style={styles.quotedReplyBody}>
+        <Markdown>{data.replyText}</Markdown>
+      </View>
+    </View>
+  );
+});
+
+const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
+  item,
+  theme,
+  host,
+}: PluginTimelineItemProps<WatchProjectReplyTimelineData>) {
+  const hostId = host?.id ?? null;
+  const cachedProjects = useSyncExternalStore(
+    subscribeCachedProjects,
+    () => getCachedProjects(hostId),
+    () => getCachedProjects(hostId),
+  );
+  const projectLabel =
+    cachedProjects.find((p) => p.projectKey === item.data.projectKey)?.workspaceName?.trim() ||
+    resolveProjectDisplayName(item.data.projectKey, hostId);
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <View testID="paseo-watch-project-reply-card" style={styles.quotedCardWrap}>
+      {projectLabel ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`切换到项目视图：${projectLabel}`}
+          onHoverIn={() => setHovered(true)}
+          onHoverOut={() => setHovered(false)}
+          onPress={() => setActiveProjectFilter(hostId, item.data.projectKey)}
+          style={[
+            styles.projectReplyTag,
+            NO_OUTLINE_WEB,
+            {
+              backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface1,
+              borderColor: hovered ? theme.colors.accent : theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="Folder" size={10} color={theme.colors.accent} />
+          <Text
+            style={[styles.quoteProjectText, { color: theme.colors.foregroundMuted }]}
+            numberOfLines={1}
+          >
+            {projectLabel}
+          </Text>
+        </Pressable>
+      ) : null}
+      <View style={styles.quotedReplyBody}>
+        <Markdown>{item.data.text}</Markdown>
+      </View>
+    </View>
+  );
+});
+
 const MAX_TRANSFORM_CACHE = 512;
 type CachedTransformOutput = ReturnType<
   Parameters<PluginClientContext["addTimelineTransformer"]>[0]["transform"]
@@ -913,6 +1298,45 @@ export function contributeWatchTimelineCards(client: PluginClientContext, getHos
       !text.includes("星台")
     ) {
       return cacheSet(userCardCache, text, undefined);
+    }
+    const quotedReply = parseWatchQuotedReplyMessage(text);
+    if (quotedReply) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: WATCH_QUOTED_REPLY_KIND,
+            version: WATCH_QUOTED_REPLY_VERSION,
+            data: quotedReply,
+          },
+        ],
+      });
+    }
+    const projectReply = parseWatchProjectReplyMessage(text);
+    if (projectReply) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: WATCH_PROJECT_REPLY_KIND,
+            version: WATCH_PROJECT_REPLY_VERSION,
+            data: projectReply,
+          },
+        ],
+      });
+    }
+    const dispatchAlert = parseWatchDispatchAlertNotice(text);
+    if (dispatchAlert) {
+      return cacheSet(userCardCache, text, {
+        items: [
+          {
+            type: "plugin",
+            kind: "watch-text-notice",
+            version: 1,
+            data: dispatchAlert,
+          },
+        ],
+      });
     }
     const receipt = parseWatchReceiptMessage(text);
     if (receipt) {
@@ -1024,6 +1448,30 @@ export function contributeWatchTimelineCards(client: PluginClientContext, getHos
   function WatchPatrolRenderer(props: PluginTimelineItemProps<WatchPatrolTimelineData>) {
     return <WatchPatrolCard {...props} />;
   }
+  function WatchQuotedReplyRenderer(
+    props: PluginTimelineItemProps<WatchQuotedReplyTimelineData>,
+  ) {
+    return <WatchQuotedReplyCard {...props} />;
+  }
+  function WatchProjectReplyRenderer(
+    props: PluginTimelineItemProps<WatchProjectReplyTimelineData>,
+  ) {
+    return <WatchProjectReplyCard {...props} />;
+  }
+
+  const removeQuotedReplyRenderer = client.addTimelineRenderer({
+    kind: WATCH_QUOTED_REPLY_KIND,
+    version: WATCH_QUOTED_REPLY_VERSION,
+    schema: WatchQuotedReplyTimelineDataSchema,
+    Component: WatchQuotedReplyRenderer,
+  });
+
+  const removeProjectReplyRenderer = client.addTimelineRenderer({
+    kind: WATCH_PROJECT_REPLY_KIND,
+    version: WATCH_PROJECT_REPLY_VERSION,
+    schema: WatchProjectReplyTimelineDataSchema,
+    Component: WatchProjectReplyRenderer,
+  });
 
   const removeReceiptRenderer = client.addTimelineRenderer({
     kind: WATCH_RECEIPT_KIND,
@@ -1078,6 +1526,8 @@ export function contributeWatchTimelineCards(client: PluginClientContext, getHos
     removeMediaRenderer();
     removeMediaTransformer();
     removePatrolRenderer();
+    removeProjectReplyRenderer();
+    removeQuotedReplyRenderer();
     removeMemoryNoticeRenderer();
     removeContextRestoredRenderer();
     removeHandoffRenderer();
@@ -1097,6 +1547,12 @@ const styles = StyleSheet.create({
     maxWidth: "100%",
     overflow: "hidden",
   },
+  stripHeaderWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    width: "100%",
+    minWidth: 0,
+  },
   stripButton: {
     flexDirection: "row",
     alignItems: "center",
@@ -1104,8 +1560,119 @@ const styles = StyleSheet.create({
     gap: 8,
     minHeight: 30,
     paddingVertical: 5,
-    width: "100%",
+    flex: 1,
     minWidth: 0,
+  },
+  cardQuoteSlot: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  quotedCardWrap: {
+    gap: 6,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  quoteBox: {
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    gap: 4,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  quoteBoxHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    minWidth: 0,
+  },
+  quoteBoxHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flex: 1,
+    minWidth: 0,
+  },
+  quoteRoleLabel: {
+    fontSize: 11,
+    fontWeight: "600",
+    lineHeight: 15,
+    flexShrink: 0,
+  },
+  quoteProjectBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  quoteProjectText: {
+    fontSize: 11,
+    lineHeight: 15,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  quoteJumpCue: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 0,
+  },
+  quoteJumpText: {
+    fontSize: 11,
+    fontWeight: "500",
+    lineHeight: 15,
+  },
+  quoteSnippetText: {
+    fontSize: 12,
+    lineHeight: 17,
+    textAlign: "left",
+    alignSelf: "stretch",
+  },
+  quoteFallbackBar: {
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  quoteFallbackHint: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    flexShrink: 1,
+  },
+  quoteFallbackBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  quoteFallbackBtnText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    lineHeight: 15,
+  },
+  projectReplyTag: {
+    alignSelf: "flex-start",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    maxWidth: "100%",
+  },
+  quotedReplyBody: {
+    minWidth: 0,
+    maxWidth: "100%",
   },
   stripLeft: {
     flexDirection: "row",
