@@ -345,7 +345,7 @@ const QUOTE_BAR_ID = "paseo-watch-quote-bar";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 28;
+const SHARED_MANAGER_REVISION = 29;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -2282,21 +2282,23 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; --pw-project-width: 168px; }`,
-    `@media (min-width: 640px) and (max-width: 899.98px) { #${BAR_ID} { --pw-project-width: 112px; --pw-host-width: 96px; } }`,
+    `@media (min-width: 640px) and (max-width: 899.98px) { #${BAR_ID} { --pw-project-width: 112px; --pw-host-width: 96px; } #${BAR_ID} [data-testid="paseo-watch-project-filter"] { padding: 0 5px; gap: 4px; } #${BAR_ID} [aria-haspopup="menu"] { padding: 0 6px !important; gap: 3px !important; } }`,
     `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); }`,
     `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height) !important; line-height: var(--pw-tab-height) !important; background: transparent; color: var(--pw-muted); font-weight: 400; font-variant-numeric: tabular-nums; }`,
     `#${BAR_ID} [aria-selected="true"] { background: var(--pw-focus-bg) !important; color: var(--pw-fg); font-weight: 600; }`,
-    `#${BAR_ID} [aria-haspopup="menu"] { display: flex !important; max-width: var(--pw-host-width) !important; color: var(--pw-fg); }`,
+    `#${BAR_ID} [aria-haspopup="menu"] { display: flex !important; flex: 0 0 var(--pw-host-width) !important; width: var(--pw-host-width) !important; min-width: var(--pw-host-width) !important; max-width: var(--pw-host-width) !important; justify-content: flex-start !important; overflow: hidden !important; color: var(--pw-fg); }`,
     `#${BAR_ID} [aria-haspopup="menu"] [data-pw-host-icon="1"] { display: none; flex: 0 0 auto; align-items: center; justify-content: center; width: 13px; height: 13px; line-height: 0; color: var(--pw-muted); }`,
+    `#${BAR_ID} [aria-haspopup="menu"] [data-pw-host-label="1"] { flex: 1 1 0%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }`,
     `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none !important; }`,
     // Project filter control inside 36px top bar (bot mode only; wraps into a dedicated 30px slim strip on <640px mobile)
-    `#${BAR_ID} [data-testid="paseo-watch-project-wrap"] { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-project-wrap"] { flex: 0 0 var(--pw-project-width); width: var(--pw-project-width); min-width: var(--pw-project-width); max-width: var(--pw-project-width); display: flex; align-items: center; overflow: hidden; }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-wrap"][hidden] { display: none !important; }`,
-    `#${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 0 1 auto; min-width: 0; max-width: var(--pw-project-width); height: var(--pw-control-height) !important; padding: 0 7px; margin: 0; display: flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 1 1 0%; width: auto; min-width: 0; max-width: none; height: var(--pw-control-height) !important; padding: 0 7px; margin: 0; display: flex; align-items: center; justify-content: flex-start; gap: 5px; overflow: hidden; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; }`,
+    `#${BAR_ID} [data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"] { flex: 1 1 0%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-filter"]:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-muted); }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="1"] { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); font-weight: 600; }`,
-    `#${BAR_ID} [data-testid="paseo-watch-project-clear"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-accent); border-left: none; background-color: var(--pw-focus-bg); color: var(--pw-muted); }`,
+    `#${BAR_ID} [data-testid="paseo-watch-project-clear"] { flex: 0 0 var(--pw-control-height); width: var(--pw-control-height); height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-accent); border-left: none; background-color: var(--pw-focus-bg); color: var(--pw-muted); }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"]:hover { color: var(--pw-fg); }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"][hidden] { display: none !important; }`,
     // Mobile (<640px): keep Row 1 crisp with [≡] [星台对话 | 待关注 N] [ServerIcon ▾] (zero ellipsis on tabs/host) and place Project Filter on a slim full-width Row 2.
@@ -2308,14 +2310,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `  #${BAR_ID} > button:first-child { order: 1; }`,
     `  #${BAR_ID} [role="tablist"] { order: 2; }`,
     `  #${BAR_ID} [role="tab"] { padding: 0 6px !important; font-size: 12.5px !important; }`,
-    `  #${BAR_ID} [aria-haspopup="menu"] { order: 3; flex: 0 0 auto !important; max-width: none !important; padding: 0 7px !important; gap: 3px !important; }`,
+    `  #${BAR_ID} [aria-haspopup="menu"] { order: 3; flex: 0 0 var(--pw-host-width) !important; width: var(--pw-host-width) !important; min-width: var(--pw-host-width) !important; max-width: var(--pw-host-width) !important; justify-content: center !important; padding: 0 7px !important; gap: 3px !important; }`,
     `  #${BAR_ID} [aria-haspopup="menu"] [data-pw-host-icon="1"] { display: inline-flex !important; }`,
     `  #${BAR_ID} [aria-haspopup="menu"] [data-pw-host-label="1"] { display: none !important; }`,
-    `  #${BAR_ID} [data-testid="paseo-watch-project-wrap"] { order: 10; flex: 1 0 100% !important; width: 100% !important; max-width: 100% !important; }`,
-    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 1 1 0% !important; width: auto !important; max-width: none !important; height: 30px !important; padding: 0 10px !important; justify-content: flex-start !important; gap: 6px !important; font-size: 12px !important; }`,
-    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"] { display: block !important; flex: 1 1 auto !important; text-align: left !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-wrap"] { order: 10; flex: 1 0 100% !important; width: 100% !important; min-width: 100% !important; max-width: 100% !important; overflow: hidden !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 1 1 0% !important; width: auto !important; min-width: 0 !important; max-width: none !important; height: 30px !important; padding: 0 10px !important; justify-content: flex-start !important; gap: 6px !important; font-size: 12px !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"] { display: block !important; flex: 1 1 0% !important; min-width: 0 !important; text-align: left !important; }`,
     `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] [data-pw-project-chevron="1"] { display: inline-flex !important; margin-left: auto; }`,
-    `  #${BAR_ID} [data-testid="paseo-watch-project-clear"] { width: 30px !important; height: 30px !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-clear"] { flex: 0 0 30px !important; width: 30px !important; height: 30px !important; }`,
     `}`,
     // Floating selection & hover quote buttons + single-line quote preview bar (P0-1, P0-3, P1-3, P1-7)
     `#${SEL_QUOTE_ID} { position: fixed; z-index: 99980; height: 26px; padding: 0 9px; display: none; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-accent); background-color: var(--pw-focus-bg); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; }`,
@@ -2626,15 +2628,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   hostSwitchBtn.setAttribute("aria-label", "切换 Bot 主机");
   hostSwitchBtn.setAttribute("title", "切换观星 Bot 所在主机");
   Object.assign(hostSwitchBtn.style, {
-    flex: "0 1 auto",
+    flex: "0 0 auto",
     minWidth: "0",
-    maxWidth: "150px",
     height: "26px",
     padding: "0 7px",
     display: "none",
     alignItems: "center",
-    justifyContent: "center",
+    justifyContent: "flex-start",
     gap: "4px",
+    overflow: "hidden",
     borderWidth: "1px",
     borderStyle: "solid",
     outline: "none",
@@ -2651,10 +2653,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const hostSwitchLabel = document.createElement("span");
   hostSwitchLabel.setAttribute("data-pw-host-label", "1");
   Object.assign(hostSwitchLabel.style, {
+    flex: "1 1 0%",
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
     minWidth: "0",
+    textAlign: "left",
   });
   const hostSwitchChevron = document.createElement("span");
   hostSwitchChevron.setAttribute("data-pw-host-chevron", "1");
@@ -2776,10 +2780,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   projectFilterLabel.setAttribute("data-pw-project-text", "1");
   projectFilterLabel.textContent = "全部项目";
   Object.assign(projectFilterLabel.style, {
+    flex: "1 1 0%",
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
     minWidth: "0",
+    textAlign: "left",
   });
 
   const projectFilterChevron = document.createElement("span");
@@ -6315,6 +6321,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           ? resolveProjectLabelFromList(entry.activeProjectKey, entry.projects)
           : "全部项目";
         if (projectFilterLabel.textContent !== projText) projectFilterLabel.textContent = projText;
+        setAttrIfChanged(
+          projectFilterBtn,
+          "title",
+          hasProject ? `按项目筛选星台对话（当前：${projText}）` : "按项目筛选星台对话（当前：全部项目）",
+        );
         setAttrIfChanged(projectFilterBtn, "data-active", hasProject ? "1" : "0");
         if (hasProject) removeAttrIfPresent(projectClearBtn, "hidden");
         else setAttrIfChanged(projectClearBtn, "hidden", "");

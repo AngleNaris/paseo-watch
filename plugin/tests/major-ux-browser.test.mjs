@@ -3639,3 +3639,370 @@ test(
     await context.close();
   },
 );
+
+async function bundleTopbarConstancyApp() {
+  const entry = `
+    import { mountWebTopTabs, updateWebTopTabsTheme, ensureWatchCardStyles } from "./client/web";
+
+    const DARK = {
+      surface0: "#19191F", surface1: "#202028", surface2: "#2A2A35", border: "#353545",
+      foreground: "#EDF0F5", foregroundMuted: "#9A9EB0", accent: "#916DB0", accentForeground: "#FFFFFF",
+      statusSuccess: "#4ADE80", statusWarning: "#F59E0B", statusDanger: "#F87171",
+    };
+
+    const PROJ_SHORT = JSON.stringify([null, "wks_ai"]);
+    const PROJ_MED = JSON.stringify([null, "wks_paseo_watch"]);
+    const PROJ_LONG = JSON.stringify([null, "wks_ultra_long_name"]);
+
+    const projects = [
+      { projectKey: PROJ_SHORT, workspaceId: "wks_ai", workspaceName: "ai", lastActivityAt: "2026-12-10T09:00:00.000Z", pendingCount: 0, openDecisions: 0 },
+      { projectKey: PROJ_MED, workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", lastActivityAt: "2026-12-10T08:55:00.000Z", pendingCount: 1, openDecisions: 1 },
+      { projectKey: PROJ_LONG, workspaceId: "wks_ultra_long_name", workspaceName: "超级无敌漫长多端同步项目-NextGen-Ultra-Workspace-2026", lastActivityAt: "2026-12-10T08:50:00.000Z", pendingCount: 2, openDecisions: 0 },
+    ];
+
+    const hostCatalog = [
+      { serverId: "srv_short", hostLabel: "bf", running: 0, pending: 0, authoritative: true, updatedAt: 3 },
+      { serverId: "srv_mid", hostLabel: "THEBLUETREE", running: 1, pending: 2, authoritative: true, updatedAt: 2 },
+      { serverId: "srv_long", hostLabel: "繁星之子卡萨蒂亚的MacBook Pro", running: 2, pending: 1, authoritative: false, updatedAt: 1 },
+    ];
+
+    ensureWatchCardStyles();
+    let activeProjectKey = null;
+    let activeHostId = "srv_mid";
+    const handles = new Map();
+
+    const mountHost = (host) => {
+      const h = mountWebTopTabs({
+        serverId: host.serverId,
+        hostLabel: host.hostLabel,
+        supportsSplit: true,
+        onSelectBot() {},
+        onSelectQueue() {},
+        onOpenSettings() {},
+        onSelectProject(k) {
+          activeProjectKey = k;
+          for (const item of handles.values()) item.update({ activeProjectKey });
+        },
+        onLoadProjectThread: async (input) => ({
+          ok: true,
+          watchBotId: "bot-1",
+          projects,
+          decisions: [],
+          items: input.projectKey ? [{
+            messageId: "m-" + input.projectKey,
+            watchBotId: "bot-1",
+            role: "assistant",
+            projectKeys: [input.projectKey],
+            snippetPreview: "项目视图就绪",
+            text: "项目视图已载入：" + (projects.find((p) => p.projectKey === input.projectKey)?.workspaceName || ""),
+            createdAt: "2026-12-10T09:00:00.000Z",
+          }] : [],
+          totalCount: input.projectKey ? 1 : 0,
+          hasMore: false,
+        }),
+      });
+      h.update({
+        botWorkspaceId: "bot",
+        unreadCount: 2,
+        openDecisions: 1,
+        knownHosts: hostCatalog,
+        projects,
+        activeProjectKey: null,
+        theme: DARK,
+      });
+      handles.set(host.serverId, h);
+    };
+
+    for (const h of hostCatalog) mountHost(h);
+    updateWebTopTabsTheme(DARK);
+
+    window.__topbarConstancy = {
+      PROJ_SHORT,
+      PROJ_MED,
+      PROJ_LONG,
+      hosts: hostCatalog,
+      switchHost(serverId) {
+        activeHostId = serverId;
+        history.replaceState(null, "", "/h/" + encodeURIComponent(serverId) + "/workspace/bot");
+        for (const item of handles.values()) item.update({ activeProjectKey });
+      },
+      getActiveHost() {
+        return activeHostId;
+      },
+    };
+  `;
+  return bundleEntry(entry);
+}
+
+test(
+  "topbar project & host selectors keep strictly constant width across desktop 1440px, narrow 760px, and mobile 390px",
+  { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 90000 },
+  async (t) => {
+    let server, browserServer, browser, browserProfile;
+    const ownedPids = new Set();
+    const ports = [];
+    const captureTree = async () => {
+      if (!browserServer) return;
+      ownedPids.add(browserServer.process().pid);
+      const ps = await processTree();
+      for (let old = -1; old !== ownedPids.size; ) {
+        old = ownedPids.size;
+        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+      }
+    };
+    t.after(async () => {
+      const cleanupErrors = [];
+      const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+      await clean(captureTree);
+      await clean(() => browser?.close());
+      await clean(() => browserServer?.close());
+      await clean(async () => {
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        }
+      });
+      for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
+      await clean(async () =>
+        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
+      );
+      assert.deepEqual(cleanupErrors, []);
+    });
+
+    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+    browserProfile = browserServer
+      .process()
+      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+    browser = await chromium.connect(browserServer.wsEndpoint());
+    await captureTree();
+
+    const jsBundle = await bundleTopbarConstancyApp();
+    server = createServer((req, res) => {
+      if (req.url === "/constancy-bundle.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(jsBundle);
+        return;
+      }
+      const mode = new URL(req.url || "/", "http://127.0.0.1").searchParams.get("mode");
+      const html = mode === "mobile"
+        ? REAL_PASEO_MOBILE_HTML.replace("/real-dom-bundle.js", "/constancy-bundle.js")
+        : REAL_PASEO_DESKTOP_HTML.replace("/real-dom-bundle.js", "/constancy-bundle.js");
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const httpPort = server.address().port;
+    ports.push(httpPort);
+
+    const shotDir = process.env.CAPTURE_TOPBAR_CONSTANCY_SHOT || null;
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: shotDir ? 2 : 1 });
+    const pageErrors = [];
+    const shots = [];
+
+    const measureTopbar = async (page) =>
+      page.evaluate(() => {
+        const bar = document.getElementById("paseo-watch-web-top-tabs");
+        const wrap = bar.querySelector('[data-testid="paseo-watch-project-wrap"]');
+        const projBtn = bar.querySelector('[data-testid="paseo-watch-project-filter"]');
+        const projText = projBtn.querySelector('[data-pw-project-text="1"]');
+        const clearBtn = bar.querySelector('[data-testid="paseo-watch-project-clear"]');
+        const hostBtn = bar.querySelector('[aria-haspopup="menu"]');
+        const hostLabel = hostBtn.querySelector('[data-pw-host-label="1"]');
+        const rBar = bar.getBoundingClientRect();
+        const rWrap = wrap.getBoundingClientRect();
+        const rProj = projBtn.getBoundingClientRect();
+        const rProjText = projText.getBoundingClientRect();
+        const rHost = hostBtn.getBoundingClientRect();
+        const rHostLabel = hostLabel.getBoundingClientRect();
+        const rClear = clearBtn.getBoundingClientRect();
+        const clearSvg = clearBtn.querySelector("svg")?.getBoundingClientRect();
+        return {
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+          barW: Math.round(rBar.width * 100) / 100,
+          wrapW: Math.round(rWrap.width * 100) / 100,
+          wrapL: Math.round(rWrap.left * 100) / 100,
+          wrapR: Math.round(rWrap.right * 100) / 100,
+          projW: Math.round(rProj.width * 100) / 100,
+          projOverflowX: projBtn.scrollWidth > projBtn.clientWidth + 1,
+          projTextOverflowStyle: getComputedStyle(projText).textOverflow,
+          projTextTruncated: projText.scrollWidth > projText.clientWidth + 1,
+          projTextWithinBtn: rProjText.right <= rProj.right + 0.5,
+          projTitle: projBtn.getAttribute("title") || "",
+          clearVisible: getComputedStyle(clearBtn).display !== "none" && rClear.width > 0,
+          clearDx: clearSvg && rClear.width > 0 ? Math.abs((clearSvg.left + clearSvg.width / 2) - (rClear.left + rClear.width / 2)) : 0,
+          clearDy: clearSvg && rClear.height > 0 ? Math.abs((clearSvg.top + clearSvg.height / 2) - (rClear.top + rClear.height / 2)) : 0,
+          hostW: Math.round(rHost.width * 100) / 100,
+          hostL: Math.round(rHost.left * 100) / 100,
+          hostR: Math.round(rHost.right * 100) / 100,
+          hostOverflowX: hostBtn.scrollWidth > hostBtn.clientWidth + 1,
+          hostLabelVisible: getComputedStyle(hostLabel).display !== "none",
+          hostLabelOverflowStyle: getComputedStyle(hostLabel).textOverflow,
+          hostLabelTruncated: hostLabel.scrollWidth > hostLabel.clientWidth + 1,
+          hostLabelWithinBtn: getComputedStyle(hostLabel).display === "none" || rHostLabel.right <= rHost.right + 0.5,
+          hostTitle: hostBtn.getAttribute("title") || "",
+          hostText: hostLabel.textContent || "",
+          projText: projText.textContent || "",
+        };
+      });
+
+    const verifyViewport = async ({ label, mode, width, height, expectedWrapW, expectedHostW }) => {
+      const page = await context.newPage();
+      page.on("pageerror", (e) => pageErrors.push(`${label}: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error") pageErrors.push(`${label}: ${m.text()}`); });
+      await page.setViewportSize({ width, height });
+      await page.goto(`http://127.0.0.1:${httpPort}/h/srv_mid/workspace/bot?mode=${mode}`);
+      await page.waitForSelector('[data-testid="paseo-watch-project-filter"]');
+      await page.waitForTimeout(80);
+
+      // 1. Baseline: 全部项目 + THEBLUETREE
+      const mAll = await measureTopbar(page);
+      assert.equal(mAll.overflow, false, `${label} baseline horizontal overflow`);
+      assert.equal(mAll.clearVisible, false, `${label} clear btn hidden on 全部项目`);
+      if (expectedWrapW !== null) {
+        assert.equal(mAll.wrapW, expectedWrapW, `${label} project wrap expected ${expectedWrapW}px, got ${mAll.wrapW}`);
+      } else {
+        assert.equal(Math.abs(mAll.wrapW - mAll.barW), 0, `${label} mobile project wrap must equal full bar width (${mAll.barW}), got ${mAll.wrapW}`);
+      }
+      assert.equal(mAll.hostW, expectedHostW, `${label} host btn expected ${expectedHostW}px, got ${mAll.hostW}`);
+
+      // Verify project dropdown aligns with fixed project-wrap right edge before selecting
+      await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+      await page.waitForSelector('#paseo-watch-project-dropdown');
+      const projMenuAlign = await page.evaluate(() => {
+        const wrap = document.querySelector('[data-testid="paseo-watch-project-wrap"]').getBoundingClientRect();
+        const menu = document.getElementById("paseo-watch-project-dropdown").getBoundingClientRect();
+        return Math.abs(menu.right - wrap.right);
+      });
+      assert.ok(projMenuAlign <= 1.5, `${label} project menu right edge misaligned: ${projMenuAlign}px`);
+
+      // 2. Select short project "ai"
+      await page.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: /^ai$/ }).click();
+      await page.waitForSelector('#paseo-watch-project-thread');
+      await page.waitForTimeout(60);
+      const mShortProj = await measureTopbar(page);
+      assert.equal(mShortProj.overflow, false, `${label} short project overflow`);
+      assert.equal(mShortProj.clearVisible, true, `${label} clear btn visible on short project`);
+      assert.equal(mShortProj.wrapW - mAll.wrapW, 0, `${label} project wrap width shifted on short project: ${mAll.wrapW} -> ${mShortProj.wrapW}`);
+      assert.equal(mShortProj.wrapL - mAll.wrapL, 0, `${label} project wrap left shifted on short project`);
+      assert.equal(mShortProj.wrapR - mAll.wrapR, 0, `${label} project wrap right shifted on short project`);
+      assert.equal(mShortProj.hostW - mAll.hostW, 0, `${label} host btn width shifted on short project`);
+      assert.equal(mShortProj.hostL - mAll.hostL, 0, `${label} host btn left shifted on short project`);
+      assert.ok(mShortProj.clearDx <= 0.5 && mShortProj.clearDy <= 0.5, `${label} clear icon off-center: dx=${mShortProj.clearDx}, dy=${mShortProj.clearDy}`);
+
+      // 3. Select ultra-long project name
+      await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+      await page.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "超级无敌漫长多端同步项目" }).click();
+      await page.waitForTimeout(60);
+      const mLongProj = await measureTopbar(page);
+      assert.equal(mLongProj.overflow, false, `${label} long project overflow`);
+      assert.equal(mLongProj.wrapW - mAll.wrapW, 0, `${label} project wrap width shifted on long project: ${mAll.wrapW} -> ${mLongProj.wrapW}`);
+      assert.equal(mLongProj.wrapL - mAll.wrapL, 0, `${label} project wrap left shifted on long project`);
+      assert.equal(mLongProj.wrapR - mAll.wrapR, 0, `${label} project wrap right shifted on long project`);
+      assert.equal(mLongProj.projW - mShortProj.projW, 0, `${label} active project button width shifted short->long`);
+      assert.equal(mLongProj.projOverflowX, false, `${label} project button text overflowed button box`);
+      assert.equal(mLongProj.projTextOverflowStyle, "ellipsis", `${label} project text must use ellipsis`);
+      assert.equal(mLongProj.projTextTruncated, true, `${label} ultra-long project text should truncate cleanly`);
+      assert.equal(mLongProj.projTextWithinBtn, true, `${label} project text escaped button bounds`);
+      assert.match(mLongProj.projTitle, /超级无敌漫长多端同步项目-NextGen-Ultra-Workspace-2026/, `${label} project title must keep full name`);
+      assert.equal(mLongProj.hostW - mAll.hostW, 0, `${label} host btn width shifted on long project`);
+
+      // 4. Switch host: short "bf" -> ultra-long "繁星之子卡萨蒂亚的MacBook Pro" -> mid "THEBLUETREE"
+      await page.evaluate(() => window.__topbarConstancy.switchHost("srv_short"));
+      await page.waitForTimeout(50);
+      const mShortHost = await measureTopbar(page);
+      assert.equal(mShortHost.hostText, "bf");
+      assert.equal(mShortHost.hostW - mAll.hostW, 0, `${label} host btn width shifted on short host: ${mAll.hostW} -> ${mShortHost.hostW}`);
+      assert.equal(mShortHost.hostL - mAll.hostL, 0, `${label} host btn left shifted on short host`);
+      assert.equal(mShortHost.wrapW - mAll.wrapW, 0, `${label} project wrap width shifted on short host`);
+
+      await page.evaluate(() => window.__topbarConstancy.switchHost("srv_long"));
+      await page.waitForTimeout(50);
+      const mLongHost = await measureTopbar(page);
+      assert.equal(mLongHost.hostText, "繁星之子卡萨蒂亚的MacBook Pro");
+      assert.equal(mLongHost.overflow, false, `${label} long host overflow`);
+      assert.equal(mLongHost.hostW - mAll.hostW, 0, `${label} host btn width shifted on long host: ${mAll.hostW} -> ${mLongHost.hostW}`);
+      assert.equal(mLongHost.hostL - mAll.hostL, 0, `${label} host btn left shifted on long host`);
+      assert.equal(mLongHost.hostR - mAll.hostR, 0, `${label} host btn right shifted on long host`);
+      assert.equal(mLongHost.hostOverflowX, false, `${label} host button overflowed`);
+      assert.equal(mLongHost.hostLabelWithinBtn, true, `${label} host label escaped button bounds`);
+      assert.match(mLongHost.hostTitle, /繁星之子卡萨蒂亚的MacBook Pro/, `${label} host title must keep full name`);
+      if (mLongHost.hostLabelVisible) {
+        assert.equal(mLongHost.hostLabelOverflowStyle, "ellipsis", `${label} host label must use ellipsis`);
+        assert.equal(mLongHost.hostLabelTruncated, true, `${label} ultra-long host label should truncate cleanly`);
+      }
+      assert.equal(mLongHost.wrapW - mAll.wrapW, 0, `${label} project wrap width shifted on long host`);
+
+      // Verify host dropdown aligns with fixed host button right edge
+      await page.locator('#paseo-watch-web-top-tabs [aria-haspopup="menu"]').click();
+      await page.waitForSelector('#paseo-watch-host-dropdown');
+      const hostMenuAlign = await page.evaluate(() => {
+        const btn = document.querySelector('#paseo-watch-web-top-tabs [aria-haspopup="menu"]').getBoundingClientRect();
+        const menu = document.getElementById("paseo-watch-host-dropdown").getBoundingClientRect();
+        return Math.abs(menu.right - btn.right);
+      });
+      assert.ok(hostMenuAlign <= 1.5, `${label} host menu right edge misaligned: ${hostMenuAlign}px`);
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(30);
+
+      // Verify zero outline & visible focus-visible on both selectors
+      const focusAudit = await auditIconCenteringAndZeroOutline(page, [
+        '[data-testid="paseo-watch-project-filter"]',
+        '[data-testid="paseo-watch-project-clear"]',
+        '#paseo-watch-web-top-tabs [aria-haspopup="menu"]',
+      ]);
+      assert.deepEqual(focusAudit.outlineViolations, [], `${label} outline violations`);
+
+      if (shotDir) {
+        const clipH = mode === "mobile" ? 110 : 56;
+        const bufLong = await page.screenshot({ clip: { x: 0, y: 0, width, height: clipH } });
+        shots.push({ title: `${label} · 超长项目 + 超长主机（外框=${mLongHost.wrapW}px / 主机=${mLongHost.hostW}px）`, dataUrl: `data:image/png;base64,${bufLong.toString("base64")}`, w: Math.min(width, 960), h: Math.round(clipH * Math.min(width, 960) / width) });
+      }
+
+      // 5. Clear back to 全部项目 -> width & position remain strictly 0px delta
+      await page.locator('[data-testid="paseo-watch-project-clear"]').click();
+      await page.waitForSelector('#paseo-watch-project-thread', { state: "detached" });
+      await page.evaluate(() => window.__topbarConstancy.switchHost("srv_short"));
+      await page.waitForTimeout(60);
+      const mCleared = await measureTopbar(page);
+      assert.equal(mCleared.clearVisible, false, `${label} clear btn hidden after reset`);
+      assert.equal(mCleared.wrapW - mAll.wrapW, 0, `${label} project wrap width shifted after clear`);
+      assert.equal(mCleared.wrapL - mAll.wrapL, 0, `${label} project wrap left shifted after clear`);
+      assert.equal(mCleared.hostW - mAll.hostW, 0, `${label} host btn width shifted after clear`);
+
+      if (shotDir) {
+        const clipH = mode === "mobile" ? 110 : 56;
+        const bufAll = await page.screenshot({ clip: { x: 0, y: 0, width, height: clipH } });
+        shots.push({ title: `${label} · 全部项目 + 短主机 bf（外框=${mCleared.wrapW}px / 主机=${mCleared.hostW}px）`, dataUrl: `data:image/png;base64,${bufAll.toString("base64")}`, w: Math.min(width, 960), h: Math.round(clipH * Math.min(width, 960) / width) });
+      }
+
+      await page.close();
+    };
+
+    await verifyViewport({ label: "桌面 1440px", mode: "desktop", width: 1440, height: 900, expectedWrapW: 168, expectedHostW: 150 });
+    await verifyViewport({ label: "窄桌面 760px", mode: "desktop", width: 760, height: 700, expectedWrapW: 112, expectedHostW: 96 });
+    await verifyViewport({ label: "手机 390px", mode: "mobile", width: 390, height: 844, expectedWrapW: null, expectedHostW: 44 });
+
+    if (shotDir && shots.length > 0) {
+      await mkdir(shotDir, { recursive: true });
+      const board = await context.newPage();
+      await board.setViewportSize({ width: 1020, height: 780 });
+      await board.setContent(`<!doctype html><meta charset="utf-8"><style>
+        *{box-sizing:border-box}body{margin:0;padding:20px;background:#111116;color:#EDF0F5;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+        h1{margin:0 0 12px;font-size:15px}
+        .item{margin-bottom:14px;background:#19191F;border:1px solid #353545;padding:10px}
+        .cap{margin-bottom:6px;color:#C8CCE0;font-weight:600}
+        img{display:block;border:1px solid #2E353F}
+      </style><body><h1>顶栏项目与主机选择器恒定宽度验收（1440px / 760px / 390px）</h1>
+      ${shots.map((s) => `<div class="item"><div class="cap">${s.title}</div><img src="${s.dataUrl}" style="width:${s.w}px;height:${s.h}px"/></div>`).join("")}
+      </body>`);
+      await board.waitForTimeout(80);
+      await board.screenshot({ path: join(shotDir, "topbar-width-constancy.png"), fullPage: true });
+      await board.close();
+    }
+
+    assert.deepEqual(pageErrors, [], `unexpected console/page errors: ${pageErrors.join("; ")}`);
+    await context.close();
+  },
+);
