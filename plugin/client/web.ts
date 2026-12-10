@@ -352,7 +352,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 32;
+const SHARED_MANAGER_REVISION = 33;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -414,7 +414,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "8";
+const CARD_STYLE_REV = "9";
 
 export function ensureWatchCardStyles(): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
@@ -427,6 +427,7 @@ export function ensureWatchCardStyles(): void {
   el.setAttribute("data-rev", CARD_STYLE_REV);
   el.textContent = [
     `@keyframes pwCollapseFadeIn { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwPanelReveal { from { opacity: 0; transform: translate3d(0, -4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwCardEnter { from { opacity: 0; transform: translate3d(0, 5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwCardExit { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.985); } }`,
     `@keyframes pwCheckPop { from { opacity: 0; transform: scale(0.72); } to { opacity: 1; transform: scale(1); } }`,
@@ -436,14 +437,16 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-collapse-closed"] { display: none !important; }`,
     `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; animation: pwCollapseFadeIn 185ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
-    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: grid !important; grid-template-rows: 0fr; opacity: 0; transform: translate3d(0, -4px, 0); transition: grid-template-rows 210ms cubic-bezier(0.22, 1, 0.36, 1), opacity 165ms cubic-bezier(0.22, 1, 0.36, 1), transform 210ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-decision-reply-panel"][data-open="1"], [data-testid="pw-inline-reply-panel"][data-open="1"] { grid-template-rows: 1fr; opacity: 1; transform: translate3d(0, 0, 0); }`,
-    `[data-testid="pw-decision-reply-panel-inner"], [data-testid="pw-inline-reply-panel-inner"] { overflow: hidden; min-height: 0; min-width: 0; }`,
-    `[data-testid="pw-decision-card"], [data-testid="pw-event-card"] { animation: pwCardEnter 200ms cubic-bezier(0.22, 1, 0.36, 1) both; transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease; }`,
-    `[data-testid="pw-decision-card"][data-pw-exiting="1"], [data-testid="pw-event-card"][data-pw-exiting="1"] { animation: pwCardExit 170ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    // Fail-open reveal panels: always visible full-height flex in real React Native Web without stripped data-* attributes.
+    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; animation: pwPanelReveal 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `[data-testid="pw-decision-reply-panel-inner"], [data-testid="pw-inline-reply-panel-inner"] { min-width: 0; width: 100%; }`,
+    // Cards never attach an entrance animation to their permanent testID (prevents replay/flicker on polling or layout updates).
+    `[data-testid="pw-decision-card"], [data-testid="pw-event-card"] { transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease; }`,
+    `[data-testid="pw-card-slot-entering"] { animation: pwCardEnter 195ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `[data-testid="pw-card-slot-exiting"] { animation: pwCardExit 165ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
     `[data-testid="pw-check-pop"] { animation: pwCheckPop 155ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `[data-testid="pw-queue-dropdown-menu"], [data-testid="pw-rn-pt-picker-menu"] { transform-origin: top left; animation: pwQueueMenuEnter 170ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-queue-dropdown-menu"][data-pw-closing="1"] { animation: pwQueueMenuExit 125ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-queue-dropdown-menu-closing"] { transform-origin: top left; animation: pwQueueMenuExit 125ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
     `[data-testid="pw-tooltip-box"] { animation: pwTooltipIn 135ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
@@ -475,7 +478,7 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-actions"] { opacity: 1; pointer-events: auto; }`,
     `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 0; }`,
     `@media (pointer: coarse), (hover: none), (max-width: 639.98px) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: static; transform: none; opacity: 1; pointer-events: auto; } [data-testid="pw-card-quote-actions"] { padding-right: 8px; } [data-testid="pw-decision-card"]:hover [data-testid="pw-decision-time"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-time"], [data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 1; } }`,
-    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-tooltip-box"] { animation: none !important; } [data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-card-slot-entering"], [data-testid="pw-card-slot-exiting"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-tooltip-box"] { animation: none !important; } [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
     `[data-pw-msg-flash="1"] { background-color: var(--pw-focus-bg, #252B33) !important; border-color: var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] button, [data-testid="paseo-watch-dock-actions"] [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
@@ -3076,6 +3079,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
   const threadScopeKey = (entry: HostTabRegistration | null, projectKey: string | null): string | null =>
     entry && projectKey ? JSON.stringify([entry.key, entry.serverId ?? null, projectKey]) : null;
+  let lastRenderedThreadSig: string | null = null;
+  let lastAnimatedThreadScopeKey: string | null = null;
+  const notifyWebProjectLoading = (active: boolean) => {
+    try {
+      (globalThis as unknown as {
+        __paseoWatchSetPrimaryLoading?: (ownerId: string, active: boolean) => void;
+      }).__paseoWatchSetPrimaryLoading?.("web-project-thread", active);
+    } catch {
+      // Ignore bridge errors.
+    }
+  };
   let threadState: {
     scopeKey: string | null;
     projectKey: string | null;
@@ -3084,6 +3098,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     hiddenSystemCardCount: number;
     knownHasSystemCards: boolean;
     loading: boolean;
+    manualRefreshing: boolean;
     loadingMore: boolean;
     error: string | null;
     items: WebProjectThreadItem[];
@@ -3104,6 +3119,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     hiddenSystemCardCount: 0,
     knownHasSystemCards: false,
     loading: false,
+    manualRefreshing: false,
     loadingMore: false,
     error: null,
     items: [],
@@ -4350,9 +4366,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     threadState.partial = false;
     threadState.partialReason = undefined;
     threadState.error = null;
+    threadState.manualRefreshing = false;
     threadState.loadingMore = false;
     threadState.expandedCards = new Set();
     threadState.expandedQuotes = new Set();
+    lastRenderedThreadSig = null;
     void loadProjectThreadPage(key, undefined, false);
   };
 
@@ -4365,10 +4383,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const partialEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-partial"]');
     const partialTextEl = projectThreadEl.querySelector?.("[data-pw-pt-partial-text]");
 
+    const isEmptyLoading =
+      threadState.loading && threadState.items.length === 0 && threadState.decisions.length === 0;
+    notifyWebProjectLoading(isEmptyLoading || (threadState.manualRefreshing && threadState.loading));
+
     if (barMeta) {
-      barMeta.textContent =
-        threadState.loading && threadState.items.length === 0
-          ? (threadState.includeSystemCards ? "加载项目记录…" : "加载项目汇报…")
+      barMeta.textContent = isEmptyLoading
+        ? (threadState.includeSystemCards ? "项目记录" : "项目汇报")
+        : threadState.manualRefreshing && threadState.loading
+          ? "刷新中…"
           : threadState.includeSystemCards
             ? `项目记录 · ${threadState.totalCount} 条`
             : `项目汇报 · ${threadState.totalCount} 条`;
@@ -4422,6 +4445,25 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   };
 
+  const computeProjectThreadRenderSig = (): string => {
+    const isEmptyLoading =
+      threadState.loading && threadState.items.length === 0 && threadState.decisions.length === 0;
+    return JSON.stringify([
+      threadState.scopeKey,
+      threadState.includeSystemCards,
+      isEmptyLoading,
+      threadState.loadingMore,
+      threadState.error,
+      threadState.hasMore,
+      threadState.nextBeforeMessageId ?? "",
+      threadState.hiddenSystemCardCount,
+      threadState.items.map((i) => `${i.messageId}:${i.text.length}:${i.card?.kind ?? ""}`),
+      threadState.decisions.map(
+        (d) => `${d.id}:${d.status}:${d.resolutionNote ?? ""}:${d.answerIntent?.text ?? ""}`,
+      ),
+    ]);
+  };
+
   const renderProjectThreadBody = (): boolean => {
     if (!projectThreadEl || !activeEntry || !activeEntry.activeProjectKey) return false;
     const key = activeEntry.activeProjectKey;
@@ -4429,20 +4471,44 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const scrollEl = projectThreadEl.querySelector?.(".pw-pt-scroll");
     updateProjectThreadChrome();
     if (!scrollEl) return false;
+
+    const nextSig = computeProjectThreadRenderSig();
+    const hasExistingDom = Boolean(scrollEl.children && scrollEl.children.length > 0);
+    if (hasExistingDom && lastRenderedThreadSig === nextSig) {
+      if (pendingLocateMessageId) {
+        const targetId = pendingLocateMessageId;
+        if (scrollToWatchMessageInDom(targetId, { instant: true })) {
+          pendingLocateMessageId = null;
+          return true;
+        }
+      }
+      return false;
+    }
+    lastRenderedThreadSig = nextSig;
+
     disposeProjectThreadMedia();
     scrollEl.innerHTML = "";
-    if (!prefersReducedMotion() && (!threadState.loading || threadState.items.length === 0)) {
-      removeAttrIfPresent(scrollEl, "data-pw-enter");
-      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => {
-          if (scrollEl.isConnected) scrollEl.setAttribute("data-pw-enter", "1");
-        });
-      } else {
-        scrollEl.setAttribute("data-pw-enter", "1");
+    const isEmptyLoading =
+      threadState.loading && threadState.items.length === 0 && threadState.decisions.length === 0;
+    const isFreshScopeEnter =
+      !isEmptyLoading && threadState.scopeKey !== null && lastAnimatedThreadScopeKey !== threadState.scopeKey;
+    if (isFreshScopeEnter) {
+      lastAnimatedThreadScopeKey = threadState.scopeKey;
+      if (!prefersReducedMotion()) {
+        removeAttrIfPresent(scrollEl, "data-pw-enter");
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => {
+            if (scrollEl.isConnected) scrollEl.setAttribute("data-pw-enter", "1");
+          });
+        } else {
+          scrollEl.setAttribute("data-pw-enter", "1");
+        }
       }
+    } else {
+      removeAttrIfPresent(scrollEl, "data-pw-enter");
     }
 
-    if (threadState.loading && threadState.items.length === 0) {
+    if (isEmptyLoading) {
       const box = document.createElement("div");
       box.setAttribute("class", "pw-pt-state");
       box.setAttribute("data-testid", "paseo-watch-project-loading");
@@ -4931,6 +4997,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     projectKey: string,
     beforeMessageId: string | undefined,
     appendOlder: boolean,
+    opts?: { manual?: boolean },
   ) => {
     const reqEntry = activeEntry;
     const reqScopeKey = threadScopeKey(reqEntry, projectKey);
@@ -4939,6 +5006,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       threadState.scopeKey = reqScopeKey;
       threadState.projectKey = projectKey;
       threadState.loading = false;
+      threadState.manualRefreshing = false;
       threadState.loadingMore = false;
       threadState.error = "当前客户端暂不支持项目对话视图";
       renderProjectThreadBody();
@@ -4957,12 +5025,24 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const prevHeight = appendOlder && prevScrollEl ? (prevScrollEl.scrollHeight ?? 0) : 0;
     const prevTop = appendOlder && prevScrollEl ? (prevScrollEl.scrollTop ?? 0) : 0;
 
+    const sameScopeWithContent =
+      threadState.scopeKey === reqScopeKey &&
+      (threadState.items.length > 0 || threadState.decisions.length > 0);
     threadState.scopeKey = reqScopeKey;
     threadState.projectKey = projectKey;
-    if (appendOlder) threadState.loadingMore = true;
-    else threadState.loading = true;
+    if (appendOlder) {
+      threadState.loadingMore = true;
+    } else {
+      threadState.loading = true;
+      threadState.manualRefreshing = Boolean(opts?.manual);
+    }
     threadState.error = null;
-    renderProjectThreadBody();
+    // Never wipe existing messages/decisions when refreshing an already-loaded project scope.
+    if (sameScopeWithContent && !appendOlder) {
+      updateProjectThreadChrome();
+    } else {
+      renderProjectThreadBody();
+    }
 
     try {
       const res = await reqEntry.onLoadProjectThread({
@@ -5009,13 +5089,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     } finally {
       if (isCurrentFetch()) {
         threadState.loading = false;
+        threadState.manualRefreshing = false;
         threadState.loadingMore = false;
         const didLocate = renderProjectThreadBody();
         const curScrollEl = projectThreadEl?.querySelector?.(".pw-pt-scroll") ?? null;
         if (curScrollEl) {
           if (appendOlder && prevHeight > 0) {
             curScrollEl.scrollTop = prevTop + Math.max(0, (curScrollEl.scrollHeight ?? 0) - prevHeight);
-          } else if (!appendOlder && !didLocate && !pendingLocateMessageId) {
+          } else if (!appendOlder && !sameScopeWithContent && !didLocate && !pendingLocateMessageId) {
             curScrollEl.scrollTop = curScrollEl.scrollHeight ?? 0;
           }
         }
@@ -5063,7 +5144,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     refreshBtn.setAttribute("title", "刷新项目对话");
     refreshBtn.innerHTML = SVG_REFRESH;
     refreshBtn.addEventListener("click", () => {
-      if (activeEntry?.activeProjectKey) void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false);
+      if (activeEntry?.activeProjectKey) {
+        void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false, { manual: true });
+      }
     });
     right.appendChild(sysToggleBtn);
     right.appendChild(refreshBtn);
@@ -5092,7 +5175,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     pBtn.setAttribute("class", "pw-pt-partial-btn");
     pBtn.textContent = "刷新";
     pBtn.addEventListener("click", () => {
-      if (activeEntry?.activeProjectKey) void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false);
+      if (activeEntry?.activeProjectKey) {
+        void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false, { manual: true });
+      }
     });
     partialBar.appendChild(pLeft);
     partialBar.appendChild(pBtn);
@@ -5118,8 +5203,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (renderedThreadScopeKey !== null) {
       threadFetchGen += 1;
     }
+    notifyWebProjectLoading(false);
     disposeProjectThreadMedia();
     renderedThreadScopeKey = null;
+    lastRenderedThreadSig = null;
+    lastAnimatedThreadScopeKey = null;
     if (projectThreadEl) {
       projectThreadEl.remove();
       projectThreadEl = null;
@@ -5281,6 +5369,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         hiddenSystemCardCount: 0,
         knownHasSystemCards: false,
         loading: true,
+        manualRefreshing: false,
         loadingMore: false,
         error: null,
         items: [],
@@ -5294,6 +5383,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         expandedQuotes: new Set(),
         expandedDecisions: new Set(),
       };
+      lastRenderedThreadSig = null;
+      lastAnimatedThreadScopeKey = null;
       renderProjectThreadBody();
       void loadProjectThreadPage(key, undefined, false);
     } else {

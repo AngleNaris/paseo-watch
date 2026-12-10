@@ -261,7 +261,6 @@ export const EventCard = memo(function EventCard({
     <View
       ref={cardRef as never}
       testID="pw-event-card"
-      {...(Platform.OS === "web" && exiting ? ({ "data-pw-exiting": "1" } as Record<string, unknown>) : {})}
       pointerEvents={exiting ? "none" : undefined}
       style={[
         styles.card,

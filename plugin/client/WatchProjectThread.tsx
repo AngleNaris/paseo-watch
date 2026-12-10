@@ -36,6 +36,7 @@ import {
   setActiveProjectFilter,
   setActiveQuoteDraft,
   setCachedProjects,
+  setPrimaryLoadingActive,
   setWatchBotAgentId,
   subscribeActiveQuoteDraft,
   type WatchProjectSummary,
@@ -130,6 +131,7 @@ export function WatchProjectThread({
   const [nextBeforeMessageId, setNextBeforeMessageId] = useState<string | undefined>(undefined);
   const [partialReason, setPartialReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -169,6 +171,7 @@ export function WatchProjectThread({
       mountedRef.current = false;
       loadGenRef.current += 1;
       sendGenRef.current += 1;
+      setPrimaryLoadingActive("watch-project-rn", false);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
     };
   }, []);
@@ -246,6 +249,7 @@ export function WatchProjectThread({
       } finally {
         if (isCurrent()) {
           setLoading(false);
+          setManualRefreshing(false);
           setLoadingMore(false);
         }
       }
@@ -277,6 +281,11 @@ export function WatchProjectThread({
     setFlashMessageId(null);
     void loadPage(undefined, false);
   }, [host.id, includeSystemCards, loadPage, selectedProjectKey]);
+
+  const showBodyLoading = loading && items.length === 0 && decisions.length === 0;
+  useEffect(() => {
+    setPrimaryLoadingActive("watch-project-rn", showBodyLoading);
+  }, [showBodyLoading]);
 
   const currentProject = useMemo(
     () => projects.find((p) => p.projectKey === selectedProjectKey) ?? null,
@@ -531,8 +540,9 @@ export function WatchProjectThread({
             size={26}
             iconSize={13}
             disabled={loading}
-            loading={loading}
+            loading={manualRefreshing && !showBodyLoading && !loadingMore && !sending}
             onPress={() => {
+              setManualRefreshing(true);
               void loadPage(undefined, false);
             }}
           />
@@ -678,7 +688,7 @@ export function WatchProjectThread({
       ) : null}
 
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-        {loading && items.length === 0 ? (
+        {showBodyLoading ? (
           <View style={styles.centerState}>
             <Loading />
           </View>

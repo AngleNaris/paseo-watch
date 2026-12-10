@@ -409,7 +409,7 @@ export function DispatchPoolEditor({
                   },
                 ]}
               >
-                {loadingCatalog ? (
+                {loadingCatalog && availableProviders.length > 0 ? (
                   <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
                 ) : (
                   <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />

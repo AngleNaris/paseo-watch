@@ -224,15 +224,75 @@ export function isActiveDecisionStatus(status: WatchDecisionRecord["status"]): b
   return status === "open" || status === "resolving";
 }
 
+export function sortActiveDecisions(
+  list: readonly WatchDecisionRecord[],
+): WatchDecisionRecord[] {
+  return list
+    .filter((item) => isActiveDecisionStatus(item.status))
+    .sort((a, b) => {
+      const diff = (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
+      return diff !== 0 ? diff : a.id.localeCompare(b.id);
+    });
+}
+
 export function upsertOpenDecisionList(
   list: readonly WatchDecisionRecord[],
   incoming: WatchDecisionRecord,
 ): WatchDecisionRecord[] {
   const without = list.filter((item) => item.id !== incoming.id);
   if (!isActiveDecisionStatus(incoming.status)) {
-    return without;
+    return sortActiveDecisions(without);
   }
-  const next = [incoming, ...without];
-  next.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-  return next;
+  return sortActiveDecisions([incoming, ...without]);
+}
+
+// Single-loading coordinator across panes (e.g. Web Project Focused View + Right Queue Dock)
+// so the visible UI never displays multiple concurrent loading spinners at once.
+const primaryLoadingOwners = new Set<string>();
+const primaryLoadingListeners = new Set<Listener>();
+let primaryLoadingVersion = 0;
+
+export function setPrimaryLoadingActive(ownerId: string, active: boolean): void {
+  const id = ownerId.trim();
+  if (!id) return;
+  const had = primaryLoadingOwners.has(id);
+  if (active === had) return;
+  if (active) primaryLoadingOwners.add(id);
+  else primaryLoadingOwners.delete(id);
+  primaryLoadingVersion += 1;
+  for (const fn of primaryLoadingListeners) {
+    try {
+      fn();
+    } catch {
+      // Ignore individual listener errors.
+    }
+  }
+}
+
+export function hasOtherPrimaryLoading(excludeOwnerId: string): boolean {
+  for (const id of primaryLoadingOwners) {
+    if (id !== excludeOwnerId) return true;
+  }
+  return false;
+}
+
+export function getPrimaryLoadingVersion(): number {
+  return primaryLoadingVersion;
+}
+
+export function subscribePrimaryLoading(listener: Listener): () => void {
+  primaryLoadingListeners.add(listener);
+  return () => {
+    primaryLoadingListeners.delete(listener);
+  };
+}
+
+// Expose a lightweight global bridge so standalone web.ts (transpiled without imports in unit tests)
+// can report primary project-thread loading state to the coordinator.
+try {
+  (globalThis as unknown as {
+    __paseoWatchSetPrimaryLoading?: (ownerId: string, active: boolean) => void;
+  }).__paseoWatchSetPrimaryLoading = setPrimaryLoadingActive;
+} catch {
+  // Ignore non-writable global environments.
 }

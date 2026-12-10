@@ -46,7 +46,14 @@ import {
   type WatchDecisionAnswerPayload,
 } from "./WatchDecisionCard";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
-import { isActiveDecisionStatus, requestLocateBotMessage } from "./watchCollabBus";
+import {
+  getPrimaryLoadingVersion,
+  hasOtherPrimaryLoading,
+  isActiveDecisionStatus,
+  requestLocateBotMessage,
+  setPrimaryLoadingActive,
+  subscribePrimaryLoading,
+} from "./watchCollabBus";
 import { useWatchStore } from "./useWatchStore";
 import {
   type ActiveTurnBehavior,
@@ -57,7 +64,7 @@ import {
   filterWatchEvents,
   formatWatchSubscriptionNotice,
 } from "./watchTypes";
-import { prefersReducedMotion, scheduleWebFrame } from "./watchMotion";
+import { prefersReducedMotion } from "./watchMotion";
 import {
   bindWebPasteFiles,
   disableWebScrollAnchoring,
@@ -110,7 +117,6 @@ export function WatchQueuePanel({
     state,
     decisions = [],
     isLoading,
-    isFetching,
     loadError,
     subscription,
     refetch,
@@ -125,6 +131,14 @@ export function WatchQueuePanel({
     answerDecisionMutation,
     dismissDecisionMutation,
   } = useWatchStore(host.id);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const primaryLoadingOwnerId = dockMode ? "watch-queue-dock" : "watch-queue";
+  useSyncExternalStore(
+    subscribePrimaryLoading,
+    getPrimaryLoadingVersion,
+    getPrimaryLoadingVersion,
+  );
+  const otherPrimaryLoading = hasOtherPrimaryLoading(primaryLoadingOwnerId);
 
   const [filter, setFilter] = useState<EventFilterKey>("pending");
   const [hostFilter, setHostFilter] = useState<string>("all");
@@ -133,8 +147,6 @@ export function WatchQueuePanel({
   const [closingDropdown, setClosingDropdown] = useState<"status" | "host" | null>(null);
   const dropdownCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
-  const [inlineMountedEventId, setInlineMountedEventId] = useState<string | null>(null);
-  const [inlinePanelOpen, setInlinePanelOpen] = useState(false);
   const [inlineDraft, setInlineDraft] = useState("");
   const [inlineAttachments, setInlineAttachments] = useState<PickedReplyAttachment[]>([]);
   const [inlineBehavior, setInlineBehavior] = useState<ActiveTurnBehavior>("steer");
@@ -187,33 +199,22 @@ export function WatchQueuePanel({
   useEffect(() => {
     return () => {
       if (dropdownCloseTimerRef.current) clearTimeout(dropdownCloseTimerRef.current);
+      setPrimaryLoadingActive(primaryLoadingOwnerId, false);
     };
-  }, []);
+  }, [primaryLoadingOwnerId]);
 
-  // Smooth height + opacity reveal/collapse for inline event reply composer.
+  const showInitialBodyLoading = isLoading && !state && !otherPrimaryLoading;
   useEffect(() => {
-    const reduced = Platform.OS !== "web" || prefersReducedMotion();
-    if (inlineReplyEventId) {
-      setInlineMountedEventId(inlineReplyEventId);
-      if (reduced) {
-        setInlinePanelOpen(true);
-        return;
-      }
-      setInlinePanelOpen(false);
-      return scheduleWebFrame(() => {
-        setInlinePanelOpen(true);
-      });
-    }
-    setInlinePanelOpen(false);
-    if (reduced) {
-      setInlineMountedEventId(null);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setInlineMountedEventId(null);
-    }, 190);
-    return () => clearTimeout(timer);
-  }, [inlineReplyEventId]);
+    setPrimaryLoadingActive(primaryLoadingOwnerId, showInitialBodyLoading);
+  }, [primaryLoadingOwnerId, showInitialBodyLoading]);
+
+  const handleManualRefresh = useCallback(() => {
+    if (manualRefreshing) return;
+    setManualRefreshing(true);
+    void Promise.resolve(refetch()).finally(() => {
+      setManualRefreshing(false);
+    });
+  }, [manualRefreshing, refetch]);
   const scrollRef = useRef<unknown>(null);
   const inlineBoxRef = useRef<unknown>(null);
   const inlineInputRef = useRef<unknown>(null);
@@ -472,47 +473,96 @@ export function WatchQueuePanel({
     [hostScopedEvents],
   );
 
-  // Smooth in-place exit convergence for dismissed/resolved decisions & handled events in the same view scope.
+  // One-shot enter (for genuinely newly arriving IDs only) & smooth in-place exit convergence
+  // so existing cards stay 100% DOM-stable across polls/refreshes with zero animation replay or flicker.
   const queueScopeSig = `${host.id}|${filter}|${hostFilter}`;
-  const prevDecisionsRef = useRef<{ scope: string; items: WatchDecisionRecord[] }>({
+  const prevDecisionsRef = useRef<{ scope: string; items: WatchDecisionRecord[]; seeded: boolean }>({
     scope: queueScopeSig,
     items: [],
+    seeded: false,
   });
   const [exitingDecisions, setExitingDecisions] = useState<
     Array<{ item: WatchDecisionRecord; index: number }>
   >([]);
+  const [enteringDecisionIds, setEnteringDecisionIds] = useState<Set<string>>(() => new Set());
   const decisionExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const decisionEnterTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  const prevEventsRef = useRef<{ scope: string; items: WatchEventItem[] }>({
+  const prevEventsRef = useRef<{ scope: string; items: WatchEventItem[]; seeded: boolean }>({
     scope: queueScopeSig,
     items: [],
+    seeded: false,
   });
   const [exitingEvents, setExitingEvents] = useState<
     Array<{ item: WatchEventItem; index: number }>
   >([]);
+  const [enteringEventIds, setEnteringEventIds] = useState<Set<string>>(() => new Set());
   const eventExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const eventEnterTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => {
     const decisionTimers = decisionExitTimersRef.current;
+    const decisionEnterTimers = decisionEnterTimersRef.current;
     const eventTimers = eventExitTimersRef.current;
+    const eventEnterTimers = eventEnterTimersRef.current;
     return () => {
       for (const t of decisionTimers.values()) clearTimeout(t);
       decisionTimers.clear();
+      for (const t of decisionEnterTimers.values()) clearTimeout(t);
+      decisionEnterTimers.clear();
       for (const t of eventTimers.values()) clearTimeout(t);
       eventTimers.clear();
+      for (const t of eventEnterTimers.values()) clearTimeout(t);
+      eventEnterTimers.clear();
     };
   }, []);
 
   useEffect(() => {
     const prev = prevDecisionsRef.current;
-    prevDecisionsRef.current = { scope: queueScopeSig, items: visibleDecisions };
-    if (prev.scope !== queueScopeSig || Platform.OS !== "web" || prefersReducedMotion()) {
+    const scopeChanged = prev.scope !== queueScopeSig;
+    const wasSeeded = !scopeChanged && prev.seeded;
+    const nowSeeded = wasSeeded || visibleDecisions.length > 0;
+    prevDecisionsRef.current = { scope: queueScopeSig, items: visibleDecisions, seeded: nowSeeded };
+
+    if (scopeChanged || Platform.OS !== "web" || prefersReducedMotion()) {
       for (const t of decisionExitTimersRef.current.values()) clearTimeout(t);
       decisionExitTimersRef.current.clear();
+      for (const t of decisionEnterTimersRef.current.values()) clearTimeout(t);
+      decisionEnterTimersRef.current.clear();
       setExitingDecisions([]);
+      setEnteringDecisionIds((cur) => (cur.size === 0 ? cur : new Set()));
       return;
     }
+
+    const prevIds = new Set(prev.items.map((d) => d.id));
     const currentIds = new Set(visibleDecisions.map((d) => d.id));
+
+    if (wasSeeded) {
+      const newlyArrived = visibleDecisions.filter(
+        (d) => !prevIds.has(d.id) && !decisionEnterTimersRef.current.has(d.id),
+      );
+      if (newlyArrived.length > 0) {
+        setEnteringDecisionIds((cur) => {
+          const next = new Set(cur);
+          for (const d of newlyArrived) next.add(d.id);
+          return next;
+        });
+        for (const d of newlyArrived) {
+          const id = d.id;
+          const timer = setTimeout(() => {
+            decisionEnterTimersRef.current.delete(id);
+            setEnteringDecisionIds((cur) => {
+              if (!cur.has(id)) return cur;
+              const next = new Set(cur);
+              next.delete(id);
+              return next;
+            });
+          }, 220);
+          decisionEnterTimersRef.current.set(id, timer);
+        }
+      }
+    }
+
     setExitingDecisions((cur) => {
       const kept = cur.filter((entry) => !currentIds.has(entry.item.id));
       for (const entry of cur) {
@@ -542,14 +592,50 @@ export function WatchQueuePanel({
 
   useEffect(() => {
     const prev = prevEventsRef.current;
-    prevEventsRef.current = { scope: queueScopeSig, items: visibleEvents };
-    if (prev.scope !== queueScopeSig || Platform.OS !== "web" || prefersReducedMotion()) {
+    const scopeChanged = prev.scope !== queueScopeSig;
+    const wasSeeded = !scopeChanged && prev.seeded;
+    const nowSeeded = wasSeeded || visibleEvents.length > 0;
+    prevEventsRef.current = { scope: queueScopeSig, items: visibleEvents, seeded: nowSeeded };
+
+    if (scopeChanged || Platform.OS !== "web" || prefersReducedMotion()) {
       for (const t of eventExitTimersRef.current.values()) clearTimeout(t);
       eventExitTimersRef.current.clear();
+      for (const t of eventEnterTimersRef.current.values()) clearTimeout(t);
+      eventEnterTimersRef.current.clear();
       setExitingEvents([]);
+      setEnteringEventIds((cur) => (cur.size === 0 ? cur : new Set()));
       return;
     }
+
+    const prevIds = new Set(prev.items.map((e) => e.id));
     const currentIds = new Set(visibleEvents.map((e) => e.id));
+
+    if (wasSeeded) {
+      const newlyArrived = visibleEvents.filter(
+        (e) => !prevIds.has(e.id) && !eventEnterTimersRef.current.has(e.id),
+      );
+      if (newlyArrived.length > 0) {
+        setEnteringEventIds((cur) => {
+          const next = new Set(cur);
+          for (const e of newlyArrived) next.add(e.id);
+          return next;
+        });
+        for (const e of newlyArrived) {
+          const id = e.id;
+          const timer = setTimeout(() => {
+            eventEnterTimersRef.current.delete(id);
+            setEnteringEventIds((cur) => {
+              if (!cur.has(id)) return cur;
+              const next = new Set(cur);
+              next.delete(id);
+              return next;
+            });
+          }, 220);
+          eventEnterTimersRef.current.set(id, timer);
+        }
+      }
+    }
+
     setExitingEvents((cur) => {
       const kept = cur.filter((entry) => !currentIds.has(entry.item.id));
       for (const entry of cur) {
@@ -1060,11 +1146,9 @@ export function WatchQueuePanel({
         icon="RefreshCw"
         size={toolbarIconSize}
         tooltip="刷新待关注队列"
-        disabled={isFetching}
-        loading={isFetching}
-        onPress={() => {
-          void refetch();
-        }}
+        disabled={manualRefreshing || (isLoading && !state)}
+        loading={manualRefreshing && Boolean(state) && !clearHandledMutation.isPending && !otherPrimaryLoading}
+        onPress={handleManualRefresh}
       />
     </View>
   );
@@ -1285,8 +1369,7 @@ export function WatchQueuePanel({
             style={styles.dropdownBackdrop}
           />
           <View
-            testID="pw-queue-dropdown-menu"
-            {...(Platform.OS === "web" && isClosing ? ({ "data-pw-closing": "1" } as Record<string, unknown>) : {})}
+            testID={isClosing ? "pw-queue-dropdown-menu-closing" : "pw-queue-dropdown-menu"}
             style={[
               styles.dropdownMenu,
               {
@@ -1499,7 +1582,9 @@ export function WatchQueuePanel({
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
       >
-        {isLoading && !state ? <Loading /> : loadError && !state ? (
+        {isLoading && !state ? (
+          showInitialBodyLoading ? <Loading /> : null
+        ) : loadError && !state ? (
           <View style={styles.emptyState}>
             <Icon name="AlertTriangle" size={20} color={theme.colors.statusDanger} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
@@ -1573,32 +1658,44 @@ export function WatchQueuePanel({
                     },
                   ]}
                 >
-                  {renderedDecisions.map(({ item: decision, exiting }) => (
-                    <WatchDecisionCard
-                      key={decision.id}
-                      decision={decision}
-                      hostId={host.id}
-                      hostLabel={
-                        decision.serverId && decision.serverId !== localServerId
-                          ? hostLabelMap.get(decision.serverId) ?? decision.serverId
-                          : null
-                      }
-                      theme={theme}
-                      compact={layout.compact}
-                      exiting={exiting}
-                      onAnswer={handleAnswerDecision}
-                      onDismiss={handleDismissDecision}
-                      onLocateSource={handleLocateDecisionSource}
-                    />
-                  ))}
+                  {renderedDecisions.map(({ item: decision, exiting }) => {
+                    const slotTestId = exiting
+                      ? "pw-card-slot-exiting"
+                      : enteringDecisionIds.has(decision.id)
+                        ? "pw-card-slot-entering"
+                        : "pw-card-slot";
+                    return (
+                      <View key={decision.id} testID={slotTestId}>
+                        <WatchDecisionCard
+                          decision={decision}
+                          hostId={host.id}
+                          hostLabel={
+                            decision.serverId && decision.serverId !== localServerId
+                              ? hostLabelMap.get(decision.serverId) ?? decision.serverId
+                              : null
+                          }
+                          theme={theme}
+                          compact={layout.compact}
+                          exiting={exiting}
+                          onAnswer={handleAnswerDecision}
+                          onDismiss={handleDismissDecision}
+                          onLocateSource={handleLocateDecisionSource}
+                        />
+                      </View>
+                    );
+                  })}
                 </View>
               </View>
             ) : null}
             {renderedEvents.map(({ item: event, exiting }) => {
               const replyOpen = !exiting && inlineReplyEventId === event.id;
-              const replyMounted = !exiting && inlineMountedEventId === event.id;
+              const slotTestId = exiting
+                ? "pw-card-slot-exiting"
+                : enteringEventIds.has(event.id)
+                  ? "pw-card-slot-entering"
+                  : "pw-card-slot";
               return (
-                <View key={event.id}>
+                <View key={event.id} testID={slotTestId}>
                   <EventCard
                     event={event}
                     defaultHostLabel={state?.localHostLabel ?? null}
@@ -1619,12 +1716,9 @@ export function WatchQueuePanel({
                     onOpenAgent={canOpenAgent ? handleOpenAgent : undefined}
                   />
 
-                {replyMounted ? (
+                {replyOpen ? (
                   <View
                     testID="pw-inline-reply-panel"
-                    {...(Platform.OS === "web"
-                      ? ({ "data-open": replyOpen && inlinePanelOpen ? "1" : "0" } as Record<string, unknown>)
-                      : {})}
                     style={styles.inlinePanelOuter}
                   >
                   <View testID="pw-inline-reply-panel-inner" style={styles.inlinePanelInner}>

@@ -81,10 +81,17 @@ const RN_SHIM = `
       if (onBlur) extra.onBlur = onBlur;
       if (onChangeText) extra.onChange = (e) => onChangeText(e.target.value);
       if (editable === false) extra.disabled = true;
+      const safeProps = {};
+      for (const [k, v] of Object.entries(props)) {
+        // Mirror real react-native-web: strip arbitrary data-* attributes on RN primitives
+        // (real RNW only maps testID -> data-testid, aria-*, role, and standard DOM props).
+        if (k.startsWith("data-")) continue;
+        safeProps[k] = v;
+      }
       return React.createElement(
         tag,
         {
-          ...props,
+          ...safeProps,
           ...extra,
           ref,
           "data-testid": testID,
@@ -111,7 +118,7 @@ const RN_SHIM = `
   export const Image = makeNode("img");
   export const TextInput = makeNode("textarea");
   export const Modal = () => null;
-  export const ActivityIndicator = ({ color }) => React.createElement("span", { style: { display: "inline-block", width: 12, height: 12, border: "2px solid " + (color || "currentColor"), borderTopColor: "transparent", borderRadius: "50%" } });
+  export const ActivityIndicator = ({ color }) => React.createElement("span", { role: "progressbar", "data-pw-spinner": "1", style: { display: "inline-block", width: 12, height: 12, border: "2px solid " + (color || "currentColor"), borderTopColor: "transparent", borderRadius: "50%" } });
 `;
 
 const PASEO_SHIM = `
@@ -4840,7 +4847,7 @@ async function bundleResponsiveQueuePolishApp() {
       {
         id: "dec-opt-1", title: "前端合入策略拍板", prompt: "动效打磨与等宽按钮改造已完成自测，请拍板发布节奏：",
         workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", projectKey: PROJ_A,
-        sourceMessageId: "msg-bot-1", status: "open", createdAt: nowIso,
+        sourceMessageId: "msg-bot-1", status: "open", createdAt: new Date(Date.now() + 60_000).toISOString(),
         options: [
           { id: "opt-a", label: "A · 实拍复核后直接合入", recommended: true },
           { id: "opt-b", label: "B · 本机热重载试用半天再合入" },
@@ -5064,24 +5071,29 @@ test(
         assert.ok(Math.abs(sq.w - sq.h) <= 1, `${label}: icon button lost square geometry (${sq.w}x${sq.h})`);
       }
 
-      // 2. Click "输入回复" -> verify smooth panel open + identical horizontal span + strictly equal-width [收起] & [发送拍板]
+      // 2. Click "输入回复" -> verify fail-open panel immediately visible (height > 0, auto-focused) + identical horizontal span + strictly equal-width [收起] & [发送拍板]
       const firstDecision = page.locator('[data-testid="pw-decision-card"]').first();
       await firstDecision.locator('[data-testid="pw-decision-expand-reply"]').click();
-      await firstDecision.locator('[data-testid="pw-decision-reply-panel"][data-open="1"]').waitFor();
+      await firstDecision.locator('[data-testid="pw-decision-reply-panel"]').waitFor();
       await page.waitForTimeout(240);
 
       const afterExpand = await page.evaluate(() => {
         const card = document.querySelector('[data-testid="pw-decision-card"]');
         const panel = card.querySelector('[data-testid="pw-decision-reply-panel"]');
+        const input = card.querySelector('[data-testid="pw-decision-reply-input"]');
         const collapseBtn = card.querySelector('[data-testid="pw-decision-collapse-reply"]');
         const sendBtn = card.querySelector('[data-testid="pw-decision-send-btn"]');
+        const pRect = panel.getBoundingClientRect();
+        const iRect = input.getBoundingClientRect();
         const cRect = collapseBtn.getBoundingClientRect();
         const sRect = sendBtn.getBoundingClientRect();
         const pStyle = getComputedStyle(panel);
         return {
           panelDisplay: pStyle.display,
           panelOpacity: pStyle.opacity,
-          panelTransition: pStyle.transitionProperty,
+          panelHeight: pRect.height,
+          inputHeight: iRect.height,
+          inputFocused: document.activeElement === input,
           collapseLeft: cRect.left,
           collapseRight: cRect.right,
           collapseWidth: cRect.width,
@@ -5093,20 +5105,24 @@ test(
         };
       });
 
-      assert.equal(afterExpand.panelDisplay, "grid", `${label}: decision reply panel must use grid reveal`);
+      assert.equal(afterExpand.panelDisplay, "flex", `${label}: decision reply panel must render as visible flex`);
       assert.equal(afterExpand.panelOpacity, "1", `${label}: decision reply panel did not fade in to opacity 1`);
+      assert.ok(afterExpand.panelHeight >= 80, `${label}: decision reply panel collapsed (height=${afterExpand.panelHeight})`);
+      assert.ok(afterExpand.inputHeight >= 40, `${label}: decision reply input collapsed (height=${afterExpand.inputHeight})`);
+      assert.equal(afterExpand.inputFocused, true, `${label}: decision reply input must auto-focus on expand`);
       assert.ok(Math.abs(afterExpand.collapseLeft - beforeExpand.toggleLeft) <= 1.5, `${label}: expanded action row left edge jumped (${beforeExpand.toggleLeft} -> ${afterExpand.collapseLeft})`);
       assert.ok(Math.abs(afterExpand.sendRight - beforeExpand.toggleRight) <= 1.5, `${label}: expanded action row right edge jumped (${beforeExpand.toggleRight} -> ${afterExpand.sendRight})`);
       assertEqualWidthRow(`${label} decision expanded actions`, [afterExpand.collapseWidth, afterExpand.sendWidth], 2);
       assert.equal(afterExpand.collapseHeight, 30);
       assert.equal(afterExpand.sendHeight, 30);
 
-      // 3. Click event card "回复" -> verify smooth inline reply panel + equal-width behavior chips & [取消]/[发送] row
+      // 3. Click event card "回复" -> verify visible inline reply panel (height > 0) + equal-width behavior chips & [取消]/[发送] row
       await page.locator('[data-testid="pw-event-card"]').first().getByRole("button", { name: /^直接回复/ }).click();
-      await page.waitForSelector('[data-testid="pw-inline-reply-panel"][data-open="1"]');
+      await page.waitForSelector('[data-testid="pw-inline-reply-panel"]');
       await page.waitForTimeout(240);
 
       const inlineMetrics = await page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="pw-inline-reply-panel"]');
         const box = document.querySelector('[data-testid="pw-inline-reply-box"]');
         const behaviors = box.querySelector('[data-testid="pw-inline-reply-behaviors"]');
         const actions = box.querySelector('[data-testid="pw-inline-reply-actions"]');
@@ -5115,6 +5131,8 @@ test(
         const actionBtns = [...actions.querySelectorAll("button")];
         const aRect = actions.getBoundingClientRect();
         return {
+          panelHeight: panel.getBoundingClientRect().height,
+          panelOpacity: getComputedStyle(panel).opacity,
           attachRect: attachBtn ? attachBtn.getBoundingClientRect() : null,
           chipWidths: chipBtns.map((b) => b.getBoundingClientRect().width),
           actionWidths: actionBtns.map((b) => b.getBoundingClientRect().width),
@@ -5123,6 +5141,8 @@ test(
           overflow: document.documentElement.scrollWidth > window.innerWidth,
         };
       });
+      assert.ok(inlineMetrics.panelHeight >= 80, `${label}: inline reply panel collapsed (height=${inlineMetrics.panelHeight})`);
+      assert.equal(inlineMetrics.panelOpacity, "1", `${label}: inline reply panel opacity not 1`);
       assert.equal(inlineMetrics.overflow, false, `${label}: inline reply caused overflow`);
       if (inlineMetrics.attachRect) {
         assert.ok(Math.abs(inlineMetrics.attachRect.width - inlineMetrics.attachRect.height) <= 1, `${label}: attach icon lost square shape`);
@@ -5149,7 +5169,7 @@ test(
       assert.ok(restoredToggle && Math.abs(restoredToggle.x - beforeExpand.toggleLeft) <= 1.5 && Math.abs(restoredToggle.width - beforeExpand.toggleWidth) <= 1.5, `${label}: restored toggle geometry drifted`);
       // Re-expand for visual inspection screenshots
       await firstDecision.locator('[data-testid="pw-decision-expand-reply"]').click();
-      await firstDecision.locator('[data-testid="pw-decision-reply-panel"][data-open="1"]').waitFor();
+      await firstDecision.locator('[data-testid="pw-decision-reply-panel"]').waitFor();
       await page.waitForTimeout(230);
     };
 
@@ -5214,10 +5234,10 @@ test(
       await page.waitForSelector('#paseo-watch-project-dropdown');
       const reducedAnim = await page.evaluate(() => ({
         menuAnim: getComputedStyle(document.getElementById("paseo-watch-project-dropdown")).animationName,
-        panelTrans: getComputedStyle(document.querySelector('[data-testid="pw-decision-reply-panel"]')).transitionProperty,
+        panelAnim: getComputedStyle(document.querySelector('[data-testid="pw-decision-reply-panel"]')).animationName,
       }));
       assert.equal(reducedAnim.menuAnim, "none", "prefers-reduced-motion must disable dropdown animation");
-      assert.equal(reducedAnim.panelTrans, "none", "prefers-reduced-motion must disable reply panel transition");
+      assert.equal(reducedAnim.panelAnim, "none", "prefers-reduced-motion must disable reply panel animation");
       await page.keyboard.press("Escape");
       await ctx.close();
     }
@@ -5270,5 +5290,620 @@ test(
     }
 
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
+  },
+);
+
+async function bundleRealDeviceThreeBugsApp() {
+  const entry = `
+    import React, { useState, useEffect } from "react";
+    import { createRoot } from "react-dom/client";
+    import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+    import { WatchQueuePanel } from "./client/WatchQueuePanel";
+    import { DispatchPoolEditor } from "./client/DispatchPoolEditor";
+    import { mountWebTopTabs, updateWebTopTabsTheme, ensureWatchCardStyles } from "./client/web";
+
+    const DARK = {
+      surface0: "#121518", surface1: "#181C20", surface2: "#252B33", border: "#2E353F",
+      foreground: "#EDF0F5", foregroundMuted: "#949EAE", accent: "#916DB0", accentForeground: "#FFFFFF",
+      statusSuccess: "#4ADE80", statusWarning: "#F59E0B", statusDanger: "#F87171",
+    };
+
+    const PROJ_A = JSON.stringify([null, "wks_paseo_watch"]);
+    const nowIso = new Date().toISOString();
+
+    let seqCounter = 20;
+    const decisions = [
+      {
+        id: "dec-stable-1",
+        title: "稳定常驻拍板测试",
+        prompt: "点击输入回复必须立刻展开、自动聚焦并允许打字发送；连续 10 次轮询刷新绝不闪烁卸载。",
+        workspaceId: "wks_paseo_watch",
+        workspaceName: "paseo-watch",
+        projectKey: PROJ_A,
+        sourceMessageId: "msg-bot-1",
+        status: "open",
+        createdAt: "2026-12-10T10:00:00.000Z",
+        options: [
+          { id: "opt-a", label: "A · 立即推进", recommended: true },
+          { id: "opt-b", label: "B · 延后复查" },
+        ],
+      },
+      {
+        id: "dec-resolving-1",
+        title: "确认中单转圈校验",
+        prompt: "仅徽章处显示唯一转圈，已选选项不再叠加第二个转圈。",
+        workspaceId: "wks_paseo_watch",
+        workspaceName: "paseo-watch",
+        projectKey: PROJ_A,
+        sourceMessageId: "msg-bot-1",
+        status: "resolving",
+        createdAt: "2026-12-10T09:59:00.000Z",
+        answerIntent: {
+          botId: "bot-1",
+          messageId: "m-int-1",
+          optionId: "opt-r1",
+          text: "已确认方案 A",
+          quoteRef: { refId: "msg-bot-1", role: "assistant", kind: "decision", decisionId: "dec-resolving-1", snippet: "确认中单转圈校验" },
+        },
+        options: [
+          { id: "opt-r1", label: "方案 A", recommended: true },
+          { id: "opt-r2", label: "方案 B" },
+        ],
+      },
+    ];
+
+    const projects = [
+      { projectKey: PROJ_A, workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", lastActivityAt: nowIso, pendingCount: 1, openDecisions: 2 },
+    ];
+
+    const projectItems = [
+      {
+        messageId: "msg-bot-1",
+        watchBotId: "bot-1",
+        role: "assistant",
+        projectKeys: [PROJ_A],
+        snippetPreview: "项目汇报正常就绪。",
+        text: "项目汇报正常就绪。",
+        createdAt: nowIso,
+      },
+    ];
+
+    const makeState = () => ({
+      latestSeq: ++seqCounter,
+      unreadCount: 1,
+      localHostLabel: "THEBLUETREE",
+      counts: {
+        running: 1, question: 0, permission: 0, failed: 0, completed: 1, totalActive: 1,
+        openDecisions: decisions.filter((d) => d.status === "open" || d.status === "resolving").length,
+        countsRevision: seqCounter,
+        hosts: [
+          { serverId: "local", hostLabel: "THEBLUETREE", running: 1, question: 0, permission: 0, failed: 0, completed: 1, totalActive: 1, authoritative: true },
+        ],
+      },
+      events: [
+        {
+          id: "evt-1", seq: seqCounter, createdAt: nowIso, category: "completed",
+          serverId: null, hostLabel: "THEBLUETREE", agentId: "ag-1", agentTitle: "真机回归测试",
+          workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", provider: "codex",
+          summary: "校验回复框展开、零闪烁与唯一 Loading。", handled: false,
+        },
+      ],
+      botMessages: [],
+      botStatus: { running: false, botAgentId: "bot-1", botWorkspaceId: "bot", provider: "codex", model: "gpt-5", modeId: "full-access", thinkingOptionId: null, error: null },
+      activeAgents: [],
+      providers: [],
+      memories: [],
+    });
+
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const harness = {
+      toasts: [],
+      rpcCalls: [],
+      answeredPayloads: [],
+      streamCb: null,
+      holdStateGate: null,
+      holdProjectGate: null,
+      staleProjectOverride: null,
+      holdNextState() { harness.holdStateGate = deferred(); },
+      releaseState() { harness.holdStateGate?.resolve(); harness.holdStateGate = null; },
+      holdNextProject() { harness.holdProjectGate = deferred(); },
+      releaseProject() { harness.holdProjectGate?.resolve(); harness.holdProjectGate = null; },
+      triggerBackgroundRefresh() {
+        void qc.invalidateQueries({ queryKey: ["paseo-watch", "state", "local", "full"] });
+        void qc.invalidateQueries({ queryKey: ["paseo-watch", "project-meta", "local"] });
+      },
+      pushLiveDecision(dec) {
+        const idx = decisions.findIndex((d) => d.id === dec.id);
+        if (idx >= 0) decisions[idx] = dec;
+        else decisions.push(dec);
+        harness.streamCb?.({ type: "decision_updated", seq: ++seqCounter, decision: dec });
+      },
+      async invokeRpc(name, input) {
+        harness.rpcCalls.push({ name, input });
+        if (name === "watch.get-state") {
+          if (harness.holdStateGate) await harness.holdStateGate.promise;
+          return makeState();
+        }
+        if (name === "watch.get-project-thread") {
+          const override = harness.staleProjectOverride;
+          harness.staleProjectOverride = null;
+          if (harness.holdProjectGate) await harness.holdProjectGate.promise;
+          const decs = override
+            ? override
+            : decisions.filter((d) => d.status === "open" || d.status === "resolving");
+          return {
+            ok: true,
+            watchBotId: "bot-1",
+            projects,
+            decisions: decs.map((d) => ({ ...d })),
+            items: input?.projectKey ? projectItems : [],
+            totalCount: input?.projectKey ? projectItems.length : 0,
+            hasMore: false,
+          };
+        }
+        if (name === "watch.answer-decision") {
+          harness.answeredPayloads.push(input);
+          const target = decisions.find((d) => d.id === input.decisionId);
+          if (target) target.status = "resolved";
+          return { ok: true, decision: target ? { ...target } : undefined };
+        }
+        return { ok: true };
+      },
+    };
+    window.__harness = harness;
+    // Hold initial cold load so the test can measure exact cold-load loading indicator count before releasing!
+    harness.holdNextState();
+    harness.holdNextProject();
+
+    function App() {
+      const [activeProject, setActiveProject] = useState(null);
+      const [showPoolLoading, setShowPoolLoading] = useState(false);
+      useEffect(() => {
+        ensureWatchCardStyles();
+        updateWebTopTabsTheme(DARK);
+        window.__setShowPoolLoading = setShowPoolLoading;
+        const ctrl = mountWebTopTabs({
+          supportsSplit: true,
+          onSelectBot() {},
+          onSelectQueue() {},
+          onOpenSettings() {},
+          onSelectProject(k) { setActiveProject(k); },
+          onLoadProjectThread: (input) => harness.invokeRpc("watch.get-project-thread", input),
+        });
+        ctrl.update({
+          serverId: "local",
+          hostLabel: "THEBLUETREE",
+          botWorkspaceId: "bot",
+          unreadCount: 1,
+          openDecisions: 2,
+          projects,
+          activeProjectKey: activeProject,
+        });
+        window.__webTopTabs = ctrl;
+        return () => ctrl.destroy();
+      }, []);
+      useEffect(() => {
+        window.__webTopTabs?.update({ activeProjectKey: activeProject, projects });
+      }, [activeProject]);
+
+      const theme = { colors: DARK };
+      const host = { id: "local", label: "THEBLUETREE" };
+      const layout = { compact: false, platform: "web" };
+      return React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(
+          "div",
+          { style: { display: "flex", height: "100vh", width: "100vw", background: DARK.surface0, color: DARK.foreground } },
+          React.createElement(
+            "div",
+            { "data-testid": "workspace-pane-main", style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column" } },
+            React.createElement(
+              "header",
+              { "data-testid": "composer-dock-header" },
+              React.createElement(
+                "div",
+                { style: { height: 36, display: "flex", alignItems: "center", padding: "0 12px", borderBottom: "1px solid " + DARK.border, background: DARK.surface1 } },
+                React.createElement("button", { "data-testid": "menu-button", type: "button" }, "≡"),
+                React.createElement("span", { "data-testid": "plugin-surface-title" }, "观星台"),
+              ),
+            ),
+            React.createElement(
+              "div",
+              { style: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column" } },
+              React.createElement(
+                "div",
+                { "data-testid": "agent-chat-scroll", style: { flex: 1, overflowY: "auto", padding: 14 } },
+                React.createElement("div", { "data-message-id": "msg-bot-1" }, "项目汇报正常就绪。"),
+              ),
+              React.createElement("div", { "data-testid": "message-input-root", style: { height: 48, borderTop: "1px solid " + DARK.border } }),
+            ),
+            showPoolLoading
+              ? React.createElement(
+                  "div",
+                  { id: "pool-loading-probe", style: { padding: 10, borderTop: "1px solid " + DARK.border } },
+                  React.createElement(DispatchPoolEditor, {
+                    theme, compact: false, defaultExpanded: true,
+                    pool: [{ provider: "codex" }], savedPool: [{ provider: "codex" }],
+                    providers: [], loadingCatalog: true, catalogError: null,
+                    saving: false, saveError: null, savedFeedback: null,
+                    catalogServerId: null,
+                    onRefreshCatalog() {}, onChangePool() {}, onSave() {}, onDiscard() {},
+                  }),
+                )
+              : null,
+          ),
+          React.createElement(
+            "div",
+            { style: { width: 420, borderLeft: "1px solid " + DARK.border, display: "flex", flexDirection: "column", minHeight: 0 } },
+            React.createElement(WatchQueuePanel, {
+              theme, host, layout, params: {}, dockMode: true,
+              navigation: { openAgent() {} },
+              onOpenSettings() {},
+            }),
+          ),
+        ),
+      );
+    }
+
+    createRoot(document.getElementById("root")).render(React.createElement(App));
+  `;
+  return bundleEntry(entry);
+}
+
+test(
+  "real-device regression: RNW reply expand & submit, zero decision card flicker across 12 rapid refreshes + stale RPC race, and strict <=1 simultaneous loading indicator",
+  { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
+  async (t) => {
+    let server, browserServer, browser, browserProfile;
+    const ownedPids = new Set();
+    const ports = [];
+    const captureTree = async () => {
+      if (!browserServer) return;
+      ownedPids.add(browserServer.process().pid);
+      const ps = await processTree();
+      for (let old = -1; old !== ownedPids.size; ) {
+        old = ownedPids.size;
+        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+      }
+    };
+    t.after(async () => {
+      const cleanupErrors = [];
+      const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+      await clean(captureTree);
+      await clean(() => browser?.close());
+      await clean(() => browserServer?.close());
+      await clean(async () => {
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        }
+      });
+      for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
+      await clean(async () => {
+        // Give Windows a brief settle window to reap browser child processes cleanly.
+        for (let i = 0; i < 6; i++) {
+          const alive = (await processTree()).filter((p) => ownedPids.has(p.ProcessId));
+          if (alive.length === 0) return;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []);
+      });
+      assert.deepEqual(cleanupErrors, []);
+    });
+
+    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+    browserProfile = browserServer
+      .process()
+      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+    browser = await chromium.connect(browserServer.wsEndpoint());
+    await captureTree();
+
+    const bundle = await bundleRealDeviceThreeBugsApp();
+    const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <style>*{box-sizing:border-box}html,body{margin:0;height:100%;background:#121518;color:#EDF0F5;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}</style>
+      <body><div id="root"></div><script src="/three-bugs.js"></script></body>`;
+
+    server = createServer((req, res) => {
+      if (req.url === "/three-bugs.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(bundle);
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const httpPort = server.address().port;
+    ports.push(httpPort);
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await ctx.newPage();
+    const pageErrors = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+    page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+
+    const countVisibleLoadingIndicators = async (rootSelector = "body") =>
+      page.evaluate((sel) => {
+        const root = document.querySelector(sel) || document.body;
+        const isVisible = (el) => {
+          if (!el || !el.isConnected) return false;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const found = [];
+        for (const el of root.querySelectorAll('[data-testid="paseo-loading"], [role="progressbar"], [data-testid="paseo-watch-project-loading"]')) {
+          if (isVisible(el)) found.push(el.getAttribute("data-testid") || el.getAttribute("role") || el.tagName);
+        }
+        // Also flag any duplicate header/banner loading text (like "加载项目汇报…" / "刷新中…")
+        for (const el of root.querySelectorAll(".pw-pt-meta")) {
+          if (isVisible(el) && /(加载|载入|刷新中)/.test(el.textContent || "")) {
+            found.push(`meta:${(el.textContent || "").trim()}`);
+          }
+        }
+        return found;
+      }, rootSelector);
+
+    await page.goto(`http://127.0.0.1:${httpPort}/h/local/workspace/bot`);
+    await page.waitForSelector('[data-testid="paseo-loading"]');
+    await page.waitForTimeout(60);
+
+    // === BUG 3 Check A: Cold initial load must show AT MOST 1 visible loading indicator (NOT body + refresh spinner!) ===
+    const coldLoadings = await countVisibleLoadingIndicators();
+    assert.equal(coldLoadings.length, 1, `Bug 3 cold load: expected exactly 1 loading indicator, got ${JSON.stringify(coldLoadings)}`);
+
+    // Release initial load
+    await page.evaluate(() => {
+      window.__harness.releaseState();
+      window.__harness.releaseProject();
+    });
+    await page.waitForSelector('[data-testid="pw-decision-card"]');
+    await page.waitForTimeout(260);
+
+    // === BUG 3 Check B: isResolving decision card must show AT MOST 1 spinner inside itself (badge only, NOT option button!) ===
+    const resolvingCardSpinners = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll('[data-testid="pw-decision-card"]')];
+      const resolving = cards.find((c) => c.querySelector('[data-testid="pw-decision-resolving-badge"]'));
+      return resolving ? resolving.querySelectorAll('[role="progressbar"]').length : -1;
+    });
+    assert.equal(resolvingCardSpinners, 1, `Bug 3 resolving card: expected 1 spinner, got ${resolvingCardSpinners}`);
+
+    // === BUG 3 Check C: Background polling refresh must show 0 spinners (NEVER spin RefreshCw on background refetch!) ===
+    await page.evaluate(() => {
+      window.__harness.holdNextState();
+      window.__harness.holdNextProject();
+      window.__harness.triggerBackgroundRefresh();
+    });
+    await page.waitForTimeout(80);
+    const bgDockLoadings = await countVisibleLoadingIndicators('[data-testid="paseo-watch-queue-dock"]');
+    // Note: the resolving badge on dec-resolving-1 is a decision status indicator, not a queue refresh spinner; exclude it by checking dock header & scroll Loading.
+    const bgHeaderAndBodyLoadings = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="paseo-watch-queue-dock"]');
+      const headerSpinners = dock.querySelectorAll('[data-testid="paseo-watch-dock-actions"] [role="progressbar"]').length;
+      const bodyLoadings = dock.querySelectorAll('[data-testid="paseo-loading"]').length;
+      return { headerSpinners, bodyLoadings };
+    });
+    assert.deepEqual(bgHeaderAndBodyLoadings, { headerSpinners: 0, bodyLoadings: 0 }, "Bug 3: background polling must never spin refresh button or show body Loading");
+    assert.ok(bgDockLoadings.length <= 1);
+    await page.evaluate(() => {
+      window.__harness.releaseState();
+      window.__harness.releaseProject();
+    });
+    await page.waitForTimeout(100);
+
+    // === BUG 3 Check D: Wide Split Mode switching to single project must show ONLY 1 loading indicator across the left pane (no header + body double text!) ===
+    await page.evaluate(() => {
+      window.__harness.holdNextProject();
+    });
+    await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await page.waitForSelector('#paseo-watch-project-dropdown');
+    await page.locator('#paseo-watch-project-dropdown button[role="option"]').filter({ hasText: "paseo-watch" }).click();
+    await page.waitForSelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-loading"]');
+    const projLoadings = await countVisibleLoadingIndicators('[data-testid="workspace-pane-main"]');
+    assert.equal(projLoadings.length, 1, `Bug 3 project switch: expected exactly 1 loading indicator in main pane, got ${JSON.stringify(projLoadings)}`);
+    assert.equal(projLoadings[0], "paseo-watch-project-loading");
+    await page.evaluate(() => {
+      window.__harness.releaseProject();
+    });
+    await page.waitForSelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-decision-item"]');
+    await page.waitForTimeout(120);
+
+    // === BUG 3 Check E: DispatchPoolEditor empty catalog loading shows ONLY 1 spinner (body row, NOT refresh icon + body!) ===
+    await page.evaluate(() => window.__setShowPoolLoading(true));
+    await page.waitForSelector('#pool-loading-probe');
+    const poolSpinners = await countVisibleLoadingIndicators('#pool-loading-probe');
+    assert.equal(poolSpinners.length, 1, `Bug 3 DispatchPoolEditor: expected 1 spinner, got ${JSON.stringify(poolSpinners)}`);
+    await page.evaluate(() => window.__setShowPoolLoading(false));
+
+    // === BUG 2: High-frequency 12 refreshes + stale out-of-order RPC -> ZERO unmount, ZERO animation replay, ZERO flicker! ===
+    await page.evaluate(() => {
+      const firstCard = document.querySelector('[data-testid="pw-decision-card"]');
+      const section = document.querySelector('[data-testid="pw-decision-section"]');
+      const ptDecNode = document.querySelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-decision-item"]');
+      window.__bug2 = {
+        origCard: firstCard,
+        origPtDecNode: ptDecNode,
+        enterAnimReplays: 0,
+        removedOrigCard: 0,
+        minOpacity: 1,
+        minHeight: 9999,
+      };
+      section.addEventListener("animationstart", (ev) => {
+        if (ev.animationName === "pwCardEnter") {
+          const target = ev.target;
+          if (target === firstCard || target.contains(firstCard)) {
+            window.__bug2.enterAnimReplays += 1;
+          }
+        }
+      }, true);
+      const mo = new MutationObserver((recs) => {
+        for (const r of recs) {
+          for (const n of r.removedNodes) {
+            if (n === firstCard || (n.contains && n.contains(firstCard))) {
+              window.__bug2.removedOrigCard += 1;
+            }
+          }
+        }
+      });
+      mo.observe(section, { childList: true, subtree: true });
+      window.__bug2Observer = mo;
+    });
+
+    for (let i = 0; i < 12; i++) {
+      await page.evaluate(() => {
+        window.__harness.triggerBackgroundRefresh();
+        const card = document.querySelector('[data-testid="pw-decision-card"]');
+        if (card) {
+          const op = parseFloat(getComputedStyle(card).opacity);
+          const h = card.getBoundingClientRect().height;
+          if (op < window.__bug2.minOpacity) window.__bug2.minOpacity = op;
+          if (h < window.__bug2.minHeight) window.__bug2.minHeight = h;
+        }
+      });
+      await page.waitForTimeout(35);
+    }
+
+    // Stale out-of-order getProjectThread RPC race: start a slow stale RPC returning the pre-push snapshot (missing dec-race-fresh) while stream delivers dec-race-fresh!
+    await page.evaluate(() => {
+      window.__harness.staleProjectOverride = [
+        {
+          id: "dec-stable-1",
+          title: "稳定常驻拍板测试",
+          prompt: "点击输入回复必须立刻展开、自动聚焦并允许打字发送；连续 10 次轮询刷新绝不闪烁卸载。",
+          workspaceId: "wks_paseo_watch",
+          workspaceName: "paseo-watch",
+          projectKey: JSON.stringify([null, "wks_paseo_watch"]),
+          sourceMessageId: "msg-bot-1",
+          status: "open",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          options: [
+            { id: "opt-a", label: "A · 立即推进", recommended: true },
+            { id: "opt-b", label: "B · 延后复查" },
+          ],
+        },
+        {
+          id: "dec-resolving-1",
+          title: "确认中单转圈校验",
+          prompt: "仅徽章处显示唯一转圈，已选选项不再叠加第二个转圈。",
+          workspaceId: "wks_paseo_watch",
+          workspaceName: "paseo-watch",
+          projectKey: JSON.stringify([null, "wks_paseo_watch"]),
+          sourceMessageId: "msg-bot-1",
+          status: "resolving",
+          createdAt: "2026-12-10T09:59:00.000Z",
+          answerIntent: {
+            botId: "bot-1",
+            messageId: "m-int-1",
+            optionId: "opt-r1",
+            text: "已确认方案 A",
+            quoteRef: { refId: "msg-bot-1", role: "assistant", kind: "decision", decisionId: "dec-resolving-1", snippet: "确认中单转圈校验" },
+          },
+          options: [
+            { id: "opt-r1", label: "方案 A", recommended: true },
+            { id: "opt-r2", label: "方案 B" },
+          ],
+        },
+      ];
+      window.__harness.holdNextProject();
+      window.__harness.triggerBackgroundRefresh();
+    });
+    await page.waitForTimeout(30);
+    await page.evaluate(() => {
+      window.__harness.pushLiveDecision({
+        id: "dec-race-fresh",
+        title: "流式新到决策防回滚",
+        prompt: "滞后 RPC 返回空列表时绝不能把我闪没！",
+        workspaceId: "wks_paseo_watch",
+        workspaceName: "paseo-watch",
+        projectKey: JSON.stringify([null, "wks_paseo_watch"]),
+        status: "open",
+        createdAt: "2026-12-10T10:05:00.000Z",
+        options: [],
+      });
+    });
+    await page.waitForTimeout(40);
+    await page.evaluate(() => window.__harness.releaseProject());
+    await page.waitForTimeout(120);
+
+    // Refresh Web Project Focused View once so it includes dec-race-fresh, capture the decision DOM node,
+    // then refresh 3 more times with unchanged data -> DOM node must stay identical (0 innerHTML wipe!)
+    await page.locator('#paseo-watch-project-thread [data-testid="paseo-watch-project-refresh"]').click();
+    await page.waitForTimeout(80);
+    await page.evaluate(() => {
+      window.__bug2.origPtDecNode = document.querySelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-decision-item"]');
+    });
+    for (let i = 0; i < 3; i++) {
+      await page.locator('#paseo-watch-project-thread [data-testid="paseo-watch-project-refresh"]').click();
+      await page.waitForTimeout(50);
+    }
+
+    const bug2Result = await page.evaluate(() => {
+      window.__bug2Observer?.disconnect();
+      const cards = [...document.querySelectorAll('[data-testid="pw-decision-card"]')];
+      const stableCard = cards.find((c) => (c.textContent || "").includes("稳定常驻拍板测试"));
+      const freshCard = cards.find((c) => (c.textContent || "").includes("流式新到决策防回滚"));
+      const ptDecNode = document.querySelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-decision-item"]');
+      return {
+        sameDomNode: stableCard === window.__bug2.origCard,
+        samePtDecNode: ptDecNode === window.__bug2.origPtDecNode,
+        enterAnimReplays: window.__bug2.enterAnimReplays,
+        removedOrigCard: window.__bug2.removedOrigCard,
+        minOpacity: window.__bug2.minOpacity,
+        minHeight: window.__bug2.minHeight,
+        freshSurvivedStaleRpc: Boolean(freshCard),
+      };
+    });
+    assert.equal(bug2Result.sameDomNode, true, "Bug 2: decision card DOM node unmounted/remounted during refreshes");
+    assert.equal(bug2Result.samePtDecNode, true, "Bug 2: Web project view decision card wiped on unchanged refresh");
+    assert.equal(bug2Result.enterAnimReplays, 0, `Bug 2: pwCardEnter replayed ${bug2Result.enterAnimReplays} times on existing decision card`);
+    assert.equal(bug2Result.removedOrigCard, 0, "Bug 2: existing decision card was removed during polling refreshes");
+    assert.equal(bug2Result.minOpacity, 1, `Bug 2: decision card opacity flickered down to ${bug2Result.minOpacity}`);
+    assert.ok(bug2Result.minHeight > 80, `Bug 2: decision card height flickered to ${bug2Result.minHeight}`);
+    assert.equal(bug2Result.freshSurvivedStaleRpc, true, "Bug 2: newly pushed decision vanished when stale out-of-order RPC resolved");
+
+    // === BUG 1: Real-RNW prop-stripped decision card reply expand -> visible height > 0, auto-focused, real typing + submit works! ===
+    const stableCardLoc = page.locator('[data-testid="pw-decision-card"]').filter({ hasText: "稳定常驻拍板测试" });
+    await stableCardLoc.locator('[data-testid="pw-decision-expand-reply"]').click();
+    const replyPanel = stableCardLoc.locator('[data-testid="pw-decision-reply-panel"]');
+    await replyPanel.waitFor();
+    await page.waitForTimeout(210);
+
+    const bug1Geom = await stableCardLoc.evaluate((card) => {
+      const panel = card.querySelector('[data-testid="pw-decision-reply-panel"]');
+      const input = card.querySelector('[data-testid="pw-decision-reply-input"]');
+      const pr = panel.getBoundingClientRect();
+      const ir = input.getBoundingClientRect();
+      return {
+        panelHeight: pr.height,
+        panelOpacity: getComputedStyle(panel).opacity,
+        inputHeight: ir.height,
+        inputFocused: document.activeElement === input,
+      };
+    });
+    assert.ok(bug1Geom.panelHeight >= 80, `Bug 1: decision reply panel not visibly expanded (height=${bug1Geom.panelHeight})`);
+    assert.equal(bug1Geom.panelOpacity, "1", `Bug 1: decision reply panel opacity=${bug1Geom.panelOpacity}`);
+    assert.ok(bug1Geom.inputHeight >= 40, `Bug 1: decision reply textarea height=${bug1Geom.inputHeight}`);
+    assert.equal(bug1Geom.inputFocused, true, "Bug 1: decision reply textarea did not auto-focus");
+
+    await page.keyboard.type("真机急救验证：直接打字发送通过");
+    await stableCardLoc.locator('[data-testid="pw-decision-send-btn"]').click();
+    await page.waitForFunction(() => window.__harness.answeredPayloads.length === 1);
+    const answered = await page.evaluate(() => window.__harness.answeredPayloads[0]);
+    assert.equal(answered.decisionId, "dec-stable-1");
+    assert.equal(answered.replyText, "真机急救验证：直接打字发送通过");
+
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
+    await ctx.close();
   },
 );

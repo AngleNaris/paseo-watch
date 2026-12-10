@@ -159,6 +159,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   const [savedPool, setSavedPool] = useState<DispatchPool>([]);
   const [poolDraft, setPoolDraft] = useState<DispatchPool>([]);
   const [savingPool, setSavingPool] = useState(false);
+  const [manualCatalogRefreshing, setManualCatalogRefreshing] = useState(false);
   const [poolError, setPoolError] = useState<string | null>(null);
   const [poolFeedback, setPoolFeedback] = useState<string | null>(null);
   const poolDirtyRef = useRef(false);
@@ -772,7 +773,10 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           pool={poolDraft}
           savedPool={savedPool}
           providers={catalogProviders}
-          loadingCatalog={catalogQuery.isLoading || catalogQuery.isFetching}
+          loadingCatalog={
+            !(!personaInitialized && botSettingsQuery.isLoading) &&
+            (catalogQuery.isLoading || manualCatalogRefreshing)
+          }
           catalogError={
             catalogQuery.isError
               ? extractErrorMessage(catalogQuery.error, "无法获取模型目录")
@@ -785,7 +789,10 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           catalogServerId={catalogServerId}
           onChangeCatalogServerId={setCatalogServerId}
           onRefreshCatalog={() => {
-            void catalogQuery.refetch();
+            setManualCatalogRefreshing(true);
+            void catalogQuery.refetch().finally(() => {
+              setManualCatalogRefreshing(false);
+            });
           }}
           onChangePool={(next) => {
             setPoolDraft(next);

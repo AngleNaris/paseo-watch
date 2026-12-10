@@ -23,9 +23,9 @@ import {
   type WatchStreamEvent,
 } from "../shared/contracts";
 import {
-  isActiveDecisionStatus,
   setCachedProjects,
   setWatchBotAgentId,
+  sortActiveDecisions,
   upsertOpenDecisionList,
   type WatchProjectSummary,
 } from "./watchCollabBus";
@@ -57,6 +57,55 @@ export function loadWatchSnapshot(hostId: string, full: boolean, read: () => Pro
   return deadline(activeSlot.promise, 15_000, signal, () => {
     if (activeSlot.expiredAt === undefined) activeSlot.expiredAt = Date.now();
   });
+}
+
+const EMPTY_DECISIONS: WatchDecisionRecord[] = [];
+const EMPTY_PROJECTS: WatchProjectSummary[] = [];
+
+class WatchDecisionGate {
+  generation = 0;
+  private overrides = new Map<string, { generation: number; decision: WatchDecisionRecord }>();
+
+  record(decision: WatchDecisionRecord): void {
+    this.generation += 1;
+    this.overrides.set(decision.id, { generation: this.generation, decision });
+    while (this.overrides.size > 256) {
+      const oldest = this.overrides.keys().next().value;
+      if (oldest === undefined) break;
+      this.overrides.delete(oldest);
+    }
+  }
+
+  mergeSnapshot(incoming: readonly WatchDecisionRecord[], startedAtGen: number): WatchDecisionRecord[] {
+    let merged = sortActiveDecisions(incoming);
+    for (const entry of this.overrides.values()) {
+      if (entry.generation > startedAtGen) {
+        merged = upsertOpenDecisionList(merged, entry.decision);
+      }
+    }
+    return merged;
+  }
+}
+
+const decisionGates = new Map<string, WatchDecisionGate>();
+function watchDecisionGate(hostId: string): WatchDecisionGate {
+  let gate = decisionGates.get(hostId);
+  if (!gate) {
+    gate = new WatchDecisionGate();
+    decisionGates.set(hostId, gate);
+  }
+  while (decisionGates.size > 64) decisionGates.delete(decisionGates.keys().next().value!);
+  return gate;
+}
+
+const projectMetaInvalidateTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function scheduleProjectMetaInvalidation(queryClient: ReturnType<typeof useQueryClient>, hostId: string): void {
+  if (projectMetaInvalidateTimers.has(hostId)) return;
+  const timer = setTimeout(() => {
+    projectMetaInvalidateTimers.delete(hostId);
+    void queryClient.invalidateQueries({ queryKey: watchProjectMetaQueryKey(hostId) });
+  }, 350);
+  projectMetaInvalidateTimers.set(hostId, timer);
 }
 
 const cacheGates = new Map<string, WatchCacheGate>();
@@ -140,6 +189,7 @@ export function useWatchStreamBusSync(hostId: string): void {
         return;
       }
       if (streamEvent.type === "decision_updated") {
+        watchDecisionGate(hostId).record(streamEvent.decision);
         const metaKey = watchProjectMetaQueryKey(hostId);
         queryClient.setQueryData<WatchProjectMetaSnapshot>(metaKey, (prev) => {
           if (!prev) return prev;
@@ -148,7 +198,7 @@ export function useWatchStreamBusSync(hostId: string): void {
             decisions: upsertOpenDecisionList(prev.decisions, streamEvent.decision),
           };
         });
-        void queryClient.invalidateQueries({ queryKey: metaKey });
+        scheduleProjectMetaInvalidation(queryClient, hostId);
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
         applyWatchStreamEvent(prev, streamEvent),
@@ -223,6 +273,7 @@ export function useWatchStreamSync(hostId: string) {
         return;
       }
       if (streamEvent.type === "decision_updated") {
+        watchDecisionGate(hostId).record(streamEvent.decision);
         const metaKey = watchProjectMetaQueryKey(hostId);
         queryClient.setQueryData<WatchProjectMetaSnapshot>(metaKey, (prev) => {
           if (!prev) return prev;
@@ -231,7 +282,7 @@ export function useWatchStreamSync(hostId: string) {
             decisions: upsertOpenDecisionList(prev.decisions, streamEvent.decision),
           };
         });
-        void queryClient.invalidateQueries({ queryKey: metaKey });
+        scheduleProjectMetaInvalidation(queryClient, hostId);
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
         applyWatchStreamEvent(prev, streamEvent),
@@ -322,17 +373,20 @@ export function useWatchStore(hostId: string) {
   const projectMetaQuery = useQuery({
     queryKey: projectMetaKey,
     queryFn: async (): Promise<WatchProjectMetaSnapshot> => {
+      const gate = watchDecisionGate(hostId);
+      const startedAtGen = gate.generation;
       const res = await getProjectThread({ limit: 1, offset: 0, includeSystemCards: false });
       if (!res.ok) {
         throw new Error(res.error ?? "读取项目与决策列表失败");
       }
       return {
         projects: res.projects,
-        decisions: res.decisions.filter((item) => isActiveDecisionStatus(item.status)),
+        decisions: gate.mergeSnapshot(res.decisions, startedAtGen),
         watchBotId: res.watchBotId,
       };
     },
     staleTime: 10_000,
+    placeholderData: (prev) => prev,
   });
 
   useEffect(() => {
@@ -506,6 +560,7 @@ export function useWatchStore(hostId: string) {
   const patchDecisionInCache = useCallback(
     (decision: WatchDecisionRecord | undefined, source: ReturnType<typeof captureWatchMutation>) => {
       if (!decision) return;
+      watchDecisionGate(source.hostId).record(decision);
       queryClient.setQueryData<WatchProjectMetaSnapshot>(source.projectMetaKey, (prev) => {
         if (!prev) return prev;
         return {
@@ -560,8 +615,8 @@ export function useWatchStore(hostId: string) {
 
   return {
     state: stateQuery.data,
-    decisions: projectMetaQuery.data?.decisions ?? [],
-    projects: projectMetaQuery.data?.projects ?? [],
+    decisions: projectMetaQuery.data?.decisions ?? EMPTY_DECISIONS,
+    projects: projectMetaQuery.data?.projects ?? EMPTY_PROJECTS,
     isLoading: stateQuery.isLoading,
     isFetching: stateQuery.isFetching || projectMetaQuery.isFetching,
     loadError: stateQuery.error,

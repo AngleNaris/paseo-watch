@@ -15,7 +15,6 @@ import type { WatchDecisionRecord } from "../shared/contracts";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { resolveProjectDisplayName } from "./watchCollabBus";
 import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
-import { prefersReducedMotion, scheduleWebFrame } from "./watchMotion";
 import { ensureWatchCardStyles } from "./web";
 
 const NO_OUTLINE_WEB =
@@ -66,8 +65,6 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const lockedReplyText = isResolving ? (decision.answerIntent?.replyText?.trim() || null) : null;
 
   const [replyExpanded, setReplyExpanded] = useState(!hasOptions);
-  const [composerMounted, setComposerMounted] = useState(!hasOptions);
-  const [composerOpen, setComposerOpen] = useState(!hasOptions);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
@@ -80,6 +77,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const [errorText, setErrorText] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const replyPanelRef = useRef<unknown>(null);
   const replyInputRef = useRef<unknown>(null);
   const prevReplyExpandedRef = useRef(replyExpanded);
 
@@ -95,44 +93,66 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
     if (!hasOptions) setReplyExpanded(true);
   }, [hasOptions]);
 
-  // Smooth height + opacity reveal on expand and clean unmount after collapse transition
-  // so collapsed cards leave zero duplicate inputs in the DOM.
+  // Auto-scroll and focus the reply textarea whenever the user explicitly expands the reply composer.
   useEffect(() => {
     const wasExpanded = prevReplyExpandedRef.current;
     prevReplyExpandedRef.current = replyExpanded;
+    if (isResolving || !replyExpanded || wasExpanded) return;
 
-    if (isResolving) {
-      setComposerOpen(false);
-      setComposerMounted(false);
-      return;
-    }
+    let cancelled = false;
+    const focusInput = () => {
+      if (cancelled || !mountedRef.current) return;
+      const panelEl = replyPanelRef.current as {
+        scrollIntoView?: (opts: { block?: string; behavior?: string }) => void;
+        querySelector?: (sel: string) => {
+          focus?: (opts?: { preventScroll?: boolean }) => void;
+          value?: string;
+          setSelectionRange?: (start: number, end: number) => void;
+        } | null;
+      } | null;
+      const inputEl = replyInputRef.current as {
+        focus?: (opts?: { preventScroll?: boolean }) => void;
+        value?: string;
+        setSelectionRange?: (start: number, end: number) => void;
+      } | null;
 
-    const reduced = Platform.OS !== "web" || prefersReducedMotion();
-    if (replyExpanded) {
-      setComposerMounted(true);
-      if (reduced) {
-        setComposerOpen(true);
-        return;
+      if (Platform.OS === "web") {
+        try {
+          panelEl?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+        } catch {
+          // Ignore scroll fallback errors on older webviews.
+        }
       }
-      if (!wasExpanded) {
-        setComposerOpen(false);
-        return scheduleWebFrame(() => {
-          if (mountedRef.current) setComposerOpen(true);
-        });
-      }
-      setComposerOpen(true);
-      return;
-    }
 
-    setComposerOpen(false);
-    if (reduced || !wasExpanded) {
-      setComposerMounted(false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (mountedRef.current) setComposerMounted(false);
-    }, 190);
-    return () => clearTimeout(timer);
+      const target =
+        typeof inputEl?.focus === "function"
+          ? inputEl
+          : panelEl?.querySelector?.("textarea,input") ?? null;
+      if (target && typeof target.focus === "function") {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+        if (typeof target.setSelectionRange === "function" && typeof target.value === "string") {
+          const len = target.value.length;
+          target.setSelectionRange(len, len);
+        }
+      }
+    };
+
+    const timer = setTimeout(focusInput, 24);
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => focusInput())
+        : 0;
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (raf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(raf);
+      }
+    };
   }, [isResolving, replyExpanded]);
 
   const projectName = resolveProjectDisplayName(
@@ -228,7 +248,6 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   return (
     <View
       testID="pw-decision-card"
-      {...(Platform.OS === "web" && exiting ? ({ "data-pw-exiting": "1" } as Record<string, unknown>) : {})}
       pointerEvents={exiting ? "none" : undefined}
       style={[
         styles.card,
@@ -492,9 +511,9 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                 ]}
               >
                 <View style={styles.optionLeft}>
-                  {isSubmitting || isLockedOption ? (
+                  {isSubmitting ? (
                     <ActivityIndicator size="small" color={theme.colors.accent} />
-                  ) : isSelected ? (
+                  ) : isSelected || isLockedOption ? (
                     <View testID="pw-check-pop" style={styles.checkPopSlot}>
                       <Icon name="Check" size={13} color={theme.colors.accent} />
                     </View>
@@ -553,7 +572,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving && hasOptions && !replyExpanded && !composerMounted ? (
+      {!isResolving && hasOptions && !replyExpanded ? (
         <View testID="pw-decision-footer-row" style={styles.footerRow}>
           <Pressable
             testID="pw-decision-expand-reply"
@@ -611,12 +630,10 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving && composerMounted ? (
+      {!isResolving && replyExpanded ? (
         <View
+          ref={replyPanelRef as never}
           testID="pw-decision-reply-panel"
-          {...(Platform.OS === "web"
-            ? ({ "data-open": composerOpen ? "1" : "0" } as Record<string, unknown>)
-            : {})}
           style={styles.replyPanelOuter}
         >
           <View testID="pw-decision-reply-panel-inner" style={styles.replyPanelInner}>
