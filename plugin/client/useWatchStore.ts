@@ -47,7 +47,7 @@ export function loadWatchSnapshot(hostId: string, full: boolean, read: () => Pro
         if (s.expiredAt !== undefined && now - s.expiredAt >= PENDING_SNAPSHOT_GRACE_MS) pendingSnapshots.delete(k);
       }
     }
-    if (pendingSnapshots.size >= 128) return Promise.reject(new Error("状态读取队列已满"));
+    if (pendingSnapshots.size >= 128) return Promise.reject(new Error("刷新太频繁，请稍后重试。"));
     const current: { promise: Promise<WatchState>; expiredAt?: number } = { promise: Promise.resolve().then(read) };
     pendingSnapshots.set(key, current);
     void current.promise.finally(() => { if (pendingSnapshots.get(key) === current) pendingSnapshots.delete(key); }).catch(() => {});

@@ -36,159 +36,7 @@ async function processTree() {
   return JSON.parse(stdout);
 }
 
-const RN_SHIM = `
-  import React from "react";
-  export const Platform = { OS: "web" };
-  export const Linking = { openURL: async () => {} };
-  export const Alert = { alert() {} };
-  export const StyleSheet = { create: (x) => x, hairlineWidth: 1 };
-  function flatten(s) {
-    return Array.isArray(s) ? Object.assign({}, ...s.filter(Boolean).map(flatten)) : (s || {});
-  }
-  function nativeStyle(raw) {
-    const s = { borderWidth: 0, ...flatten(raw) };
-    if (typeof s.lineHeight === "number") s.lineHeight += "px";
-    for (const [k, sides] of Object.entries({
-      paddingHorizontal: ["paddingLeft", "paddingRight"],
-      paddingVertical: ["paddingTop", "paddingBottom"],
-      marginHorizontal: ["marginLeft", "marginRight"],
-      marginVertical: ["marginTop", "marginBottom"],
-    })) {
-      if (s[k] !== undefined) {
-        for (const side of sides) s[side] = s[k];
-        delete s[k];
-      }
-    }
-    if (Object.keys(s).some((k) => /^border.*Width$/.test(k) && s[k] > 0)) s.borderStyle = "solid";
-    return s;
-  }
-  function makeNode(tag) {
-    return React.forwardRef(function Node(
-      {
-        children, style, testID, accessibilityLabel, accessibilityRole,
-        accessibilityLiveRegion, onPress, onHoverIn, onHoverOut, onChangeText,
-        onFocus, onBlur, numberOfLines, textAlignVertical, placeholderTextColor,
-        pointerEvents, contentContainerStyle, resizeMode, editable, multiline, ...props
-      },
-      ref,
-    ) {
-      const extra = {};
-      if (tag === "button") extra.type = "button";
-      if (onPress) extra.onClick = onPress;
-      if (onHoverIn) extra.onMouseEnter = onHoverIn;
-      if (onHoverOut) extra.onMouseLeave = onHoverOut;
-      if (onFocus) extra.onFocus = onFocus;
-      if (onBlur) extra.onBlur = onBlur;
-      if (onChangeText) extra.onChange = (e) => onChangeText(e.target.value);
-      if (editable === false) extra.disabled = true;
-      const safeProps = {};
-      for (const [k, v] of Object.entries(props)) {
-        // Mirror real react-native-web: strip arbitrary data-* attributes on RN primitives
-        // (real RNW only maps testID -> data-testid, aria-*, role, and standard DOM props).
-        if (k.startsWith("data-")) continue;
-        safeProps[k] = v;
-      }
-      return React.createElement(
-        tag,
-        {
-          ...safeProps,
-          ...extra,
-          ref,
-          "data-testid": testID,
-          "aria-label": accessibilityLabel,
-          "aria-live": accessibilityLiveRegion,
-          role: accessibilityRole,
-          style: {
-            ...(tag === "div" ? { display: "flex", flexDirection: "column", minWidth: 0 } : {}),
-            ...(tag === "button" ? { display: "flex", flexDirection: "column", backgroundColor: "transparent", color: "inherit", font: "inherit", textAlign: "left", padding: 0, margin: 0, cursor: "pointer" } : {}),
-            ...(numberOfLines === 1 ? { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } : {}),
-            ...(numberOfLines && numberOfLines > 1 ? { display: "-webkit-box", WebkitLineClamp: numberOfLines, WebkitBoxOrient: "vertical", overflow: "hidden" } : {}),
-            ...(pointerEvents ? { pointerEvents } : {}),
-            ...nativeStyle(typeof style === "function" ? style({ pressed: false }) : style),
-          },
-        },
-        children,
-      );
-    });
-  }
-  export const View = makeNode("div");
-  export const Text = makeNode("span");
-  export const Pressable = makeNode("button");
-  export const ScrollView = makeNode("div");
-  export const Image = makeNode("img");
-  export const TextInput = makeNode("textarea");
-  export const Modal = () => null;
-  export const ActivityIndicator = ({ color }) => React.createElement("span", { role: "progressbar", "data-pw-spinner": "1", style: { display: "inline-block", width: 12, height: 12, border: "2px solid " + (color || "currentColor"), borderTopColor: "transparent", borderRadius: "50%" } });
-`;
-
-const PASEO_SHIM = `
-  import React from "react";
-  const ICONS = {
-    Bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
-    SlidersHorizontal: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
-    Settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
-    CheckCheck: '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
-    RefreshCw: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
-    ChevronDown: '<path d="m6 9 6 6 6-6"/>',
-    ChevronUp: '<path d="m18 15-6-6-6 6"/>',
-    Inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
-    Bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
-    Check: '<path d="M20 6 9 17l-5-5"/>',
-    X: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-    Folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
-    Quote: '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
-    CornerUpLeft: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
-    CornerDownLeft: '<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
-    Send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
-    Shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
-    HelpCircle: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
-    AlertCircle: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
-    CheckCircle: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
-    Server: '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/>',
-    Copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
-    ArrowLeft: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
-    AlertTriangle: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
-    Image: '<rect x="3" y="3" width="18" height="18" rx="0"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
-    Film: '<rect x="2" y="2" width="20" height="20" rx="0"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',
-    Volume2: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>',
-    FileText: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
-    Maximize2: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
-    Download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
-    RotateCcw: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
-  };
-  export const Icon = ({ name, color, size = 14 }) =>
-    React.createElement("svg", {
-      width: size, height: size, viewBox: "0 0 24 24", fill: "none",
-      stroke: color || "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round",
-      "data-icon": name,
-      "aria-hidden": true, style: { display: "block", flexShrink: 0, pointerEvents: "none" },
-      dangerouslySetInnerHTML: { __html: ICONS[name] || '<circle cx="12" cy="12" r="8"/>' },
-    });
-  export const Markdown = ({ children }) => React.createElement("div", { style: { fontSize: 13, lineHeight: "20px", whiteSpace: "pre-wrap" } }, children);
-  export const Loading = () => React.createElement("span", { "data-testid": "paseo-loading" }, "加载中…");
-  export const Modal = Object.assign(() => null, { Content: () => null });
-  export const ScrollView = React.forwardRef(({ children, style, contentContainerStyle, ...rest }, ref) =>
-    React.createElement("div", { ...rest, ref, style: { display: "flex", flexDirection: "column", overflowY: "auto", flex: 1, minHeight: 0, ...style, ...contentContainerStyle } }, children));
-  export const copyText = async () => {};
-  export const useToast = () => ({ show(m) { window.__harness?.toasts.push(m); }, error(m) { window.__harness?.toasts.push("ERR:" + m); } });
-  export const useRpc = (contract) => (input) => window.__harness.invokeRpc(contract.name, input);
-  export const useSubscription = (_contract, _input, onEvent) => { window.__harness.streamCb = onEvent; return { status: "live" }; };
-  export const useComposer = () => {
-    if (window.__mountedComposer) return window.__mountedComposer;
-    throw new Error("no composer context");
-  };
-  const EMPTY_COMPOSERS = [];
-  export const useComposers = (selector) => {
-    if (selector && "agentId" in selector && window.__composersByAgent?.[selector.agentId]) {
-      return window.__composersByAgent[selector.agentId];
-    }
-    return EMPTY_COMPOSERS;
-  };
-  export const defineRpc = (x) => x;
-  export const defineSettings = (x) => x;
-  export const defineSubscription = (x) => x;
-  export const PluginAttachmentSearchPayloadSchema = {};
-`;
+import { RN_SHIM, PASEO_SHIM } from "./browser-ui-shims.mjs";
 
 // Shared Paseo 0.20.2 faithful native attachment source + composer attachment tray + PluginResourceAttachmentPill runtime.
 // Mirrors app-dist modules 2151, 2175, 2900, 2901, 1535, 1536 (schema validation, dedup, safe paseo:// link block, native tray rendering).
@@ -1594,6 +1442,10 @@ test(
     }
 
     // 2. Verify P1-1 unified counts + P1-2 right-flush timestamps + P2-1 downgraded border & icons
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="pw-decision-card"]');
+      return card && card.getAnimations().every((animation) => animation.playState !== "running");
+    });
     const f1Visual = await page.evaluate(() => {
       const section = document.querySelector('[data-testid="pw-decision-section"]');
       const card = document.querySelector('[data-testid="pw-decision-card"]');
@@ -1630,7 +1482,7 @@ test(
     });
     assert.match(f1Visual.dockHeaderText, /待关注\s*4/);
     assert.match(f1Visual.statusBtnText, /待处理 4/, "P1-1: right filter count must include openDecisions (2 events + 2 decisions = 4)");
-    assert.match(f1Visual.sectionText, /待拍板 · 2/);
+    assert.match(f1Visual.sectionText, /待决策 · 2/);
     assert.equal(f1Visual.hasDupBadge, false, "P2-1: remove duplicated 'Bot 待拍板' label inside decision card");
     assert.equal(f1Visual.hasServerIconOnCard2, true, "P2-1: host must use Server icon");
     assert.equal(f1Visual.hasFolderIconOnCard2, true, "P2-1: project must use Folder icon");
@@ -4159,9 +4011,9 @@ test(
     });
     assert.equal(mobileInitial.firstIncludeSystemCards, false, "Web project thread must request includeSystemCards: false by default");
     assert.equal(mobileInitial.metaText, "项目汇报 · 63 条");
-    assert.equal(mobileInitial.decPillText, "待拍板 1");
+    assert.equal(mobileInitial.decPillText, "待决策 1");
     assert.equal(mobileInitial.sysBtnHidden, false);
-    assert.equal(mobileInitial.sysBtnText, "含流水");
+    assert.equal(mobileInitial.sysBtnText, "显示系统记录");
     assert.equal(mobileInitial.sysBtnPressed, "false");
     assert.equal(mobileInitial.sysCardsInDom, 0, "dispatch/receipt cards must be hidden by default");
     assert.equal(mobileInitial.mediaCardCount, 3, "watch-media, fanframe-media and dsh-media must render as media cards");
@@ -4219,6 +4071,7 @@ test(
     await mPage.locator('[data-testid="paseo-watch-project-load-more"]').click();
     await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="rep-old-1"]');
 
+    await mPage.getByTestId("paseo-watch-project-more").click();
     await mPage.locator('[data-testid="paseo-watch-project-system-toggle"]').click();
     await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]');
     await mPage.waitForTimeout(80);
@@ -4242,7 +4095,7 @@ test(
     assert.equal(toggledOn.lastInput.beforeMessageId, undefined, "toggling 含流水 must restart from page 1 without stale beforeMessageId");
     assert.equal(toggledOn.lastInput.offset, 0);
     assert.equal(toggledOn.metaText, "项目记录 · 122 条");
-    assert.equal(toggledOn.sysBtnText, "已含流水");
+    assert.equal(toggledOn.sysBtnText, "隐藏系统记录");
     assert.equal(toggledOn.sysBtnPressed, "true");
     assert.equal(toggledOn.sysBtnActive, "1");
     assert.equal(toggledOn.hasOldPaginatedItem, false, "old pagination items must clear on toggle");
@@ -4262,7 +4115,9 @@ test(
 
     // Generation guard race on rapid toggle: slow off -> immediate back on -> stale off resolves late and MUST NOT overwrite!
     await mPage.evaluate(() => window.__reports.delayNextReportOnly());
+    await mPage.getByTestId("paseo-watch-project-more").click();
     await mPage.locator('[data-testid="paseo-watch-project-system-toggle"]').click(); // goes to false (delayed)
+    await mPage.getByTestId("paseo-watch-project-more").click();
     await mPage.locator('[data-testid="paseo-watch-project-system-toggle"]').click(); // goes right back to true
     await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]');
     await mPage.evaluate(() => window.__reports.resolveStaleReportOnly());
@@ -4280,8 +4135,8 @@ test(
     await mPage.locator('[data-testid="paseo-watch-project-filter"]').click();
     await mPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "ops-dispatch-only" }).click();
     await mPage.waitForSelector('[data-testid="paseo-watch-project-empty"]');
-    assert.match(await mPage.locator('[data-testid="paseo-watch-project-empty"]').innerText(), /已隐藏 5 条派发\/回执流水/);
-    await mPage.locator('[data-testid="paseo-watch-project-empty"] button', { hasText: "查看含流水" }).click();
+    assert.match(await mPage.locator('[data-testid="paseo-watch-project-empty"]').innerText(), /已隐藏 5 条派发与回执记录/);
+    await mPage.locator('[data-testid="paseo-watch-project-empty"] button', { hasText: "显示系统记录" }).click();
     await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]');
     await mPage.close();
 
@@ -4314,7 +4169,7 @@ test(
     });
     assert.equal(desktopMetrics.barH, 38, "desktop .pw-pt-bar must stay 38px");
     assert.equal(desktopMetrics.metaText, "项目汇报 · 63 条");
-    assert.equal(desktopMetrics.sysBtnText, "含流水");
+    assert.equal(desktopMetrics.sysBtnText, "显示系统记录");
     assert.equal(desktopMetrics.overflow, false);
     if (shotDir) {
       // Frame rep-1 (with live watch-media image), rep-2 (user quote), rep-3 (expired + video fallback) cleanly at 1440x900
@@ -4337,7 +4192,7 @@ test(
     await rnPage.setViewportSize({ width: 960, height: 820 });
     await rnPage.goto(`http://127.0.0.1:${httpPort}/?mode=rn`);
     await rnPage.waitForSelector('[data-testid="pw-project-thread-root"]');
-    await rnPage.waitForSelector('[data-testid="pw-project-system-toggle"]');
+    await rnPage.getByRole("button", { name: "项目更多操作" }).waitFor();
     await rnPage.waitForFunction(() => {
       const img = document.querySelector('[data-testid="pw-project-thread-root"] [data-testid="paseo-watch-media-card"] img');
       return Boolean(img && img.complete && img.naturalWidth > 0);
@@ -4358,7 +4213,8 @@ test(
     });
     assert.equal(rnInitial.firstIncludeSystemCards, false, "RN WatchProjectThread must request includeSystemCards: false by default");
     assert.match(rnInitial.text, /项目汇报 · 63 条/);
-    assert.match(rnInitial.text, /含流水/);
+    assert.doesNotMatch(rnInitial.text, /显示系统记录/, "the optional system-record filter belongs in overflow");
+    await rnPage.getByRole("button", { name: "项目更多操作" }).click();
     assert.match(rnInitial.text, /已过期或已被清理/);
     assert.equal(rnInitial.cards, 3);
     assert.equal(rnInitial.decs, 2);
@@ -4367,7 +4223,7 @@ test(
     // Toggle RN 「含流水」 -> resets to page 1 with includeSystemCards: true
     await rnPage.locator('[data-testid="pw-project-system-toggle"]').click();
     await rnPage.waitForFunction(() =>
-      (document.querySelector('[data-testid="pw-project-thread-root"]')?.textContent || "").includes("已含流水"),
+      (document.querySelector('[data-testid="pw-project-thread-root"]')?.textContent || "").includes("项目记录 · 122 条"),
     );
     const rnToggled = await rnPage.evaluate(() => {
       const lastCall = window.__reports.calls.filter((c) => c.source === "rn").at(-1);
@@ -5034,9 +4890,9 @@ test(
         const hostBtn = document.querySelector('[data-testid="pw-queue-host-filter"]');
         const permRow = document.querySelector('[data-testid="pw-event-permission-row"]');
         const permBtns = [...permRow.querySelectorAll("button")].map((b) => b.getBoundingClientRect());
-        const secRow = document.querySelector('[data-testid="pw-event-primary-actions"]');
-        const secBtns = [...secRow.querySelectorAll("button")].map((b) => b.getBoundingClientRect());
-        const iconBtns = [...document.querySelectorAll('[data-testid="pw-event-secondary-row"] [data-testid="pw-icon-btn"]')].map((b) => b.getBoundingClientRect());
+        const secRow = permRow.closest('[data-testid="pw-event-card"]').querySelector('[data-testid="pw-event-primary-actions"]');
+        const secBtns = [...(secRow?.querySelectorAll("button") ?? [])].map((b) => b.getBoundingClientRect());
+        const iconBtns = [...document.querySelectorAll('[data-testid="pw-event-tools"] button')].map((b) => b.getBoundingClientRect());
         const oRect = opt.getBoundingClientRect();
         const tRect = toggleBtn.getBoundingClientRect();
         const pRowRect = permRow.getBoundingClientRect();
@@ -5066,7 +4922,7 @@ test(
       assertEqualWidthRow(`${label} permission row`, beforeExpand.permBtns.map((b) => b.width), 2);
       assert.ok(Math.abs(beforeExpand.permBtns[0].left - beforeExpand.permRowLeft) <= 1.5, `${label}: permission row left edge not flush`);
       assert.ok(Math.abs(beforeExpand.permBtns[1].right - beforeExpand.permRowRight) <= 1.5, `${label}: permission row right edge not flush`);
-      assertEqualWidthRow(`${label} event secondary row`, beforeExpand.secWidths, 2);
+      assert.equal(beforeExpand.secWidths.length, 0, `${label}: pending permission keeps only approval actions persistent`);
       for (const sq of beforeExpand.iconSquares) {
         assert.ok(Math.abs(sq.w - sq.h) <= 1, `${label}: icon button lost square geometry (${sq.w}x${sq.h})`);
       }
@@ -5117,7 +4973,12 @@ test(
       assert.equal(afterExpand.sendHeight, 30);
 
       // 3. Click event card "回复" -> verify visible inline reply panel (height > 0) + equal-width behavior chips & [取消]/[发送] row
-      await page.locator('[data-testid="pw-event-card"]').first().getByRole("button", { name: /^直接回复/ }).click();
+      const firstEvent = page.getByTestId("pw-event-card")
+        .filter({ has: page.getByTestId("pw-event-permission-row") }).first();
+      await firstEvent.hover();
+      const eventMenu = firstEvent.getByRole("button", { name: "事件更多操作" });
+      await eventMenu.click();
+      await firstEvent.getByRole("button", { name: "回复", exact: true }).click();
       await page.waitForSelector('[data-testid="pw-inline-reply-panel"]');
       await page.waitForTimeout(240);
 

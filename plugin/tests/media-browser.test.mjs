@@ -178,8 +178,8 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
     assert.equal(lbDownload.suggestedFilename(), "picture.png"); await lbDownload.delete();
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.getElementById('paseo-watch-image-lightbox'));
-    // Verify ALL 6 media types (image, video, audio, text, pdf, file) expose visible "下载" buttons with zero focus outline and trigger real downloads.
-    const expectedFiles = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf", "bundle.zip"];
+    // Verify the five preview types expose header download controls with zero focus outline and trigger real downloads.
+    const expectedFiles = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf"];
     const dlButtons = page.locator('[data-testid="paseo-watch-media-download"]');
     assert.equal(await dlButtons.count(), expectedFiles.length);
     for (let i = 0; i < expectedFiles.length; i++) {
@@ -190,7 +190,7 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
       const [dl] = await Promise.all([page.waitForEvent("download"), btn.click()]);
       assert.equal(dl.suggestedFilename(), expectedFiles[i]); await dl.delete();
     }
-    // Verify file card also exposes inline "下载文件" button and consent card exposes one-click download button.
+    // Verify the download-only file card exposes only its inline "下载文件" button and consent card exposes one-click download button.
     const [inlineFileDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "下载此文件" }).click()]);
     assert.equal(inlineFileDl.suggestedFilename(), "bundle.zip"); await inlineFileDl.delete();
     assert.ok((await page.getByRole("button", { name: "加载并下载媒体文件" }).count()) >= 1);

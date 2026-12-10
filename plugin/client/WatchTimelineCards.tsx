@@ -25,7 +25,6 @@ import {
   subscribeWatchBotAgentId,
 } from "./watchCollabBus";
 import {
-  blurActiveWebElement,
   ensureWatchCardStyles,
   findClosestWatchMessageId,
   getWebTimelineConversation,
@@ -146,12 +145,6 @@ function formatClock(timestamp: Date | string | undefined): string {
   return `${h}:${m}`;
 }
 
-function shortId(id: string | undefined): string {
-  if (!id) return "";
-  const trimmed = id.trim();
-  return trimmed.length > 8 ? trimmed.slice(0, 8) : trimmed;
-}
-
 function getToolPresentation(tool: WatchToolName): {
   label: string;
   shortLabel: string;
@@ -159,7 +152,7 @@ function getToolPresentation(tool: WatchToolName): {
 } {
   switch (tool) {
     case "watch_reply_agent":
-      return { label: "回复传话", shortLabel: "传话", icon: "CornerDownLeft" };
+      return { label: "转达回复", shortLabel: "转达", icon: "CornerDownLeft" };
     case "watch_dispatch_new_agent":
       return { label: "派发子代理", shortLabel: "派发", icon: "Bot" };
     case "watch_resolve_permission":
@@ -181,7 +174,7 @@ function getReceiptStatusPresentation(
     case "ok":
       return { label: "成功", icon: "CheckCircle", color: theme.colors.statusSuccess };
     case "blocked":
-      return { label: "已阻塞", icon: "AlertTriangle", color: theme.colors.statusWarning };
+      return { label: "无法继续", icon: "AlertTriangle", color: theme.colors.statusWarning };
     case "failed":
       return { label: "失败", icon: "AlertCircle", color: theme.colors.statusDanger };
   }
@@ -231,14 +224,14 @@ function getFriendlyPhaseLabel(phase: string | undefined): string | undefined {
     case "failed":
       return "失败";
     default:
-      return phase;
+      return undefined;
   }
 }
 
 function getActionKindLabel(kind: WatchDispatchStatusTimelineData["actionKind"]): string {
   switch (kind) {
     case "reply":
-      return "传话";
+      return "转达";
     case "dispatch":
       return "派发";
     case "permission":
@@ -290,7 +283,7 @@ function CopyIdChip({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`复制 ${label} ${value}`}
+      accessibilityLabel={`复制${label}编号`}
       onHoverIn={() => setActive(true)}
       onHoverOut={() => setActive(false)}
       onFocus={() => setActive(true)}
@@ -326,7 +319,7 @@ function CopyIdChip({
         ]}
         numberOfLines={1}
       >
-        {`${label} ${shortId(value)}`}
+        {`复制${label}编号`}
       </Text>
     </Pressable>
   );
@@ -437,7 +430,7 @@ function parseWatchDispatchAlertNotice(raw: string): { label: string; title: str
         const reason = group.reason || "派发异常";
         const targets = Array.isArray(group.targets) ? group.targets : [];
         const names = targets
-          .map((t) => t.agentTitle || (t.agentId ? shortId(t.agentId) : "目标对话"))
+          .map((t) => t.agentTitle || "目标对话")
           .filter(Boolean);
         if (names.length > 0) titles.push(...names);
         lines.push(`${host}（${targets.length || group.count || 1} 项）：${reason}${names.length ? ` · ${names.join("、")}` : ""}`);
@@ -501,11 +494,10 @@ function CollapsibleTimelineStrip({
   const cardRef = useRef<unknown>(null);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+  }, [theme.colors]);
 
   const handleToggle = useCallback(() => {
-    blurActiveWebElement();
     stabilizeCardToggleScroll(cardRef.current, expanded);
     setExpanded((prev) => !prev);
   }, [expanded]);
@@ -629,7 +621,7 @@ function CollapsibleTimelineStrip({
               icon="Quote"
               tooltip="引用此卡片"
               testID="pw-card-quote-btn"
-              size={22}
+              size={26}
               iconSize={11}
               backgroundColor={theme.colors.surface0}
               onPress={handleQuoteCard}
@@ -668,7 +660,7 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
   const toolInfo = getToolPresentation(data.tool);
   const statusInfo = getReceiptStatusPresentation(data.status, theme);
   const clock = formatClock(timestamp);
-  const targetDisplay = data.agentTitle || (data.agentId ? `对话 ${shortId(data.agentId)}` : "");
+  const targetDisplay = data.agentTitle || (data.agentId ? "目标对话" : "");
   const cleanMessage = sanitizeTimelineText(data.message) || data.message;
   const phaseLabel = getFriendlyPhaseLabel(data.phase);
   const statusText =
@@ -1107,7 +1099,6 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
   }, [closingFallback, expandedFallback]);
 
   const handleJump = useCallback(() => {
-    blurActiveWebElement();
     const located = scrollToWatchMessageInDom(quoteRef.refId);
     if (!located) {
       if (fallbackCloseTimerRef.current) {
@@ -1279,7 +1270,7 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
             ]}
           >
             <Text style={[styles.quoteFallbackHint, { color: theme.colors.foregroundMuted }]}>
-              原消息当前未加载在可视区，已原地展开完整摘录。
+              未找到原消息，已显示引用摘录。
             </Text>
             {quoteRef.projectKey ? (
               <Pressable
@@ -1329,7 +1320,7 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
               icon="Quote"
               tooltip="引用整条"
               testID="pw-quoted-reply-quote-btn"
-              size={22}
+              size={26}
               iconSize={11}
               backgroundColor={theme.colors.surface0}
               onPress={handleQuoteThisReply}
@@ -1812,7 +1803,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     minWidth: 0,
     maxWidth: "100%",
-    overflow: "hidden",
   },
   stripHeaderWrap: {
     position: "relative",
@@ -2078,6 +2068,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   metaChip: {
+    minHeight: 24,
     flexDirection: "row",
     alignItems: "center",
     gap: 3,

@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -12,6 +12,23 @@ import {
   type ViewStyle,
 } from "react-native";
 import { ensureWatchCardStyles } from "./web";
+
+interface TooltipNode {
+  style: Record<string, string>;
+  textContent: string;
+  isConnected?: boolean;
+  setAttribute(name: string, value: string): void;
+  getBoundingClientRect(): { left: number; right: number; top: number; bottom: number; width: number; height: number };
+  remove(): void;
+}
+
+type TooltipGlobal = {
+  innerWidth: number;
+  innerHeight: number;
+  document?: { body: { appendChild(node: TooltipNode): void }; createElement(tag: string): TooltipNode };
+  addEventListener(type: string, listener: () => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: () => void, capture?: boolean): void;
+};
 
 const WEB_BUTTON_STYLE =
   Platform.OS === "web"
@@ -47,6 +64,8 @@ export interface IconTooltipButtonProps {
   tooltip: string;
   onPress: () => void;
   testID?: string;
+  expanded?: boolean;
+  controls?: string;
   disabled?: boolean;
   loading?: boolean;
   size?: number;
@@ -68,6 +87,8 @@ export function IconTooltipButton({
   tooltip,
   onPress,
   testID,
+  expanded,
+  controls,
   disabled = false,
   loading = false,
   size = 28,
@@ -81,12 +102,54 @@ export function IconTooltipButton({
 }: IconTooltipButtonProps) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
+  const anchorRef = useRef<TooltipNode | null>(null);
+  const useBodyTooltip = Platform.OS === "web" && Boolean((globalThis as unknown as TooltipGlobal).document?.body);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+  }, [theme.colors]);
 
   const showTip = hovered || focused;
+  useLayoutEffect(() => {
+    const g = globalThis as unknown as TooltipGlobal;
+    const doc = g.document;
+    const anchor = anchorRef.current;
+    if (!useBodyTooltip || !showTip || !doc || !anchor) return;
+    const box = doc.createElement("div");
+    box.setAttribute("data-testid", "pw-tooltip-box");
+    box.setAttribute("aria-hidden", "true");
+    box.textContent = tooltip;
+    Object.assign(box.style, {
+      position: "fixed", pointerEvents: "none", zIndex: "99998", boxSizing: "border-box",
+      maxWidth: "min(260px, calc(100vw - 16px))", padding: "4px 8px", overflowWrap: "anywhere",
+      font: "500 12px/16px system-ui", color: theme.colors.foreground,
+      backgroundColor: theme.colors.surface2, border: `1px solid ${theme.colors.border}`,
+    });
+    doc.body.appendChild(box);
+    const place = () => {
+      const a = anchor.getBoundingClientRect();
+      const b = box.getBoundingClientRect();
+      const edge = 8;
+      const gap = 5;
+      const below = g.innerHeight - edge - a.bottom - gap;
+      const above = a.top - edge - gap;
+      const top = placement === "top" ? above >= b.height || above >= below : below < b.height && above > below;
+      const x = align === "left" ? a.left : align === "right" ? a.right - b.width : a.left + (a.width - b.width) / 2;
+      box.style.left = `${Math.max(edge, Math.min(x, g.innerWidth - edge - b.width))}px`;
+      const y = top ? a.top - gap - b.height : a.bottom + gap;
+      box.style.top = `${Math.max(edge, Math.min(y, g.innerHeight - edge - b.height))}px`;
+      box.style.visibility = a.bottom <= 0 || a.top >= g.innerHeight ? "hidden" : "visible";
+    };
+    place();
+    g.addEventListener("resize", place);
+    g.addEventListener("scroll", place, true);
+    return () => {
+      g.removeEventListener("resize", place);
+      g.removeEventListener("scroll", place, true);
+      box.remove();
+    };
+  }, [useBodyTooltip, showTip, tooltip, placement, align, theme.colors]);
+
   const resolvedIconColor = iconColor ?? theme.colors.foregroundMuted;
   const resolvedBg = backgroundColor ?? theme.colors.surface1;
   const resolvedBorder = focused
@@ -96,13 +159,16 @@ export function IconTooltipButton({
       : (borderColor ?? theme.colors.border);
 
   return (
-    <View style={[styles.anchor, showTip && styles.anchorRaised]}>
+    <View ref={anchorRef as never} style={[styles.anchor, showTip && !useBodyTooltip && styles.anchorRaised]}>
       <Pressable
         testID={testID ?? "pw-icon-btn"}
         accessibilityRole="button"
         accessibilityLabel={tooltip}
-        disabled={disabled}
-        onPress={onPress}
+        aria-expanded={expanded}
+        aria-controls={controls}
+        disabled={disabled && Platform.OS !== "web"}
+        aria-disabled={disabled || undefined}
+        onPress={disabled ? undefined : onPress}
         onHoverIn={() => setHovered(true)}
         onHoverOut={() => setHovered(false)}
         onFocus={() => setFocused(true)}
@@ -136,7 +202,7 @@ export function IconTooltipButton({
         )}
       </Pressable>
 
-      {showTip ? (
+      {showTip && !useBodyTooltip ? (
         <View
           testID="pw-tooltip-box"
           pointerEvents="none"
@@ -156,7 +222,6 @@ export function IconTooltipButton({
         >
           <Text
             style={[styles.tooltipText, { color: theme.colors.foreground }]}
-            numberOfLines={1}
           >
             {tooltip}
           </Text>
@@ -195,7 +260,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderWidth: 1,
     zIndex: 1000,
-    minWidth: 72,
+    maxWidth: 220,
   },
   tipBottom: {
     top: "100%",
@@ -212,7 +277,7 @@ const styles = StyleSheet.create({
     left: 0,
   },
   alignCenter: {
-    left: -24,
+    left: 0,
   },
   tooltipText: {
     fontSize: 11.5,

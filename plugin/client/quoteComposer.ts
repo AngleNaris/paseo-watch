@@ -172,7 +172,7 @@ export async function attachQuoteToNativeComposer(
 
   if (typeof composer.addAttachment === "function") {
     if (!deps.hasAttachmentSource) {
-      const error = "原生引用附件源未注册，请重载观星台插件";
+      const error = "引用暂不可用，请重新打开观星台。";
       deps.notify?.(error, "error");
       return { ok: false, error };
     }

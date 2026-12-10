@@ -48,7 +48,6 @@ import {
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
 import { dispatchPoolsEqual, normalizeDispatchPool } from "./dispatchPoolModel";
 import { watchStateQueryKey } from "./useWatchStore";
-import { extractErrorMessage } from "./watchTypes";
 import { ensureWatchCardStyles } from "./web";
 
 const NO_OUTLINE_WEB =
@@ -66,7 +65,7 @@ function pickSafeDefaultMode(modes: ReadonlyArray<{ id: string }>): string {
 }
 
 const DISPATCH_MODE_PRESETS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "default", label: "Default（按目标确认策略）" },
+  { value: "default", label: "跟随目标会话的确认规则" },
   { value: "accept-edits", label: "Accept edits（自动允许编辑）" },
   { value: "plan", label: "Plan（先规划后执行）" },
   { value: "full-access", label: "Full access（全权免确认）" },
@@ -97,8 +96,8 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   const deleteMemory = useRpc(deleteMemoryRpc);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+  }, [theme.colors]);
 
   // Fast initial load of effective persona & saved dispatch pool (no provider probe delay).
   const botSettingsQuery = useQuery({
@@ -141,6 +140,11 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   const [autoArchiveText, setAutoArchiveText] = useState("30");
   const [extraMediaDirsText, setExtraMediaDirsText] = useState("");
   const [mediaDirsFocused, setMediaDirsFocused] = useState(false);
+  const settingsBaseline = useRef<{ hostId: string; values: WatchSettings } | null>(null);
+  const [numberErrors, setNumberErrors] = useState<{ max?: string; archive?: string }>({});
+  const [maxInputVersion, setMaxInputVersion] = useState(0);
+  const [resetDraftVersion, setResetDraftVersion] = useState(0);
+  const [archiveInputVersion, setArchiveInputVersion] = useState(0);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
 
@@ -185,15 +189,37 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     setPoolFeedback(null);
   }, [host.id]);
 
-  // Sync host settings draft.
+  // Adopt updated saved fields unless the user has edited that field locally.
   useEffect(() => {
-    if (settings.status === "ready") {
-      setDraft(settings.values);
-      setMaxEventsText(String(settings.values.maxEvents));
-      setAutoArchiveText(String(settings.values.completedAutoArchiveMinutes ?? 30));
-      setExtraMediaDirsText((settings.values.mediaExtraAllowedDirs ?? []).join("\n"));
+    if (settings.status !== "ready") return;
+    const next = settings.values;
+    const previous = settingsBaseline.current;
+    const prior = previous?.hostId === host.id ? previous.values : null;
+    settingsBaseline.current = { hostId: host.id, values: next };
+    setDraft((local) => {
+      if (!prior || !local) return next;
+      const merged = { ...next };
+      const retain = <K extends keyof WatchSettings>(key: K) => {
+        if (JSON.stringify(local[key]) !== JSON.stringify(prior[key])) merged[key] = local[key];
+      };
+      (Object.keys(local) as (keyof WatchSettings)[]).forEach(retain);
+      return merged;
+    });
+    const nextMax = String(next.maxEvents);
+    const nextArchive = String(next.completedAutoArchiveMinutes ?? 30);
+    if ((!prior || maxEventsText === String(prior.maxEvents)) && (!prior || maxEventsText !== nextMax)) {
+      setMaxEventsText(nextMax);
+      setMaxInputVersion((v) => v + 1);
     }
-  }, [settings.status, settings.status === "ready" ? settings.revision : ""]);
+    if ((!prior || autoArchiveText === String(prior.completedAutoArchiveMinutes ?? 30)) && (!prior || autoArchiveText !== nextArchive)) {
+      setAutoArchiveText(nextArchive);
+      setArchiveInputVersion((v) => v + 1);
+    }
+    if (!prior || extraMediaDirsText === (prior.mediaExtraAllowedDirs ?? []).join("\n")) {
+      setExtraMediaDirsText((next.mediaExtraAllowedDirs ?? []).join("\n"));
+    }
+    if (!prior) setNumberErrors({});
+  }, [host.id, resetDraftVersion, settings.status, settings.status === "ready" ? settings.revision : ""]);
 
   // Async persona & pool initialization + safe background refresh (never clobber active drafts).
   const latestBotSettings = botSettingsQuery.data ?? catalogQuery.data;
@@ -311,6 +337,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
   if (settings.status === "error" || settings.status === "invalid") {
     return (
       <View
+        testID="pw-settings-error"
         style={[
           styles.errorContainer,
           {
@@ -322,7 +349,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           配置读取失败
         </Text>
         <Text style={[styles.errorDetail, { color: theme.colors.foregroundMuted }]}>
-          {settings.error}
+          请重新加载设置，或在确认后恢复默认值。
         </Text>
         <View style={styles.errorActions}>
           <Pressable
@@ -392,25 +419,28 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         recreateBot,
       });
       if (!res.ok) {
-        const msg = res.error ?? "保存人格设定失败";
-        setPersonaError(msg);
-        toast.error(msg);
-        // Re-read effective persona per contract (persistence may have succeeded even if recreate failed).
+        let msg = "未能保存人格设定，草稿已保留。请重试。";
         try {
           const latest = await getBotSettings({});
           setSavedPersona(latest.persona);
-          setPersonaDraft(latest.persona);
           setPersonaInitialized(true);
+          if (latest.persona === personaDraft) {
+            msg = recreateBot
+              ? "人格设定已保存，但未能在新会话中应用。请重试。"
+              : "人格设定已保存，但未能打开观星 Bot 会话。";
+          }
         } catch {
-          // Keep current draft if re-read fails.
+          msg = "未能确认保存结果，草稿已保留。请重试。";
         }
+        setPersonaError(msg);
+        toast.error(msg);
         return;
       }
       const persisted = res.botStatus.persona ?? personaDraft;
       setSavedPersona(persisted);
       setPersonaDraft(persisted);
       setPersonaInitialized(true);
-      const msg = recreateBot ? "人格设定已保存并重建观星 Bot" : "人格设定已保存";
+      const msg = recreateBot ? "人格设定已保存，已在新会话中应用" : "人格设定已保存";
       setPersonaFeedback(msg);
       toast.show(msg, { variant: "success" });
       await Promise.all([
@@ -419,7 +449,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
         queryClient.invalidateQueries({ queryKey: watchStateQueryKey(host.id, false) }),
       ]);
     } catch (err) {
-      const msg = extractErrorMessage(err, "保存人格设定失败");
+      const msg = "无法保存人格设定，草稿已保留。请重试。";
       setPersonaError(msg);
       toast.error(msg);
     } finally {
@@ -447,7 +477,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
       ]);
     } catch (err) {
       // Preserve draft on save failure per contract.
-      const msg = extractErrorMessage(err, "保存派发模型池失败");
+      const msg = "模型池未能保存，草稿已保留。请重试。";
       setPoolError(msg);
       toast.error(msg);
     } finally {
@@ -459,17 +489,17 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     setValidationError(null);
     setSavedFeedback(null);
 
-    const parsedMax = Number.parseInt(maxEventsText.trim(), 10);
-    if (!Number.isFinite(parsedMax) || parsedMax < 20 || parsedMax > 500) {
-      setValidationError("最大事件保留条数需为 20 至 500 之间的整数。");
-      return;
+    const maxInput = maxEventsText.trim();
+    const archiveInput = autoArchiveText.trim();
+    const parsedMax = Number(maxInput);
+    const parsedArchive = Number(archiveInput);
+    const errors: typeof numberErrors = {};
+    if (!/^\d+$/.test(maxInput) || parsedMax < 20 || parsedMax > 500) errors.max = "请输入 20 至 500 之间的整数。";
+    if (!/^\d+$/.test(archiveInput) || parsedArchive < 0 || parsedArchive > 1440) {
+      errors.archive = "请输入 0 至 1440 之间的整数（0 为不自动归档）。";
     }
-
-    const parsedArchive = Number.parseInt(autoArchiveText.trim(), 10);
-    if (!Number.isFinite(parsedArchive) || parsedArchive < 0 || parsedArchive > 1440) {
-      setValidationError("已完成自动归档分钟数需为 0 至 1440 之间的整数（0 为不自动归档）。");
-      return;
-    }
+    setNumberErrors(errors);
+    if (errors.max || errors.archive) return;
 
     // Preserve original settings.values.botPersona verbatim per contract.
     const nextValues: WatchSettings = {
@@ -497,19 +527,19 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             thinkingOptionId: nextValues.botThinkingOptionId,
           });
           if (!res.ok) {
-            const msg = `设置已保存，但观星 Bot 重建失败：${res.error ?? "未知错误"}`;
+            const msg = "设置已保存，但未能打开使用新配置的 Bot 会话。";
             setValidationError(msg);
             toast.error(msg);
             return;
           }
         } catch (err) {
-          const msg = `设置已保存，但观星 Bot 重建失败：${extractErrorMessage(err, "请稍后重试")}`;
+          const msg = "设置已保存，但未能打开使用新配置的 Bot 会话。";
           setValidationError(msg);
           toast.error(msg);
           return;
         }
       }
-      setSavedFeedback(botModelChanged ? "设置已保存，观星 Bot 已按新配置重建" : "设置已保存");
+      setSavedFeedback(botModelChanged ? "设置已保存，新会话已使用所选配置" : "设置已保存");
       toast.show(botModelChanged ? "观星台设置已保存，观星 Bot 已更新" : "观星台设置已保存", {
         variant: "success",
       });
@@ -521,6 +551,8 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     setSavedFeedback(null);
     const ok = await settings.reset();
     if (ok) {
+      settingsBaseline.current = null;
+      setResetDraftVersion((v) => v + 1);
       setSavedFeedback("已恢复默认设置");
       toast.show("已恢复默认设置", { variant: "info" });
     }
@@ -544,16 +576,16 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     try {
       const res = await upsertMemory(input);
       if (!res.ok) {
-        toast.error(res.error ?? "保存记忆失败");
+        toast.error("未能保存记忆，请重试。");
         return false;
       }
       await refreshMemoryQueries();
-      toast.show(res.created ? "已写入持久化记忆" : "已更新持久化记忆", {
+      toast.show(res.created ? "已写入长期记忆" : "已更新长期记忆", {
         variant: "success",
       });
       return true;
     } catch (err) {
-      toast.error(extractErrorMessage(err, "保存记忆失败"));
+      toast.error("未能保存记忆，请重试。");
       return false;
     } finally {
       setSavingMemory(false);
@@ -565,13 +597,13 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     try {
       const res = await deleteMemory({ id: item.id, key: item.key });
       if (!res.ok) {
-        toast.error(res.error ?? "删除记忆失败");
+        toast.error("未能删除记忆，请重试。");
         return;
       }
       await refreshMemoryQueries();
-      toast.show(`已移除记忆 ${item.key}`, { variant: "info" });
+      toast.show(`已删除记忆`, { variant: "info" });
     } catch (err) {
-      toast.error(extractErrorMessage(err, "删除记忆失败"));
+      toast.error("未能删除记忆，请重试。");
     } finally {
       setDeletingMemoryId((prev) => (prev === item.id ? null : prev));
     }
@@ -603,10 +635,10 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           <View style={styles.cardHeaderRow}>
             <View style={styles.cardHeaderTitleWrap}>
               <Text style={[styles.cardTitle, { color: theme.colors.foreground }]}>
-                人格与自定义系统提示词
+                人格与自定义指引
               </Text>
               <Text style={[styles.cardHint, { color: theme.colors.foregroundMuted }]}>
-                支持多行长文与换行；仅保存将在下次重建生效，点击「保存并立即应用」会立即重建观星 Bot。
+                保存后将用于下次新会话。如需现在生效，请选择「保存并立即应用」。
               </Text>
             </View>
             {personaInitialized ? (
@@ -626,7 +658,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           ) : (
             <TextInput
               testID="pw-persona-textarea"
-              accessibilityLabel="观星 Bot 人格与自定义系统提示词"
+              accessibilityLabel="观星 Bot 人格与自定义指引"
               value={personaDraft}
               onChangeText={(text) => {
                 setPersonaDraft(text);
@@ -655,7 +687,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
 
           {botSettingsQuery.isError && !personaInitialized ? (
             <Text style={[styles.feedbackText, { color: theme.colors.statusDanger }]}>
-              读取人格设定失败：{extractErrorMessage(botSettingsQuery.error, "请稍后重试")}
+              读取人格设定失败：请稍后重试
             </Text>
           ) : personaError ? (
             <Text style={[styles.feedbackText, { color: theme.colors.statusDanger }]}>
@@ -668,31 +700,29 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           ) : null}
 
           <View style={styles.cardActionRow}>
-            {personaDirty ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="撤销人格修改"
-                disabled={savingPersona}
-                onPress={() => {
-                  setPersonaDraft(savedPersona);
-                  setPersonaError(null);
-                  setPersonaFeedback(null);
-                }}
-                style={[
-                  styles.secondaryBtn,
-                  NO_OUTLINE_WEB,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                    opacity: savingPersona ? 0.55 : 1,
-                  },
-                ]}
-              >
-                <Text style={[styles.compactBtnText, { color: theme.colors.foregroundMuted }]}>
-                  撤销修改
-                </Text>
-              </Pressable>
-            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="撤销人格修改"
+              disabled={savingPersona || !personaDirty}
+              onPress={() => {
+                setPersonaDraft(savedPersona);
+                setPersonaError(null);
+                setPersonaFeedback(null);
+              }}
+              style={[
+                styles.secondaryBtn,
+                NO_OUTLINE_WEB,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: savingPersona || !personaDirty ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.compactBtnText, { color: theme.colors.foregroundMuted }]}>
+                撤销修改
+              </Text>
+            </Pressable>
 
             <Pressable
               accessibilityRole="button"
@@ -757,7 +787,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             >
               <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
               <Text style={[styles.compactBtnText, { color: theme.colors.foreground }]}>
-                保存并立即应用
+                {layout.compact ? "保存并应用" : "保存并立即应用"}
               </Text>
             </Pressable>
           </View>
@@ -779,7 +809,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           }
           catalogError={
             catalogQuery.isError
-              ? extractErrorMessage(catalogQuery.error, "无法获取模型目录")
+              ? "无法获取模型目录，请重试。"
               : null
           }
           saving={savingPool}
@@ -811,7 +841,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
       </SettingsSection>
 
       {/* 3. Persistent Bot Memory — default collapsed with category tabs */}
-      <SettingsSection title="观星 Bot 持久化记忆">
+      <SettingsSection title="观星 Bot 长期记忆">
         <WatchMemoryPanel
           theme={theme}
           collapsible
@@ -848,8 +878,8 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             }}
           />
           <SettingsSelect
-            label="默认 Provider"
-            hint="保存后会自动用新 Provider 重建观星 Bot；也可在待关注页右上角设定随时切换"
+            label="默认模型服务"
+            hint="保存后将在新会话中使用所选服务。也可从待关注队列的更多操作打开 Bot 设定。"
             value={currentDraft.botProvider}
             options={providerOptions}
             disabled={settings.saving}
@@ -903,7 +933,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           />
           <SettingsSelect
             label="Bot 派发子代理默认权限"
-            hint="Bot 通过 watch_dispatch_new_agent 新建会话/子代理时默认应用（保存即生效，无需重建 Bot）"
+            hint="观星 Bot 新建会话或子代理时采用此权限。保存后生效，无需重新打开会话。"
             value={currentDraft.dispatchModeId ?? "default"}
             options={dispatchModeOptions}
             disabled={settings.saving}
@@ -969,28 +999,29 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
             }}
           />
           <SettingsInput
-            key={`${revision}-max`}
+            key={`max-${maxInputVersion}`}
             label="队列最大保留条数"
-            hint="范围 20 - 500，超出后自动淘汰最早记录"
+            hint="范围 20 - 500，超出后自动移除最早的记录"
             initialValue={maxEventsText}
             disabled={settings.saving}
-            error={validationError}
+            error={numberErrors.max}
             onChangeText={(text) => {
               setSavedFeedback(null);
-              setValidationError(null);
+              setNumberErrors((prev) => ({ ...prev, max: undefined }));
               setMaxEventsText(text);
             }}
             placeholder="120"
           />
           <SettingsInput
-            key={`${revision}-archive`}
+            key={`archive-${archiveInputVersion}`}
             label="已完成卡片自动归档（分钟）"
-            hint="超时或已在原对话查看/回复的卡片会自动收敛，填 0 关闭定时归档"
+            hint="到时自动归档已完成的卡片。填 0 关闭定时归档。"
             initialValue={autoArchiveText}
             disabled={settings.saving}
+            error={numberErrors.archive}
             onChangeText={(text) => {
               setSavedFeedback(null);
-              setValidationError(null);
+              setNumberErrors((prev) => ({ ...prev, archive: undefined }));
               setAutoArchiveText(text);
             }}
             placeholder="30"
@@ -1050,7 +1081,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
 
       {settings.saveError ? (
         <Text style={[styles.feedbackText, { color: theme.colors.statusDanger }]}>
-          {settings.saveError}
+          设置未能保存，请刷新后重试。
         </Text>
       ) : validationError ? (
         <Text style={[styles.feedbackText, { color: theme.colors.statusDanger }]}>
@@ -1208,7 +1239,7 @@ const styles = StyleSheet.create({
   },
   cardActionRow: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "stretch",
     width: "100%",
     minWidth: 0,
     gap: 8,

@@ -1,0 +1,173 @@
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { build, stop } from "esbuild";
+import { RN_SHIM, PASEO_SHIM } from "./browser-ui-shims.mjs";
+
+const PASEO = PASEO_SHIM.replace(
+  'export const Modal = Object.assign(() => null, { Content: () => null });',
+  `export const Modal = Object.assign(({open, title, onOpenChange, children}) => open
+    ? React.createElement("section", {role:"dialog", "aria-label":title, style:{position:"fixed", inset:24, background:"var(--pw-ui-surface)", padding:14, zIndex:80, overflowY:"auto"}},
+      React.createElement("button",{onClick:()=>onOpenChange(false)},"关闭"), children) : null,
+    {Content: ({children})=>children});`,
+).replace("...style, ...contentContainerStyle", "...(Array.isArray(style) ? Object.assign({}, ...style.filter(Boolean)) : style), ...(Array.isArray(contentContainerStyle) ? Object.assign({}, ...contentContainerStyle.filter(Boolean)) : contentContainerStyle)") + `
+  const row = ({label, hint, error, children, testID}) => React.createElement("div",
+    {style:{display:"grid",gap:5,padding:"6px 0"}, "data-testid":testID}, label, children,
+    hint && React.createElement("small",null,hint), error && React.createElement("small",{role:"alert",style:{color:"var(--pw-ui-accent)"}},error));
+  export const SettingsSection = ({title, children}) => React.createElement("section",
+    {style:{display:"grid",gap:8}}, React.createElement("h2",{style:{fontSize:15,margin:"6px 0"}},title),children);
+  export const SettingsCard = ({children})=>React.createElement("div",{style:{border:"1px solid var(--pw-ui-border)",padding:12}},children);
+  export const SettingsInput = p=>row({...p,children:React.createElement("input",{"aria-label":p.label,defaultValue:p.initialValue,placeholder:p.placeholder,disabled:p.disabled,onChange:e=>p.onChangeText(e.target.value)})});
+  export const SettingsSwitch = p=>row({...p,children:React.createElement("input",{type:"checkbox","aria-label":p.label,checked:p.value,disabled:p.disabled,onChange:e=>p.onValueChange(e.target.checked)})});
+  export const SettingsSelect = p=>row({...p,children:React.createElement("select",{"aria-label":p.label,value:p.value,disabled:p.disabled,onChange:e=>p.onValueChange(e.target.value)},p.options.map(x=>React.createElement("option",{key:x.value,value:x.value},x.label)))});
+  export const SettingsAction = p=>row({...p,children:React.createElement("button",{onClick:p.onPress,disabled:p.disabled},p.actionLabel)});
+  export const useSettings=()=>React.useSyncExternalStore(window.__settings.subscribe,window.__settings.get);
+`;
+
+const entry = String.raw`
+  import React from "react";
+  import {createRoot} from "react-dom/client";
+  import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
+  import {WatchSettingsScreen} from "./client/WatchSettingsScreen";
+  import {WatchQueuePanel} from "./client/WatchQueuePanel";
+  import {WatchMemoryPanel} from "./client/WatchMemoryPanel";
+  import {WatchCollapsible} from "./client/WatchCollapsible";
+  import {contributeWatchTimelineCards} from "./client/WatchTimelineCards";
+  import {ensureWatchCardStyles,mountWebTopTabs,openWatchImageLightbox} from "./client/web";
+  import {WatchSettingsSchema} from "./shared/contracts";
+  const params = new URLSearchParams(location.search);
+  const theme = {colors:params.get("theme")==="light" ? {
+    surface0:"#F7F8FA",surface1:"#FFFFFF",surface2:"#EEF1F5",border:"#D6DCE4",
+    foreground:"#161B22",foregroundMuted:"#57606A",accent:"#76509C",accentForeground:"#FFFFFF",
+    statusSuccess:"#1A7F37",statusWarning:"#9A6700",statusDanger:"#B62535",
+  } : {
+    surface0:"#121518",surface1:"#181C20",surface2:"#252B33",border:"#2E353F",
+    foreground:"#EDF0F5",foregroundMuted:"#949EAE",accent:"#916DB0",accentForeground:"#FFFFFF",
+    statusSuccess:"#4ADE80",statusWarning:"#F59E0B",statusDanger:"#F87171",
+  }};
+  const scene=params.get("scene")||"settings";
+  const host={id:"review-host",label:"本地测试主机"};
+  const layout={compact:innerWidth<640,platform:"web"};
+  const qc=new QueryClient({defaultOptions:{queries:{retry:false}}});
+  const now=new Date().toISOString();
+  const providers=[{id:"codex",label:"Codex",available:true,models:[{id:"review-model",label:"测试模型",thinkingOptions:["low","high"]}],modes:[]}];
+  let persona="已保存的人格设定";
+  let memories=[{id:"review-memory",key:"pref.tone",category:"preference",content:"先给结论，再说明需要我决定的事项。",updatedAt:now}];
+  const baseEvent={seq:2,createdAt:now,category:"completed",serverId:null,hostLabel:host.label,agentId:"review-agent",
+    agentTitle:"检查发布说明",workspaceId:"review-ws",workspaceName:"样例项目",provider:"codex",
+    summary:"已完成版本说明核对。",detail:"两处旧链接已更新。\n仍需确认维护窗口。",handled:false};
+  let events=[{...baseEvent,id:"review-event"}, {...baseEvent,id:"review-handled",seq:1,handled:true}];
+  const hosts=Array.from({length:23},(_,i)=>({serverId:i===0?host.id:"review-"+i,hostLabel:i===0?host.label:"测试主机 "+i,
+    running:0,question:0,permission:0,failed:0,completed:1,totalActive:1,authoritative:i===0}));
+  const counts={running:0,question:0,permission:0,failed:0,completed:1,totalActive:1,hosts};
+  const status=()=>({running:false,botAgentId:"review-bot",botWorkspaceId:"review-ws",provider:"codex",model:"review-model",modeId:null,thinkingOptionId:null,persona,error:null});
+  const calls=[];
+  window.__harness={toasts:[],calls, personaFails:true,async invokeRpc(name,input){
+    calls.push({name,input});
+    if(name==="watch.get-state") return {latestSeq:2,unreadCount:1,localHostLabel:host.label,counts,events,botMessages:[],botStatus:status(),activeAgents:[],providers,memories};
+    if(name==="watch.get-bot-settings") return {pool:[],persona,providers};
+    if(name==="watch.save-bot-persona") {
+      if(window.__harness.personaFails) return {ok:false,botStatus:status(),error:"internal fixture failure"};
+      persona=input.persona; return {ok:true,botStatus:status()};
+    }
+    if(name==="watch.get-project-thread") return {ok:true,items:[],decisions:[],projects:[],totalCount:0,hasMore:false};
+    if(name==="watch.save-dispatch-pool") return {pool:input.pool};
+    if(name==="watch.delete-memory") memories=memories.filter(x=>x.id!==input.id);
+    if(name==="watch.clear-handled") events=events.filter(x=>!x.handled);
+    return {ok:true};
+  }};
+  const callbacks=new Set();
+  let settings;
+  function revise(patch) {
+    settings={
+      status:"ready",saving:false,revision:String(Number(settings?.revision??0)+1),
+      values:{...(settings?.values??WatchSettingsSchema.parse({})),...patch},
+      reload:async()=>true,reset:async()=>true,
+      save:async(values)=>{calls.push({name:"settings.save",input:values}); revise(values); return true;},
+    };
+    callbacks.forEach(fn=>fn());
+  }
+  revise({});
+  window.__settings={subscribe:fn=>{callbacks.add(fn);return ()=>callbacks.delete(fn)},get:()=>settings,revise};
+  document.body.style.background=theme.colors.surface0;
+  document.body.style.color=theme.colors.foreground;
+  ensureWatchCardStyles(theme.colors);
+  const mount=document.getElementById("root");
+  const props={theme,host,layout,navigation:{openAgent(){}},params:{},onOpenSettings(){}};
+  const imageData="data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="560" height="340" viewBox="0 0 560 340"><rect width="560" height="340" fill="#334554"/><path d="M0 280L130 130 210 237 351 61 560 300V340H0" fill="#9FAAB8"/><path d="M0 330L175 224 270 296 415 190 560 315V340H0" fill="#566475"/><circle cx="124" cy="80" r="30" fill="#F5D7A3"/></svg>');
+  function Motion() {
+    const [open,set]=React.useState(false);
+    return React.createElement(React.Fragment,null,
+      React.createElement("button",{"data-testid":"motion-trigger",onClick:()=>set(!open)},"详细记录"),
+      React.createElement(WatchCollapsible,{open},React.createElement("p",{"data-testid":"motion-body",style:{minHeight:70}},"已完成两项检查。")));
+  }
+  function Timeline() {
+    const renderers=new Map();
+    contributeWatchTimelineCards({
+      addTimelineTransformer:()=>()=>{},
+      addTimelineRenderer:d=>{renderers.set(d.kind,d.Component);return ()=>{}},
+    },()=>host.id,()=> "review-bot");
+    const Receipt=renderers.get("watch-receipt");
+    return React.createElement("div",{style:{padding:16}},React.createElement("div",{"data-message-id":"review-receipt"},
+      React.createElement(Receipt,{...props,agentId:"review-bot",timestamp:new Date(),item:{data:{
+        tool:"watch_dispatch_new_agent",status:"ok",agentTitle:"准备发布说明",message:"发布说明已核对。",hostLabel:host.label,workspaceName:"样例项目"
+      }}})));
+  }
+  function Topbar() {
+    React.useEffect(()=>{
+      const settled = e => {
+        if (["paseo-watch-host-dropdown","paseo-watch-project-dropdown"].includes(e.target.id) && e.animationName==="pwWebMenuEnter") {
+          e.target.setAttribute("data-fixture-settled","true");
+        }
+      };
+      document.addEventListener("animationend",settled);
+      const tabs=mountWebTopTabs({serverId:host.id,hostLabel:host.label,supportsSplit:false,onSelectBot(){},onSelectQueue(){}});
+      tabs.update({botWorkspaceId:"review-ws",knownHosts:hosts,theme:theme.colors,projects:Array.from({length:11},(_,i)=>({
+        projectKey:JSON.stringify([host.id,"review-ws-"+i]),serverId:host.id,workspaceId:"review-ws-"+i,workspaceName:"样例项目 "+i,pendingCount:0,openDecisions:0,
+      }))});
+      return ()=>{document.removeEventListener("animationend",settled);tabs.destroy();};
+    },[]);
+    return React.createElement("div",{"data-testid":"workspace-pane-main",style:{height:"100%",display:"flex",flexDirection:"column"}},
+      React.createElement("header",{"data-testid":"composer-dock-header"},
+        React.createElement("div",{style:{display:"flex",alignItems:"center",height:40,background:theme.colors.surface1}},
+          React.createElement("button",{"data-testid":"menu-button"},"菜单"),
+          React.createElement("span",{"data-testid":"plugin-surface-title"},"观星台"))),
+      React.createElement("main",{"data-testid":"agent-chat-scroll",style:{padding:16}},"隔离验收 · 样例会话"));
+  }
+  const content=scene==="topbar" ? React.createElement(Topbar)
+    : scene==="timeline" ? React.createElement(Timeline)
+    : scene==="memory" ? React.createElement("div",{style:{padding:16}},React.createElement(WatchMemoryPanel,{
+      theme,memories,collapsible:true,defaultExpanded:false,onSave:async()=>true,onDelete:async()=>{},
+    }))
+    : scene==="queue"||scene==="dock" ? React.createElement(WatchQueuePanel,{...props,dockMode:scene==="dock"})
+    : scene==="lightbox" ? React.createElement("div",{style:{padding:24}},
+      React.createElement("button",{"data-testid":"lightbox-opener",onClick:()=>openWatchImageLightbox({url:imageData,title:"样例图片",theme:theme.colors})},"放大查看图片"),
+      React.createElement("button",null,"背景按钮"))
+    : scene==="motion" ? React.createElement(Motion)
+    : React.createElement(WatchSettingsScreen,props);
+  createRoot(mount).render(React.createElement(QueryClientProvider,{client:qc},content));
+`;
+
+export async function startKflFixture() {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  let bundle;
+  try {
+    const result = await build({
+      stdin:{contents:entry,loader:"tsx",resolveDir:root},
+      bundle:true,write:false,platform:"browser",format:"iife",jsx:"automatic",
+      define:{"process.env.NODE_ENV":'"production"'},
+      plugins:[{name:"isolated-watch-host",setup(b){
+        b.onResolve({filter:/^(react-native|@getpaseo\/plugin\/client(?:\/ui)?)$/},args=>({path:args.path,namespace:"watch-shim"}));
+        b.onLoad({filter:/.*/,namespace:"watch-shim"},args=>({contents:args.path==="react-native"?RN_SHIM:PASEO,loader:"jsx",resolveDir:root}));
+      }}],
+    });
+    bundle = result.outputFiles[0].text;
+  } finally { await stop(); }
+  const server=createServer((req,res)=>{
+    if(req.url==="/bundle.js"){res.writeHead(200,{"Content-Type":"text/javascript; charset=utf-8"});res.end(bundle);return;}
+    res.writeHead(200,{"Content-Type":"text/html; charset=utf-8"});
+    res.end('<!doctype html><meta charset="utf-8"><style>*,*::before,*::after{box-sizing:border-box}body{margin:0;font:14px system-ui}#root{height:100vh;display:flex;flex-direction:column}textarea,input,select,button{font:inherit}</style><main id="root"></main><script src="/bundle.js"></script>');
+  });
+  await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
+  const {port} = server.address();
+  return {port,url:`http://127.0.0.1:${port}/`,close:()=>new Promise(resolve=>server.close(resolve))};
+}

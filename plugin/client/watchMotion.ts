@@ -1,9 +1,15 @@
 import { Platform } from "react-native";
 
 interface MotionGlobal {
+  getComputedStyle?(node: unknown): { opacity: string; transform: string };
   matchMedia?(query: string): { matches: boolean };
   requestAnimationFrame?(cb: () => void): number;
   cancelAnimationFrame?(id: number): void;
+}
+
+interface WebMotion {
+  cancel?: () => void;
+  finished?: Promise<unknown>;
 }
 
 interface WebAnimatableNode {
@@ -13,8 +19,38 @@ interface WebAnimatableNode {
   animate?: (
     keyframes: Array<Record<string, string | number>>,
     options: { duration: number; easing: string; fill?: "none" | "forwards" | "backwards" | "both" },
-  ) => { cancel?: () => void };
+  ) => WebMotion;
   getAnimations?: () => Array<{ cancel?: () => void }>;
+}
+
+const activeHeight = new WeakMap<WebAnimatableNode, WebMotion>();
+const activeCollapse = new WeakSet<WebAnimatableNode>();
+
+function stopHeight(el: WebAnimatableNode) {
+  activeHeight.get(el)?.cancel?.();
+  activeHeight.delete(el);
+  activeCollapse.delete(el);
+}
+
+function playHeight(el: WebAnimatableNode, frames: Array<Record<string, string | number>>, duration: number, closing = false) {
+  const animation = el.animate?.(frames, { duration, easing: closing ? EASE_IN_OUT : EASE_OUT, fill: closing ? "forwards" : "none" });
+  if (!animation) return;
+  activeHeight.set(el, animation);
+  if (closing) activeCollapse.add(el);
+  const finished = animation.finished?.then(() => {
+    if (!closing && activeHeight.get(el) === animation) activeHeight.delete(el);
+    return true;
+  }, () => false);
+  return finished;
+}
+
+function currentVisual(el: WebAnimatableNode) {
+  const style = (globalThis as unknown as MotionGlobal).getComputedStyle?.(el);
+  return {
+    height: Math.max(0, el.getBoundingClientRect?.().height ?? el.offsetHeight ?? 0),
+    opacity: style?.opacity ?? "1",
+    transform: style?.transform ?? "none",
+  };
 }
 
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
@@ -42,102 +78,56 @@ function asAnimatable(node: unknown): WebAnimatableNode | null {
  */
 export function animateWebRevealHeight(
   node: unknown,
-  options?: { duration?: number; translateY?: number; scale?: number },
+  options?: { duration?: number; translateY?: number; scale?: number; layoutOnly?: boolean },
 ): void {
-  if (prefersReducedMotion()) return;
   const el = asAnimatable(node);
   if (!el) return;
-  const targetH = Math.ceil(
-    el.scrollHeight || el.getBoundingClientRect?.().height || el.offsetHeight || 0,
-  );
-  if (targetH <= 0) return;
-  const duration = options?.duration ?? 220;
-  const ty = options?.translateY ?? -6;
-  const sc = options?.scale ?? 1;
-  const fromTransform = sc !== 1
-    ? `translate3d(0, ${ty}px, 0) scale(${sc})`
-    : `translate3d(0, ${ty}px, 0)`;
-  const toTransform = sc !== 1
-    ? "translate3d(0, 0, 0) scale(1)"
-    : "translate3d(0, 0, 0)";
   try {
-    el.getAnimations?.().forEach((a) => a.cancel?.());
-    el.animate?.(
-      [
-        {
-          height: "0px",
-          opacity: 0,
-          overflow: "hidden",
-          transform: fromTransform,
-        },
-        {
-          height: `${targetH}px`,
-          opacity: 1,
-          overflow: "hidden",
-          transform: toTransform,
-        },
-      ],
-      { duration, easing: EASE_OUT },
-    );
+    const from = activeHeight.has(el) ? currentVisual(el) : null;
+    stopHeight(el);
+    if (prefersReducedMotion()) return;
+    const target = currentVisual(el);
+    if (target.height <= 0) return;
+    if (options?.layoutOnly) {
+      playHeight(el, [{ height: `${from?.height ?? 0}px`, overflow: "hidden" }, { height: `${target.height}px`, overflow: "hidden" }], options.duration ?? 220);
+      return;
+    }
+    playHeight(el, [
+      { height: `${from?.height ?? 0}px`, opacity: from?.opacity ?? 0, overflow: "hidden",
+        transform: from?.transform ?? `translate3d(0, ${options?.translateY ?? -6}px, 0) scale(${options?.scale ?? 1})` },
+      { height: `${target.height}px`, opacity: 1, overflow: "hidden", transform: "none" },
+    ], options?.duration ?? 220);
   } catch {
-    // Fail open: element stays visible at its natural height.
+    stopHeight(el);
   }
 }
 
-/**
- * Two-phase exact-height collapse via WAAPI: fade out cleanly first, then
- * smoothly collapse actual height to 0px before unmount.
- */
+/** Finish at zero until the owner removes the region, or a reversal cancels the fill. */
 export function animateWebCollapseHeight(
   node: unknown,
-  options?: { duration?: number; translateY?: number; scale?: number; fadeStop?: number },
-): void {
-  if (prefersReducedMotion()) return;
+  options?: { duration?: number; translateY?: number; scale?: number; fadeStop?: number; layoutOnly?: boolean },
+): Promise<boolean> | undefined {
   const el = asAnimatable(node);
   if (!el) return;
-  const startH = Math.ceil(
-    el.getBoundingClientRect?.().height || el.scrollHeight || el.offsetHeight || 0,
-  );
-  if (startH <= 0) return;
-  const duration = options?.duration ?? 200;
-  const ty = options?.translateY ?? -4;
-  const sc = options?.scale ?? 1;
-  const fadeStop = Math.max(0.25, Math.min(0.65, options?.fadeStop ?? 0.42));
-  const midTransform = sc !== 1
-    ? `translate3d(0, ${ty}px, 0) scale(${sc})`
-    : `translate3d(0, ${ty}px, 0)`;
   try {
-    el.getAnimations?.().forEach((a) => a.cancel?.());
-    el.animate?.(
-      [
-        {
-          height: `${startH}px`,
-          opacity: 1,
-          overflow: "hidden",
-          transform: sc !== 1 ? "translate3d(0, 0, 0) scale(1)" : "translate3d(0, 0, 0)",
-        },
-        {
-          height: `${startH}px`,
-          opacity: 0,
-          overflow: "hidden",
-          transform: midTransform,
-          offset: fadeStop,
-        },
-        {
-          height: "0px",
-          opacity: 0,
-          overflow: "hidden",
-          marginTop: "0px",
-          marginBottom: "0px",
-          paddingTop: "0px",
-          paddingBottom: "0px",
-          transform: midTransform,
-        },
-      ],
-      { duration, easing: EASE_IN_OUT, fill: "forwards" },
-    );
+    const from = currentVisual(el);
+    stopHeight(el);
+    if (prefersReducedMotion() || from.height <= 0) return;
+    if (options?.layoutOnly) {
+      return playHeight(el, [
+        { height: `${from.height}px`, overflow: "hidden" },
+        { height: "0px", overflow: "hidden" },
+      ], options.duration ?? 200, true);
+    }
+    const end = { opacity: 0, overflow: "hidden",
+      transform: `translate3d(0, ${options?.translateY ?? -4}px, 0) scale(${options?.scale ?? 1})` };
+    return playHeight(el, [
+      { height: `${from.height}px`, opacity: from.opacity, overflow: "hidden", transform: from.transform },
+      { ...end, height: `${from.height}px`, offset: Math.max(0.25, Math.min(0.65, options?.fadeStop ?? 0.42)) },
+      { ...end, height: "0px", marginTop: "0px", marginBottom: "0px", paddingTop: "0px", paddingBottom: "0px" },
+    ], options?.duration ?? 200, true);
   } catch {
-    // Ignore unsupported WAAPI environments.
+    stopHeight(el);
   }
 }
 
@@ -150,25 +140,21 @@ export function animateWebHeightDelta(
   prevHeight: number,
   options?: { duration?: number },
 ): void {
-  if (prefersReducedMotion() || !Number.isFinite(prevHeight) || prevHeight <= 0) return;
   const el = asAnimatable(node);
   if (!el) return;
-  const nextHeight = Math.ceil(
-    el.getBoundingClientRect?.().height || el.scrollHeight || el.offsetHeight || 0,
-  );
-  if (nextHeight <= 0 || Math.abs(nextHeight - prevHeight) < 2) return;
-  const duration = options?.duration ?? 210;
   try {
-    el.getAnimations?.().forEach((a) => a.cancel?.());
-    el.animate?.(
-      [
-        { height: `${Math.ceil(prevHeight)}px`, overflow: "hidden" },
-        { height: `${nextHeight}px`, overflow: "hidden" },
-      ],
-      { duration, easing: EASE_OUT },
-    );
+    if (prefersReducedMotion()) { stopHeight(el); return; }
+    if (activeCollapse.has(el)) return;
+    const start = activeHeight.has(el) ? currentVisual(el).height : prevHeight;
+    stopHeight(el);
+    const next = currentVisual(el).height;
+    if (!Number.isFinite(start) || start <= 0 || next <= 0 || Math.abs(next - start) < 2) return;
+    playHeight(el, [
+      { height: `${start}px`, overflow: "hidden" },
+      { height: `${next}px`, overflow: "hidden" },
+    ], options?.duration ?? 210);
   } catch {
-    // Fail open.
+    stopHeight(el);
   }
 }
 

@@ -27,6 +27,7 @@ import {
 } from "../shared/contracts";
 import { quoteSnippet, type QuoteRef } from "../shared/quote";
 import type { z } from "zod";
+import { WatchActionMenu } from "./WatchActionMenu";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
   clearActiveQuoteDraft,
@@ -46,7 +47,7 @@ import {
   animateWebRevealHeight,
   prefersReducedMotion,
 } from "./watchMotion";
-import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
+import { formatRelativeTime } from "./watchTypes";
 import { WatchRichContent } from "./WatchMediaBlock";
 import { ensureWatchCardStyles } from "./web";
 
@@ -146,6 +147,9 @@ export function WatchProjectThread({
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [expandedDecisions, setExpandedDecisions] = useState<Record<string, boolean>>({});
   const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerTriggerRef = useRef<{ focus?(): void; contains?(target: unknown): boolean } | null>(null);
+  const pickerBodyRef = useRef<{ contains?(target: unknown): boolean } | null>(null);
+  const messageRefs = useRef(new Map<string, { scrollIntoView?(options: { block: string; behavior: string }): void }>());
   const [closingPicker, setClosingPicker] = useState(false);
   const pickerCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
@@ -177,7 +181,6 @@ export function WatchProjectThread({
 
   useEffect(() => {
     mountedRef.current = true;
-    if (Platform.OS === "web") ensureWatchCardStyles();
     return () => {
       mountedRef.current = false;
       loadGenRef.current += 1;
@@ -188,6 +191,8 @@ export function WatchProjectThread({
       if (pickerCloseTimerRef.current) clearTimeout(pickerCloseTimerRef.current);
     };
   }, []);
+
+  useEffect(() => { if (Platform.OS === "web") ensureWatchCardStyles(theme.colors); }, [theme.colors]);
 
   const closePickerSmooth = useCallback(() => {
     if (pickerCloseTimerRef.current) {
@@ -231,6 +236,29 @@ export function WatchProjectThread({
       return true;
     });
   }, []);
+
+  useEffect(() => {
+    if (!pickerOpen || Platform.OS !== "web") return;
+    const g = globalThis as unknown as {
+      addEventListener(type: string, fn: (event: { key?: string; target?: unknown; preventDefault?(): void }) => void): void;
+      removeEventListener(type: string, fn: (event: { key?: string; target?: unknown; preventDefault?(): void }) => void): void;
+    };
+    const outside: Parameters<typeof g.addEventListener>[1] = (event) => {
+      if (!pickerTriggerRef.current?.contains?.(event.target) && !pickerBodyRef.current?.contains?.(event.target)) closePickerSmooth();
+    };
+    const escape: Parameters<typeof g.addEventListener>[1] = (event) => {
+      if (event.key !== "Escape" || (!pickerTriggerRef.current?.contains?.(event.target) && !pickerBodyRef.current?.contains?.(event.target))) return;
+      event.preventDefault?.();
+      pickerTriggerRef.current?.focus?.();
+      closePickerSmooth();
+    };
+    g.addEventListener("pointerdown", outside);
+    g.addEventListener("keydown", escape);
+    return () => {
+      g.removeEventListener("pointerdown", outside);
+      g.removeEventListener("keydown", escape);
+    };
+  }, [closePickerSmooth, pickerOpen]);
 
   useLayoutEffect(() => {
     const isVisible = Boolean(effectiveQuote);
@@ -279,7 +307,7 @@ export function WatchProjectThread({
         });
         if (!isCurrent()) return;
         if (!res.ok) {
-          setLoadError(res.error ?? "读取项目对话失败");
+          setLoadError("无法读取项目对话，请重试。");
           return;
         }
         if (res.watchBotId) {
@@ -316,7 +344,7 @@ export function WatchProjectThread({
         }
       } catch (err) {
         if (isCurrent()) {
-          setLoadError(extractErrorMessage(err, "读取项目对话失败"));
+          setLoadError("无法读取项目对话，请重试。");
         }
       } finally {
         if (isCurrent()) {
@@ -419,7 +447,7 @@ export function WatchProjectThread({
       });
       if (!isCurrentSend()) return;
       if (!res.ok) {
-        setSendError(res.error ?? "发送失败，请重试");
+        setSendError("发送失败，请重试。");
         return;
       }
       setDraft("");
@@ -428,7 +456,7 @@ export function WatchProjectThread({
       void loadPage(undefined, false);
     } catch (err) {
       if (isCurrentSend()) {
-        setSendError(extractErrorMessage(err, "发送失败，请重试"));
+        setSendError("发送失败，请重试。");
       }
     } finally {
       if (isCurrentSend()) setSending(false);
@@ -445,6 +473,7 @@ export function WatchProjectThread({
   }, [host.id, onBackToAll]);
 
   const triggerFlash = useCallback((messageId: string) => {
+    messageRefs.current.get(messageId)?.scrollIntoView?.({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     setFlashMessageId(messageId);
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
     flashTimerRef.current = setTimeout(() => {
@@ -496,7 +525,10 @@ export function WatchProjectThread({
       >
         <View style={styles.headerLeft}>
           <Pressable
+            ref={pickerTriggerRef as never}
             testID="pw-project-picker-trigger"
+            aria-expanded={pickerOpen}
+            aria-controls="pw-rn-project-options"
             accessibilityRole="button"
             accessibilityLabel="切换筛选项目"
             {...bindInteractive("picker-trigger")}
@@ -539,7 +571,7 @@ export function WatchProjectThread({
             </View>
           </Pressable>
           <Text
-            style={[styles.countText, { color: theme.colors.foregroundMuted }]}
+            style={[styles.countText, layout.compact && { flexShrink: 0 }, { color: theme.colors.foregroundMuted }]}
             numberOfLines={1}
           >
             {layout.compact
@@ -550,59 +582,24 @@ export function WatchProjectThread({
           </Text>
           {activeDecisionCount > 0 ? (
             <Text style={[styles.decisionMeta, { color: theme.colors.accent }]} numberOfLines={1}>
-              {`待拍板 ${activeDecisionCount}`}
+              {`待决策 ${activeDecisionCount}`}
             </Text>
           ) : null}
         </View>
 
         <View style={styles.headerRight}>
           {showSystemToggle ? (
-            <Pressable
-              testID="pw-project-system-toggle"
-              accessibilityRole="button"
-              accessibilityLabel={
-                includeSystemCards
-                  ? "点击仅看项目汇报（隐藏派发与回执流水）"
-                  : `显示派发与回执流水（已隐藏 ${hiddenSystemCardCount} 条）`
-              }
-              aria-pressed={includeSystemCards}
-              {...bindInteractive("sys-toggle")}
-              onPress={toggleSystemCards}
-              style={({ pressed }) => [
-                styles.sysToggleBtn,
-                NO_OUTLINE_WEB,
-                WEB_CURSOR_POINTER,
-                {
-                  backgroundColor:
-                    includeSystemCards || isHovered("sys-toggle") || isFocused("sys-toggle")
-                      ? theme.colors.surface2
-                      : theme.colors.surface0,
-                  borderColor:
-                    includeSystemCards || isFocused("sys-toggle")
-                      ? theme.colors.accent
-                      : isHovered("sys-toggle")
-                        ? theme.colors.foregroundMuted
-                        : theme.colors.border,
-                  opacity: pressed ? 0.8 : 1,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.sysToggleText,
-                  {
-                    color:
-                      includeSystemCards || isHovered("sys-toggle") || isFocused("sys-toggle")
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                    fontWeight: includeSystemCards ? "600" : "500",
-                  },
-                ]}
-                numberOfLines={1}
-              >
-                {includeSystemCards ? "已含流水" : "含流水"}
-              </Text>
-            </Pressable>
+            <WatchActionMenu theme={theme} size={26} label="项目更多操作">
+              {(close) => (
+                <Pressable testID="pw-project-system-toggle" accessibilityRole="button"
+                  aria-pressed={includeSystemCards} onPress={() => { close(); toggleSystemCards(); }}
+                  style={[styles.sysToggleBtn, { borderColor: theme.colors.border }]}>
+                  <Text style={[styles.sysToggleText, { color: theme.colors.foreground }]}>
+                    {includeSystemCards ? "隐藏系统记录" : "显示系统记录"}
+                  </Text>
+                </Pressable>
+              )}
+            </WatchActionMenu>
           ) : null}
           <IconTooltipButton
             theme={theme}
@@ -652,9 +649,7 @@ export function WatchProjectThread({
                     : theme.colors.foregroundMuted
                 }
               />
-              <Text style={[styles.backAllText, { color: theme.colors.foreground }]}>
-                返回全部
-              </Text>
+              {!layout.compact ? <Text style={[styles.backAllText, { color: theme.colors.foreground }]}>返回全部</Text> : null}
             </Pressable>
           ) : null}
         </View>
@@ -663,6 +658,9 @@ export function WatchProjectThread({
       {pickerOpen || closingPicker ? (
         <View
           testID={pickerOpen ? "pw-rn-pt-picker-menu" : "pw-rn-pt-picker-menu-closing"}
+          ref={pickerBodyRef as never}
+          nativeID="pw-rn-project-options"
+          aria-hidden={!pickerOpen || undefined}
           pointerEvents={pickerOpen ? undefined : "none"}
           style={[
             styles.pickerMenu,
@@ -766,7 +764,7 @@ export function WatchProjectThread({
                     ]}
                   >
                     {[
-                      p.openDecisions > 0 ? `拍板 ${p.openDecisions}` : "",
+                      p.openDecisions > 0 ? `待决策 ${p.openDecisions}` : "",
                       p.pendingCount > 0 ? `待处理 ${p.pendingCount}` : "",
                     ]
                       .filter(Boolean)
@@ -868,8 +866,8 @@ export function WatchProjectThread({
             </Text>
             <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
               {!includeSystemCards && hiddenSystemCardCount > 0
-                ? `已隐藏 ${hiddenSystemCardCount} 条派发/回执流水；可开启「含流水」查看，或在下方直接发话。`
-                : `在下方直接向观星 Bot 发话，会自动归属到「${displayName}」。`}
+                ? `已隐藏 ${hiddenSystemCardCount} 条派发与回执记录；可开启「显示系统记录」查看，或在下方直接发送消息。`
+                : `在下方直接向观星 Bot 发送消息，会自动归属到「${displayName}」。`}
             </Text>
             <View style={styles.stateBtnRow}>
               {!includeSystemCards && hiddenSystemCardCount > 0 ? (
@@ -895,7 +893,7 @@ export function WatchProjectThread({
                   ]}
                 >
                   <Text style={[styles.stateBtnText, { color: theme.colors.foreground }]}>
-                    查看含流水
+                    显示系统记录
                   </Text>
                 </Pressable>
               ) : null}
@@ -1032,7 +1030,11 @@ export function WatchProjectThread({
                 return (
                   <View
                     key={item.messageId}
-                    testID="pw-rn-pt-row"
+                    ref={(node) => {
+                    if (node) messageRefs.current.set(item.messageId, node as never);
+                    else messageRefs.current.delete(item.messageId);
+                  }}
+                  testID="pw-rn-pt-row"
                     style={[
                       styles.cardItem,
                       {
@@ -1078,6 +1080,7 @@ export function WatchProjectThread({
                         >
                           {summary.title}
                         </Text>
+                        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={12} color={theme.colors.foregroundMuted} />
                       </Pressable>
                       <View testID="pw-rn-pt-row-right" style={styles.msgMetaRight}>
                         <Text
@@ -1091,7 +1094,7 @@ export function WatchProjectThread({
                             theme={theme}
                             icon="Quote"
                             tooltip="引用此卡片"
-                            size={22}
+                            size={26}
                             iconSize={11}
                             backgroundColor={theme.colors.surface0}
                             onPress={() => handleQuoteItem(item)}
@@ -1142,6 +1145,10 @@ export function WatchProjectThread({
               return (
                 <View
                   key={item.messageId}
+                  ref={(node) => {
+                    if (node) messageRefs.current.set(item.messageId, node as never);
+                    else messageRefs.current.delete(item.messageId);
+                  }}
                   testID="pw-rn-pt-row"
                   style={[
                     styles.msgItem,
@@ -1180,7 +1187,7 @@ export function WatchProjectThread({
                           theme={theme}
                           icon="Quote"
                           tooltip="引用整条"
-                          size={22}
+                          size={26}
                           iconSize={11}
                           backgroundColor={theme.colors.surface0}
                           onPress={() => handleQuoteItem(item)}
@@ -1238,7 +1245,7 @@ export function WatchProjectThread({
                   const decKey = `dec:${dec.id}`;
                   const tagText =
                     dec.status === "open"
-                      ? "待拍板"
+                      ? "待决策"
                       : dec.status === "resolving"
                         ? "确认中"
                         : "已拍板";
@@ -1455,7 +1462,8 @@ export function WatchProjectThread({
               theme={theme}
               icon="X"
               tooltip="取消引用"
-              size={22}
+              placement="top"
+              size={26}
               iconSize={11}
               backgroundColor={theme.colors.surface1}
               onPress={() => {
@@ -1486,8 +1494,8 @@ export function WatchProjectThread({
             editable={!sending}
             placeholder={
               selectedProjectKey
-                ? `在「${displayName}」视图下向观星 Bot 发话…`
-                : "向观星 Bot 发话…"
+                ? `在「${displayName}」视图下向观星 Bot 发送消息…`
+                : "向观星 Bot 发送消息…"
             }
             placeholderTextColor={theme.colors.foregroundMuted}
             style={[
@@ -1556,6 +1564,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   headerBar: {
+    zIndex: 12,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -1632,6 +1641,13 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   pickerMenu: {
+    position: "absolute",
+    top: 38,
+    right: 0,
+    left: 0,
+    maxHeight: 300,
+    zIndex: 10,
+    overflow: "scroll",
     borderBottomWidth: 1,
   },
   pickerItem: {

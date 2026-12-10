@@ -244,7 +244,8 @@ for (const preset of [false, true]) test("watchtower surfaces " + (preset ? "pre
     await tick();
     hung.resolve({ ok: true, botAgentId: "late" });
   }
-  assert.match(content(runtime), /original navigation failure/);
+  assert.match(content(runtime), /无法打开观星台对话，请重试/);
+  assert.doesNotMatch(content(runtime), /original navigation failure/);
   retry(runtime);
   await tick();
   assert.deepEqual(opened, preset ? ["fresh-1", "fresh-2"] : ["fresh-2", "fresh-3"]);

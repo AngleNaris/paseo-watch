@@ -13,11 +13,12 @@ import {
 } from "react-native";
 import type { WatchEventItem } from "../shared/contracts";
 import { mapQuestionAnswers } from "../shared/questions";
+import { WatchActionMenu } from "./WatchActionMenu";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { WatchCollapsible } from "./WatchCollapsible";
 import { WatchRichContent, buildTailPreview, parseWatchRichContent } from "./WatchMediaBlock";
 import { formatRelativeTime, getCategoryPresentation } from "./watchTypes";
-import { blurActiveWebElement, ensureWatchCardStyles, stabilizeCardToggleScroll } from "./web";
+import { ensureWatchCardStyles, stabilizeCardToggleScroll } from "./web";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -148,9 +149,8 @@ export const EventCard = memo(function EventCard({
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
-  const [collapseActive, setCollapseActive] = useState(false);
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+  }, [theme.colors]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [answering, setAnswering] = useState(false);
   const answerLock = useRef(false);
@@ -159,7 +159,6 @@ export const EventCard = memo(function EventCard({
   const cardRef = useRef<unknown>(null);
 
   const handleToggleExpand = useCallback(() => {
-    blurActiveWebElement();
     stabilizeCardToggleScroll(cardRef.current, expanded);
     setExpanded((prev) => !prev);
   }, [expanded]);
@@ -234,13 +233,20 @@ export const EventCard = memo(function EventCard({
   const pendingQuestion = event.category === "question" && event.permission && !event.permission.resolved && !event.handled;
   const submitAnswer = async () => {
     if (answerLock.current || !onAnswerQuestion) return;
+    let validated: Record<string, string>;
+    try {
+      validated = mapQuestionAnswers(questions ?? [], answers);
+    } catch (error) {
+      setAnswerError(error instanceof Error ? error.message : "请检查回答后再提交。");
+      return;
+    }
     answerLock.current = true;
     setAnswerError(null);
     setAnswering(true);
     try {
-      await onAnswerQuestion(event, mapQuestionAnswers(questions ?? [], answers));
-    } catch (error) {
-      setAnswerError(error instanceof Error ? error.message : "回答提交失败，请重试");
+      await onAnswerQuestion(event, validated);
+    } catch {
+      setAnswerError("回答未能提交，请重试。");
     } finally {
       answerLock.current = false;
       setAnswering(false);
@@ -254,7 +260,6 @@ export const EventCard = memo(function EventCard({
       : undefined;
   const botProposal = pendingPermission ? event.permission?.botProposal : undefined;
 
-  const permissionTag = event.category === "question" ? null : event.permission?.toolName || event.permission?.kind || null;
   const relativeTime = formatRelativeTime(event.createdAt);
 
   return (
@@ -303,7 +308,8 @@ export const EventCard = memo(function EventCard({
           ) : null}
         </View>
 
-        <View style={styles.headerRight}>
+        <View testID="pw-event-meta" style={styles.headerRight}>
+          <View testID="pw-event-time" style={styles.headerRight}>
           {event.handled ? (
             <Text style={[styles.handledText, { color: theme.colors.foregroundMuted }]}>
               已处理
@@ -314,6 +320,33 @@ export const EventCard = memo(function EventCard({
               {relativeTime}
             </Text>
           ) : null}
+          </View>
+          <View testID="pw-event-tools" style={styles.utilityActions}>
+            {canExpand && !questions?.length ? (
+              <IconTooltipButton theme={theme} icon={expanded ? "ChevronUp" : "ChevronDown"}
+                tooltip={expanded ? "收起完整回复" : "展开完整回复"} expanded={expanded}
+                size={26} onPress={handleToggleExpand} />
+            ) : null}
+            <WatchActionMenu theme={theme} size={26} label="事件更多操作">
+              {(close) => {
+                const row = (title: string, icon: string, run: () => void, disabled = false) => (
+                  <Pressable accessibilityRole="button" disabled={disabled}
+                    onPress={() => { close(); run(); }}
+                    style={[styles.menuRow, { borderColor: theme.colors.border }]}>
+                    <Icon name={icon} size={13} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.actionButtonText, { color: theme.colors.foreground }]}>{title}</Text>
+                  </Pressable>
+                );
+                return <>
+                  {pendingPermission ? row("回复", "CornerDownLeft", () => onReplyTarget(event)) : null}
+                  {pendingPermission ? row("交给 Bot", "Bot", () => onFocusBot(event)) : null}
+                  {canOpenAgent && onOpenAgent ? row("打开原对话", "ExternalLink", () => onOpenAgent(event.agentId, event.serverId)) : null}
+                  {row(event.handled ? "恢复为待处理" : "标为已处理", event.handled ? "RotateCcw" : "CheckCircle",
+                    () => onToggleHandled(event), dismissing)}
+                </>;
+              }}
+            </WatchActionMenu>
+          </View>
         </View>
       </View>
 
@@ -325,21 +358,6 @@ export const EventCard = memo(function EventCard({
           >
             {displayConversationTitle}
           </Text>
-          {permissionTag ? (
-            <Text
-              style={[
-                styles.permToolTag,
-                {
-                  color: theme.colors.foregroundMuted,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-              numberOfLines={1}
-            >
-              {permissionTag}
-            </Text>
-          ) : null}
         </View>
 
         {hostText || showWs ? (
@@ -396,7 +414,7 @@ export const EventCard = memo(function EventCard({
                           { borderColor: selected || focused || hovered ? theme.colors.accent : theme.colors.border,
                             backgroundColor: selected || hovered ? theme.colors.surface2 : theme.colors.surface0, opacity: pressed ? 0.78 : 1 }]}>
                         <View testID={selected ? "pw-check-pop" : undefined}>
-                          <Icon name={selected ? "CircleCheck" : "Circle"} size={14} color={selected ? theme.colors.accent : theme.colors.foregroundMuted} />
+                          <Icon name={q.multiSelect ? (selected ? "SquareCheck" : "Square") : (selected ? "CircleCheck" : "Circle")} size={14} color={selected ? theme.colors.accent : theme.colors.foregroundMuted} />
                         </View>
                         <View style={styles.optionCopy}>
                           <Text style={[styles.summaryText, { color: theme.colors.foreground }]}>{option.label}</Text>
@@ -452,38 +470,6 @@ export const EventCard = memo(function EventCard({
                   <Text style={[styles.detailTopLabel, { color: theme.colors.foregroundMuted }]}>
                     完整回复
                   </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="收起完整回复"
-                    onHoverIn={() => setCollapseActive(true)}
-                    onHoverOut={() => setCollapseActive(false)}
-                    onFocus={() => setCollapseActive(true)}
-                    onBlur={() => setCollapseActive(false)}
-                    onPress={handleToggleExpand}
-                    style={({ pressed }) => [
-                      styles.detailCollapseBtn,
-                      NO_OUTLINE_WEB,
-                      { opacity: pressed ? 0.72 : 1 },
-                    ]}
-                  >
-                    <Icon
-                      name="ChevronUp"
-                      size={12}
-                      color={collapseActive ? theme.colors.foreground : theme.colors.foregroundMuted}
-                    />
-                    <Text
-                      style={[
-                        styles.detailCollapseText,
-                        {
-                          color: collapseActive
-                            ? theme.colors.foreground
-                            : theme.colors.foregroundMuted,
-                        },
-                      ]}
-                    >
-                      收起
-                    </Text>
-                  </Pressable>
                 </View>
                 <View style={styles.detailBody}>
                   <WatchRichContent
@@ -585,7 +571,7 @@ export const EventCard = memo(function EventCard({
           </View>
         ) : null}
 
-        <View testID="pw-event-secondary-row" style={styles.actionMainRow}>
+        {!pendingPermission || isReplySelected ? <View testID="pw-event-secondary-row" style={styles.actionMainRow}>
           {resolvedDecision ? (
             <View
               style={[
@@ -636,7 +622,7 @@ export const EventCard = memo(function EventCard({
               theme={theme}
             /> : null}
 
-            <CardActionButton
+            {!pendingPermission ? <CardActionButton
               icon="Bot"
               label={event.forwardDelivered && !isBotFocused ? "再次转交" : "交给 Bot"}
               accessibilityLabel={`交给观星 Bot 处理 ${event.agentTitle}`}
@@ -644,56 +630,9 @@ export const EventCard = memo(function EventCard({
               muted={Boolean(event.forwardDelivered && !isBotFocused)}
               onPress={() => onFocusBot(event)}
               theme={theme}
-            />
+            /> : null}
           </View>
-
-          <View style={styles.utilityActions}>
-            {canExpand && !questions?.length ? (
-              <IconTooltipButton
-                theme={theme}
-                icon={expanded ? "ChevronUp" : "ChevronDown"}
-                iconColor={expanded ? theme.colors.foreground : theme.colors.accent}
-                tooltip={expanded ? "收起完整回复" : "展开完整回复"}
-                size={30}
-                backgroundColor={expanded ? theme.colors.surface2 : theme.colors.surface0}
-                placement="top"
-                align="right"
-                onPress={handleToggleExpand}
-              />
-            ) : null}
-
-            {canOpenAgent && onOpenAgent ? (
-              <IconTooltipButton
-                theme={theme}
-                icon="ExternalLink"
-                tooltip="打开原对话"
-                size={30}
-                backgroundColor={theme.colors.surface0}
-                placement="top"
-                align="right"
-                onPress={() => onOpenAgent(event.agentId, event.serverId)}
-              />
-            ) : null}
-
-            <IconTooltipButton
-              theme={theme}
-              icon={event.handled ? "RotateCcw" : "CheckCircle"}
-              iconColor={
-                event.handled
-                  ? theme.colors.foregroundMuted
-                  : theme.colors.statusSuccess
-              }
-              tooltip={event.handled ? "恢复为待处理" : "标为已处理"}
-              size={30}
-              backgroundColor={theme.colors.surface0}
-              placement="top"
-              align="right"
-              disabled={dismissing}
-              loading={dismissing}
-              onPress={() => onToggleHandled(event)}
-            />
-          </View>
-        </View>
+        </View> : null}
       </View>
     </View>
   );
@@ -922,6 +861,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
   },
+  menuRow: { flexDirection: "row", minHeight: 30, alignItems: "center", gap: 6, paddingHorizontal: 7, borderWidth: 1 },
   utilityActions: {
     flexDirection: "row",
     alignItems: "center",

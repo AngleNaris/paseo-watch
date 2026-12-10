@@ -53,6 +53,8 @@ interface DomElement {
   remove(): void;
   click?(): void;
   blur?(): void;
+  showModal?(): void;
+  close?(): void;
   focus?(options?: { preventScroll?: boolean }): void;
   scrollIntoView?(options?: { behavior?: string; block?: string; inline?: string }): void;
   animate?(
@@ -427,10 +429,23 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "11";
+const CARD_STYLE_REV = "12";
+const WATCH_SURFACES = `:is([data-testid="pw-settings-root"], [data-testid="pw-settings-error"], [data-testid="pw-dispatch-pool"], [data-testid="pw-mem-root"], [data-testid="pw-queue-persona"], [data-testid="pw-watchtower-error"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"], [data-testid="paseo-watch-queue-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="pw-project-thread-root"], [data-testid^="paseo-watch-"][data-testid$="-card"], [data-testid^="paseo-watch-"][data-testid$="-bar"])`;
+const WATCH_CONTROLS = `:is(button, input:not([type="hidden"]), textarea, select, [role="button"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [role="menuitem"])`;
 
-export function ensureWatchCardStyles(): void {
+type WatchSurfaceColors = Pick<WebTopTabsTheme, "surface0" | "surface1" | "surface2" | "accent" | "foreground" | "foregroundMuted" | "border">;
+
+
+export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
+  if (colors && document.documentElement) {
+    const root = document.documentElement;
+    const tokens = {
+      "surface0": colors.surface0, "surface": colors.surface1, "focus-bg": colors.surface2,
+      "border": colors.border, "fg": colors.foreground, "muted": colors.foregroundMuted, "accent": colors.accent,
+    };
+    for (const [name, value] of Object.entries(tokens)) setCssVariableIfChanged(root, `--pw-ui-${name}`, value);
+  }
   const existing = document.getElementById(CARD_STYLE_ID);
   if (existing && existing.getAttribute?.("data-rev") === CARD_STYLE_REV) return;
   const host = document.head ?? document.body;
@@ -439,6 +454,23 @@ export function ensureWatchCardStyles(): void {
   el.id = CARD_STYLE_ID;
   el.setAttribute("data-rev", CARD_STYLE_REV);
   el.textContent = [
+    `[data-testid^="pw-queue-dropdown-menu"], [data-testid^="pw-rn-pt-picker-menu"] { overflow-y: auto; overscroll-behavior: contain; }`,
+    `@media (hover: hover) and (pointer: fine) and (min-width: 640px) {
+      [data-testid="pw-event-meta"] { position: relative; min-height: 26px; }
+      [data-testid="pw-event-tools"] { position: absolute; right: 0; opacity: 0; pointer-events: none; z-index: 4; }
+      [data-testid="pw-event-tools"] :is(button, [role="button"]) { pointer-events: inherit !important; }
+      [data-testid="pw-event-tools"] :is(svg, svg *) { pointer-events: none !important; }
+      [data-testid="pw-event-card"]:is(:hover, :focus-within) [data-testid="pw-event-tools"] { opacity: 1; pointer-events: auto; }
+      [data-testid="pw-event-card"]:is(:hover, :focus-within) [data-testid="pw-event-time"] { opacity: 0; }
+    }`,
+    `${WATCH_SURFACES} { accent-color: var(--pw-ui-accent, var(--pw-accent, auto)); }`,
+    `${WATCH_SURFACES} :is(*, textarea), #${HOST_MENU_ID}, #${PROJECT_MENU_ID} [data-pw-pm-list] { scrollbar-width: thin; scrollbar-color: var(--pw-ui-muted, var(--pw-muted, auto)) transparent; }`,
+    `${WATCH_SURFACES} ${WATCH_CONTROLS} { outline: none !important; box-shadow: none !important; }`,
+    `${WATCH_SURFACES} ${WATCH_CONTROLS}:not(:disabled):not([aria-disabled="true"]):not(input):not(textarea):not(select) { cursor: pointer; }`,
+    `${WATCH_SURFACES} ${WATCH_CONTROLS}:focus-visible { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg)) !important; border-color: var(--pw-ui-accent, var(--pw-accent)) !important; color: var(--pw-ui-fg, var(--pw-fg)) !important; }`,
+    `${WATCH_SURFACES} ${WATCH_CONTROLS}:focus-visible :is(span, svg) { color: var(--pw-ui-fg, var(--pw-fg)) !important; } ${WATCH_SURFACES} ${WATCH_CONTROLS}:focus-visible svg[stroke]:not([stroke="none"]) { stroke: currentColor; }`,
+    `@media (prefers-reduced-motion: reduce) { ${WATCH_SURFACES} ${WATCH_CONTROLS}, #${LIGHTBOX_ID} * , .pw-pt-row { transition: none !important; }`,
+    `}`,
     `@keyframes pwCollapseFadeIn { from { opacity: 0; transform: translate3d(0, -4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwPanelReveal { from { opacity: 0; transform: translate3d(0, -5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwPanelCollapse { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -4px, 0); } }`,
@@ -450,17 +482,17 @@ export function ensureWatchCardStyles(): void {
     `@keyframes pwQueueMenuEnter { from { opacity: 0; transform: scaleY(0.92); clip-path: inset(0 0 24% 0); } to { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } }`,
     `@keyframes pwQueueMenuExit { from { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } to { opacity: 0; transform: scaleY(0.93); clip-path: inset(0 0 22% 0); } }`,
     `@keyframes pwTooltipIn { from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
-    `@keyframes pwMsgLocateGlow { 0% { background-color: transparent; } 14% { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)); border-color: var(--pw-accent, #916DB0); } 50% { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-focus-bg, #252B33)); border-color: color-mix(in srgb, var(--pw-accent, #916DB0) 70%, var(--pw-border, transparent)); } 100% { background-color: transparent; } }`,
+    `@keyframes pwMsgLocateGlow { 0% { background-color: transparent; } 14% { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 20%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))); border-color: var(--pw-ui-accent, var(--pw-accent, #916DB0)); } 50% { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 13%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))); border-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 70%, var(--pw-border, transparent)); } 100% { background-color: transparent; } }`,
     `[data-testid="pw-collapse-closed"] { display: none !important; }`,
-    `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; animation: pwCollapseFadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
     // Fail-open smooth reveal/collapse panels (WAAPI drives exact height while CSS ensures opacity/reduced-motion baseline).
-    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; animation: pwPanelReveal 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; }`,
     `[data-testid="pw-decision-reply-panel-closing"], [data-testid="pw-inline-reply-panel-closing"] { display: flex; flex-direction: column; min-width: 0; width: 100%; overflow: hidden; pointer-events: none !important; animation: pwPanelCollapse 185ms cubic-bezier(0.4, 0, 0.2, 1) forwards; }`,
     `[data-testid="pw-decision-reply-panel-inner"], [data-testid="pw-inline-reply-panel-inner"] { min-width: 0; width: 100%; }`,
     `[data-testid="pw-decision-footer-row"] { animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `[data-testid="pw-decision-locked-reply"] { overflow: hidden; animation: pwPanelReveal 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
-    `[data-testid="pw-quote-bar"] { animation: pwQuoteBarEnter 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-quote-bar"] { }`,
     `[data-testid="pw-quote-bar-closing"] { overflow: hidden; animation: pwQuoteBarExit 180ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
     `[data-testid="pw-quote-bar-content"] { animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `@keyframes pwFallbackReveal { from { opacity: 0; } to { opacity: 1; } }`,
@@ -479,9 +511,9 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu-closing"] { transform-origin: top center; animation: pwQueueMenuExit 170ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
     // Queue dropdown 3-tier KFL separation: resting / hover+keyboard highlight / selected accent tint (zero outline/shadow).
     `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"] { cursor: pointer; transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease; }`,
-    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-surface, #181C20)) !important; }`,
-    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-current="true"] { background-color: var(--pw-focus-bg, #252B33) !important; color: var(--pw-fg, inherit) !important; }`,
-    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"][aria-current="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)) !important; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"] { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 13%, var(--pw-ui-surface, var(--pw-surface, #181C20))) !important; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-current="true"] { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33)) !important; color: var(--pw-ui-fg, var(--pw-fg, inherit)) !important; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"][aria-current="true"] { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 20%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))) !important; }`,
     `[data-testid="pw-tooltip-box"] { animation: pwTooltipIn 155ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 195ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
@@ -494,8 +526,13 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="paseo-watch-forward-card"] p, [data-testid="paseo-watch-forward-card"] li, [data-testid="paseo-watch-forward-card"] code, [data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] p, [data-testid="paseo-watch-handoff-card"] code, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-receipt-card"] span, [data-testid="paseo-watch-context-restored-card"] span, [data-testid="paseo-watch-quoted-reply-card"] p, [data-testid="paseo-watch-quoted-reply-card"] code, [data-testid="paseo-watch-quoted-reply-card"] pre, [data-testid="paseo-watch-queue-dock"] p, [data-testid="paseo-watch-queue-dock"] li, [data-testid="paseo-watch-queue-dock"] code, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] p, [data-testid="paseo-watch-queue-root"] li, [data-testid="paseo-watch-queue-root"] code, [data-testid="paseo-watch-queue-root"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `[data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-quoted-reply-card"] pre, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     // Tier 2 hover/focus-within slots with zero resting width so timestamps stay strictly right-aligned (KFL MIN-7, P1-2, P1-6).
-    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 0; transform: translate3d(5px, 0, 0); transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"], [data-testid="pw-mem-card-editing"] [data-testid="pw-mem-actions"] { opacity: 1; transform: translate3d(0, 0, 0); }`,
+    `[data-testid="pw-mem-meta"] { position: relative; min-height: 26px; }`,
+    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { position: absolute; right: 0; top: 50%; opacity: 0; transform: translate3d(5px, -50%, 0); pointer-events: none; transition: opacity 165ms ease, transform 165ms ease; z-index: 4; }`,
+    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] :is(button, [role="button"]) { pointer-events: inherit !important; }`,
+    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"] { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }
+    `,
+    `@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) and (min-width: 640px) { [data-testid="pw-mem-card"]:hover:not(:focus-within) [data-testid="pw-mem-actions"] { transition: opacity 165ms ease, transform 165ms ease, pointer-events 0ms 90ms allow-discrete; } }`,
+    `@media (hover: hover) and (pointer: fine) and (min-width: 640px) { [data-testid="pw-mem-card"]:is(:hover, :focus-within) [data-testid="pw-mem-time"] { opacity: 0; } }`,
     `[data-testid="pw-decision-meta-right"] { position: relative; min-height: 24px; }`,
     `[data-testid="pw-decision-card"] [data-testid="pw-decision-time"] { opacity: 1; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `[data-testid="pw-decision-card"] [data-testid="pw-decision-actions"] { position: absolute; right: 0; top: 50%; transform: translate3d(5px, -50%, 0); opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
@@ -505,7 +542,7 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-card-quote-actions"] { position: absolute; right: 28px; top: 50%; transform: translate3d(5px, -50%, 0); opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
     `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-card-quote-actions"] { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }`,
     `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"] { opacity: 0; }`,
-    `[data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"] { opacity: 0; transform: translate3d(5px, 0, 0); pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"] { position: absolute; top: 0; right: 0; opacity: 0; transform: translate3d(5px, 0, 0); pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `[data-testid="paseo-watch-quoted-reply-card"]:hover [data-testid="pw-quoted-reply-actions"], [data-testid="paseo-watch-quoted-reply-card"]:focus-within [data-testid="pw-quoted-reply-actions"] { opacity: 1; transform: translate3d(0, 0, 0); pointer-events: auto; }`,
     `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-right"] { position: relative; min-height: 22px; }`,
     `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { opacity: 1; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1); }`,
@@ -516,7 +553,7 @@ export function ensureWatchCardStyles(): void {
     `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-reply-panel"], [data-testid="pw-decision-reply-panel-closing"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-inline-reply-panel-closing"], [data-testid="pw-decision-footer-row"], [data-testid="pw-decision-locked-reply"], [data-testid="pw-quote-bar"], [data-testid="pw-quote-bar-closing"], [data-testid="pw-quote-bar-content"], [data-testid="pw-quote-virtualized-fallback"], [data-testid="pw-quote-virtualized-fallback-closing"], [data-testid="pw-decision-cue-badge"], [data-testid="pw-card-slot-entering"], [data-testid="pw-card-slot-exiting"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-rn-pt-picker-menu-closing"], [data-testid="pw-tooltip-box"], [data-pw-msg-flash="1"], [data-testid="pw-rn-pt-row-flashing"] { animation: none !important; } [data-testid="pw-check-slot-off"], [data-testid="pw-check-slot-on"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
     `[data-pw-msg-flash="1"], [data-testid="pw-rn-pt-row-flashing"] { outline: none !important; box-shadow: none !important; animation: pwMsgLocateGlow 1850ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
-    `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] button, [data-testid="paseo-watch-dock-actions"] [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
+    `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] > button, [data-testid="paseo-watch-dock-actions"] > [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"] svg, [data-testid="paseo-watch-dock-actions"] svg, [data-testid="paseo-watch-media-card"] button svg, [data-testid="paseo-watch-media-card"] [role="button"] svg, [data-testid="pw-mem-actions"] svg, [data-testid="pw-decision-actions"] svg, [data-testid="pw-card-quote-actions"] svg, [data-testid="pw-quoted-reply-actions"] svg, [data-testid="pw-rn-pt-row-actions"] svg, [data-testid="pw-project-thread-root"] svg, [data-testid="pw-dispatch-pool"] button svg, [data-testid="pw-dispatch-pool"] [role="button"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea, [data-testid="pw-decision-card"] textarea { resize: vertical; scrollbar-width: thin; }`,
   ].join("\n");
@@ -661,8 +698,8 @@ export function setWebDockCollapsed(collapsed: boolean): void {
 export function reportWatchNavigationError(title: string, error: unknown): void {
   const message = title + "：" + (error instanceof Error ? error.message : String(error));
   console.warn("[paseo-watch]", message);
-  if (Platform.OS === "web" && typeof window !== "undefined") window.alert?.(message);
-  else if (Platform.OS !== "web") Alert.alert(title, error instanceof Error ? error.message : String(error));
+  if (Platform.OS === "web" && typeof window !== "undefined") showWebWatchNotice(title, "error");
+  else if (Platform.OS !== "web") Alert.alert(title);
 }
 
 export async function navigateWatchHostSurface(
@@ -1288,6 +1325,7 @@ export function disposeWatchImageLightbox(): void {
 export function openWatchImageLightbox(options: {
   url: string;
   title?: string;
+  opener?: DomElement | null;
   theme?: { surface1: string; surface2: string; border: string; foreground: string; foregroundMuted: string };
 }): void {
   if (Platform.OS !== "web" || typeof document === "undefined" || !document.body) return;
@@ -1296,8 +1334,9 @@ export function openWatchImageLightbox(options: {
   window.__paseoWatchLightboxDispose?.();
   document.getElementById(LIGHTBOX_ID)?.remove();
 
+  const opener = options.opener ?? document.activeElement;
   const colors = options.theme ?? lastTheme;
-  const overlay = document.createElement("div");
+  const overlay = document.createElement("dialog");
   overlay.id = LIGHTBOX_ID;
   overlay.setAttribute("role", "dialog");
   overlay.setAttribute("aria-modal", "true");
@@ -1306,6 +1345,8 @@ export function openWatchImageLightbox(options: {
     position: "fixed",
     inset: "0",
     zIndex: "99999",
+    margin: "0", padding: "0", border: "0",
+    width: "100%", height: "100%", maxWidth: "none", maxHeight: "none",
     backgroundColor: "rgba(0, 0, 0, 0.92)",
     display: "flex",
     alignItems: "center",
@@ -1426,6 +1467,14 @@ export function openWatchImageLightbox(options: {
     });
     const svg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block;flex-shrink:0">${svgPath}</svg>`;
     btn.innerHTML = textLabel ? `${svg}<span>${textLabel}</span>` : svg;
+    btn.addEventListener("focus", () => {
+      btn.style.backgroundColor = colors.foreground;
+      btn.style.color = colors.surface2;
+    });
+    btn.addEventListener("blur", () => {
+      btn.style.backgroundColor = colors.surface2;
+      btn.style.color = colors.foreground;
+    });
     btn.addEventListener("click", (e) => {
       e.stopPropagation?.();
       onClick();
@@ -1433,33 +1482,70 @@ export function openWatchImageLightbox(options: {
     return btn;
   };
 
+  const masked: DomElement[] = [];
+  let nativeModal = false;
   let closed = false;
-  const close = () => {
+  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  const remove = () => {
+    overlay.remove();
+    if (window.__paseoWatchLightboxDispose === dispose) delete window.__paseoWatchLightboxDispose;
+  };
+  const dispose = () => {
+    close(true);
+    if (exitTimer) clearTimeout(exitTimer);
+    remove();
+  };
+  const close = (immediate = false) => {
     if (closed) return;
     closed = true;
-    window.removeEventListener("keydown", onKeyDown);
-    overlay.remove();
-    if (window.__paseoWatchLightboxDispose === close) {
-      delete window.__paseoWatchLightboxDispose;
+    window.removeEventListener("keydown", onKeyDown, true);
+    for (const el of masked) el.removeAttribute("inert");
+    overlay.setAttribute("inert", "");
+    overlay.setAttribute("aria-hidden", "true");
+    overlay.style.pointerEvents = "none";
+    if (nativeModal) overlay.close?.();
+    if (opener?.isConnected) opener.focus?.({ preventScroll: true });
+    if (immediate || prefersReducedMotion()) remove();
+    else {
+      overlay.style.opacity = "0";
+      exitTimer = setTimeout(remove, 170);
     }
   };
-  window.__paseoWatchLightboxDispose = close;
+  window.__paseoWatchLightboxDispose = dispose;
 
-  const onKeyDown = (e: { key?: string }) => {
-    if (e.key === "Escape") close();
-    else if (e.key === "+" || e.key === "=") setZoom(scale * 1.25);
-    else if (e.key === "-") setZoom(scale * 0.8);
-    else if (e.key === "0") setZoom(1);
+  const onKeyDown = (e: { key?: string; shiftKey?: boolean; preventDefault?: () => void; stopImmediatePropagation?: () => void }) => {
+    const key = e.key;
+    if (key === "Tab") {
+      const tools = Array.from(overlay.querySelectorAll?.("button:not(:disabled)") ?? []);
+      if (!tools.length) return;
+      const i = tools.findIndex((tool) => tool === document.activeElement);
+      const next = i === -1 ? (e.shiftKey ? tools.length - 1 : 0) : (i + (e.shiftKey ? -1 : 1) + tools.length) % tools.length;
+      e.preventDefault?.();
+      e.stopImmediatePropagation?.();
+      tools[next]?.focus?.();
+    } else if (key === "Escape" || key === "+" || key === "=" || key === "-" || key === "0") {
+      e.preventDefault?.();
+      e.stopImmediatePropagation?.();
+      if (key === "Escape") close();
+      else if (key === "-") setZoom(scale * 0.8);
+      else if (key === "0") setZoom(1);
+      else setZoom(scale * 1.25);
+    }
   };
-  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keydown", onKeyDown, true);
 
-  toolbar.appendChild(
+  const zoomTools = document.createElement("div");
+  zoomTools.setAttribute("role", "group");
+  zoomTools.setAttribute("aria-label", "视图缩放");
+  Object.assign(zoomTools.style, { display: "flex", gap: "4px", marginRight: "8px" });
+  toolbar.appendChild(zoomTools);
+  zoomTools.appendChild(
     makeToolBtn("放大", '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/>', () => setZoom(scale * 1.35)),
   );
-  toolbar.appendChild(
+  zoomTools.appendChild(
     makeToolBtn("缩小", '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/>', () => setZoom(scale / 1.35)),
   );
-  toolbar.appendChild(
+  zoomTools.appendChild(
     makeToolBtn("重置视图", '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>', () => setZoom(1)),
   );
   toolbar.appendChild(
@@ -1472,7 +1558,7 @@ export function openWatchImageLightbox(options: {
     ),
   );
   toolbar.appendChild(
-    makeToolBtn("关闭预览", '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', close),
+    makeToolBtn("关闭预览", '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', () => close(), undefined, "paseo-watch-lightbox-close"),
   );
 
   stage.addEventListener(
@@ -1560,6 +1646,29 @@ export function openWatchImageLightbox(options: {
   overlay.appendChild(stage);
   overlay.appendChild(toolbar);
   document.body.appendChild(overlay);
+  const closeControl = overlay.querySelector?.('[data-testid="paseo-watch-lightbox-close"]');
+  closeControl?.setAttribute("autofocus", "");
+  try {
+    if (overlay.showModal) {
+      overlay.showModal();
+      nativeModal = true;
+    }
+  } catch {
+    // Unsupported web engines use the same explicit focus containment below.
+  }
+  overlay.addEventListener("cancel", (event) => { event.preventDefault?.(); close(); });
+  overlay.querySelector?.('[data-testid="paseo-watch-lightbox-close"]')?.focus?.({ preventScroll: true });
+  const maskBackground = () => {
+    if (closed || nativeModal || !overlay.isConnected) return;
+    for (const el of Array.from(document.body?.children ?? [])) {
+      if (el === overlay || el.getAttribute?.("inert") != null || el.matches?.("script,style,link")) continue;
+      el.setAttribute("inert", "");
+      masked.push(el);
+    }
+  };
+  // Commit the initiating pointer event before making its target subtree inert.
+  if (window.requestAnimationFrame) window.requestAnimationFrame(maskBackground);
+  else maskBackground();
 }
 
 export function createWebMediaUrl(parts: Uint8Array[], mime: string): string | null {
@@ -1579,10 +1688,10 @@ export function formatWatchMediaError(err: unknown): string {
   if (/ENOENT|no such file|cannot find the file|文件不存在|找不到/i.test(msg)) {
     return "媒体文件已过期或已被清理，暂无法预览";
   }
-  if (/缓存已过期/i.test(msg)) {
-    return "媒体缓存已过期，请重新获取";
-  }
-  return msg;
+  if (/缓存已过期/i.test(msg)) return "媒体文件已过期，请重新获取";
+  if (/超过预览上限/i.test(msg)) return "文件过大，无法预览";
+  if (/无法预览此文件|不支持媒体 Blob/i.test(msg)) return "当前设备无法预览此文件";
+  return "媒体未能加载，请重试";
 }
 
 export function mountWatchWebMedia(
@@ -1594,7 +1703,7 @@ export function mountWatchWebMedia(
     borderColor: string;
     bgColor: string;
     textColor: string;
-    onOpenLightbox?: () => void;
+    onOpenLightbox?: (opener: DomElement) => void;
     text?: string;
   },
 ): () => void {
@@ -1636,6 +1745,16 @@ export function mountWatchWebMedia(
     img.setAttribute("alt", options.title);
     img.setAttribute("loading", "lazy");
     img.setAttribute("decoding", "async");
+    const preview = document.createElement("button");
+    preview.setAttribute("type", "button");
+    preview.setAttribute("aria-label", `查看图片：${options.title}`);
+    preview.setAttribute("data-testid", "pw-image-preview-trigger");
+    Object.assign(preview.style, {
+      display: "block", width: "100%", margin: "0", padding: "0", border: "0",
+      backgroundColor: options.bgColor, outline: "none", boxShadow: "none", cursor: "zoom-in",
+    });
+    preview.addEventListener("focus", () => { preview.style.backgroundColor = options.borderColor; });
+    preview.addEventListener("blur", () => { preview.style.backgroundColor = options.bgColor; });
     Object.assign(img.style, {
       display: "block",
       maxWidth: "100%",
@@ -1650,16 +1769,17 @@ export function mountWatchWebMedia(
     });
     const onOpen = () => {
       if (options.onOpenLightbox) {
-        options.onOpenLightbox();
+        options.onOpenLightbox(preview);
       } else {
-        openWatchImageLightbox({ url: options.url, title: options.title });
+        openWatchImageLightbox({ url: options.url, title: options.title, opener: preview });
       }
     };
-    img.addEventListener("click", onOpen);
-    container.appendChild(img);
+    preview.addEventListener("click", onOpen);
+    preview.appendChild(img);
+    container.appendChild(preview);
     return () => {
-      img.removeEventListener("click", onOpen);
-      img.remove();
+      preview.removeEventListener("click", onOpen);
+      preview.remove();
     };
   }
 
@@ -2490,6 +2610,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID} .pw-pt-dec { flex: 0 0 auto; font-size: 11px; font-weight: 600; color: var(--pw-accent); border: 1px solid var(--pw-accent); padding: 1px 6px; white-space: nowrap; background-color: var(--pw-surface0); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-dec[hidden] { display: none !important; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-bar-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }`,
+    `[data-pw-pt-system-actions] { position: relative; } [data-pw-pt-system-actions][hidden], #paseo-watch-project-actions[hidden] { display: none !important; }`,
+    `#paseo-watch-project-actions { position: absolute; right: 0; top: calc(100% + 4px); z-index: 2; padding: 4px; border: 1px solid var(--pw-border); background: var(--pw-surface); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-sys-btn { flex: 0 0 auto; height: 26px; padding: 0 8px; margin: 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-sys-btn[hidden] { display: none !important; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-sys-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-muted); }`,
@@ -2748,6 +2870,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const hostSwitchBtn = document.createElement("button");
   hostSwitchBtn.setAttribute("type", "button");
   hostSwitchBtn.setAttribute("aria-haspopup", "menu");
+  hostSwitchBtn.setAttribute("aria-controls", HOST_MENU_ID);
   hostSwitchBtn.setAttribute("aria-expanded", "false");
   hostSwitchBtn.setAttribute("aria-label", "切换 Bot 主机");
   hostSwitchBtn.setAttribute("title", "切换观星 Bot 所在主机");
@@ -2883,6 +3006,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   projectFilterBtn.setAttribute("data-testid", "paseo-watch-project-filter");
   projectFilterBtn.setAttribute("aria-haspopup", "listbox");
   projectFilterBtn.setAttribute("aria-expanded", "false");
+  projectFilterBtn.setAttribute("aria-controls", "paseo-watch-project-options");
   projectFilterBtn.setAttribute("aria-label", "按项目筛选对话");
   projectFilterBtn.setAttribute("title", "按项目筛选星台对话");
   projectFilterBtn.setAttribute("data-active", "0");
@@ -3042,6 +3166,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (hostMenuEl) {
       const target = hostMenuEl;
       hostMenuEl = null;
+      if (!immediate && document.activeElement && target.contains?.(document.activeElement)) hostSwitchBtn.focus?.({ preventScroll: true });
+      target.setAttribute("inert", "");
       if (immediate || disposedManager || prefersReducedMotion()) {
         target.remove();
       } else {
@@ -3074,6 +3200,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (projectMenuEl) {
       const target = projectMenuEl;
       projectMenuEl = null;
+      if (!immediate && document.activeElement && target.contains?.(document.activeElement)) projectFilterBtn.focus?.({ preventScroll: true });
+      target.setAttribute("inert", "");
       if (immediate || disposedManager || prefersReducedMotion()) {
         target.remove();
       } else {
@@ -4111,7 +4239,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const wasHidden = btn.style.display !== "flex" || btn.getAttribute?.("data-pw-state") === "closing";
     const vw = window.innerWidth || 1024;
     const left = Math.max(8, Math.min(vw - 84, Math.round(rect.left + rect.width / 2 - 34)));
-    const top = rect.top > 52 ? Math.round(rect.top - 32) : Math.round(rect.bottom + 6);
+    const y = rect.top > 52 ? Math.round(rect.top - 32) : Math.round(rect.bottom + 6);
+    const top = Math.max(8, Math.min((window.innerHeight || 768) - 36, y));
     btn.style.left = `${left}px`;
     btn.style.top = `${top}px`;
     btn.style.display = "flex";
@@ -4398,15 +4527,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       case "image":
         return { label: "图片", icon: SVG_IMAGE, placeholder: "图片文件" };
       case "video":
-        return { label: "视频", icon: SVG_FILM, placeholder: "视频文件 · 点击加载内联预览或下载" };
+        return { label: "视频", icon: SVG_FILM, placeholder: "视频文件 · 可加载预览或下载" };
       case "audio":
         return { label: "音频", icon: SVG_AUDIO, placeholder: "音频文件 · 点击加载内联播放或下载" };
       case "pdf":
-        return { label: "PDF", icon: SVG_FILE_TEXT, placeholder: "PDF 文档 · 点击加载内联预览或下载" };
+        return { label: "PDF", icon: SVG_FILE_TEXT, placeholder: "PDF 文档 · 可加载预览或下载" };
       case "text":
         return { label: "文本", icon: SVG_FILE_TEXT, placeholder: "文本文件 · 点击加载内容预览或下载" };
       case "file":
-        return { label: "文件", icon: SVG_FILE_TEXT, placeholder: "附件文件 · 不支持内联预览，可点击下载到本地" };
+        return { label: "文件", icon: SVG_FILE_TEXT, placeholder: "附件文件 · 无法预览，可下载查看" };
     }
   };
 
@@ -4515,6 +4644,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           });
           actionsSpan.appendChild(maxBtn);
         }
+        if (resolvedKind === "file") return;
         const dlBtn = document.createElement("button");
         dlBtn.setAttribute("type", "button");
         dlBtn.setAttribute("class", "pw-pt-media-dl-btn");
@@ -4603,7 +4733,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         text: textPreview,
         onOpenLightbox:
           resolvedKind === "image"
-            ? () => openWatchImageLightbox({ url, title: resolvedName, theme: manager.theme })
+            ? (opener) => openWatchImageLightbox({ url, title: resolvedName, theme: manager.theme, opener })
             : undefined,
       });
       if (resolvedKind === "image") {
@@ -4644,6 +4774,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       loadRow.appendChild(loadText);
       const track = document.createElement("div");
       track.setAttribute("class", "pw-pt-media-progress");
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-label", "媒体加载进度");
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", "0");
       const fill = document.createElement("div");
       fill.setAttribute("class", "pw-pt-media-progress-fill");
       track.appendChild(fill);
@@ -4687,6 +4822,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           const pct = Math.max(0, Math.min(100, Math.round(((offset + bytes.length) / Math.max(1, info.size)) * 100)));
           loadText.textContent = `正在加载媒体… ${pct}%`;
           fill.style.width = `${pct}%`;
+          track.setAttribute("aria-valuenow", String(pct));
         }
         if (disposed || activeController !== controller) return;
         activeTransferId = null;
@@ -4704,10 +4840,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           }
           textPreview =
             decodeMediaText(buf) +
-            (info.size > buf.length ? "\n… 预览截取前 64 KiB，请下载完整文件" : "");
+            (info.size > buf.length ? "\n… 仅显示部分内容，请下载完整文件" : "");
         }
         const blobUrl = createWebMediaUrl(parts, info.mime);
-        if (!blobUrl) throw new Error("此客户端不支持媒体 Blob 预览");
+        if (!blobUrl) throw new Error("当前设备无法预览此文件。");
         createdBlobUrl = blobUrl;
         renderReady(blobUrl, textPreview);
         if (downloadAfter) triggerWebDownload(blobUrl, resolvedName);
@@ -4834,6 +4970,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (!projectThreadEl || !activeEntry || !activeEntry.activeProjectKey) return;
     const barMeta = projectThreadEl.querySelector?.(".pw-pt-meta");
     const barDec = projectThreadEl.querySelector?.(".pw-pt-dec");
+    const systemActions = projectThreadEl.querySelector?.("[data-pw-pt-system-actions]") ?? null;
     const sysToggleEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-system-toggle"]');
     const refreshEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-refresh"]');
     const partialEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-partial"]');
@@ -4858,19 +4995,21 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         threadState.hiddenSystemCardCount > 0 ||
         threadState.knownHasSystemCards;
       if (showSysToggle) {
+        removeAttrIfPresent(systemActions, "hidden");
         removeAttrIfPresent(sysToggleEl, "hidden");
-        sysToggleEl.textContent = threadState.includeSystemCards ? "已含流水" : "含流水";
+        sysToggleEl.textContent = threadState.includeSystemCards ? "隐藏系统记录" : "显示系统记录";
         setAttrIfChanged(sysToggleEl, "aria-pressed", threadState.includeSystemCards ? "true" : "false");
         setAttrIfChanged(sysToggleEl, "data-active", threadState.includeSystemCards ? "1" : "0");
         setAttrIfChanged(sysToggleEl, "data-hidden-count", String(threadState.hiddenSystemCardCount));
         const tip = threadState.includeSystemCards
-          ? "点击仅看项目汇报（隐藏派发与回执流水）"
+          ? "点击仅看项目汇报（隐藏派发与回执记录）"
           : threadState.hiddenSystemCardCount > 0
-            ? `显示派发与回执流水（已隐藏 ${threadState.hiddenSystemCardCount} 条）`
-            : "显示派发与回执流水";
+            ? `显示派发与回执记录（已隐藏 ${threadState.hiddenSystemCardCount} 条）`
+            : "显示派发与回执记录";
         setAttrIfChanged(sysToggleEl, "title", tip);
         setAttrIfChanged(sysToggleEl, "aria-label", tip);
       } else {
+        if (systemActions) setAttrIfChanged(systemActions, "hidden", "");
         setAttrIfChanged(sysToggleEl, "hidden", "");
       }
     }
@@ -4890,7 +5029,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         (d) => d.status === "open" || d.status === "resolving",
       ).length;
       if (activeDecs > 0) {
-        barDec.textContent = `待拍板 ${activeDecs}`;
+        barDec.textContent = `待决策 ${activeDecs}`;
         removeAttrIfPresent(barDec, "hidden");
       } else {
         setAttrIfChanged(barDec, "hidden", "");
@@ -5021,15 +5160,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const hint = document.createElement("div");
       hint.setAttribute("class", "pw-pt-state-hint");
       hint.textContent = hasHiddenSys
-        ? `已隐藏 ${threadState.hiddenSystemCardCount} 条派发/回执流水；可查看含流水记录，或在下方输入框直接发话。`
-        : `可在下方原生输入框直接围绕「${projectName}」向观星 Bot 发话或发送附件。`;
+        ? `已隐藏 ${threadState.hiddenSystemCardCount} 条派发与回执记录。可显示记录，或在下方发送消息。`
+        : `可在下方向观星 Bot 发送关于「${projectName}」的消息或附件。`;
       const btnRow = document.createElement("div");
       btnRow.setAttribute("class", "pw-pt-state-actions");
       if (hasHiddenSys) {
         const showSysBtn = document.createElement("button");
         showSysBtn.setAttribute("type", "button");
         showSysBtn.setAttribute("class", "pw-pt-state-btn");
-        showSysBtn.textContent = "查看含流水";
+        showSysBtn.textContent = "显示系统记录";
         showSysBtn.addEventListener("click", () => toggleProjectSystemCards(true));
         btnRow.appendChild(showSysBtn);
       }
@@ -5315,7 +5454,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
         const statusMeta =
           dec.status === "open"
-            ? { label: "待拍板", color: "var(--pw-accent)" }
+            ? { label: "待决策", color: "var(--pw-accent)" }
             : dec.status === "resolving"
               ? { label: "确认中", color: "var(--pw-warning)" }
               : { label: "已拍板", color: "var(--pw-success)" };
@@ -5541,7 +5680,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
     } catch (err) {
       if (!isCurrentFetch()) return;
-      threadState.error = err instanceof Error ? err.message : String(err || "读取项目对话失败");
+      threadState.error = "无法读取项目对话，请重试。";
     } finally {
       if (isCurrentFetch()) {
         threadState.loading = false;
@@ -5581,6 +5720,45 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
     const right = document.createElement("div");
     right.setAttribute("class", "pw-pt-bar-right");
+    const systemActions = document.createElement("div");
+    systemActions.setAttribute("data-pw-pt-system-actions", "1");
+    systemActions.setAttribute("hidden", "");
+    const more = document.createElement("button");
+    more.setAttribute("type", "button");
+    more.setAttribute("class", "pw-pt-icon-btn");
+    more.setAttribute("data-testid", "paseo-watch-project-more");
+    more.setAttribute("aria-label", "项目更多操作");
+    more.setAttribute("title", "项目更多操作");
+    more.setAttribute("aria-expanded", "false");
+    more.setAttribute("aria-controls", "paseo-watch-project-actions");
+    more.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>';
+    const actions = document.createElement("div");
+    actions.id = "paseo-watch-project-actions";
+    actions.setAttribute("hidden", "");
+    const closeActions = (restore = false) => {
+      if (actions.getAttribute?.("hidden") !== null) return;
+      actions.setAttribute("hidden", "");
+      more.setAttribute("aria-expanded", "false");
+      if (restore) more.focus?.({ preventScroll: true });
+    };
+    more.addEventListener("click", () => {
+      if (more.getAttribute?.("aria-expanded") === "true") { closeActions(true); return; }
+      actions.removeAttribute("hidden");
+      more.setAttribute("aria-expanded", "true");
+      sysToggleBtn.focus?.({ preventScroll: true });
+    });
+    systemActions.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      closeActions(true);
+    });
+    topBar.addEventListener("focusout", (event) => {
+      if (event.relatedTarget && !systemActions.contains?.(event.relatedTarget)) closeActions();
+    });
+    el.addEventListener("pointerdown", (event) => {
+      if (!systemActions.contains?.(event.target)) closeActions();
+    });
     const sysToggleBtn = document.createElement("button");
     sysToggleBtn.setAttribute("type", "button");
     sysToggleBtn.setAttribute("class", "pw-pt-sys-btn");
@@ -5588,8 +5766,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     sysToggleBtn.setAttribute("aria-pressed", "false");
     sysToggleBtn.setAttribute("data-active", "0");
     sysToggleBtn.setAttribute("hidden", "");
-    sysToggleBtn.textContent = "含流水";
+    sysToggleBtn.textContent = "显示系统记录";
     sysToggleBtn.addEventListener("click", () => {
+      closeActions(true);
       toggleProjectSystemCards(!threadState.includeSystemCards);
     });
     const refreshBtn = document.createElement("button");
@@ -5604,7 +5783,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false, { manual: true });
       }
     });
-    right.appendChild(sysToggleBtn);
+    actions.appendChild(sysToggleBtn);
+    systemActions.appendChild(more);
+    systemActions.appendChild(actions);
+    right.appendChild(systemActions);
     right.appendChild(refreshBtn);
 
     topBar.appendChild(left);
@@ -5873,6 +6055,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const item = document.createElement("button");
       item.setAttribute("type", "button");
       item.setAttribute("role", "option");
+      item.setAttribute("tabindex", "-1");
+      item.id = `paseo-watch-project-option-${listContainer.children?.length ?? 0}`;
       item.setAttribute("aria-selected", opts.checked ? "true" : "false");
       item.setAttribute("data-testid", opts.key ? `paseo-watch-project-opt-${opts.key}` : "paseo-watch-project-opt-all");
       Object.assign(item.style, {
@@ -5934,7 +6118,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const multiHost = hosts.length > 1;
     filtered.forEach((p, idx) => {
       const parts: string[] = [];
-      if (p.openDecisions > 0) parts.push(`待拍板 ${p.openDecisions}`);
+      if (p.openDecisions > 0) parts.push(`待决策 ${p.openDecisions}`);
       if (p.pendingCount > 0) parts.push(`待处理 ${p.pendingCount}`);
       addRow({
         key: p.projectKey,
@@ -5967,7 +6151,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const isCompact = vw < 640;
     const menu = document.createElement("div");
     menu.id = PROJECT_MENU_ID;
-    menu.setAttribute("role", "listbox");
     menu.setAttribute("aria-label", "按项目筛选对话");
     menu.setAttribute("data-pw-state", "open");
     const menuWidth = isCompact
@@ -6011,6 +6194,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       Object.assign(searchWrap.style, { padding: "6px 8px", borderBottom: `1px solid ${currentTheme.border}`, flex: "0 0 auto" });
       const searchInput = document.createElement("input");
       searchInput.setAttribute("type", "text");
+      searchInput.setAttribute("role", "combobox");
+      searchInput.setAttribute("aria-label", "搜索项目名称");
+      searchInput.setAttribute("aria-autocomplete", "list");
+      searchInput.setAttribute("aria-expanded", "true");
+      searchInput.setAttribute("aria-controls", "paseo-watch-project-options");
       searchInput.setAttribute("data-testid", "paseo-watch-project-search");
       searchInput.setAttribute("placeholder", "搜索项目名称…");
       Object.assign(searchInput.style, {
@@ -6023,6 +6211,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         fontSize: "12px",
       });
       searchInput.addEventListener("input", () => {
+        searchInput.removeAttribute("aria-activedescendant");
         projectSearchQuery = searchInput.value ?? "";
         populateProjectMenu(menu, activeEntry?.projects ?? projects);
       });
@@ -6031,6 +6220,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
 
     const listEl = document.createElement("div");
+    listEl.id = "paseo-watch-project-options";
+    listEl.setAttribute("role", "listbox");
+    listEl.setAttribute("aria-label", "项目");
+    listEl.setAttribute("tabindex", "-1");
     listEl.setAttribute("data-pw-pm-list", "1");
     Object.assign(listEl.style, { overflowY: "auto", flex: "1 1 auto" });
     menu.appendChild(listEl);
@@ -6038,6 +6231,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     populateProjectMenu(menu, projects);
     document.body.appendChild(menu);
     projectMenuEl = menu;
+    fitTopMenu(menu, projectFilterWrap, menuWidth, 360);
+    const search = menu.querySelector?.('[data-testid="paseo-watch-project-search"]');
+    (search ?? listEl).focus?.({ preventScroll: true });
     setAttrIfChanged(projectFilterBtn, "aria-expanded", "true");
   };
 
@@ -6133,6 +6329,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const item = document.createElement("button");
       item.setAttribute("type", "button");
       item.setAttribute("role", "menuitemradio");
+      item.setAttribute("tabindex", "-1");
       item.setAttribute("aria-checked", isCurrent ? "true" : "false");
       Object.assign(item.style, {
         width: "100%",
@@ -6206,6 +6403,28 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   };
 
+  const fitTopMenu = (menu: DomElement, anchor: DomElement, preferredWidth: number, maxHeight: number) => {
+    const rect = anchor.getBoundingClientRect();
+    const viewportWidth = window.innerWidth || 1024;
+    const viewportHeight = window.innerHeight || 768;
+    const edge = 8;
+    const gap = 4;
+    const width = Math.min(preferredWidth, Math.max(1, viewportWidth - edge * 2));
+    const below = viewportHeight - edge - rect.bottom - gap;
+    const above = rect.top - edge - gap;
+    const flip = below < Math.min(maxHeight, menu.scrollHeight || maxHeight) && above > below;
+    Object.assign(menu.style, {
+      boxSizing: "border-box",
+      width: `${width}px`,
+      right: `${Math.max(edge, Math.min(viewportWidth - width - edge, viewportWidth - rect.right))}px`,
+      top: flip ? "auto" : `${Math.max(edge, rect.bottom + gap)}px`,
+      bottom: flip ? `${viewportHeight - rect.top + gap}px` : "auto",
+      maxHeight: `${Math.max(1, Math.min(maxHeight, flip ? above : below))}px`,
+      transformOrigin: flip ? "bottom center" : "top center",
+      overscrollBehavior: "contain",
+    });
+  };
+
   const openHostMenu = () => {
     closeHostMenu(true);
     if (!document.body) return;
@@ -6213,7 +6432,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (hosts.length <= 1) return;
 
     const currentTheme = manager.theme;
-    const rect = hostSwitchBtn.getBoundingClientRect();
     const vw = window.innerWidth || 1024;
 
     const menu = document.createElement("div");
@@ -6222,13 +6440,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     menu.setAttribute("aria-label", "切换 Bot 主机");
     menu.setAttribute("data-pw-state", "open");
     const menuWidth = Math.min(232, Math.max(188, vw - 24));
-    const rightOffset = Math.max(8, Math.round(vw - rect.right));
-    const topOffset = Math.max(40, Math.round(rect.bottom + 4));
     Object.assign(menu.style, {
       position: "fixed",
-      top: `${topOffset}px`,
-      right: `${rightOffset}px`,
-      width: `${menuWidth}px`,
       zIndex: "99990",
       backgroundColor: currentTheme.surface1,
       borderWidth: "1px",
@@ -6241,6 +6454,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     populateHostMenu(menu, hosts);
     document.body.appendChild(menu);
     hostMenuEl = menu;
+    fitTopMenu(menu, hostSwitchBtn, menuWidth, 480);
+    menu.style.overflowY = "auto";
+    menu.setAttribute("tabindex", "-1");
+    menu.focus?.({ preventScroll: true });
     hostSwitchBtn.setAttribute("aria-expanded", "true");
   };
 
@@ -6270,6 +6487,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
     const activeMenu = projectMenuEl ?? hostMenuEl;
     if (!activeMenu) return;
+    const focused = document.activeElement;
+    if (key === "Tab") {
+      if (projectMenuEl) closeProjectMenu();
+      else closeHostMenu();
+      return;
+    }
+    if (focused && !activeMenu.contains?.(focused) && focused !== projectFilterBtn && focused !== hostSwitchBtn) return;
     const selector = projectMenuEl ? 'button[role="option"]' : 'button[role="menuitemradio"]';
     const items = activeMenu.querySelectorAll ? Array.from(activeMenu.querySelectorAll(selector)) : [];
     if (items.length === 0) return;
@@ -6287,13 +6511,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       items.forEach((el, idx) => {
         if (idx === nextIdx) {
           el.setAttribute("data-pw-kbd-active", "1");
+          if (projectMenuEl && focused?.getAttribute?.("role") === "combobox") focused.setAttribute("aria-activedescendant", el.id);
+          else el.focus?.({ preventScroll: true });
           el.scrollIntoView?.({ block: "nearest" });
         } else {
           removeAttrIfPresent(el, "data-pw-kbd-active");
         }
       });
     } else if (key === "Enter") {
-      const cur = items.find((el) => el.getAttribute?.("data-pw-kbd-active") === "1");
+      const cur = items.find((el) => el === focused || el.getAttribute?.("data-pw-kbd-active") === "1");
       if (cur?.click) {
         ev.preventDefault?.();
         cur.click();
@@ -6988,6 +7214,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
 
   const onRouteOrResize = () => {
+    if (projectMenuEl) fitTopMenu(projectMenuEl, projectFilterWrap, window.innerWidth < 640 ? Math.max(200, projectFilterWrap.getBoundingClientRect().width) : 276, 360);
+    if (hostMenuEl) fitTopMenu(hostMenuEl, hostSwitchBtn, 232, 480);
     hideHoverQuote();
     hideSelQuote();
     headerNeedsLookup = true;

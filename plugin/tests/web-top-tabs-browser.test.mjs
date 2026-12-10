@@ -459,7 +459,7 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
     };
   });
   assert.equal(macSplit.split, true, JSON.stringify(macSplit));
-  assert.equal(macSplit.dockButtonCount, 4, `expected all 4 dock icon buttons (SlidersHorizontal, Settings, CheckCheck, RefreshCw): ${JSON.stringify(macSplit)}`);
+  assert.equal(macSplit.dockButtonCount, 2, `expected the overflow and refresh dock controls: ${JSON.stringify(macSplit)}`);
   for (const m of macSplit.iconMetrics) {
     assert.equal(m.hasSvg, true, `icon button missing SVG: ${JSON.stringify(m)}`);
     assert.ok(Math.abs(m.dx) <= 0.5, `icon horizontal drift > 0.5px: ${JSON.stringify(m)}`);
@@ -583,7 +583,7 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
   assert.ok(winCollapsed.settingsGap >= 8, `Windows collapsed top tabs overlapped window controls: ${JSON.stringify(winCollapsed)}`);
   assert.equal(winCollapsed.overflow, false, JSON.stringify(winCollapsed));
 
-  // 6. Standalone non-dock 28x28 IconTooltipButtons (SlidersHorizontal, Settings, CheckCheck, RefreshCw) also stay strictly centered.
+  // 6. Standalone non-dock 32x32 primary and overflow controls also stay strictly centered.
   await page.evaluate(() => {
     window.queueFixtureStandalone();
   });
@@ -604,12 +604,12 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
       };
     });
   });
-  assert.equal(standaloneIcons.length, 4, JSON.stringify(standaloneIcons));
+  assert.equal(standaloneIcons.length, 2, JSON.stringify(standaloneIcons));
   for (const m of standaloneIcons) {
-    assert.equal(m.btnW, 28, JSON.stringify(m));
-    assert.equal(m.btnH, 28, JSON.stringify(m));
-    assert.ok(Math.abs(m.dx) <= 0.5, `standalone 28x28 icon horizontal drift > 0.5px: ${JSON.stringify(m)}`);
-    assert.ok(Math.abs(m.dy) <= 0.5, `standalone 28x28 icon vertical drift > 0.5px: ${JSON.stringify(m)}`);
+    assert.equal(m.btnW, 32, JSON.stringify(m));
+    assert.equal(m.btnH, 32, JSON.stringify(m));
+    assert.ok(Math.abs(m.dx) <= 0.5, `standalone 32x32 icon horizontal drift > 0.5px: ${JSON.stringify(m)}`);
+    assert.ok(Math.abs(m.dy) <= 0.5, `standalone 32x32 icon vertical drift > 0.5px: ${JSON.stringify(m)}`);
   }
 
   assert.deepEqual(errors, []);

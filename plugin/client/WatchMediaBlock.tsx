@@ -1,3 +1,4 @@
+import { IconTooltipButton } from "./IconTooltipButton";
 import { registerRichFence, type FenceProps } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
@@ -80,33 +81,8 @@ function MediaIconAction({
   onPress: () => void;
   theme: PluginTheme;
 }) {
-  const [active, setActive] = useState(false);
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      onHoverIn={() => setActive(true)}
-      onHoverOut={() => setActive(false)}
-      onFocus={() => setActive(true)}
-      onBlur={() => setActive(false)}
-      style={({ pressed }) => [
-        styles.mediaOpenBtn,
-        NO_OUTLINE_WEB,
-        {
-          borderColor: active ? theme.colors.border : "transparent",
-          backgroundColor: active ? theme.colors.surface1 : "transparent",
-          opacity: pressed ? 0.72 : 1,
-        },
-      ]}
-    >
-      <Icon
-        name={icon}
-        size={13}
-        color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
-      />
-    </Pressable>
-  );
+  return <IconTooltipButton theme={theme} icon={icon} tooltip={label} onPress={onPress}
+    size={26} backgroundColor="transparent" borderColor="transparent" />;
 }
 
 function MediaHeaderDownloadButton({
@@ -161,12 +137,14 @@ function MediaInlineButton({
   accessibilityLabel,
   onPress,
   theme,
+  equalWidth = false,
 }: {
   icon: string;
   label: string;
   accessibilityLabel: string;
   onPress: () => void;
   theme: PluginTheme;
+  equalWidth?: boolean;
 }) {
   const [active, setActive] = useState(false);
   return (
@@ -180,6 +158,7 @@ function MediaInlineButton({
       onBlur={() => setActive(false)}
       style={({ pressed }) => [
         styles.inlineActionBtn,
+        equalWidth && styles.equalAction,
         NO_OUTLINE_WEB,
         {
           backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
@@ -209,17 +188,17 @@ function MediaInlineButton({
 function getDeferredMediaHint(kind: WatchMediaKind): string {
   switch (kind) {
     case "video":
-      return "视频文件 · 点击加载内联预览或下载";
+      return "视频文件 · 可加载预览或下载";
     case "audio":
-      return "音频文件 · 点击加载内联播放或下载";
+      return "音频文件 · 可加载播放或下载";
     case "pdf":
-      return "PDF 文档 · 点击加载内联预览或下载";
+      return "PDF 文档 · 可加载预览或下载";
     case "text":
       return "文本文件 · 点击加载内容预览或下载";
     case "file":
-      return "附件文件 · 不支持内联预览，可点击下载到本地";
+      return "附件文件 · 无法预览，可下载查看";
     case "image":
-      return "图片文件 · 点击加载内联预览或下载";
+      return "图片文件 · 可加载预览或下载";
   }
 }
 
@@ -359,7 +338,7 @@ function BoundWatchMedia({
         if (cancelled) return;
         const length = Math.min(512 * 1024, info.size - offset);
         const bytes = await retryRead(() => readChunk({ ...readTarget, offset, length, version: info.version }), controller.signal);
-        if (bytes.length !== length) throw Error("媒体分片不完整，请重试");
+        if (bytes.length !== length) throw Error("媒体加载中断，请重试，请重试");
         parts.push(bytes);
         if (!cancelled) setProgress(Math.round((offset + bytes.length) / info.size * 100));
       }
@@ -383,7 +362,7 @@ function BoundWatchMedia({
         }
       } else {
         downloadOnReadyRef.current = false;
-        setError("请在 Paseo 桌面、Web 或观星台 Android WebView 中预览此文件");
+        setError("当前设备无法预览此文件。");
       }
       setLoading(false);
     })()
@@ -469,10 +448,9 @@ function BoundWatchMedia({
                   theme={theme}
                 />
               ) : null}
-              <MediaHeaderDownloadButton
-                onPress={() => handleDownload()}
-                theme={theme}
-              />
+              {resolvedKind !== "file" && (resolvedKind !== "pdf" || safeInlinePdf) && (Platform.OS === "web" || resolvedKind === "image") ? (
+                <MediaHeaderDownloadButton onPress={() => handleDownload()} theme={theme} />
+              ) : null}
             </View>
           ) : null}
         </View>
@@ -489,12 +467,13 @@ function BoundWatchMedia({
             style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}
             numberOfLines={2}
           >
-            {deferredByKind ? getDeferredMediaHint(resolvedKind) : "转发内容中的媒体默认不自动拉取"}
+            {deferredByKind ? getDeferredMediaHint(resolvedKind) : "转发的媒体需手动加载"}
           </Text>
           <View style={styles.mediaConsentActions}>
             {!deferredByKind || resolvedKind !== "file" ? (
               <MediaInlineButton
                 icon={kindIcon}
+                equalWidth
                 label={deferredByKind ? "加载预览" : "加载此媒体文件"}
                 accessibilityLabel={deferredByKind ? "加载媒体预览" : "加载此媒体文件"}
                 onPress={() => setConsented(true)}
@@ -503,6 +482,7 @@ function BoundWatchMedia({
             ) : null}
             <MediaInlineButton
               icon="Download"
+              equalWidth
               label={deferredByKind && resolvedKind === "file" ? "下载文件" : "下载"}
               accessibilityLabel="加载并下载媒体文件"
               onPress={() => {
@@ -528,6 +508,9 @@ function BoundWatchMedia({
             </Text>
           </View>
           <View
+            accessibilityRole="progressbar"
+            accessibilityLabel="媒体加载进度"
+            accessibilityValue={{ min: 0, max: 100, now: clampedProgress }}
             style={[
               styles.progressTrack,
               { backgroundColor: theme.colors.surface2 },
@@ -592,7 +575,7 @@ function BoundWatchMedia({
           >
             <Icon name="FileText" size={14} color={theme.colors.foregroundMuted} />
             <Text style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}>
-              外部 PDF 为避免内嵌网页风险，请直接下载或在新窗口打开
+              外部 PDF 不支持在此预览，可下载查看。
             </Text>
             <MediaInlineButton
               icon="Download"
@@ -634,6 +617,7 @@ function BoundWatchMedia({
                 <View style={styles.nativeLightboxBar}>
                   <MediaInlineButton
                     icon="Download"
+                    equalWidth
                     label="下载图片"
                     accessibilityLabel="下载图片"
                     onPress={() => handleDownload()}
@@ -641,6 +625,7 @@ function BoundWatchMedia({
                   />
                   <MediaInlineButton
                     icon="X"
+                    equalWidth
                     label="关闭"
                     accessibilityLabel="关闭图片预览"
                     onPress={() => setNativeLightboxOpen(false)}
@@ -816,10 +801,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 11,
   },
+  equalAction: { flex: 1, minWidth: 0, justifyContent: "center" },
   mediaConsentActions: {
     flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
+    alignItems: "stretch",
+    width: "100%",
     gap: 6,
   },
   inlineActionBtn: {
@@ -872,6 +858,7 @@ const styles = StyleSheet.create({
   nativeLightboxBar: {
     position: "absolute",
     top: 16,
+    left: 16,
     right: 16,
     zIndex: 10,
     flexDirection: "row",

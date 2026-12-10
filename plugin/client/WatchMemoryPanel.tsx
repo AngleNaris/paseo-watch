@@ -20,6 +20,7 @@ import {
   getMemoryCategoryLabel,
 } from "./watchTypes";
 import { ensureWatchCardStyles } from "./web";
+import { IconTooltipButton } from "./IconTooltipButton";
 
 const NO_OUTLINE_WEB =
   Platform.OS === "web"
@@ -72,6 +73,8 @@ export function WatchMemoryPanel({
   const [toggleHover, setToggleHover] = useState(false);
   const [activeTab, setActiveTab] = useState<MemoryTabKey>("all");
   const [editorOpen, setEditorOpen] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const deleteLock = useRef(false);
 
   const [keyDraft, setKeyDraft] = useState("");
   const [categoryDraft, setCategoryDraft] = useState<WatchMemoryCategory>("preference");
@@ -84,8 +87,8 @@ export function WatchMemoryPanel({
   const contentInputRef = useRef<unknown>(null);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+  }, [theme.colors]);
 
   const categoryCounts = useMemo(() => {
     const map = new Map<WatchMemoryCategory, number>();
@@ -154,7 +157,7 @@ export function WatchMemoryPanel({
     const cleanContent = contentDraft.trim();
     const cleanScope = scopeDraft.trim();
     if (!cleanKey) {
-      setFormError("请输入记忆标识 key（如 pref.tone 或 host.remote）");
+      setFormError("请输入记忆标识（如 pref.tone 或 host.remote）");
       return;
     }
     if (!cleanContent) {
@@ -246,7 +249,7 @@ export function WatchMemoryPanel({
         <Pressable
           testID="pw-mem-add-btn"
           accessibilityRole="button"
-          accessibilityLabel={editorOpen && !editingKey ? "收起新增记忆表单" : "新增持久化记忆"}
+          accessibilityLabel={editorOpen && !editingKey ? "收起新增记忆表单" : "新增记忆"}
           onPress={() => {
             if (editorOpen && !editingKey) {
               resetForm(true);
@@ -304,20 +307,21 @@ export function WatchMemoryPanel({
               ]}
               numberOfLines={1}
             >
-              {editingKey ? `正在编辑记忆：${editingKey}` : "新增持久化记忆"}
+              {editingKey ? `正在编辑记忆：${editingKey}` : "新增记忆"}
             </Text>
             <Text style={[styles.metaCount, { color: theme.colors.foregroundMuted }]}>
               {contentDraft.length} 字{lineCount > 1 ? ` · ${lineCount} 行` : ""}
             </Text>
           </View>
 
-          <View style={styles.chipRow}>
+          <View accessibilityRole="radiogroup" accessibilityLabel="记忆分类" style={styles.chipRow}>
             {MEMORY_CATEGORY_OPTIONS.map((opt) => {
               const active = categoryDraft === opt.key;
               return (
                 <Pressable
                   key={opt.key}
-                  accessibilityRole="button"
+                  accessibilityRole="radio"
+                  aria-checked={active}
                   onPress={() => setCategoryDraft(opt.key)}
                   style={[
                     styles.chip,
@@ -345,7 +349,10 @@ export function WatchMemoryPanel({
           </View>
 
           <View style={styles.rowInputs}>
-            <TextInput
+            <View style={styles.field}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>记忆标识</Text>
+              <TextInput
+              accessibilityLabel="记忆标识"
               value={keyDraft}
               onChangeText={(text) => {
                 setKeyDraft(text);
@@ -355,13 +362,12 @@ export function WatchMemoryPanel({
               onBlur={() => setFocusedField((prev) => (prev === "key" ? null : prev))}
               placeholder={
                 categoryDraft === "goal"
-                  ? "标识 key（如 goal.paseo-watch）"
-                  : "标识 key（如 pref.tone）"
+                  ? "例如 goal.paseo-watch"
+                  : "例如 pref.tone"
               }
               placeholderTextColor={theme.colors.foregroundMuted}
               style={[
                 styles.input,
-                styles.keyInput,
                 NO_OUTLINE_WEB,
                 {
                   color: theme.colors.foreground,
@@ -370,21 +376,24 @@ export function WatchMemoryPanel({
                     focusedField === "key" ? theme.colors.accent : theme.colors.border,
                 },
               ]}
-            />
-            <TextInput
+              />
+            </View>
+            <View style={styles.field}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>适用范围（可选）</Text>
+              <TextInput
+              accessibilityLabel="适用范围（可选）"
               value={scopeDraft}
               onChangeText={setScopeDraft}
               onFocus={() => setFocusedField("scope")}
               onBlur={() => setFocusedField((prev) => (prev === "scope" ? null : prev))}
               placeholder={
                 categoryDraft === "goal"
-                  ? "所属项目/工作区（如 paseo-watch）"
-                  : "范围（可选，如 remote-host）"
+                  ? "例如 paseo-watch"
+                  : "例如 remote-host"
               }
               placeholderTextColor={theme.colors.foregroundMuted}
               style={[
                 styles.input,
-                styles.scopeInput,
                 NO_OUTLINE_WEB,
                 {
                   color: theme.colors.foreground,
@@ -393,10 +402,13 @@ export function WatchMemoryPanel({
                     focusedField === "scope" ? theme.colors.accent : theme.colors.border,
                 },
               ]}
-            />
+              />
+            </View>
           </View>
 
+          <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>记忆内容</Text>
           <TextInput
+            accessibilityLabel="记忆内容"
             ref={contentInputRef as never}
             value={contentDraft}
             onChangeText={(text) => {
@@ -566,39 +578,61 @@ export function WatchMemoryPanel({
                     ) : null}
                   </View>
 
-                  <View style={styles.itemMetaRight}>
+                  <View testID="pw-mem-meta" style={styles.itemMetaRight}>
                     {rel ? (
-                      <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>
+                      <Text testID="pw-mem-time" style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>
                         {rel}
                       </Text>
                     ) : null}
                     <View testID="pw-mem-actions" style={styles.itemActions}>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`编辑记忆 ${item.key}`}
-                        onPress={() => startEdit(item)}
-                        style={[styles.iconBtn, NO_OUTLINE_WEB]}
-                      >
-                        <Icon name="Pencil" size={12} color={theme.colors.foregroundMuted} />
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`删除记忆 ${item.key}`}
+                      <IconTooltipButton
+                        theme={theme}
+                        icon="Pencil"
+                        tooltip={`编辑记忆 ${item.key}`}
+                        size={26}
+                        onPress={() => { setConfirmDeleteId(null); startEdit(item); }}
+                      />
+                      <IconTooltipButton
+                        theme={theme}
+                        icon="Trash2"
+                        iconColor={theme.colors.statusDanger}
+                        tooltip={`删除记忆 ${item.key}`}
+                        size={26}
                         disabled={busy}
-                        onPress={() => {
-                          void onDelete(item);
-                        }}
-                        style={[styles.iconBtn, NO_OUTLINE_WEB, { opacity: busy ? 0.45 : 1 }]}
-                      >
-                        {busy ? (
-                          <ActivityIndicator size="small" color={theme.colors.statusDanger} />
-                        ) : (
-                          <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
-                        )}
-                      </Pressable>
+                        loading={busy}
+                        onPress={() => setConfirmDeleteId((id) => id === item.id ? null : item.id)}
+                      />
                     </View>
                   </View>
                 </View>
+
+                {confirmDeleteId === item.id ? (
+                  <View testID="pw-memory-delete-confirm" style={{ gap: 6 }}>
+                    <Text accessibilityRole="alert" style={{ color: theme.colors.foreground }}>
+                      删除这条记忆？删除后无法恢复。
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Pressable accessibilityRole="button" onPress={() => setConfirmDeleteId(null)}
+                        ref={((node: unknown) => (node as { focus?(): void } | null)?.focus?.()) as never}
+                        style={[styles.confirmButton, { borderColor: theme.colors.border }]}>
+                        <Text style={{ color: theme.colors.foreground }}>取消</Text>
+                      </Pressable>
+                      <Pressable accessibilityRole="button" disabled={busy}
+                        onPress={async () => {
+                          if (deleteLock.current) return;
+                          deleteLock.current = true;
+                          try { await onDelete(item); }
+                          finally {
+                            deleteLock.current = false;
+                            setConfirmDeleteId((id) => id === item.id ? null : id);
+                          }
+                        }}
+                        style={[styles.confirmButton, { borderColor: theme.colors.statusDanger }]}>
+                        <Text style={{ color: theme.colors.statusDanger }}>确认删除</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
 
                 <Text
                   style={[
@@ -639,7 +673,7 @@ export function WatchMemoryPanel({
       <Pressable
         testID="pw-mem-panel-toggle"
         accessibilityRole="button"
-        accessibilityLabel={`${panelOpen ? "收起" : "展开"}持久化记忆`}
+        accessibilityLabel={`${panelOpen ? "收起" : "展开"}长期记忆`}
         aria-expanded={panelOpen}
         onHoverIn={() => setToggleHover(true)}
         onHoverOut={() => setToggleHover(false)}
@@ -842,6 +876,9 @@ const styles = StyleSheet.create({
   chipText: {
     fontSize: 11.5,
   },
+  field: { flex: 1, minWidth: 0, gap: 4 },
+  fieldLabel: { fontSize: 12, lineHeight: 17, fontWeight: "500" },
+  confirmButton: { flex: 1, minWidth: 0, borderWidth: 1, padding: 6, alignItems: "center" },
   rowInputs: {
     flexDirection: "row",
     flexWrap: "wrap",

@@ -89,19 +89,16 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const pendingCardPrevHeightRef = useRef<number>(0);
   const replyPanelRef = useRef<unknown>(null);
   const replyInputRef = useRef<unknown>(null);
-  const closingReplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const expandReplyRef = useRef<{ focus?(): void } | null>(null);
+  const restoreReplyFocus = useRef(false);
   const prevReplyExpandedRef = useRef(replyExpanded);
   const shouldRevealPanelRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
-    if (Platform.OS === "web") ensureWatchCardStyles();
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
     return () => {
       mountedRef.current = false;
-      if (closingReplyTimerRef.current) {
-        clearTimeout(closingReplyTimerRef.current);
-        closingReplyTimerRef.current = null;
-      }
     };
   }, []);
 
@@ -120,7 +117,9 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
       shouldRevealPanelRef.current = false;
       animateWebRevealHeight(replyPanelRef.current, { duration: 220, translateY: -6 });
     } else if (closingReplyPanel && !replyExpanded && !isResolving) {
-      animateWebCollapseHeight(replyPanelRef.current, { duration: 185, translateY: -4, fadeStop: 0.45 });
+      const exit = animateWebCollapseHeight(replyPanelRef.current, { duration: 185, translateY: -4, fadeStop: 0.45 });
+      if (!exit) setClosingReplyPanel(false);
+      else void exit.then((finished) => { if (finished && mountedRef.current) setClosingReplyPanel(false); });
     }
   }, [closingReplyPanel, isResolving, replyExpanded]);
 
@@ -247,33 +246,42 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   );
 
   const handleExpandReply = useCallback(() => {
-    if (closingReplyTimerRef.current) {
-      clearTimeout(closingReplyTimerRef.current);
-      closingReplyTimerRef.current = null;
-    }
     setClosingReplyPanel(false);
     shouldRevealPanelRef.current = true;
     setReplyExpanded(true);
   }, []);
 
   const handleCollapseReply = useCallback(() => {
-    if (closingReplyTimerRef.current) {
-      clearTimeout(closingReplyTimerRef.current);
-      closingReplyTimerRef.current = null;
-    }
+    restoreReplyFocus.current = true;
     setSelectedOptionId(null);
     setErrorText(null);
     if (Platform.OS === "web" && !prefersReducedMotion()) {
       setClosingReplyPanel(true);
       setReplyExpanded(false);
-      closingReplyTimerRef.current = setTimeout(() => {
-        closingReplyTimerRef.current = null;
-        if (mountedRef.current) setClosingReplyPanel(false);
-      }, 190);
       return;
     }
     setReplyExpanded(false);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!replyExpanded && !closingReplyPanel && restoreReplyFocus.current) {
+      restoreReplyFocus.current = false;
+      expandReplyRef.current?.focus?.();
+    }
+  }, [closingReplyPanel, replyExpanded]);
+
+  useEffect(() => {
+    if (!hasOptions || !replyExpanded || isResolving || Platform.OS !== "web") return;
+    const g = globalThis as unknown as { addEventListener(type: string, fn: (ev: {key?: string; target?: unknown; preventDefault?(): void}) => void): void; removeEventListener: (type: string, fn: (ev: {key?: string; target?: unknown; preventDefault?(): void}) => void) => void };
+    const escape = (ev: { key?: string; target?: unknown; preventDefault?(): void }) => {
+      const panel = replyPanelRef.current as { contains?(target: unknown): boolean } | null;
+      if (ev.key !== "Escape" || !panel?.contains?.(ev.target)) return;
+      ev.preventDefault?.();
+      handleCollapseReply();
+    };
+    g.addEventListener("keydown", escape);
+    return () => g.removeEventListener("keydown", escape);
+  }, [handleCollapseReply, hasOptions, isResolving, replyExpanded]);
 
   const handleSendReply = useCallback(() => {
     if (busy || isResolving) return;
@@ -294,7 +302,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
       await onDismiss(decision);
     } catch (err) {
       if (mountedRef.current) {
-        setErrorText(extractErrorMessage(err, "销项失败，请重试"));
+        setErrorText(extractErrorMessage(err, "关闭决策失败，请重试"));
       }
     } finally {
       inFlightRef.current = false;
@@ -402,7 +410,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
             <IconTooltipButton
               theme={theme}
               icon="X"
-              tooltip={isResolving ? "确认中，暂不可忽略" : "忽略销项"}
+              tooltip={isResolving ? "确认中，暂不可忽略" : "关闭决策"}
               testID="pw-decision-dismiss-btn"
               size={24}
               iconSize={13}
@@ -565,7 +573,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                       : `确认中已锁定：${opt.label}`
                     : replyExpanded
                       ? `${isSelected ? "取消选择" : "选择"}：${opt.label}`
-                      : `直接拍板：${opt.label}`
+                      : `确认选项：${opt.label}`
                 }
                 disabled={busy}
                 onHoverIn={() => setHoveredControl(optKey)}
@@ -667,6 +675,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         <View testID="pw-decision-footer-row" style={styles.footerRow}>
           <Pressable
             testID="pw-decision-expand-reply"
+              ref={expandReplyRef as never}
+              aria-expanded={false}
             accessibilityRole="button"
             accessibilityLabel="展开输入决策回复"
             disabled={busy}
@@ -741,7 +751,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                 placeholder={
                   selectedOptionId
                     ? "补充说明（将与已选选项一并发送给观星 Bot）…"
-                    : "直接输入决策答复（发送后自动引用原提问并销项）…"
+                    : "直接输入决策答复（发送后引用原提问并关闭决策）…"
                 }
                 placeholderTextColor={theme.colors.foregroundMuted}
                 textAlignVertical="top"
@@ -760,6 +770,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                 {hasOptions ? (
                   <Pressable
                     testID="pw-decision-collapse-reply"
+                aria-expanded={true}
                     accessibilityRole="button"
                     accessibilityLabel="收起回复输入框"
                     disabled={busy}
@@ -870,7 +881,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                     ]}
                     numberOfLines={1}
                   >
-                    {selectedOptionId && replyDraft.trim() ? "选项+回复发送" : "发送拍板"}
+                    {selectedOptionId && replyDraft.trim() ? "发送选项和回复" : "发送决策"}
                   </Text>
                 </Pressable>
               </View>

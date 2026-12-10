@@ -371,7 +371,7 @@ export function BotHandoffDraft({ host }: PluginComposerItemProps) {
         );
       } catch (error) {
         toastRef.current.error(
-          (incoming.attachment ? "无法附加引用到观星 Bot：" : "无法填入观星 Bot 输入框：") + String(error),
+          incoming.attachment ? "引用未能添加，请重试。" : "草稿未能填入观星 Bot 对话，请重试。",
         );
       }
       return true;
@@ -459,7 +459,7 @@ function DeliverDraft({
       );
     } catch (error) {
       toast.error(
-        (draft.attachment ? "无法附加引用到观星 Bot：" : "无法填入观星 Bot 输入框：") + String(error),
+        draft.attachment ? "引用未能添加，请重试。" : "草稿未能填入观星 Bot 对话，请重试。",
       );
     }
   }, [draft, mountedComposerRef, resolvedComposer, toast]);
