@@ -22,7 +22,7 @@ import { BOT_ROLE, BOT_TAG, Monitor, extractTimelineReply, isDutyBot } from "./m
 import type { RemoteHostWatcher } from "./remote-hosts";
 import type { WatchMedia } from "./media";
 import { encodeWatchQuote, quoteSnippet, type QuoteRef } from "../shared/quote";
-import { bindDecisionSources, encodeProjectReply, projectTimeline, readProjectTimeline, timelineHasSentMessage, timelineMessageId } from "./project-thread";
+import { bindDecisionSources, completedProjectRows, encodeProjectReply, projectTimeline, readProjectTimeline, timelineHasSentMessage, timelineMessageId } from "./project-thread";
 import { mediaTarget } from "../shared/media";
 import { Store, errorText, isHostDegraded, type BotConfig, type BotTrackedTarget, type BotHandoff } from "./store";
 
@@ -980,15 +980,19 @@ export class DutyBot {
       ? await readProjectTimeline(paseo, id, undefined, page => page.some(row => row.turnId === turnId))
       : recent;
     if (this.store.state.botAgentId !== id) return [];
-    const anchorTurn = turnId ?? recent.rows.at(-1)?.turnId;
-    const rows = anchorTurn ? history.rows.filter(row => row.turnId === anchorTurn) : [];
+    const rows = completedProjectRows(history.rows, turnId);
     bindDecisionSources(this.store, id, history.rows);
     for (const decision of this.store.state.decisions) {
       const intent = decision.answerIntent;
       if (decision.status === "resolving" && intent?.botId === id && timelineHasSentMessage(history.rows, intent.messageId))
         this.store.finishDecisionAnswer(decision.id, intent.messageId);
     }
-    this.store.indexBotMessages(projectTimeline(this.store, id, rows).index);
+    // Keep adjacent append-only cards in the projection context even though
+    // extractTimelineReply should still see only the completed run.
+    const { timeline } = projectTimeline(this.store, id, history.rows);
+    const completedIds = new Set(rows.flatMap(row => timelineMessageId(id, row) ?? []));
+    this.store.indexBotMessages(timeline.filter(item => completedIds.has(item.messageId))
+      .map(({ text: _text, card: _card, ...item }) => item));
     return rows;
   }
 

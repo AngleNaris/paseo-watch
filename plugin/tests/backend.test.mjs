@@ -199,6 +199,70 @@ test("cold project scan pages native history, attributes entire turns, and clean
   assert.doesNotMatch(sends[0].text, /星台上下文|伪造/);
 });
 
+test("live ACP history joins append-only operation cards and self-sent reports without mixing adjacent projects", async t => {
+  const f = setup(t);
+  const { getProjectThread } = await import("../server/project-thread.ts");
+  const a = f.store.projectKey(null, "watch"), b = f.store.projectKey(null, "other");
+  let seq = 0;
+  const row = (turnId, item) => ({ provider: "acp", timestamp: new Date(++seq * 1000).toISOString(),
+    seqStart: seq, seqEnd: seq, sourceSeqRanges: [], collapsed: false, turnId, item });
+  const user = (turn, id) => row(turn, { type: "user_message", text: "请跟进", clientMessageId: id });
+  const reply = (turn, id, text = "项目汇报") => row(turn, { type: "assistant_message", text, messageId: id });
+  const tool = (turn, name, detail = { type: "shell", command: "MCP Tool " + name, output: "操作完成" }) =>
+    row(turn, { type: "tool_call", name: "call_mcp_tool", callId: name, detail, status: "completed", error: null });
+  const card = (kind, id, data) => row(undefined, { type: "plugin", pluginId: "paseo-watch", kind, id, version: 1, data });
+  const notice = (turn, text, sender = "bot") => row(turn, { type: "tool_call", name: "agent_message", callId: "notice-" + turn,
+    agentMessage: { event: "message", sender: { id: sender }, text }, status: "completed", error: null,
+    detail: { type: "text", text, icon: "message" } });
+  const forward = '[星台回传 · 目标对话有新进展]\n来源：工作者（agentId=worker）\n状态：回合完成\n工作区ID："watch"\n\n已通过真机验证';
+  const media = '真机汇报\n```watch-media\n{"path":"C:/test.png","title":"真机"}\n```';
+  const rows = [
+    user("acp:request", "request"),
+    card("watch-dispatch-status", "other-status", { actionKind: "reply", workspaceId: "other" }),
+    tool("acp:request", "watch_dispatch_new_agent"),
+    card("watch-dispatch-status", "status", { actionKind: "dispatch", projectKey: a, dispatchId: "dispatch-a" }),
+    card("watch-receipt", "receipt", { tool: "watch_dispatch_new_agent", projectKey: a, dispatchId: "dispatch-a" }),
+    reply("acp:request", "dispatched"),
+    notice("acp:notice", forward),
+    tool("acp:notice", "watch_fetch_media"),
+    reply("acp:notice", "photo", media),
+    notice(undefined, "[星台派发异常] 流程异常\n" + JSON.stringify([{ targets: [{ workspaceId: "watch" }] }])),
+    reply(undefined, "warning"),
+    user(undefined, "unrelated"),
+    card("watch-dispatch-status", "delayed", { actionKind: "dispatch", projectKey: a, dispatchId: "dispatch-a" }),
+    reply(undefined, "chat"),
+    notice("acp:external", forward, "untrusted-worker"),
+    reply("acp:external", "external"),
+    user("acp:media", "fetch-request"),
+    tool("acp:media", "watch_fetch_media", { type: "unknown", command: "MCP Tool watch_fetch_media", input: { workspaceId: "watch" } }),
+    reply("acp:media", "fetched"),
+  ];
+  const { api } = botLifecycle(t, f, { refetch: agentId => ({ agentId, epoch: "e", entries: rows, hasOlder: false }) });
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  f.bot.register(f.server, () => {});
+  await f.emit("agent.turn.after", { agent: f.ctx(api).agent, turnId: "acp:request", outcome: { kind: "completed" } }, api);
+  assert.deepEqual(f.store.getBotMessage("bot", "dispatched").projectKeys, [a]);
+  await f.emit("agent.turn.after", { agent: f.ctx(api).agent, turnId: "acp:notice", outcome: { kind: "completed" } }, api);
+  assert.deepEqual(f.store.getBotMessage("bot", "photo").projectKeys, [a]);
+  assert.equal(f.store.getBotMessage("bot", "chat"), undefined);
+  const open = f.store.requestDecision({ title: "选择", prompt: "选一个", projectKey: a });
+  const closed = f.store.requestDecision({ title: "定稿", prompt: "确认", projectKey: a });
+  f.store.closeDecision(closed.id, "resolved", "确认");
+  const filtered = await getProjectThread(f.store, api, { projectKey: a, limit: 30 });
+  assert.deepEqual(filtered.items.map(item => item.messageId), ["request", "dispatched", "photo", "warning", "fetch-request", "fetched"]);
+  assert.equal(filtered.items[2].text, media);
+  assert.equal(filtered.totalCount, 6);
+  assert.equal(filtered.hiddenSystemCardCount, 3);
+  assert.ok(filtered.projects.some(project => project.projectKey === a));
+  assert.deepEqual(filtered.decisions.map(d => d.id).sort(), [open.id, closed.id].sort());
+  const full = await getProjectThread(f.store, api, { projectKey: a, limit: 30, includeSystemCards: true });
+  assert.equal(full.totalCount, 9);
+  assert.equal(full.hiddenSystemCardCount, 0);
+  const paged = await getProjectThread(f.store, api, { projectKey: a, limit: 1, beforeMessageId: "photo" });
+  assert.deepEqual(paged.items.map(item => item.messageId), ["dispatched"]);
+  assert.equal((await getProjectThread(f.store, api, { projectKey: b, limit: 30 })).totalCount, 0);
+});
+
 test("decision timer reconciles an ACK beyond the tail and only reopens a complete, settled negative", async t => {
   const f = setup(t), rows = [], gate = deferred();
   const attempts = [];

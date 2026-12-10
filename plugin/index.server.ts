@@ -339,7 +339,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getProjectThreadRpc, async (input, { paseo }) => {
     try { await ready(); return await getProjectThread(store, paseo, input); }
-    catch (err) { return { ok: false, error: errorText(err), projects: [], decisions: [], items: [], totalCount: 0, hasMore: false }; }
+    catch (err) { return { ok: false, error: errorText(err), projects: [], decisions: [], items: [], totalCount: 0, hiddenSystemCardCount: 0, hasMore: false }; }
   });
 
   server.handle(verifyTimelineRepliesRpc, async ({ candidates }) => {

@@ -16,6 +16,34 @@ const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const optionalString = (value: unknown, max = 256) =>
   typeof value === "string" && value.trim() && value.length <= max ? value : undefined;
+const WATCH_DECISION_KIND = "watch-decision";
+const systemCards = new Set([WATCH_DISPATCH_STATUS_KIND, WATCH_RECEIPT_KIND]);
+const actionTools = new Map([
+  ["dispatch", "watch_dispatch_new_agent"], ["reply", "watch_reply_agent"], ["permission", "watch_resolve_permission"],
+]);
+const projectTool = /(?:^|[.:/]|__)(watch_(?:reply_agent|dispatch_new_agent|resolve_permission|request_decision|resolve_decision|fetch_media|dispatch_status))$/;
+const watchToolName = (name: string) => projectTool.exec(name)?.[1];
+const rowWatchTool = (item: TimelineRows[number]["item"]) => {
+  if (item.type !== "tool_call") return;
+  const command = record(item.detail).command;
+  // ACP's canonical and projected histories both use this display wrapper.
+  return item.name === "call_mcp_tool" && typeof command === "string"
+    ? watchToolName(/^MCP Tool (\S+)$/.exec(command)?.[1] ?? "") : watchToolName(item.name);
+};
+
+function logicalTurns(rows: TimelineRows) {
+  let active: string | undefined;
+  return rows.map(({ item, turnId }, index) => {
+    // timeline.append does not belong to the model run by default.
+    if (item.type === "plugin") return { key: turnId ? "turn:" + turnId : undefined, surrounding: active };
+    const trigger = item.type === "user_message" ||
+      (item.type === "tool_call" && (item.agentMessage !== undefined || item.name === "heartbeat"));
+    if (turnId || !active || trigger) {
+      active = turnId ? "turn:" + turnId : "segment:" + index;
+    }
+    return { key: active, surrounding: active };
+  });
+}
 
 export function encodeProjectReply(projectKey: string, text: string) {
   return `[星台项目 ${JSON.stringify(projectKey).replace(/\]/g, "\\u005d")}]\n${text}`;
@@ -90,7 +118,7 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
     const resolvedServerId = serverId ?? event?.serverId ?? dispatch?.serverId ?? agent?.serverId ?? undefined;
     const workspaceId = optionalString(data.workspaceId) ?? event?.workspaceId ?? dispatch?.workspaceId ?? agent?.workspaceId ?? undefined;
     const workspaceName = optionalString(data.workspaceName) ?? event?.workspaceName ?? dispatch?.workspaceName ?? agent?.workspaceName ?? undefined;
-    const key = optionalString(data.projectKey, 512) ?? dispatch?.projectKey ?? store.projectKey(resolvedServerId, workspaceId);
+    const key = optionalString(data.projectKey, 512) ?? store.projectKey(resolvedServerId, workspaceId) ?? dispatch?.projectKey;
     if (!key) return;
     const old = projects.get(key);
     projects.set(key, {
@@ -103,23 +131,64 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
   const dispatches = new Map(store.dispatches().map(item => [item.dispatchId, item]));
   const known = new Map(store.state.botMessageIndex.filter(item => isWatchBotQuoteSource(item, botId))
     .map(item => [item.messageId, item]));
-  const trustedCards = new Set([WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_DISPATCH_STATUS_KIND, WATCH_HANDOFF_KIND]);
+  const trustedCards = new Set([WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_DISPATCH_STATUS_KIND, WATCH_HANDOFF_KIND, WATCH_DECISION_KIND]);
+  const groups = logicalTurns(rows);
+  const messageGroups = new Map(rows.flatMap((row, i) => {
+    const id = timelineMessageId(botId, row);
+    const group = groups[i]?.key;
+    if (!id || !group || (row.item.type !== "assistant_message" && row.item.type !== "user_message")) return [];
+    return [...new Set([id, row.item.messageId])].flatMap(id => id ? [[id, group] as const] : []);
+  }));
   const turns = new Map<string, Set<string>>();
   const timeline: ThreadItem[] = [];
-  for (const row of rows) {
+  const itemGroups = new Map<ThreadItem, string>();
+  const lastTool = new Map<string, { group: string; at: number; keys: Set<string>; dispatchId?: string }>();
+  const noteTurn = (group: string | undefined, keys: Iterable<string>) => {
+    if (!group) return;
+    const set = turns.get(group) ?? new Set<string>();
+    for (const key of keys) set.add(key);
+    if (set.size) turns.set(group, set);
+  };
+  const noteNotice = (text: string, note: (data: unknown) => void) => {
+    const forward = parseWatchForwardMessage(text);
+    const receipt = parseWatchReceiptMessage(text);
+    const handoff = parseWatchHandoffMessage(text);
+    note(forward ?? receipt ?? handoff);
+    if (text.startsWith("[星台派发异常] ")) {
+      try {
+        const groups: unknown = JSON.parse(text.trimEnd().split(/\r?\n/).at(-1)!);
+        if (Array.isArray(groups)) for (const group of groups) {
+          const targets = record(group).targets;
+          if (Array.isArray(targets)) targets.forEach(note);
+        }
+      } catch { /* Not a structured dispatch alert. */ }
+    }
+    return { forward, receipt, handoff };
+  };
+  for (const [i, row] of rows.entries()) {
     const { item, turnId } = row;
+    const { key: group, surrounding } = groups[i]!;
     const at = row.timestamp || new Date(0).toISOString();
     const keys = new Set<string>();
     const note = (data: unknown) => { const key = noteProject(data, at); if (key) keys.add(key); };
     if (item.type === "tool_call") {
-      if (/(?:^|[.:/]|__)(?:watch_(?:reply_agent|dispatch_new_agent|resolve_permission|request_decision|resolve_decision))$/.test(item.name)) {
+      const notice = item.agentMessage;
+      // Current Paseo renders plugin self-sends as agent_message tools, not user messages.
+      if (notice?.sender.id === botId && !store.hostId(notice.sender.serverId) && notice.event === "message") {
+        noteNotice(notice.text, note);
+      }
+      const tool = rowWatchTool(item);
+      if (tool) {
         const detail = record(item.detail);
-        const dispatchId = optionalString(record(detail.output).dispatchId);
-        const decisionId = optionalString(record(detail.input).decisionId) ?? optionalString(record(detail.output).decisionId);
+        const input = record(detail.input);
+        const output = record(detail.output);
+        const dispatchId = optionalString(input.dispatchId) ?? optionalString(output.dispatchId);
+        const decisionId = optionalString(input.decisionId) ?? optionalString(output.decisionId);
         note(detail.input);
         note(detail.output);
         note(dispatchId ? dispatches.get(dispatchId) : undefined);
         note(decisionId ? store.state.decisions.find(item => item.id === decisionId) : undefined);
+        if (group) lastTool.set(tool, { group, at: Date.parse(at), keys, dispatchId });
       }
     } else if (item.type === "user_message" || item.type === "assistant_message" || item.type === "plugin") {
       const messageId = timelineMessageId(botId, row);
@@ -138,21 +207,10 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       const role = item.type === "plugin" ? "card" : item.type === "user_message" ? "user" : "assistant";
       let preview = text;
       if (item.type === "user_message" && envelope === "notice") {
-        const forward = parseWatchForwardMessage(text);
-        const receipt = parseWatchReceiptMessage(text);
-        const handoff = parseWatchHandoffMessage(text);
+        const { forward, receipt, handoff } = noteNotice(text, note);
         if (forward || receipt || handoff) {
-          note(forward ?? receipt ?? handoff);
           preview = forward?.body ?? receipt?.message ?? handoff!.userText;
           card = { kind: forward ? WATCH_FORWARD_KIND : receipt ? WATCH_RECEIPT_KIND : WATCH_HANDOFF_KIND, version: 1, data: forward ?? receipt ?? handoff };
-        } else if (text.startsWith("[星台派发异常] ")) {
-          try {
-            const groups = JSON.parse(text.slice(text.lastIndexOf("\n") + 1)) as unknown;
-            if (Array.isArray(groups)) for (const group of groups) {
-              const targets = record(group).targets;
-              if (Array.isArray(targets)) targets.forEach(note);
-            }
-          } catch { /* Not a structured dispatch alert. */ }
         }
       }
       if (quote && quoteRef) {
@@ -161,7 +219,25 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       }
       if (item.type === "plugin") {
         const data = record(item.data);
-        if (item.pluginId === (process.env.PASEO_PLUGIN_ID?.trim() || "paseo-watch") && trustedCards.has(item.kind)) note(data);
+        if (item.pluginId === (process.env.PASEO_PLUGIN_ID?.trim() || "paseo-watch") && trustedCards.has(item.kind)) {
+          const decision = item.kind === WATCH_DECISION_KIND
+            ? store.state.decisions.find(entry => entry.id === data.decisionId) : undefined;
+          note(data);
+          note(decision);
+          const source = optionalString(data.sourceMessageId) ?? decision?.sourceMessageId;
+          const link = source ? messageGroups.get(source) : undefined;
+          const tool = watchToolName(optionalString(data.tool) ?? "") ??
+            actionTools.get(optionalString(data.actionKind) ?? "") ??
+            (item.kind === WATCH_DECISION_KIND ? "watch_request_decision" : undefined);
+          const recent = tool ? lastTool.get(tool) : undefined;
+          const age = recent ? Date.parse(at) - recent.at : NaN;
+          // Async cards may be interleaved with unrelated chat. Only pair a
+          // nearby unbound card with a compatible operation in this run.
+          const correlated = recent && recent.group === surrounding && age >= 0 && age <= 30_000 &&
+            (!recent.dispatchId || data.dispatchId === recent.dispatchId) &&
+            (!recent.keys.size || [...keys].every(key => recent.keys.has(key))) ? recent.group : undefined;
+          noteTurn(group ?? link ?? (decision?.sourceTurnId ? "turn:" + decision.sourceTurnId : undefined) ?? correlated, keys);
+        }
         preview = optionalString(data.summary, 48_000) ?? optionalString(data.body, 48_000) ?? optionalString(data.message, 48_000) ?? "";
       }
       const decision = item.type === "assistant_message" ? store.state.decisions.find(entry =>
@@ -170,23 +246,27 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       note(projectReply);
       note(quoteRef);
       for (const key of previous?.projectKeys ?? []) note({ projectKey: key });
-      timeline.push({
+      const entry: ThreadItem = {
         messageId, watchBotId: botId, watchEnvelope: envelope, turnId, role: card && !quote ? "card" : role, text, card, projectKeys: [...keys],
         quoteRef, decisionId: quoteRef?.decisionId ?? decision?.id,
         snippetPreview: quoteSnippet(preview), createdAt: at,
-      });
+      };
+      timeline.push(entry);
+      if (group && item.type !== "plugin") itemGroups.set(entry, group);
     }
-    if (turnId && keys.size) {
-      const set = turns.get(turnId) ?? new Set<string>();
-      keys.forEach(key => set.add(key));
-      turns.set(turnId, set);
-    }
+    noteTurn(group, keys);
   }
   for (const item of known.values()) if (!item.watchPending) {
     for (const key of item.projectKeys) noteProject({ projectKey: key }, item.createdAt);
   }
+  for (const decision of store.state.decisions) {
+    if (!verified || decision.sourceBotId !== botId || !decision.sourceTurnId) continue;
+    const key = noteProject(decision, decision.createdAt);
+    if (key) noteTurn("turn:" + decision.sourceTurnId, [key]);
+  }
   for (const item of timeline) {
-    if (item.turnId) item.projectKeys = [...new Set([...item.projectKeys, ...(turns.get(item.turnId) ?? [])])];
+    const group = itemGroups.get(item);
+    if (group) item.projectKeys = [...new Set([...item.projectKeys, ...(turns.get(group) ?? [])])];
   }
   for (const event of store.state.events) {
     const key = noteProject(event, event.createdAt);
@@ -202,6 +282,12 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
     b.lastActivityAt.localeCompare(a.lastActivityAt) || a.projectKey.localeCompare(b.projectKey)) };
 }
 
+export function completedProjectRows(rows: TimelineRows, turnId?: string) {
+  const groups = logicalTurns(rows);
+  const group = turnId ? "turn:" + turnId : groups.findLast(entry => entry.key)?.key;
+  return group ? rows.filter((_, i) => groups[i]?.key === group) : [];
+}
+
 export function bindDecisionSources(store: Store, botId: string, rows: TimelineRows) {
   if (store.state.botAgentId !== botId) return;
   for (const decision of store.state.decisions) {
@@ -213,7 +299,7 @@ export function bindDecisionSources(store: Store, botId: string, rows: TimelineR
   }
 }
 
-export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string }) {
+export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean }) {
   const botId = store.state.botAgentId;
   const listOnly = !input.projectKey && !input.beforeMessageId && !input.offset && input.limit <= 1;
   const result = botId && !listOnly ? await readProjectTimeline(paseo, botId) : { rows: [], partialReason: undefined };
@@ -221,16 +307,21 @@ export async function getProjectThread(store: Store, paseo: PaseoApi, input: { p
   if (botId) bindDecisionSources(store, botId, result.rows);
   const { timeline, index, projects } = projectTimeline(store, botId ?? "", result.rows);
   store.indexBotMessages(index, false, false);
-  const matches = input.projectKey ? timeline.filter(item => item.projectKeys.includes(input.projectKey!)) : timeline;
+  const scoped = input.projectKey ? timeline.filter(item => item.projectKeys.includes(input.projectKey!)) : timeline;
+  const visible = scoped.filter(item => !item.card || !systemCards.has(item.card.kind));
+  const hiddenSystemCardCount = input.includeSystemCards ? 0 : scoped.length - visible.length;
+  const matches = input.includeSystemCards ? scoped : visible;
   const offset = input.beforeMessageId ? 0 : input.offset ?? 0;
   const anchor = input.beforeMessageId ? matches.findIndex(item => item.messageId === input.beforeMessageId) : undefined;
   const end = anchor === undefined ? Math.max(0, matches.length - offset) : Math.max(0, anchor);
   const items = matches.slice(Math.max(0, end - input.limit), end);
   const hasMore = end > items.length;
   const partialReason = result.partialReason ?? (anchor === -1 ? "历史分页锚点不再可用，请刷新" : undefined);
-  return { ok: true, items, projects, totalCount: matches.length, hasMore, watchBotId: botId ?? undefined,
+  return { ok: true, items, projects, totalCount: matches.length, hiddenSystemCardCount, hasMore, watchBotId: botId ?? undefined,
     partial: partialReason ? true : undefined, partialReason,
     nextOffset: hasMore && !input.beforeMessageId ? offset + items.length : undefined,
     nextBeforeMessageId: hasMore ? items[0]?.messageId : undefined,
-    decisions: store.state.decisions.filter(item => (item.status === "open" || item.status === "resolving") && (!input.projectKey || item.projectKey === input.projectKey)) };
+    decisions: store.state.decisions.filter(item =>
+      (!input.projectKey || item.projectKey === input.projectKey) &&
+      (item.status === "open" || item.status === "resolving" || (Boolean(input.projectKey) && item.status === "resolved"))) };
 }

@@ -526,10 +526,10 @@ export const WatchProjectSummarySchema = z.object({
 });
 export const getProjectThreadRpc = defineRpc({
   name: "watch.get-project-thread",
-  input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0) }),
+  input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0), includeSystemCards: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), error: z.string().optional(),
     projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
-    items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(),
+    items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(), hiddenSystemCardCount: z.number().int().nonnegative(),
     hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional(), nextBeforeMessageId: identifier.optional(),
     partial: z.boolean().optional(), partialReason: z.string().optional(), watchBotId: identifier.optional() }),
 });
