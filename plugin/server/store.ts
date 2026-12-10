@@ -191,6 +191,8 @@ function emptyState(): State {
 export class Store {
   private value: State;
   private listeners = new Set<(event: WatchStreamEvent) => void>();
+  // Only the in-process delivery owner may defer a row. A restart exposes unconfirmed rows.
+  private deferredAttention = new Set<string>();
   private liveLocalServerId = "";
   private liveLocalHostLabel = "";
   private liveLocalRunning = 0;
@@ -433,7 +435,7 @@ export class Store {
     const remoteEventCounts = new Map<string, { question: number; permission: number; failed: number; completed: number }>();
 
     for (const ev of this.value.events) {
-      if (ev.handled) continue;
+      if (ev.handled || this.isAttentionDeferred(ev.id)) continue;
       const sid = this.hostId(ev.serverId);
       if (!sid) {
         if (ev.category === "question") localQuestion++;
@@ -533,7 +535,7 @@ export class Store {
   }
 
   activeAlertRefs(): ActiveWatchAlertRef[] {
-    return this.value.events.filter(e => !e.handled).map(e => ({
+    return this.attentionEvents().filter(e => !e.handled).map(e => ({
       id: e.id, agentId: e.agentId, category: e.category,
       ...(e.permission?.requestId ? { requestId: e.permission.requestId } : {}),
     }));
@@ -618,7 +620,10 @@ export class Store {
     if (this.disposed) return;
     const old = this.value;
     const draft = { ...old, seq: old.seq + 1 };
-    const event = change(draft, draft.seq);
+    const changed = change(draft, draft.seq);
+    const deferred = (changed.type === "attention" || changed.type === "attention_updated") && this.isAttentionDeferred(changed.event.id);
+    // A reconnect may need a fresh snapshot after an interrupted handoff. Live views see no private transitions.
+    const event: WatchStreamEvent = deferred ? { type: "snapshot_stale", seq: draft.seq } : changed;
     const prevJournal =
       event.type === "snapshot_stale" && old.journal.at(-1)?.type === "snapshot_stale"
         ? old.journal.slice(0, -1)
@@ -626,7 +631,7 @@ export class Store {
     draft.journal = [...prevJournal, event].slice(-512);
     this.writeDisk(draft, requirePersistence);
     this.value = draft;
-    for (const listener of this.listeners) listener(event);
+    if (!deferred) for (const listener of this.listeners) listener(event);
     this.emitCountsIfChanged();
   }
 
@@ -679,11 +684,11 @@ export class Store {
     signal.addEventListener("abort", stop, { once: true });
     send({ type: "counts", seq: this.value.seq, countsRevision: this.counts().countsRevision, counts: this.counts(), activeEvents: this.activeAlertRefs() });
     if (since === undefined) return;
-    const { journal, events, botMessages, seq } = this.value;
+    const { journal, botMessages, seq } = this.value;
     const first = journal[0]?.seq ?? seq + 1;
     if (since < first - 1) {
       const retained: WatchStreamEvent[] = [];
-      for (const event of events) if (event.seq > since && event.seq < first) {
+      for (const event of this.attentionEvents()) if (event.seq > since && event.seq < first) {
         retained.push({ type: event.handled ? "attention_updated" : "attention", seq: event.seq, event });
       }
       for (const message of botMessages) if (message.seq > since && message.seq < first) {
@@ -855,18 +860,39 @@ export class Store {
     return { deleted: !!memory, memory };
   }
   trim(max: number) {
-    if (this.value.events.length > max) this.commit((s, seq) => {
-      s.events = s.events.slice(0,max); return { type: "snapshot_stale", seq };
+    const retained = this.limitAttention(this.value.events, max);
+    if (retained.length !== this.value.events.length) this.commit((s, seq) => {
+      s.events = retained; return { type: "snapshot_stale", seq };
     });
   }
-  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max: number, forwardDispatchId?: string) {
+  isAttentionDeferred(id: string) { return this.deferredAttention.has(id); }
+  attentionEvents() { return this.value.events.filter(e => !this.isAttentionDeferred(e.id)); }
+  private limitAttention(events: State["events"], max: number) {
+    let visible = 0;
+    return events.filter(e => this.isAttentionDeferred(e.id) || visible++ < max);
+  }
+  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max = Infinity, forwardDispatchId?: string, deferred = false) {
     const id = randomUUID();
+    if (deferred) this.deferredAttention.add(id);
     this.commit((s, seq) => {
       const event = { ...input, forwardDispatchId, serverId: this.hostId(input.serverId), seq, id, createdAt: new Date().toISOString(), handled: false };
-      s.events = [event, ...s.events].slice(0, max);
+      s.events = this.limitAttention([event, ...s.events], max);
       return { type: "attention", seq, event };
     });
     return id;
+  }
+  publishDeferredAttention(id: string, max: number) {
+    if (!this.deferredAttention.delete(id) || this.disposed) return;
+    const completed = this.value.events.find(e => e.id === id);
+    if (!completed) return;
+    this.commit((s, seq) => {
+      const event = { ...completed, seq };
+      s.events = this.limitAttention(s.events.map(e => e.id === id ? event : e), max);
+      // A burst of other events must not silently discard a completion that now needs a human.
+      if (!event.handled && !s.events.includes(event)) s.events = this.limitAttention([event, ...s.events], max);
+      if (!s.events.includes(event)) return { type: "snapshot_stale", seq };
+      return { type: event.handled ? "attention_updated" : "attention", seq, event };
+    });
   }
   workspaceName(id: string, name: string) {
     const previous = this.value.events.find(e => e.id === id);
@@ -1049,6 +1075,7 @@ export class Store {
     clearTimeout(this.observationTimer); this.observationTimer = undefined;
     if (this.observationDirty) this.writeDisk(this.value);
     this.disposed = true;
+    this.deferredAttention.clear();
     this.milestones.clear();
     this.pendingDispatches.clear();
     for (const close of this.subscriberClosers) close();
@@ -1534,7 +1561,7 @@ export class Store {
     if (maxAgeMinutes <= 0) return 0;
     const cutoff = Date.now() - maxAgeMinutes * 60_000;
     const staleItems = this.value.events.filter(e => {
-      if (e.handled || e.manuallyReopened || e.category !== "completed") return false;
+      if (e.handled || e.manuallyReopened || e.category !== "completed" || this.isAttentionDeferred(e.id)) return false;
       const ts = Date.parse(e.createdAt);
       return Number.isFinite(ts) && ts < cutoff;
     });

@@ -2,6 +2,7 @@ import "./backend-loader.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 const { Store } = await import("../server/store.ts");
@@ -1117,6 +1118,85 @@ function captureForwards(api, deliver, readRows = id => id === "bot" ? [] : [{ i
 }
 const permission = id => ({ id, name: "tool", title: "review " + id, kind: "tool" });
 
+test("tracked completion never appears pending in the production stream, reconnect or polled snapshot", async t => {
+  const f = setup(t), handlers = new Map(), hooks = new Map(), abort = new AbortController(), frames = [];
+  const isolatedHome = mkdtempSync(join(tmpdir(), "watch-forward-projection-"));
+  const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_HOME = isolatedHome; process.env.PASEO_PLUGIN_ID = "forward-projection";
+  const seed = new Store(join(isolatedHome, "plugin-data", "forward-projection", "state.json"));
+  seed.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  seed.trackBotTarget({ agentId: "managed", agentTitle: "Managed" });
+  seed.requestDecision({ title: "Needs a decision", prompt: "Choose a direction" });
+  seed.dispose();
+  const worker = agent("managed", { status: "running", activeTurn: { turnId: "managed-turn" } });
+  const ordinary = agent("ordinary", { status: "running", activeTurn: { turnId: "ordinary-turn" } });
+  const request = permission("human-approval"), human = agent("human", { pendingPermissions: [request] });
+  const api = f.api([worker, ordinary, human]), sending = deferred(), ack = deferred();
+  captureForwards(api, async text => {
+    if (parseWatchForwardMessage(text)?.agentId === "managed") { sending.resolve(); await ack.promise; }
+  }, id => id === "bot" ? [] : [{ turnId: id + "-turn", item: { type: "assistant_message", text: "finished" } }]);
+  const cleanup = contribute({
+    handle(contract, fn) { handlers.set(contract.name, fn); },
+    addHook(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }),
+  });
+  t.after(async () => {
+    ack.resolve();
+    abort.abort();
+    await cleanup();
+    if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome;
+    if (oldPlugin === undefined) delete process.env.PASEO_PLUGIN_ID; else process.env.PASEO_PLUGIN_ID = oldPlugin;
+    rmSync(isolatedHome, { recursive: true, force: true });
+  });
+  const snapshot = () => handlers.get(getWatchStateRpc.name)({ includeProviders: false }, { paseo: api });
+  const watch = (sinceSeq, push) => handlers.get(watchEventsSubscription.name)({ sinceSeq }, { paseo: api, signal: abort.signal, push });
+  void watch(undefined, async frame => { frames.push(frame); });
+  const emit = (name, data) => Promise.all(hooks.get(name).map(hook => hook(data, { paseo: api })));
+  const initial = await snapshot();
+  worker.status = "idle"; worker.activeTurn = null; worker.requiresAttention = true; worker.attentionReason = "finished";
+  const deliver = emit("agent.turn.after", { agent: worker, turnId: "managed-turn", outcome: { kind: "completed" } });
+  await sending.promise;
+  await emit("agent.permission.before", { agent: human, request });
+  ordinary.status = "idle"; ordinary.activeTurn = null; ordinary.requiresAttention = true; ordinary.attentionReason = "finished";
+  await emit("agent.turn.after", { agent: ordinary, turnId: "ordinary-turn", outcome: { kind: "completed" } });
+  const during = await snapshot();
+  const replay = [];
+  void watch(initial.latestSeq, async frame => { replay.push(frame); });
+  await tick();
+  assert.ok(!during.events.some(e => e.agentId === "managed"));
+  assert.deepEqual(during.events.filter(e => !e.handled).map(e => e.agentId).sort(), ["human", "ordinary"]);
+  assert.equal(during.unreadCount, 2);
+  assert.equal(during.counts.completed, 1);
+  assert.equal(during.counts.openDecisions, 1);
+  const pendingManaged = frame => (frame.event?.agentId === "managed" && !frame.event.handled) ||
+    frame.activeEvents?.some(e => e.agentId === "managed");
+  assert.ok(!frames.some(pendingManaged));
+  assert.ok(!replay.some(pendingManaged));
+  assert.ok(frames.some(f => f.event?.agentId === "human" && !f.event.handled));
+  ack.resolve(); await deliver; await tick();
+  const after = await snapshot();
+  assert.ok(after.events.some(e => e.agentId === "managed" && e.handled && e.forwardDelivered));
+  assert.equal(after.unreadCount, 2);
+  assert.ok(!frames.some(pendingManaged));
+});
+
+test("automatic completion becomes actionable only after failed delivery", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api();
+  const sending = deferred(), ack = deferred(), frames = [], abort = new AbortController();
+  t.after(() => { ack.resolve(); abort.abort(); });
+  f.store.subscribe(undefined, async f => { frames.push(f); }, abort.signal);
+  captureForwards(api, async () => { sending.resolve(); await ack.promise; throw Error("offline"); });
+  const done = h.emit("agent.turn.after", { agent: agent("worker"), turnId: "t", outcome: { kind: "completed" } }, api);
+  await sending.promise; await tick();
+  assert.equal(f.store.activeAlertRefs().length, 0);
+  assert.equal(f.store.counts().completed, 0);
+  assert.ok(!frames.some(f => f.event?.agentId === "worker"));
+  ack.resolve(); await done; await tick();
+  assert.deepEqual(f.store.activeAlertRefs().map(e => e.agentId), ["worker"]);
+  assert.equal(f.store.counts().completed, 1);
+  assert.equal(frames.filter(f => f.type === "attention" && f.event.agentId === "worker").length, 1);
+});
+
 for (const remote of [false, true]) for (const tracked of [false, true]) {
   test(`acknowledged ${remote ? "remote" : "local"} ${tracked ? "callback" : "automatic forward"} archives the matching completion`, async t => {
     const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f);
@@ -1138,6 +1218,7 @@ for (const remote of [false, true]) for (const tracked of [false, true]) {
     await started.promise;
     const pending = f.store.state.events[0];
     if (tracked) assert.equal(pending.id, existing);
+    else assert.deepEqual(f.store.activeAlertRefs(), [], "a new automatic completion is private while awaiting delivery");
     assert.equal(pending.handled, false); assert.notEqual(pending.forwardDelivered, true);
     ack.resolve(); await send;
     const persisted = new Store(f.path), card = persisted.state.events.find(e => e.id === pending.id);

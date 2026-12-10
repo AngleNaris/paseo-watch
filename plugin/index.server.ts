@@ -292,7 +292,8 @@ export default function contribute(server: PluginServerContext) {
     });
     const remoteAgents = remoteHosts.getCachedRemoteActiveAgents();
     store.cleanMemories();
-    const { seq, events, botMessages, memories } = store.state;
+    const { seq, botMessages, memories } = store.state;
+    const events = store.attentionEvents();
     return {
       latestSeq: seq,
       countsRevision: store.counts().countsRevision,

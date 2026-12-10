@@ -40,20 +40,29 @@ export function notificationEnabled(s: WatchSettings, category: WatchEventItem["
   return { permission: s.notifyOnPermission, completed: s.notifyOnCompleted, failed: s.notifyOnFailed, question: s.notifyOnQuestion }[category];
 }
 
+function forwardRoute(store: Store, settings: WatchSettings, e: EventInput, hasEvent: boolean,
+  dispatchId: string | undefined, subagent: boolean) {
+  const sid = store.hostId(e.serverId);
+  const target = store.getBotTarget(sid, e.agentId);
+  if (dispatchId && target?.dispatchId === dispatchId && target.notifyBot !== false) {
+    return store.state.botAgentId && store.shouldForwardBotTarget(sid, e.agentId, attentionKey(e)) ? "tracked" : undefined;
+  }
+  const internal = !sid && !!e.workspaceId && e.workspaceId === store.state.botWorkspaceId;
+  if (settings.autoForwardToBot && !internal && (!subagent || settings.includeSubagents) && hasEvent &&
+      notificationEnabled(settings, e.category)) return "automatic";
+}
+
 // Call only for a live source already checked for background, duty Bot and subagent visibility.
 export async function offerAttention(store: Store, settings: WatchSettings, forward: BotForwardCallback | undefined,
-  api: PaseoApi, e: EventInput, eventId?: string, dispatchId?: string, subagent = false) {
-  if (!forward) return;
+  api: PaseoApi, e: EventInput, eventId?: string, dispatchId?: string, subagent = false, ownsDeferredEvent = false) {
+  if (!forward || (!ownsDeferredEvent && eventId && store.isAttentionDeferred(eventId))) return;
+  const route = forwardRoute(store, settings, e, !!eventId, dispatchId, subagent);
+  if (!route) return;
   const sid = store.hostId(e.serverId);
-  const internal = !sid && !!e.workspaceId && e.workspaceId === store.state.botWorkspaceId;
-  const target = store.getBotTarget(sid, e.agentId);
-  const tracked = dispatchId && target?.dispatchId === dispatchId && target.notifyBot !== false;
-  if (!tracked && (!settings.autoForwardToBot || internal || (subagent && !settings.includeSubagents) ||
-      !eventId || !notificationEnabled(settings, e.category))) return;
   const forwardKey = attentionKey(e);
   if (store.wasForwarded(sid, e.agentId, forwardKey, eventId)) return;
   await forward(api, { ...e, serverId: sid, hostLabel: e.hostLabel ?? null, eventId, forwardKey,
-    automatic: !tracked, subagent, dispatchId: tracked ? dispatchId : undefined });
+    automatic: route === "automatic", subagent, dispatchId: route === "tracked" ? dispatchId : undefined });
 }
 
 export async function recordAttention(store: Store, settings: WatchSettings, forward: BotForwardCallback | undefined,
@@ -73,12 +82,20 @@ export async function recordAttention(store: Store, settings: WatchSettings, for
   if (previous && input.category === "question" && input.permission) store.updateQuestion(previous.id, input);
   // Event retention and the bounded delivery index may both have been pruned.
   if (!previous && store.observation(sid, input.agentId)?.lastHandledEventKey === key) return;
+  if (!previous && input.category === "completed" && store.wasForwarded(sid, input.agentId, key)) return;
   let eventId = previous?.id;
+  let deferred = false;
   if (!eventId) {
     if (!input.permission && input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);
     if (notificationEnabled(settings, input.category) || (dispatchId && input.permission)) {
-      eventId = store.add(input, settings.maxEvents, dispatchId);
+      // Only a normal completion can be delegated away from the human queue.
+      deferred = input.category === "completed" && !!forward && !!forwardRoute(store, settings, input, true, dispatchId, subagent);
+      eventId = store.add(input, settings.maxEvents, dispatchId, deferred);
     }
   }
-  await offerAttention(store, settings, forward, api, input, eventId, dispatchId, subagent);
+  try {
+    await offerAttention(store, settings, forward, api, input, eventId, dispatchId, subagent, deferred);
+  } finally {
+    if (deferred && eventId) store.publishDeferredAttention(eventId, settings.maxEvents);
+  }
 }

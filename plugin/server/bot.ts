@@ -855,7 +855,7 @@ export class DutyBot {
       const current = this.store.getLiveWorkspaceName(sid, id);
       return (current && matches(current.name, current.directoryBase)) || (ws && matches(ws.name, ws.directory));
     };
-    const events = this.store.state.events.filter(e => !e.handled && hostMatches(e.serverId, e.hostLabel) &&
+    const events = this.store.attentionEvents().filter(e => !e.handled && hostMatches(e.serverId, e.hostLabel) &&
       (matches(e.hostLabel, e.workspaceName, e.agentTitle, e.agentId, e.summary) || workspaceMatches(e.serverId, e.workspaceId)))
       .map(e => ({ id: e.id, serverId: this.store.hostId(e.serverId), hostLabel: e.hostLabel, agentId: e.agentId,
         agentTitle: e.agentTitle, workspaceId: e.workspaceId, category: e.category, summary: e.summary.slice(0, 600), requestId: e.permission?.requestId }));
@@ -1680,7 +1680,7 @@ export class DutyBot {
     try {
       if (!this.settingsUnavailable()) this.store.botStatus(this.settings(), { botConfig: c });
       const ref = await this.ensure(paseo,c);
-      const events = this.store.state.events.filter(e => !e.handled).slice(0,40).map(e => ({
+      const events = this.store.attentionEvents().filter(e => !e.handled).slice(0,40).map(e => ({
         id: e.id, serverId: this.store.hostId(e.serverId), agentId: e.agentId, category: e.category, title: e.agentTitle, summary: e.summary.slice(0,220), requestId: e.permission?.requestId,
         questionRequestId: e.category === "question" ? e.permission?.requestId : undefined, questions: e.permission?.questions,
       }));
