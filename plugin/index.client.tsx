@@ -57,6 +57,12 @@ import {
   sendBotReplyRpc,
   watchEventsSubscription,
 } from "./shared/contracts";
+import {
+  cancelMediaRpc,
+  fetchMediaRpc,
+  inspectMediaRpc,
+  readMediaChunkRpc,
+} from "./shared/media";
 import type { WatchStreamEvent } from "./shared/contracts";
 import { encodeWatchQuote, type QuoteRef } from "./shared/quote";
 import { backoff, deadline } from "./shared/network";
@@ -249,7 +255,7 @@ export default function contribute(client: PluginClientContext) {
     projectCatalogInFlight = true;
     lastProjectCatalogAt = Date.now();
     void client
-      .rpc(getProjectThreadRpc, { limit: 1, offset: 0 })
+      .rpc(getProjectThreadRpc, { limit: 1, offset: 0, includeSystemCards: false })
       .then((res) => {
         if (disposed || !res.ok) return;
         cachedProjects = res.projects;
@@ -588,6 +594,7 @@ export default function contribute(client: PluginClientContext) {
             ...(input.projectKey ? { projectKey: input.projectKey } : {}),
             ...(input.beforeMessageId ? { beforeMessageId: input.beforeMessageId } : { offset: input.offset ?? 0 }),
             limit: input.limit ?? 100,
+            includeSystemCards: Boolean(input.includeSystemCards),
           }),
           15_000,
           lifetime.signal,
@@ -603,6 +610,12 @@ export default function contribute(client: PluginClientContext) {
           }
         }
         return res;
+      },
+      mediaRpc: {
+        inspectMedia: (input) => client.rpc(inspectMediaRpc, input),
+        fetchMedia: (input) => client.rpc(fetchMediaRpc, input),
+        readChunk: (input) => client.rpc(readMediaChunkRpc, input),
+        cancelMedia: (input) => client.rpc(cancelMediaRpc, input),
       },
       onSendBotReply: (input) => client.rpc(sendBotReplyRpc, input),
       onFillQuoteDraft: (quoteRef, draftText) => fillQuoteIntoNativeComposer(quoteRef, draftText),

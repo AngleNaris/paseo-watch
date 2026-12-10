@@ -141,6 +141,13 @@ const PASEO_SHIM = `
     Copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
     ArrowLeft: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
     AlertTriangle: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+    Image: '<rect x="3" y="3" width="18" height="18" rx="0"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+    Film: '<rect x="2" y="2" width="20" height="20" rx="0"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',
+    Volume2: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>',
+    FileText: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+    Maximize2: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+    Download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    RotateCcw: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
   };
   export const Icon = ({ name, color, size = 14 }) =>
     React.createElement("svg", {
@@ -1062,7 +1069,8 @@ test(
         .end(isJs ? jsBundle : HTML_SHELL);
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    ports.push(server.address().port);
+    const httpPort = server.address().port;
+    ports.push(httpPort);
 
     browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
     browserProfile = browserServer
@@ -2076,7 +2084,8 @@ test(
         .end(isJs ? jsBundle : RACE_HTML_SHELL);
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    ports.push(server.address().port);
+    const httpPort = server.address().port;
+    ports.push(httpPort);
 
     browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
     browserProfile = browserServer
@@ -2579,7 +2588,8 @@ test(
         .end(isDesktop ? REAL_PASEO_DESKTOP_HTML : REAL_PASEO_MOBILE_HTML);
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    ports.push(server.address().port);
+    const httpPort = server.address().port;
+    ports.push(httpPort);
 
     browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
     browserProfile = browserServer
@@ -2606,7 +2616,7 @@ test(
     const mPage = await context.newPage();
     mPage.on("pageerror", (e) => pageErrors.push(e.message));
     mPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
-    await mPage.goto(`http://127.0.0.1:${ports[0]}/h/srv_yelXJAp7rGMk/workspace/bot`);
+    await mPage.goto(`http://127.0.0.1:${httpPort}/h/srv_yelXJAp7rGMk/workspace/bot`);
     await mPage.waitForSelector('[data-testid="paseo-watch-project-filter"]');
     await mPage.waitForTimeout(120);
 
@@ -2807,7 +2817,7 @@ test(
     dPage.on("pageerror", (e) => pageErrors.push(e.message));
     dPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
     await dPage.setViewportSize({ width: 1440, height: 900 });
-    await dPage.goto(`http://127.0.0.1:${ports[0]}/h/srv_yelXJAp7rGMk/workspace/bot?mode=desktop`);
+    await dPage.goto(`http://127.0.0.1:${httpPort}/h/srv_yelXJAp7rGMk/workspace/bot?mode=desktop`);
     await dPage.waitForSelector('[data-testid="paseo-watch-project-filter"]');
     await dPage.waitForTimeout(120);
     await dPage.locator('[data-testid="paseo-watch-project-filter"]').click();
@@ -2891,6 +2901,737 @@ test(
       </body>`);
       await board.waitForTimeout(100);
       await board.screenshot({ path: join(shotDir, "mobile-fix-check.png"), fullPage: true });
+      await board.close();
+    }
+
+    assert.deepEqual(pageErrors, [], `unexpected console/page errors: ${pageErrors.join("; ")}`);
+    await context.close();
+  },
+);
+
+async function bundleProjectReportsAndMediaApp() {
+  const entry = `
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { WatchProjectThread } from "./client/WatchProjectThread";
+    import { mountWebTopTabs, updateWebTopTabsTheme, ensureWatchCardStyles } from "./client/web";
+
+    const DARK = {
+      surface0: "#19191F", surface1: "#202028", surface2: "#2A2A35", border: "#353545",
+      foreground: "#EDF0F5", foregroundMuted: "#9A9EB0", accent: "#916DB0", accentForeground: "#FFFFFF",
+      statusSuccess: "#4ADE80", statusWarning: "#F59E0B", statusDanger: "#F87171",
+    };
+
+    const PROJ_WATCH = JSON.stringify([null, "wks_paseo_watch"]);
+    const PROJ_NEXT = JSON.stringify([null, "wks_nextgen"]);
+    const PROJ_ONLY_SYS = JSON.stringify([null, "wks_only_sys"]);
+
+    const IMG_LIVE = "C:\\\\Users\\\\Admin\\\\.paseo\\\\paseo-watch-bot\\\\media-cache\\\\11111111-2222-3333-4444-555555555555.png";
+    const IMG_EXPIRED = "C:\\\\Users\\\\Admin\\\\.paseo\\\\paseo-watch-bot\\\\media-cache\\\\99999999-aaaa-bbbb-cccc-dddddddddddd.png";
+    const VID_CLIP = "C:\\\\Users\\\\Admin\\\\.paseo\\\\paseo-watch-bot\\\\media-cache\\\\77777777-8888-9999-aaaa-bbbbbbbbbbbb.mp4";
+
+    const projects = [
+      { projectKey: PROJ_WATCH, workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", lastActivityAt: "2026-12-10T09:10:00.000Z", pendingCount: 1, openDecisions: 1 },
+      { projectKey: PROJ_NEXT, workspaceId: "wks_nextgen", workspaceName: "NextGen-Studio", lastActivityAt: "2026-12-10T08:48:00.000Z", pendingCount: 0, openDecisions: 0 },
+      { projectKey: PROJ_ONLY_SYS, workspaceId: "wks_only_sys", workspaceName: "ops-dispatch-only", lastActivityAt: "2026-12-10T08:05:00.000Z", pendingCount: 0, openDecisions: 0 },
+    ];
+
+    const reportOlder = [
+      {
+        messageId: "rep-old-1", watchBotId: "bot-real-1", role: "assistant", projectKeys: [PROJ_WATCH],
+        snippetPreview: "更早一轮回溯：已定位真实 Paseo 时间线 49 条中文汇报。",
+        text: "更早一轮回溯：已从真实 Paseo 时间线找回 **49 条观星 Bot 中文汇报 + 14 条繁星对话**。",
+        createdAt: "2026-12-10T08:12:00.000Z",
+      },
+    ];
+
+    const reportRecent = [
+      {
+        messageId: "rep-1", watchBotId: "bot-real-1", role: "assistant", projectKeys: [PROJ_WATCH],
+        snippetPreview: "本轮项目归属与 318/318 后端回归已全绿，附上真机结构对比截图。",
+        text: [
+          "### 项目汇报 · 归属链路与真机验收",
+          "已从 \`THEBLUETREE\` 真实会话找回 **49 条观星 Bot 中文汇报 + 14 条用户消息**，并默认隐藏 **59 条派发/回执流水**。",
+          "\`\`\`watch-media",
+          JSON.stringify({ path: IMG_LIVE, title: "THEBLUETREE 实时项目汇报验收快照.png" }),
+          "\`\`\`",
+          "- 前端项目聚焦视图默认 \`includeSystemCards: false\`，打开第一眼即为纯净汇报流",
+          "- 过期图片与非图片附件优雅降级，绝不裸露 JSON 源码",
+        ].join("\\n"),
+        createdAt: "2026-12-10T08:48:16.000Z",
+      },
+      {
+        messageId: "rep-2", watchBotId: "bot-real-1", role: "user", projectKeys: [PROJ_WATCH],
+        quoteRef: { refId: "rep-1", role: "assistant", kind: "reply", projectKey: PROJ_WATCH, snippet: "已从 THEBLUETREE 真实会话找回 49 条观星 Bot 中文汇报 + 14 条用户消息" },
+        snippetPreview: "好，截图直接内联渲染，过期图和视频别露 JSON。",
+        text: "好，截图直接内联渲染，过期图和视频别露 JSON。",
+        createdAt: "2026-12-10T08:52:00.000Z",
+      },
+      {
+        messageId: "rep-3", watchBotId: "bot-real-1", role: "assistant", projectKeys: [PROJ_WATCH],
+        snippetPreview: "同步附上旧缓存过期图与录屏占位校验。",
+        text: [
+          "同步确认两类边界媒体的渲染结果（\`fanframe-media\` 过期图 + \`dsh-media\` 录屏文件）：",
+          "\`\`\`fanframe-media",
+          JSON.stringify({ path: IMG_EXPIRED, title: "昨日巡检缓存截图-已过期.png" }),
+          "\`\`\`",
+          "\`\`\`dsh-media",
+          JSON.stringify({ path: VID_CLIP, title: "android-scroll-regression.mp4" }),
+          "\`\`\`",
+        ].join("\\n"),
+        createdAt: "2026-12-10T09:06:00.000Z",
+      },
+    ];
+
+    const systemCards = [
+      {
+        messageId: "sys-disp-1", watchBotId: "bot-real-1", role: "card", projectKeys: [PROJ_WATCH],
+        snippetPreview: "已派发子代理 Codex 后端修通项目归属",
+        text: "已派发子代理 Codex 后端修通项目归属",
+        card: {
+          kind: "watch-dispatch-status", version: 1,
+          data: { agentTitle: "Codex 后端回归", phase: "completed", summary: "派发执行完成：提交 fa4a78d，318/318 全绿。" },
+        },
+        createdAt: "2026-12-10T08:44:00.000Z",
+      },
+      {
+        messageId: "sys-rcpt-1", watchBotId: "bot-real-1", role: "card", projectKeys: [PROJ_WATCH],
+        snippetPreview: "watch_reply_agent 已受理并送达",
+        text: "watch_reply_agent 已受理并送达",
+        card: {
+          kind: "watch-receipt", version: 1,
+          data: { agentTitle: "paseo-watch 前端收官", status: "ok", message: "回执已送达目标会话并开始执行。" },
+        },
+        createdAt: "2026-12-10T08:47:00.000Z",
+      },
+    ];
+
+    const decisionsByKey = {
+      [PROJ_WATCH]: [
+        {
+          id: "dec-open-1", title: "热重载后是否保留流水默认折叠",
+          prompt: "THEBLUETREE 热重载后，项目聚焦视图默认隐藏 59 条派发/回执流水，仅在点击「含流水」时展开。",
+          projectKey: PROJ_WATCH, sourceMessageId: "rep-1", status: "open",
+          createdAt: "2026-12-10T09:08:00.000Z",
+          options: [
+            { id: "opt-pure", label: "默认纯净汇报流，按需开「含流水」", recommended: true },
+            { id: "opt-all", label: "始终全部展开" },
+          ],
+        },
+        {
+          id: "dec-done-1", title: "手机端项目聚焦容器归属",
+          prompt: "确认 Paseo 0.20.2 移动端以 ComposerDock 作为项目聚焦视图挂载宿主。",
+          projectKey: PROJ_WATCH, sourceMessageId: "rep-1", status: "resolved",
+          createdAt: "2026-12-10T08:30:00.000Z", resolvedAt: "2026-12-10T08:46:00.000Z",
+          resolutionNote: "已按 36c92b4 方案落地并通过 360/390/412px 真机结构验证",
+          options: [],
+        },
+      ],
+      [PROJ_ONLY_SYS]: [],
+    };
+
+    const calls = [];
+    const mediaCalls = [];
+    const deferredByTag = new Map();
+    let delayNextReportOnly = false;
+
+    const mediaRpc = {
+      async inspectMedia(input) {
+        mediaCalls.push({ method: "inspect", input });
+        const r = await fetch("/media/inspect", { method: "POST", body: JSON.stringify(input) });
+        const data = await r.json();
+        if (data && data.__rpcError) throw new Error(data.__rpcError);
+        return data;
+      },
+      async fetchMedia(input) {
+        mediaCalls.push({ method: "fetch", input });
+        const r = await fetch("/media/inspect", { method: "POST", body: JSON.stringify(input) });
+        const data = await r.json();
+        if (data && data.__rpcError) throw new Error(data.__rpcError);
+        return data;
+      },
+      async readChunk(input) {
+        mediaCalls.push({ method: "chunk", input });
+        const r = await fetch("/media/chunk", { method: "POST", body: JSON.stringify(input) });
+        if (!r.ok) throw new Error(await r.text());
+        return new Uint8Array(await r.arrayBuffer());
+      },
+      async cancelMedia(input) {
+        mediaCalls.push({ method: "cancel", input });
+        return { ok: true };
+      },
+    };
+
+    async function handleGetProjectThread(source, input) {
+      calls.push({ source, input });
+      const key = input?.projectKey;
+      const includeSystem = Boolean(input?.includeSystemCards);
+
+      if (key === PROJ_WATCH && !includeSystem && !input?.beforeMessageId && delayNextReportOnly) {
+        delayNextReportOnly = false;
+        return new Promise((resolve) => {
+          deferredByTag.set("stale-report-only", resolve);
+        });
+      }
+
+      if (key === PROJ_ONLY_SYS) {
+        if (includeSystem) {
+          return {
+            ok: true, watchBotId: "bot-real-1", projects, decisions: [],
+            items: systemCards, totalCount: systemCards.length, hiddenSystemCardCount: 0, hasMore: false,
+          };
+        }
+        return {
+          ok: true, watchBotId: "bot-real-1", projects, decisions: [],
+          items: [], totalCount: 0, hiddenSystemCardCount: 5, hasMore: false,
+        };
+      }
+
+      if (key === PROJ_WATCH) {
+        const decs = decisionsByKey[PROJ_WATCH];
+        if (includeSystem) {
+          const allItems = [systemCards[0], systemCards[1], ...reportRecent];
+          return {
+            ok: true, watchBotId: "bot-real-1", projects, decisions: decs,
+            items: allItems, totalCount: 122, hiddenSystemCardCount: 0,
+            hasMore: false,
+          };
+        }
+        if (input?.beforeMessageId) {
+          return {
+            ok: true, watchBotId: "bot-real-1", projects, decisions: decs,
+            items: reportOlder, totalCount: 63, hiddenSystemCardCount: 59, hasMore: false,
+          };
+        }
+        return {
+          ok: true, watchBotId: "bot-real-1", projects, decisions: decs,
+          items: reportRecent, totalCount: 63, hiddenSystemCardCount: 59,
+          hasMore: true, nextBeforeMessageId: reportRecent[0].messageId,
+        };
+      }
+
+      return {
+        ok: true, watchBotId: "bot-real-1", projects, decisions: [],
+        items: [], totalCount: 0, hiddenSystemCardCount: 0, hasMore: false,
+      };
+    }
+
+    ensureWatchCardStyles();
+    window.__harness = {
+      toasts: [],
+      async invokeRpc(name, input) {
+        if (name === "watch.get-project-thread") return handleGetProjectThread("rn", input);
+        if (name === "watch.media.inspect") return mediaRpc.inspectMedia(input);
+        if (name === "watch.media.fetch") return mediaRpc.fetchMedia(input);
+        if (name === "watch.media.chunk") return mediaRpc.readChunk(input);
+        if (name === "watch.media.cancel") return mediaRpc.cancelMedia(input);
+        return { ok: true };
+      },
+    };
+
+    window.__reports = {
+      PROJ_WATCH, PROJ_ONLY_SYS, IMG_LIVE, IMG_EXPIRED, VID_CLIP,
+      calls, mediaCalls,
+      delayNextReportOnly() { delayNextReportOnly = true; },
+      resolveStaleReportOnly() {
+        deferredByTag.get("stale-report-only")?.({
+          ok: true, watchBotId: "bot-real-1", projects, decisions: [],
+          items: [{ messageId: "stale-gen-item", watchBotId: "bot-real-1", role: "assistant", projectKeys: [PROJ_WATCH], snippetPreview: "过期代际脏数据", text: "过期代际脏数据", createdAt: "2026-12-10T08:00:00.000Z" }],
+          totalCount: 1, hiddenSystemCardCount: 59, hasMore: false,
+        });
+      },
+    };
+
+    const isRnMode = new URLSearchParams(location.search).get("mode") === "rn";
+    if (isRnMode) {
+      createRoot(document.getElementById("root")).render(
+        React.createElement(WatchProjectThread, {
+          theme: { colors: DARK },
+          host: { id: "srv_yelXJAp7rGMk", label: "THEBLUETREE" },
+          layout: { compact: window.innerWidth < 640 },
+          navigation: {},
+          params: {},
+          projectKey: PROJ_WATCH,
+        }),
+      );
+    } else {
+      let activeProjectKey = null;
+      const tabs = mountWebTopTabs({
+        serverId: "srv_yelXJAp7rGMk",
+        hostLabel: "THEBLUETREE",
+        supportsSplit: true,
+        onSelectBot() {},
+        onSelectQueue() {},
+        onOpenSettings() {},
+        onSelectProject(k) {
+          activeProjectKey = k;
+          tabs.update({ activeProjectKey });
+        },
+        onLoadProjectThread: (input) => handleGetProjectThread("web", input),
+        mediaRpc,
+        onSendBotReply: async () => ({ ok: true, messageId: "sent-ok" }),
+      });
+      tabs.update({
+        botWorkspaceId: "bot",
+        unreadCount: 1,
+        openDecisions: 1,
+        knownHosts: [
+          { serverId: "srv_yelXJAp7rGMk", hostLabel: "THEBLUETREE", running: 1, pending: 1, authoritative: true, updatedAt: 2 },
+          { serverId: "srv_mac", hostLabel: "Mac-Studio", running: 0, pending: 0, authoritative: false, updatedAt: 1 },
+        ],
+        projects,
+        activeProjectKey: null,
+        theme: DARK,
+      });
+      updateWebTopTabsTheme(DARK);
+      window.__reports.tabs = tabs;
+    }
+  `;
+  return bundleEntry(entry);
+}
+
+test(
+  "Project Reports View (Web & RN): default includeSystemCards=false hides dispatch/receipt noise, system toggle resets pagination with generation guard, decisions & watch-media/fanframe-media/dsh-media render inline with expired fallback",
+  { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
+  async (t) => {
+    let server, browserServer, browser, browserProfile;
+    const ownedPids = new Set();
+    const ports = [];
+    const captureTree = async () => {
+      if (!browserServer) return;
+      ownedPids.add(browserServer.process().pid);
+      const ps = await processTree();
+      for (let old = -1; old !== ownedPids.size; ) {
+        old = ownedPids.size;
+        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+      }
+    };
+    t.after(async () => {
+      const cleanupErrors = [];
+      const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+      await clean(captureTree);
+      await clean(() => browser?.close());
+      await clean(() => browserServer?.close());
+      await clean(async () => {
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        }
+      });
+      for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
+      await clean(async () =>
+        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
+      );
+      assert.deepEqual(cleanupErrors, []);
+    });
+
+    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+    browserProfile = browserServer
+      .process()
+      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+    browser = await chromium.connect(browserServer.wsEndpoint());
+    await captureTree();
+
+    // Render a real crisp PNG screenshot fixture in-memory via Playwright (zero temp disk files)
+    const pngPage = await browser.newPage({ viewport: { width: 640, height: 240 }, deviceScaleFactor: 1 });
+    await pngPage.setContent(`<!doctype html><meta charset="utf-8"><style>
+      *{box-sizing:border-box}body{margin:0;width:640px;height:240px;background:#13151B;color:#EDF0F5;font:12.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:14px 16px;display:flex;flex-direction:column;gap:10px;border:1px solid #2E353F}
+      .top{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #2E353F;padding-bottom:8px}
+      .title{font-weight:700;font-size:13.5px;color:#EDF0F5}.tag{font-size:11px;font-weight:600;color:#4ADE80;border:1px solid #2F6F47;padding:1px 7px;background:#17251D}
+      .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+      .kpi{border:1px solid #2E353F;background:#1A1E26;padding:8px 10px}.k{font-size:11px;color:#9A9EB0;margin-bottom:3px}.v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums}
+      .bars{display:flex;flex-direction:column;gap:5px}.row{display:flex;align-items:center;gap:10px;font-size:11px;color:#C8CCE0}
+      .track{flex:1;height:6px;background:#242934}.fill{height:100%}
+    </style><body>
+      <div class="top"><span class="title">THEBLUETREE · 真实会话项目归属修复核验（fa4a78d）</span><span class="tag">318 / 318 PASS</span></div>
+      <div class="grid">
+        <div class="kpi"><div class="k">观星 Bot 中文汇报</div><div class="v" style="color:#B48CE2">49 条</div></div>
+        <div class="kpi"><div class="k">繁星对话消息</div><div class="v" style="color:#EDF0F5">14 条</div></div>
+        <div class="kpi"><div class="k">默认隐藏流水卡</div><div class="v" style="color:#9A9EB0">59 条</div></div>
+      </div>
+      <div class="bars">
+        <div class="row"><span style="width:88px">项目汇报可见</span><div class="track"><div class="fill" style="width:100%;background:#916DB0"></div></div><span>63 条</span></div>
+        <div class="row"><span style="width:88px">派发 / 回执隐藏</span><div class="track"><div class="fill" style="width:94%;background:#4E5869"></div></div><span>59 条（含流水可查）</span></div>
+      </div>
+    </body>`);
+    const samplePng = await pngPage.screenshot({ type: "png" });
+    await pngPage.close();
+    const sampleMp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+
+    const jsBundle = await bundleProjectReportsAndMediaApp();
+    const RN_HOST_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+      *{box-sizing:border-box}html,body,#root{width:100%;height:100%;margin:0;padding:0;background:#19191F;color:#EDF0F5;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+    </style><body><div id="root"></div><script src="/reports-bundle.js"></script></body>`;
+
+    server = createServer(async (req, res) => {
+      if (req.url === "/reports-bundle.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(jsBundle);
+        return;
+      }
+      if (req.url === "/media/inspect") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const input = JSON.parse(body);
+        if (input.path.includes("99999999-aaaa")) {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            __rpcError: "ENOENT: no such file or directory, lstat '" + input.path + "'",
+          }));
+          return;
+        }
+        if (input.path.endsWith(".mp4")) {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            path: input.path, title: "android-scroll-regression.mp4", kind: "video", mime: "video/mp4",
+            size: sampleMp4.length, version: "v-mp4-1",
+          }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          path: input.path, title: "THEBLUETREE 实时项目汇报验收快照.png", kind: "image", mime: "image/png",
+          size: samplePng.length, version: "v-png-1",
+        }));
+        return;
+      }
+      if (req.url === "/media/chunk") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const input = JSON.parse(body);
+        const buf = input.path.endsWith(".mp4") ? sampleMp4 : samplePng;
+        const slice = buf.subarray(input.offset, input.offset + input.length);
+        res.writeHead(200, { "content-type": "application/octet-stream" }).end(slice);
+        return;
+      }
+      const mode = new URL(req.url || "/", "http://127.0.0.1").searchParams.get("mode");
+      const html = mode === "rn"
+        ? RN_HOST_HTML
+        : mode === "desktop"
+          ? REAL_PASEO_DESKTOP_HTML
+              .replace("/real-dom-bundle.js", "/reports-bundle.js")
+              .replace("<span>待关注 3</span>", "<span>待关注 2</span>")
+              .replace("待拍板 · NextGen-Studio", "待拍板 · paseo-watch")
+              .replace("是否立即推送真机热重载至 THEBLUETREE？", "热重载后是否保留派发/回执流水默认折叠？")
+          : REAL_PASEO_MOBILE_HTML.replace("/real-dom-bundle.js", "/reports-bundle.js");
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const httpPort = server.address().port;
+    ports.push(httpPort);
+
+    const shotDir = process.env.CAPTURE_PROJECT_REPORTS_SHOT || process.env.CAPTURE_REVIEW_SHOTS
+      ? process.env.REVIEW_SHOT_DIR || "C:\\_MY_WORK\\_review_mirror\\paseo-watch-major-ux"
+      : null;
+
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: shotDir ? 2 : 1,
+    });
+    const pageErrors = [];
+    const shots = [];
+
+    // 1. Mobile 390x844 Web Project Focused View: report-first default + watch-media/fanframe-media/dsh-media + toggle含流水
+    const mPage = await context.newPage();
+    mPage.on("pageerror", (e) => pageErrors.push(e.message));
+    mPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    await mPage.goto(`http://127.0.0.1:${httpPort}/h/srv_yelXJAp7rGMk/workspace/bot`);
+    await mPage.waitForSelector('[data-testid="paseo-watch-project-filter"]');
+    await mPage.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await mPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "paseo-watch" }).click();
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="rep-1"]');
+    await mPage.waitForFunction(() => {
+      const img = document.querySelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-media-card"] img');
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-media-fallback"]');
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-media-placeholder"]');
+    await mPage.waitForTimeout(80);
+
+    const mobileInitial = await mPage.evaluate(() => {
+      const pt = document.getElementById("paseo-watch-project-thread");
+      const meta = pt.querySelector(".pw-pt-meta");
+      const sysBtn = pt.querySelector('[data-testid="paseo-watch-project-system-toggle"]');
+      const decPill = pt.querySelector(".pw-pt-dec");
+      const cards = [...pt.querySelectorAll('[data-testid="paseo-watch-project-media-card"]')];
+      const img = pt.querySelector('[data-testid="paseo-watch-project-media-card"] img');
+      const fallback = pt.querySelector('[data-testid="paseo-watch-project-media-fallback"]');
+      const placeholder = pt.querySelector('[data-testid="paseo-watch-project-media-placeholder"]');
+      const decItems = [...pt.querySelectorAll('[data-testid="paseo-watch-project-decision-item"]')];
+      const rawBodyText = pt.querySelector(".pw-pt-scroll").textContent || "";
+      const firstCall = window.__reports.calls.find((c) => c.source === "web");
+      const mp4AutoLoaded = window.__reports.mediaCalls.some((c) => c.input?.path?.endsWith(".mp4"));
+      const sysRect = sysBtn.getBoundingClientRect();
+      const refreshRect = pt.querySelector('[data-testid="paseo-watch-project-refresh"]').getBoundingClientRect();
+      return {
+        firstIncludeSystemCards: firstCall?.input?.includeSystemCards,
+        metaText: meta.textContent,
+        decPillText: decPill.textContent,
+        sysBtnText: sysBtn.textContent,
+        sysBtnPressed: sysBtn.getAttribute("aria-pressed"),
+        sysBtnActive: sysBtn.getAttribute("data-active"),
+        sysBtnHidden: sysBtn.hasAttribute("hidden"),
+        sysCardsInDom: pt.querySelectorAll('[data-message-id^="sys-"]').length,
+        mediaCardCount: cards.length,
+        imgNaturalW: img?.naturalWidth || 0,
+        imgNaturalH: img?.naturalHeight || 0,
+        fallbackText: fallback?.textContent || "",
+        placeholderText: placeholder?.textContent || "",
+        mp4AutoLoaded,
+        hasRawJsonPath: rawBodyText.includes('"path"') || rawBodyText.includes("media-cache\\\\11111111"),
+        decisionStatuses: decItems.map((el) => el.getAttribute("data-decision-status")),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        barRightWithinViewport: refreshRect.right <= window.innerWidth && sysRect.right <= refreshRect.left,
+      };
+    });
+    assert.equal(mobileInitial.firstIncludeSystemCards, false, "Web project thread must request includeSystemCards: false by default");
+    assert.equal(mobileInitial.metaText, "项目汇报 · 63 条");
+    assert.equal(mobileInitial.decPillText, "待拍板 1");
+    assert.equal(mobileInitial.sysBtnHidden, false);
+    assert.equal(mobileInitial.sysBtnText, "含流水");
+    assert.equal(mobileInitial.sysBtnPressed, "false");
+    assert.equal(mobileInitial.sysCardsInDom, 0, "dispatch/receipt cards must be hidden by default");
+    assert.equal(mobileInitial.mediaCardCount, 3, "watch-media, fanframe-media and dsh-media must render as media cards");
+    assert.equal(mobileInitial.imgNaturalW, 640);
+    assert.equal(mobileInitial.imgNaturalH, 240);
+    assert.match(mobileInitial.fallbackText, /已过期或已被清理/);
+    assert.match(mobileInitial.placeholderText, /视频文件/);
+    assert.equal(mobileInitial.mp4AutoLoaded, false, "non-image video must stay deferred placeholder until clicked");
+    assert.equal(mobileInitial.hasRawJsonPath, false, "raw media JSON must never leak into project report body");
+    assert.deepEqual(mobileInitial.decisionStatuses, ["open", "resolved"]);
+    assert.equal(mobileInitial.overflow, false, "no horizontal overflow on 390px mobile");
+    assert.equal(mobileInitial.barRightWithinViewport, true, "secondary top bar controls must not squeeze on 390px mobile");
+
+    // Scroll rep-1 media card into view before ALN-21 + zero-outline audit so el.focus() does not scroll mid-measurement
+    await mPage.evaluate(() => {
+      const s = document.querySelector("#paseo-watch-project-thread .pw-pt-scroll");
+      const rep1 = document.querySelector('#paseo-watch-project-thread [data-message-id="rep-1"]');
+      if (s && rep1) s.scrollTop = Math.max(0, s.scrollTop + (rep1.getBoundingClientRect().top - s.getBoundingClientRect().top) - 10);
+    });
+    await mPage.waitForTimeout(40);
+    // Check zero outline on system toggle + media actions and real lightbox open/close
+    const mediaBtnAudit = await auditIconCenteringAndZeroOutline(mPage, [
+      '[data-testid="paseo-watch-project-system-toggle"]',
+      '[data-testid="paseo-watch-project-media-card"] .pw-pt-media-icon-btn',
+      '[data-testid="paseo-watch-project-media-download"]',
+      '[data-testid="paseo-watch-project-media-retry"]',
+    ]);
+    assert.deepEqual(mediaBtnAudit.outlineViolations, []);
+    for (const d of mediaBtnAudit.iconDrifts) {
+      assert.ok(d.dx <= 0.5 && d.dy <= 0.5, `ALN-21 drift > 0.5px on ${d.sel}: dx=${d.dx}, dy=${d.dy}`);
+    }
+
+    await mPage.locator('#paseo-watch-project-thread [data-testid="paseo-watch-project-media-card"] img').click();
+    await mPage.waitForSelector("#paseo-watch-image-lightbox");
+    await mPage.keyboard.press("Escape");
+    await mPage.waitForSelector("#paseo-watch-image-lightbox", { state: "detached" });
+
+    if (shotDir) {
+      // Position scroll cleanly at the top of rep-1 so Bot Chinese heading + live watch-media screenshot + user quote are cleanly framed on 390x844
+      await mPage.evaluate(() => {
+        const s = document.querySelector("#paseo-watch-project-thread .pw-pt-scroll");
+        const rep1 = document.querySelector('#paseo-watch-project-thread [data-message-id="rep-1"]');
+        if (s && rep1) s.scrollTop = Math.max(0, s.scrollTop + (rep1.getBoundingClientRect().top - s.getBoundingClientRect().top) - 10);
+      });
+      await mPage.mouse.move(1, 1);
+      await mPage.waitForTimeout(80);
+      const buf = await mPage.screenshot();
+      shots.push({ title: "手机 390×844 · 项目汇报默认态（零流水刷屏 + watch-media 实图内联）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
+    }
+
+    // Load older page first, then toggle 「含流水」 -> must reset pagination (page 1, no beforeMessageId) & include system cards!
+    await mPage.evaluate(() => {
+      document.querySelector("#paseo-watch-project-thread .pw-pt-scroll").scrollTop = 0;
+    });
+    await mPage.locator('[data-testid="paseo-watch-project-load-more"]').click();
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="rep-old-1"]');
+
+    await mPage.locator('[data-testid="paseo-watch-project-system-toggle"]').click();
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]');
+    await mPage.waitForTimeout(80);
+
+    const toggledOn = await mPage.evaluate(() => {
+      const pt = document.getElementById("paseo-watch-project-thread");
+      const lastCall = window.__reports.calls.filter((c) => c.source === "web").at(-1);
+      const sysBtn = pt.querySelector('[data-testid="paseo-watch-project-system-toggle"]');
+      return {
+        lastInput: lastCall?.input,
+        metaText: pt.querySelector(".pw-pt-meta").textContent,
+        sysBtnText: sysBtn.textContent,
+        sysBtnPressed: sysBtn.getAttribute("aria-pressed"),
+        sysBtnActive: sysBtn.getAttribute("data-active"),
+        hasOldPaginatedItem: Boolean(pt.querySelector('[data-message-id="rep-old-1"]')),
+        sysCardsCount: pt.querySelectorAll('[data-message-id^="sys-"]').length,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    assert.equal(toggledOn.lastInput.includeSystemCards, true);
+    assert.equal(toggledOn.lastInput.beforeMessageId, undefined, "toggling 含流水 must restart from page 1 without stale beforeMessageId");
+    assert.equal(toggledOn.lastInput.offset, 0);
+    assert.equal(toggledOn.metaText, "项目记录 · 122 条");
+    assert.equal(toggledOn.sysBtnText, "已含流水");
+    assert.equal(toggledOn.sysBtnPressed, "true");
+    assert.equal(toggledOn.sysBtnActive, "1");
+    assert.equal(toggledOn.hasOldPaginatedItem, false, "old pagination items must clear on toggle");
+    assert.equal(toggledOn.sysCardsCount, 2);
+    assert.equal(toggledOn.overflow, false);
+
+    if (shotDir) {
+      await mPage.evaluate(() => {
+        const s = document.querySelector("#paseo-watch-project-thread .pw-pt-scroll");
+        if (s) s.scrollTop = 0;
+      });
+      await mPage.mouse.move(1, 1);
+      await mPage.waitForTimeout(80);
+      const buf = await mPage.screenshot();
+      shots.push({ title: "手机 390×844 · 开启「已含流水」（派发/回执展开 + 从第 1 页重拉）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
+    }
+
+    // Generation guard race on rapid toggle: slow off -> immediate back on -> stale off resolves late and MUST NOT overwrite!
+    await mPage.evaluate(() => window.__reports.delayNextReportOnly());
+    await mPage.locator('[data-testid="paseo-watch-project-system-toggle"]').click(); // goes to false (delayed)
+    await mPage.locator('[data-testid="paseo-watch-project-system-toggle"]').click(); // goes right back to true
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]');
+    await mPage.evaluate(() => window.__reports.resolveStaleReportOnly());
+    await mPage.waitForTimeout(100);
+    const raceAfterToggle = await mPage.evaluate(() => ({
+      hasStaleDirty: Boolean(document.querySelector('#paseo-watch-project-thread [data-message-id="stale-gen-item"]')),
+      hasSysCard: Boolean(document.querySelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]')),
+      sysBtnActive: document.querySelector('[data-testid="paseo-watch-project-system-toggle"]').getAttribute("data-active"),
+    }));
+    assert.equal(raceAfterToggle.hasStaleDirty, false, "stale toggle generation must never overwrite newer toggle state");
+    assert.equal(raceAfterToggle.hasSysCard, true);
+    assert.equal(raceAfterToggle.sysBtnActive, "1");
+
+    // Empty-reports-but-hidden-system-cards project shows clear hint + one-click 「查看含流水」
+    await mPage.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await mPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "ops-dispatch-only" }).click();
+    await mPage.waitForSelector('[data-testid="paseo-watch-project-empty"]');
+    assert.match(await mPage.locator('[data-testid="paseo-watch-project-empty"]').innerText(), /已隐藏 5 条派发\/回执流水/);
+    await mPage.locator('[data-testid="paseo-watch-project-empty"] button', { hasText: "查看含流水" }).click();
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="sys-disp-1"]');
+    await mPage.close();
+
+    // 2. Desktop 1440x900 Split View: verify 38px bar flush with right dock + inline watch-media + expired fallback + decisions
+    const dPage = await context.newPage();
+    dPage.on("pageerror", (e) => pageErrors.push(e.message));
+    dPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    await dPage.setViewportSize({ width: 1440, height: 900 });
+    await dPage.goto(`http://127.0.0.1:${httpPort}/h/srv_yelXJAp7rGMk/workspace/bot?mode=desktop`);
+    await dPage.waitForSelector('[data-testid="paseo-watch-project-filter"]');
+    await dPage.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await dPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "paseo-watch" }).click();
+    await dPage.waitForSelector('#paseo-watch-project-thread [data-message-id="rep-1"]');
+    await dPage.waitForFunction(() => {
+      const img = document.querySelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-media-card"] img');
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
+    await dPage.waitForSelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-media-fallback"]');
+    await dPage.waitForTimeout(80);
+    const desktopMetrics = await dPage.evaluate(() => {
+      const pt = document.getElementById("paseo-watch-project-thread");
+      const bar = pt.querySelector(".pw-pt-bar");
+      const sysBtn = pt.querySelector('[data-testid="paseo-watch-project-system-toggle"]');
+      return {
+        barH: Math.round(bar.getBoundingClientRect().height),
+        metaText: pt.querySelector(".pw-pt-meta").textContent,
+        sysBtnText: sysBtn.textContent,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    assert.equal(desktopMetrics.barH, 38, "desktop .pw-pt-bar must stay 38px");
+    assert.equal(desktopMetrics.metaText, "项目汇报 · 63 条");
+    assert.equal(desktopMetrics.sysBtnText, "含流水");
+    assert.equal(desktopMetrics.overflow, false);
+    if (shotDir) {
+      // Frame rep-1 (with live watch-media image), rep-2 (user quote), rep-3 (expired + video fallback) cleanly at 1440x900
+      await dPage.evaluate(() => {
+        const s = document.querySelector("#paseo-watch-project-thread .pw-pt-scroll");
+        const rep1 = document.querySelector('#paseo-watch-project-thread [data-message-id="rep-1"]');
+        if (s && rep1) s.scrollTop = Math.max(0, s.scrollTop + (rep1.getBoundingClientRect().top - s.getBoundingClientRect().top) - 10);
+      });
+      await dPage.mouse.move(1, 1);
+      await dPage.waitForTimeout(80);
+      const buf = await dPage.screenshot();
+      shots.push({ title: "桌面 1440×900 · 项目汇报聚焦视图（默认隐藏 59 条流水 + watch-media 实图 + 降级占位）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 1080, h: 675 });
+    }
+    await dPage.close();
+
+    // 3. RN WatchProjectThread regression: default includeSystemCards=false, toggle 含流水, inline watch-media image + expired fallback + decisions
+    const rnPage = await context.newPage();
+    rnPage.on("pageerror", (e) => pageErrors.push(e.message));
+    rnPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    await rnPage.setViewportSize({ width: 960, height: 820 });
+    await rnPage.goto(`http://127.0.0.1:${httpPort}/?mode=rn`);
+    await rnPage.waitForSelector('[data-testid="pw-project-thread-root"]');
+    await rnPage.waitForSelector('[data-testid="pw-project-system-toggle"]');
+    await rnPage.waitForFunction(() => {
+      const img = document.querySelector('[data-testid="pw-project-thread-root"] [data-testid="paseo-watch-media-card"] img');
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
+    const rnInitial = await rnPage.evaluate(() => {
+      const root = document.querySelector('[data-testid="pw-project-thread-root"]');
+      const firstCall = window.__reports.calls.find((c) => c.source === "rn");
+      const text = root.textContent || "";
+      const cards = root.querySelectorAll('[data-testid="paseo-watch-media-card"]').length;
+      const decs = root.querySelectorAll('[data-testid="pw-project-decision-item"]').length;
+      return {
+        firstIncludeSystemCards: firstCall?.input?.includeSystemCards,
+        text,
+        cards,
+        decs,
+        hasRawJson: text.includes('"path"') || text.includes("media-cache\\\\11111111"),
+      };
+    });
+    assert.equal(rnInitial.firstIncludeSystemCards, false, "RN WatchProjectThread must request includeSystemCards: false by default");
+    assert.match(rnInitial.text, /项目汇报 · 63 条/);
+    assert.match(rnInitial.text, /含流水/);
+    assert.match(rnInitial.text, /已过期或已被清理/);
+    assert.equal(rnInitial.cards, 3);
+    assert.equal(rnInitial.decs, 2);
+    assert.equal(rnInitial.hasRawJson, false);
+
+    // Toggle RN 「含流水」 -> resets to page 1 with includeSystemCards: true
+    await rnPage.locator('[data-testid="pw-project-system-toggle"]').click();
+    await rnPage.waitForFunction(() =>
+      (document.querySelector('[data-testid="pw-project-thread-root"]')?.textContent || "").includes("已含流水"),
+    );
+    const rnToggled = await rnPage.evaluate(() => {
+      const lastCall = window.__reports.calls.filter((c) => c.source === "rn").at(-1);
+      const text = document.querySelector('[data-testid="pw-project-thread-root"]')?.textContent || "";
+      return { lastInput: lastCall?.input, text };
+    });
+    assert.equal(rnToggled.lastInput.includeSystemCards, true);
+    assert.equal(rnToggled.lastInput.beforeMessageId, undefined);
+    assert.match(rnToggled.text, /项目记录 · 122 条/);
+    assert.match(rnToggled.text, /派发/);
+    await rnPage.close();
+
+    // 4. Compose high-DPI acceptance board -> project-reports-view.png
+    if (shotDir && shots.length >= 3) {
+      await mkdir(shotDir, { recursive: true });
+      const board = await context.newPage();
+      await board.setViewportSize({ width: 1180, height: 1740 });
+      await board.setContent(`<!doctype html><meta charset="utf-8"><style>
+        *{box-sizing:border-box}body{margin:0;padding:24px;background:#111116;color:#EDF0F5;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+        h1{margin:0 0 6px;font-size:16px;font-weight:700}
+        .sub{margin:0 0 18px;font-size:12px;color:#9A9EB0}
+        .row{display:flex;gap:18px;align-items:flex-start;margin-bottom:20px}
+        .card{background:#19191F;border:1px solid #353545;padding:12px;display:flex;flex-direction:column;gap:8px}
+        .cap{font-size:12px;font-weight:600;color:#C8CCE0}
+      </style><body>
+        <h1>paseo-watch 项目汇报视图真机结构验收（Mobile 390×844 默认汇报 / 含流水切换 + Desktop 1440×900）</h1>
+        <div class="sub">默认 includeSystemCards=false 过滤 59 条派发/回执流水 · 内联渲染 watch-media / fanframe-media / dsh-media · 开放/已决决策记录</div>
+        <div class="row">
+          <div class="card"><div class="cap">${shots[0].title}</div><img src="${shots[0].dataUrl}" style="width:${shots[0].w}px;height:${shots[0].h}px;display:block;border:1px solid #353545;" /></div>
+          <div class="card"><div class="cap">${shots[1].title}</div><img src="${shots[1].dataUrl}" style="width:${shots[1].w}px;height:${shots[1].h}px;display:block;border:1px solid #353545;" /></div>
+        </div>
+        <div class="row">
+          <div class="card"><div class="cap">${shots[2].title}</div><img src="${shots[2].dataUrl}" style="width:${shots[2].w}px;height:${shots[2].h}px;display:block;border:1px solid #353545;" /></div>
+        </div>
+      </body>`);
+      await board.waitForTimeout(100);
+      await board.screenshot({ path: join(shotDir, "project-reports-view.png"), fullPage: true });
       await board.close();
     }
 

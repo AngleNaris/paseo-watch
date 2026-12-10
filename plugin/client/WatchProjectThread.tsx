@@ -5,7 +5,6 @@ import {
 import {
   Icon,
   Loading,
-  Markdown,
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -42,6 +41,7 @@ import {
   type WatchProjectSummary,
 } from "./watchCollabBus";
 import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
+import { WatchRichContent } from "./WatchMediaBlock";
 import { ensureWatchCardStyles } from "./web";
 
 type ThreadItem = z.infer<typeof WatchProjectThreadItemSchema>;
@@ -116,10 +116,16 @@ export function WatchProjectThread({
 
   const initialKey = propProjectKey ?? (params?.projectKey?.trim() || null);
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(initialKey);
+  const scopeKey = `${host.id}|${selectedProjectKey ?? ""}`;
+  const [systemCardsEnabledScope, setSystemCardsEnabledScope] = useState<string | null>(null);
+  const includeSystemCards = systemCardsEnabledScope === scopeKey;
   const [projects, setProjects] = useState<WatchProjectSummary[]>([]);
   const [decisions, setDecisions] = useState<WatchDecisionRecord[]>([]);
   const [items, setItems] = useState<ThreadItem[]>([]);
+  const [watchBotId, setWatchBotId] = useState<string | undefined>(undefined);
   const [totalCount, setTotalCount] = useState(0);
+  const [hiddenSystemCardCount, setHiddenSystemCardCount] = useState(0);
+  const [knownSystemCardsScope, setKnownSystemCardsScope] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [nextBeforeMessageId, setNextBeforeMessageId] = useState<string | undefined>(undefined);
   const [partialReason, setPartialReason] = useState<string | null>(null);
@@ -131,6 +137,7 @@ export function WatchProjectThread({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+  const [expandedDecisions, setExpandedDecisions] = useState<Record<string, boolean>>({});
   const [pickerOpen, setPickerOpen] = useState(false);
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
   const [hoveredControl, setHoveredControl] = useState<string | null>(null);
@@ -139,9 +146,10 @@ export function WatchProjectThread({
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
   const sendGenRef = useRef(0);
-  const activeScopeRef = useRef<{ hostId: string; projectKey: string | null }>({
+  const activeScopeRef = useRef<{ hostId: string; projectKey: string | null; includeSystemCards: boolean }>({
     hostId: host.id,
     projectKey: initialKey,
+    includeSystemCards: false,
   });
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeQuote = useSyncExternalStore(
@@ -176,11 +184,13 @@ export function WatchProjectThread({
       const gen = ++loadGenRef.current;
       const reqHostId = host.id;
       const reqProjectKey = selectedProjectKey;
+      const reqIncludeSystemCards = includeSystemCards;
       const isCurrent = () =>
         mountedRef.current &&
         loadGenRef.current === gen &&
         activeScopeRef.current.hostId === reqHostId &&
-        activeScopeRef.current.projectKey === reqProjectKey;
+        activeScopeRef.current.projectKey === reqProjectKey &&
+        activeScopeRef.current.includeSystemCards === reqIncludeSystemCards;
 
       if (appendOlder) setLoadingMore(true);
       else setLoading(true);
@@ -190,17 +200,31 @@ export function WatchProjectThread({
           ...(reqProjectKey ? { projectKey: reqProjectKey } : {}),
           ...(beforeMessageId ? { beforeMessageId } : { offset: 0 }),
           limit: 100,
+          includeSystemCards: reqIncludeSystemCards,
         });
         if (!isCurrent()) return;
         if (!res.ok) {
           setLoadError(res.error ?? "读取项目对话失败");
           return;
         }
-        if (res.watchBotId) setWatchBotAgentId(reqHostId, res.watchBotId);
+        if (res.watchBotId) {
+          setWatchBotId(res.watchBotId);
+          setWatchBotAgentId(reqHostId, res.watchBotId);
+        }
         setProjects(res.projects);
         setCachedProjects(reqHostId, res.projects);
-        setDecisions(res.decisions.filter((d) => isActiveDecisionStatus(d.status)));
+        setDecisions(
+          res.decisions.filter(
+            (d) => isActiveDecisionStatus(d.status) || d.status === "resolved",
+          ),
+        );
         setTotalCount(res.totalCount);
+        const nextHidden =
+          typeof res.hiddenSystemCardCount === "number" ? res.hiddenSystemCardCount : 0;
+        setHiddenSystemCardCount(nextHidden);
+        setKnownSystemCardsScope(
+          reqIncludeSystemCards || nextHidden > 0 ? `${reqHostId}|${reqProjectKey ?? ""}` : null,
+        );
         setHasMore(res.hasMore);
         setNextBeforeMessageId(res.nextBeforeMessageId);
         setPartialReason(
@@ -226,16 +250,21 @@ export function WatchProjectThread({
         }
       }
     },
-    [host.id, selectedProjectKey],
+    [host.id, includeSystemCards, selectedProjectKey],
   );
 
   useEffect(() => {
-    activeScopeRef.current = { hostId: host.id, projectKey: selectedProjectKey };
+    activeScopeRef.current = {
+      hostId: host.id,
+      projectKey: selectedProjectKey,
+      includeSystemCards,
+    };
     loadGenRef.current += 1;
     sendGenRef.current += 1;
     setItems([]);
     setDecisions([]);
     setTotalCount(0);
+    setHiddenSystemCardCount(0);
     setHasMore(false);
     setNextBeforeMessageId(undefined);
     setPartialReason(null);
@@ -244,9 +273,10 @@ export function WatchProjectThread({
     setSending(false);
     setLoadingMore(false);
     setExpandedCards({});
+    setExpandedDecisions({});
     setFlashMessageId(null);
     void loadPage(undefined, false);
-  }, [host.id, loadPage, selectedProjectKey]);
+  }, [host.id, includeSystemCards, loadPage, selectedProjectKey]);
 
   const currentProject = useMemo(
     () => projects.find((p) => p.projectKey === selectedProjectKey) ?? null,
@@ -350,6 +380,23 @@ export function WatchProjectThread({
   const isHovered = (id: string) => hoveredControl === id;
   const isFocused = (id: string) => focusedControl === id;
 
+  const activeDecisionCount = useMemo(
+    () => decisions.filter((d) => isActiveDecisionStatus(d.status)).length,
+    [decisions],
+  );
+  const sortedDecisions = useMemo(
+    () => [
+      ...decisions.filter((d) => isActiveDecisionStatus(d.status)),
+      ...decisions.filter((d) => d.status === "resolved"),
+    ],
+    [decisions],
+  );
+  const showSystemToggle =
+    includeSystemCards || hiddenSystemCardCount > 0 || knownSystemCardsScope === scopeKey;
+  const toggleSystemCards = useCallback(() => {
+    setSystemCardsEnabledScope((prev) => (prev === scopeKey ? null : scopeKey));
+  }, [scopeKey]);
+
   return (
     <View
       testID="pw-project-thread-root"
@@ -404,17 +451,72 @@ export function WatchProjectThread({
               color={theme.colors.foregroundMuted}
             />
           </Pressable>
-          <Text style={[styles.countText, { color: theme.colors.foregroundMuted }]}>
-            {`${totalCount} 条`}
+          <Text
+            style={[styles.countText, { color: theme.colors.foregroundMuted }]}
+            numberOfLines={1}
+          >
+            {layout.compact
+              ? `${totalCount} 条`
+              : includeSystemCards
+                ? `项目记录 · ${totalCount} 条`
+                : `项目汇报 · ${totalCount} 条`}
           </Text>
-          {decisions.length > 0 ? (
-            <Text style={[styles.decisionMeta, { color: theme.colors.accent }]}>
-              {`待拍板 ${decisions.length}`}
+          {activeDecisionCount > 0 ? (
+            <Text style={[styles.decisionMeta, { color: theme.colors.accent }]} numberOfLines={1}>
+              {`待拍板 ${activeDecisionCount}`}
             </Text>
           ) : null}
         </View>
 
         <View style={styles.headerRight}>
+          {showSystemToggle ? (
+            <Pressable
+              testID="pw-project-system-toggle"
+              accessibilityRole="button"
+              accessibilityLabel={
+                includeSystemCards
+                  ? "点击仅看项目汇报（隐藏派发与回执流水）"
+                  : `显示派发与回执流水（已隐藏 ${hiddenSystemCardCount} 条）`
+              }
+              aria-pressed={includeSystemCards}
+              {...bindInteractive("sys-toggle")}
+              onPress={toggleSystemCards}
+              style={({ pressed }) => [
+                styles.sysToggleBtn,
+                NO_OUTLINE_WEB,
+                WEB_CURSOR_POINTER,
+                {
+                  backgroundColor:
+                    includeSystemCards || isHovered("sys-toggle") || isFocused("sys-toggle")
+                      ? theme.colors.surface2
+                      : theme.colors.surface0,
+                  borderColor:
+                    includeSystemCards || isFocused("sys-toggle")
+                      ? theme.colors.accent
+                      : isHovered("sys-toggle")
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
+                  opacity: pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.sysToggleText,
+                  {
+                    color:
+                      includeSystemCards || isHovered("sys-toggle") || isFocused("sys-toggle")
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    fontWeight: includeSystemCards ? "600" : "500",
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {includeSystemCards ? "已含流水" : "含流水"}
+              </Text>
+            </Pressable>
+          ) : null}
           <IconTooltipButton
             theme={theme}
             icon="RefreshCw"
@@ -647,42 +749,75 @@ export function WatchProjectThread({
               ) : null}
             </View>
           </View>
-        ) : items.length === 0 ? (
+        ) : items.length === 0 && sortedDecisions.length === 0 ? (
           <View style={styles.centerState}>
             <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
-              该项目暂无关联对话记录
+              {!includeSystemCards && hiddenSystemCardCount > 0
+                ? "该项目暂无项目汇报"
+                : "该项目暂无关联对话记录"}
             </Text>
             <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
-              在下方直接向观星 Bot 发话，会自动归属到「{displayName}」。
+              {!includeSystemCards && hiddenSystemCardCount > 0
+                ? `已隐藏 ${hiddenSystemCardCount} 条派发/回执流水；可开启「含流水」查看，或在下方直接发话。`
+                : `在下方直接向观星 Bot 发话，会自动归属到「${displayName}」。`}
             </Text>
-            {selectedProjectKey ? (
-              <Pressable
-                accessibilityRole="button"
-                {...bindInteractive("empty-back")}
-                onPress={handleBack}
-                style={[
-                  styles.stateBtn,
-                  NO_OUTLINE_WEB,
-                  WEB_CURSOR_POINTER,
-                  {
-                    backgroundColor:
-                      isHovered("empty-back") || isFocused("empty-back")
-                        ? theme.colors.surface2
-                        : theme.colors.surface1,
-                    borderColor: isFocused("empty-back")
-                      ? theme.colors.accent
-                      : isHovered("empty-back")
-                        ? theme.colors.foregroundMuted
-                        : theme.colors.border,
-                  },
-                ]}
-              >
-                <Text style={[styles.stateBtnText, { color: theme.colors.foreground }]}>
-                  切回全部
-                </Text>
-              </Pressable>
-            ) : null}
+            <View style={styles.stateBtnRow}>
+              {!includeSystemCards && hiddenSystemCardCount > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  {...bindInteractive("empty-show-sys")}
+                  onPress={toggleSystemCards}
+                  style={[
+                    styles.stateBtn,
+                    NO_OUTLINE_WEB,
+                    WEB_CURSOR_POINTER,
+                    {
+                      backgroundColor:
+                        isHovered("empty-show-sys") || isFocused("empty-show-sys")
+                          ? theme.colors.surface2
+                          : theme.colors.surface1,
+                      borderColor: isFocused("empty-show-sys")
+                        ? theme.colors.accent
+                        : isHovered("empty-show-sys")
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.stateBtnText, { color: theme.colors.foreground }]}>
+                    查看含流水
+                  </Text>
+                </Pressable>
+              ) : null}
+              {selectedProjectKey ? (
+                <Pressable
+                  accessibilityRole="button"
+                  {...bindInteractive("empty-back")}
+                  onPress={handleBack}
+                  style={[
+                    styles.stateBtn,
+                    NO_OUTLINE_WEB,
+                    WEB_CURSOR_POINTER,
+                    {
+                      backgroundColor:
+                        isHovered("empty-back") || isFocused("empty-back")
+                          ? theme.colors.surface2
+                          : theme.colors.surface1,
+                      borderColor: isFocused("empty-back")
+                        ? theme.colors.accent
+                        : isHovered("empty-back")
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.stateBtnText, { color: theme.colors.foreground }]}>
+                    切回全部
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
         ) : (
           <View style={styles.messageList}>
@@ -865,7 +1000,27 @@ export function WatchProjectThread({
                           },
                         ]}
                       >
-                        <Markdown>{summary.body}</Markdown>
+                        <WatchRichContent
+                          content={summary.body}
+                          theme={theme}
+                          serverId={
+                            item.card?.data && typeof (item.card.data as Record<string, unknown>).serverId === "string"
+                              ? ((item.card.data as Record<string, unknown>).serverId as string)
+                              : undefined
+                          }
+                          agentId={
+                            item.card?.data && typeof (item.card.data as Record<string, unknown>).agentId === "string"
+                              ? ((item.card.data as Record<string, unknown>).agentId as string)
+                              : (item.watchBotId ?? watchBotId)
+                          }
+                          eventId={
+                            item.card?.data && typeof (item.card.data as Record<string, unknown>).eventId === "string"
+                              ? ((item.card.data as Record<string, unknown>).eventId as string)
+                              : undefined
+                          }
+                          requireConsent={item.card?.kind === "watch-forward"}
+                          deferNonImage
+                        />
                       </View>
                     ) : null}
                   </View>
@@ -947,10 +1102,192 @@ export function WatchProjectThread({
                     </Pressable>
                   ) : null}
 
-                  <Markdown>{item.text || item.snippetPreview}</Markdown>
+                  <WatchRichContent
+                    content={item.text || item.snippetPreview}
+                    agentId={item.watchBotId ?? watchBotId}
+                    theme={theme}
+                    deferNonImage
+                  />
                 </View>
               );
             })}
+
+            {sortedDecisions.length > 0 ? (
+              <View testID="pw-project-decisions" style={styles.decisionsSection}>
+                {sortedDecisions.map((dec) => {
+                  const isResolved = dec.status === "resolved";
+                  const openDec = !isResolved || Boolean(expandedDecisions[dec.id]);
+                  const decKey = `dec:${dec.id}`;
+                  const tagText =
+                    dec.status === "open"
+                      ? "待拍板"
+                      : dec.status === "resolving"
+                        ? "确认中"
+                        : "已拍板";
+                  const tagColor =
+                    dec.status === "open"
+                      ? theme.colors.accent
+                      : dec.status === "resolving"
+                        ? theme.colors.statusWarning
+                        : theme.colors.statusSuccess;
+                  return (
+                    <View
+                      key={dec.id}
+                      testID="pw-project-decision-item"
+                      style={[
+                        styles.decisionItem,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: !isResolved ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      {isResolved ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          aria-expanded={openDec}
+                          {...bindInteractive(decKey)}
+                          onPress={() =>
+                            setExpandedDecisions((prev) => ({
+                              ...prev,
+                              [dec.id]: !prev[dec.id],
+                            }))
+                          }
+                          style={[
+                            styles.decisionHead,
+                            NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
+                            {
+                              backgroundColor:
+                                isHovered(decKey) || isFocused(decKey)
+                                  ? theme.colors.surface2
+                                  : "transparent",
+                            },
+                          ]}
+                        >
+                          <View style={styles.decisionHeadLeft}>
+                            <Text style={[styles.cardTag, { color: tagColor }]}>{tagText}</Text>
+                            <Text
+                              style={[styles.decisionTitle, { color: theme.colors.foreground }]}
+                              numberOfLines={1}
+                            >
+                              {dec.title}
+                            </Text>
+                          </View>
+                          <View style={styles.decisionHeadRight}>
+                            <Text style={[styles.msgTime, { color: theme.colors.foregroundMuted }]}>
+                              {formatRelativeTime(dec.resolvedAt ?? dec.createdAt)}
+                            </Text>
+                            <Icon
+                              name={openDec ? "ChevronUp" : "ChevronDown"}
+                              size={12}
+                              color={theme.colors.foregroundMuted}
+                            />
+                          </View>
+                        </Pressable>
+                      ) : (
+                        <View style={styles.decisionHead}>
+                          <View style={styles.decisionHeadLeft}>
+                            <Text style={[styles.cardTag, { color: tagColor }]}>{tagText}</Text>
+                            <Text
+                              style={[styles.decisionTitle, { color: theme.colors.foreground }]}
+                              numberOfLines={1}
+                            >
+                              {dec.title}
+                            </Text>
+                          </View>
+                          <View style={styles.decisionHeadRight}>
+                            {dec.sourceMessageId ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel="定位决策关联汇报"
+                                {...bindInteractive(`decloc:${dec.id}`)}
+                                onPress={() => triggerFlash(dec.sourceMessageId!)}
+                                style={[
+                                  styles.decisionLocateBtn,
+                                  NO_OUTLINE_WEB,
+                                  WEB_CURSOR_POINTER,
+                                  {
+                                    backgroundColor:
+                                      isHovered(`decloc:${dec.id}`) || isFocused(`decloc:${dec.id}`)
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface0,
+                                    borderColor: isFocused(`decloc:${dec.id}`)
+                                      ? theme.colors.accent
+                                      : theme.colors.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={[styles.decisionLocateText, { color: theme.colors.foregroundMuted }]}>
+                                  定位
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            <Text style={[styles.msgTime, { color: theme.colors.foregroundMuted }]}>
+                              {formatRelativeTime(dec.createdAt)}
+                            </Text>
+                          </View>
+                        </View>
+                      )}
+                      {openDec ? (
+                        <View
+                          style={[
+                            styles.decisionBody,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderTopColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.decisionPrompt, { color: theme.colors.foregroundMuted }]}>
+                            {dec.prompt}
+                          </Text>
+                          {dec.status === "resolving" && dec.answerIntent?.text ? (
+                            <Text style={[styles.decisionNote, { color: theme.colors.foreground }]}>
+                              {`已提交：${dec.answerIntent.text}`}
+                            </Text>
+                          ) : dec.status === "open" && dec.options.length > 0 ? (
+                            <View style={styles.decisionOptsRow}>
+                              {dec.options.map((opt) => (
+                                <View
+                                  key={opt.id}
+                                  style={[
+                                    styles.decisionOptChip,
+                                    {
+                                      backgroundColor: theme.colors.surface1,
+                                      borderColor: opt.recommended
+                                        ? theme.colors.accent
+                                        : theme.colors.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.decisionOptText,
+                                      {
+                                        color: opt.recommended
+                                          ? theme.colors.accent
+                                          : theme.colors.foreground,
+                                      },
+                                    ]}
+                                  >
+                                    {opt.recommended ? `${opt.label}（推荐）` : opt.label}
+                                  </Text>
+                                </View>
+                              ))}
+                            </View>
+                          ) : isResolved && dec.resolutionNote?.trim() ? (
+                            <Text style={[styles.decisionNote, { color: theme.colors.foreground }]}>
+                              {`结论：${dec.resolutionNote.trim()}`}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
           </View>
         )}
       </ScrollView>
@@ -1077,7 +1414,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    height: 36,
+    height: 38,
     borderBottomWidth: 1,
     gap: 8,
   },
@@ -1095,8 +1432,9 @@ const styles = StyleSheet.create({
     height: 26,
     paddingHorizontal: 8,
     borderWidth: 1,
-    maxWidth: 220,
+    maxWidth: 180,
     minWidth: 0,
+    flexShrink: 1,
   },
   projectTriggerText: {
     fontSize: 12,
@@ -1106,16 +1444,30 @@ const styles = StyleSheet.create({
   countText: {
     fontSize: 11.5,
     fontVariant: ["tabular-nums"],
+    flexShrink: 1,
   },
   decisionMeta: {
     fontSize: 11.5,
     fontWeight: "600",
+    flexShrink: 0,
   },
   headerRight: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
+  },
+  sysToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 26,
+    paddingHorizontal: 8,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  sysToggleText: {
+    fontSize: 11.5,
   },
   backAllBtn: {
     flexDirection: "row",
@@ -1232,6 +1584,78 @@ const styles = StyleSheet.create({
   cardBody: {
     borderTopWidth: 1,
     padding: 10,
+  },
+  decisionsSection: {
+    gap: 6,
+    minWidth: 0,
+  },
+  decisionItem: {
+    borderWidth: 1,
+    minWidth: 0,
+  },
+  decisionHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  decisionHeadLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  decisionTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  decisionHeadRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  decisionLocateBtn: {
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    height: 22,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  decisionLocateText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  decisionBody: {
+    borderTopWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    gap: 5,
+  },
+  decisionPrompt: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  decisionNote: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  decisionOptsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  decisionOptChip: {
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  decisionOptText: {
+    fontSize: 11,
   },
   msgItem: {
     borderWidth: 1,

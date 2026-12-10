@@ -322,7 +322,7 @@ export function useWatchStore(hostId: string) {
   const projectMetaQuery = useQuery({
     queryKey: projectMetaKey,
     queryFn: async (): Promise<WatchProjectMetaSnapshot> => {
-      const res = await getProjectThread({ limit: 1, offset: 0 });
+      const res = await getProjectThread({ limit: 1, offset: 0, includeSystemCards: false });
       if (!res.ok) {
         throw new Error(res.error ?? "读取项目与决策列表失败");
       }

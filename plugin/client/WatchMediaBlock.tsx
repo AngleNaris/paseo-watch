@@ -18,6 +18,7 @@ import { deadline, retryRead } from "../shared/network";
 import {
   createWebMediaUrl,
   decodeMediaText,
+  formatWatchMediaError,
   mountWatchWebMedia,
   openExternal,
   openWatchImageLightbox,
@@ -205,8 +206,26 @@ function MediaInlineButton({
   );
 }
 
+function getDeferredMediaHint(kind: WatchMediaKind): string {
+  switch (kind) {
+    case "video":
+      return "视频文件 · 点击加载内联预览或下载";
+    case "audio":
+      return "音频文件 · 点击加载内联播放或下载";
+    case "pdf":
+      return "PDF 文档 · 点击加载内联预览或下载";
+    case "text":
+      return "文本文件 · 点击加载内容预览或下载";
+    case "file":
+      return "附件文件 · 不支持内联预览，可点击下载到本地";
+    case "image":
+      return "图片文件 · 点击加载内联预览或下载";
+  }
+}
+
 type InlineWatchMediaProps = {
   requireConsent?: boolean;
+  deferNonImage?: boolean;
   src: string;
   title?: string;
   mediaKind: WatchMediaKind;
@@ -260,17 +279,20 @@ function BoundWatchMedia({
   eventId,
   theme,
   requireConsent = false,
+  deferNonImage = false,
   mediaRpc,
 }: InlineWatchMediaProps & { mediaRpc: MediaRpc }) {
   const { inspectMedia, fetchMedia, readChunk, cancelMedia } = mediaRpc;
-  const [consented, setConsented] = useState(!requireConsent);
+  const deferredByKind = Boolean(!requireConsent && deferNonImage && isLocal && mediaKind !== "image");
+  const needsExplicitLoad = requireConsent || deferredByKind;
+  const [consented, setConsented] = useState(!needsExplicitLoad);
   const [progress, setProgress] = useState(0);
   const [attempt, setAttempt] = useState(0);
   const [textPreview, setTextPreview] = useState<string>();
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(isLocal ? null : src);
   const [resolvedKind, setResolvedKind] = useState<WatchMediaKind>(mediaKind);
   const [resolvedName, setResolvedName] = useState<string>(title || shortFileName(src));
-  const [loading, setLoading] = useState<boolean>(isLocal);
+  const [loading, setLoading] = useState<boolean>(isLocal && !needsExplicitLoad);
   const [error, setError] = useState<string | null>(null);
   const [nativeLightboxOpen, setNativeLightboxOpen] = useState(false);
   const webHostRef = useRef<unknown>(null);
@@ -368,7 +390,7 @@ function BoundWatchMedia({
       .catch((err) => {
         if (cancelled) return;
         downloadOnReadyRef.current = false;
-        setError(err instanceof Error ? err.message : "读取媒体失败");
+        setError(formatWatchMediaError(err));
         setLoading(false);
       });
 
@@ -467,19 +489,21 @@ function BoundWatchMedia({
             style={[styles.mediaStatusText, { color: theme.colors.foregroundMuted }]}
             numberOfLines={2}
           >
-            转发内容中的媒体默认不自动拉取
+            {deferredByKind ? getDeferredMediaHint(resolvedKind) : "转发内容中的媒体默认不自动拉取"}
           </Text>
           <View style={styles.mediaConsentActions}>
-            <MediaInlineButton
-              icon={kindIcon}
-              label="加载此媒体文件"
-              accessibilityLabel="加载此媒体文件"
-              onPress={() => setConsented(true)}
-              theme={theme}
-            />
+            {!deferredByKind || resolvedKind !== "file" ? (
+              <MediaInlineButton
+                icon={kindIcon}
+                label={deferredByKind ? "加载预览" : "加载此媒体文件"}
+                accessibilityLabel={deferredByKind ? "加载媒体预览" : "加载此媒体文件"}
+                onPress={() => setConsented(true)}
+                theme={theme}
+              />
+            ) : null}
             <MediaInlineButton
               icon="Download"
-              label="下载"
+              label={deferredByKind && resolvedKind === "file" ? "下载文件" : "下载"}
               accessibilityLabel="加载并下载媒体文件"
               onPress={() => {
                 downloadOnReadyRef.current = true;
@@ -658,6 +682,7 @@ function BoundWatchMedia({
 export const WatchRichContent = memo(function WatchRichContent({
   content,
   requireConsent = false,
+  deferNonImage = false,
   serverId,
   agentId,
   eventId,
@@ -665,6 +690,7 @@ export const WatchRichContent = memo(function WatchRichContent({
 }: {
   content: string;
   requireConsent?: boolean;
+  deferNonImage?: boolean;
   serverId?: string | null;
   agentId?: string;
   eventId?: string;
@@ -682,12 +708,13 @@ export const WatchRichContent = memo(function WatchRichContent({
           <Markdown key={`md-${idx}`}>{seg.text}</Markdown>
         ) : (
           <InlineWatchMedia
-            key={JSON.stringify([idx, seg.src, seg.serverId ?? serverId, agentId, eventId])}
+            key={JSON.stringify([idx, seg.src, seg.serverId ?? serverId, agentId, eventId, deferNonImage])}
             src={seg.src}
             title={seg.title}
             mediaKind={seg.mediaKind}
             isLocal={seg.isLocal}
             requireConsent={requireConsent}
+            deferNonImage={deferNonImage}
             serverId={seg.serverId ?? serverId}
             agentId={agentId}
             eventId={eventId}

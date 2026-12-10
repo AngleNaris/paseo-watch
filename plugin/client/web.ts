@@ -6,7 +6,14 @@ import type {
   WatchDecisionRecord,
   WatchEventItem,
 } from "../shared/contracts";
+import { retryRead } from "../shared/network";
 import type { QuoteRef } from "../shared/quote";
+import {
+  parseForwardedMarkdownImages,
+  parseWatchRichContent,
+  type WatchMediaKind,
+  type WatchRichSegment,
+} from "../shared/richContent";
 
 // Minimal DOM declarations so this plugin typechecks cleanly without the DOM lib.
 interface DomStyle {
@@ -199,12 +206,40 @@ export interface WebProjectThreadResponse {
   decisions: WatchDecisionRecord[];
   items: WebProjectThreadItem[];
   totalCount: number;
+  hiddenSystemCardCount?: number;
   hasMore: boolean;
   nextOffset?: number;
   nextBeforeMessageId?: string;
   partial?: boolean;
   partialReason?: string;
   watchBotId?: string;
+}
+
+export interface WebWatchMediaTarget {
+  path: string;
+  transferId?: string;
+  serverId?: string | null;
+  agentId?: string;
+  eventId?: string;
+}
+
+export interface WebWatchMediaInfo {
+  path: string;
+  title: string;
+  kind: WatchMediaKind;
+  mime: string;
+  size: number;
+  version: string;
+  localUrl?: string;
+}
+
+export interface WebWatchMediaRpc {
+  inspectMedia: (input: WebWatchMediaTarget) => Promise<WebWatchMediaInfo>;
+  fetchMedia: (input: WebWatchMediaTarget) => Promise<WebWatchMediaInfo>;
+  readChunk: (
+    input: WebWatchMediaTarget & { offset: number; length: number; version: string },
+  ) => Promise<Uint8Array>;
+  cancelMedia: (input: { transferId: string }) => Promise<{ ok: boolean }>;
 }
 
 export interface WebQuoteDraft {
@@ -268,7 +303,9 @@ interface HostTabRegistration {
     beforeMessageId?: string;
     limit?: number;
     offset?: number;
+    includeSystemCards?: boolean;
   }) => Promise<WebProjectThreadResponse>;
+  mediaRpc?: WebWatchMediaRpc;
   onSendBotReply?: (input: {
     replyText: string;
     quoteRef?: QuoteRef;
@@ -308,7 +345,7 @@ const QUOTE_BAR_ID = "paseo-watch-quote-bar";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 27;
+const SHARED_MANAGER_REVISION = 28;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -1424,6 +1461,19 @@ export function decodeMediaText(bytes: Uint8Array): string {
   return new Decoder().decode(bytes);
 }
 
+export function formatWatchMediaError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const msg = raw.trim();
+  if (!msg) return "读取媒体失败";
+  if (/ENOENT|no such file|cannot find the file|文件不存在|找不到/i.test(msg)) {
+    return "媒体文件已过期或已被清理，暂无法预览";
+  }
+  if (/缓存已过期/i.test(msg)) {
+    return "媒体缓存已过期，请重新获取";
+  }
+  return msg;
+}
+
 export function mountWatchWebMedia(
   hostNode: unknown,
   options: {
@@ -1589,6 +1639,7 @@ function trimQuoteSnippet(text: string): string {
 function compactOneLineText(raw: string | undefined, maxChars = 72): string {
   if (!raw) return "";
   const cleaned = raw
+    .replace(/```(?:watch|fanframe|dsh)-media[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*/gi, " [媒体] ")
     .replace(/```[\s\S]*?```/g, " [代码] ")
     .replace(/[#>*`_~\[\]]+/g, " ")
     .replace(/\s+/g, " ")
@@ -2304,11 +2355,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID}[data-pw-pt-layout="fixed"] { position: fixed; top: var(--pw-pt-fixed-top, 56px); left: var(--pw-pt-fixed-left, 0px); width: var(--pw-pt-fixed-width, 100%); bottom: 0; padding-top: 0; z-index: 9000; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-bar { flex: 0 0 auto; height: 38px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; background-color: var(--pw-surface); border-bottom: 1px solid var(--pw-border); }`,
     `@media (max-width: 639.98px) { #${PROJECT_THREAD_ID} .pw-pt-bar { height: 34px; padding: 0 12px; } #${PROJECT_THREAD_ID} .pw-pt-scroll { padding: 12px; } #${PROJECT_THREAD_ID} .pw-pt-composer { padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px)); } }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-meta { font-size: 12px; font-weight: 500; color: var(--pw-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-dec { font-size: 11px; font-weight: 600; color: var(--pw-accent); border: 1px solid var(--pw-accent); padding: 1px 6px; white-space: nowrap; background-color: var(--pw-surface0); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; overflow: hidden; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-meta { font-size: 12px; font-weight: 500; color: var(--pw-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; font-variant-numeric: tabular-nums; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-dec { flex: 0 0 auto; font-size: 11px; font-weight: 600; color: var(--pw-accent); border: 1px solid var(--pw-accent); padding: 1px 6px; white-space: nowrap; background-color: var(--pw-surface0); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-dec[hidden] { display: none !important; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-bar-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-sys-btn { flex: 0 0 auto; height: 26px; padding: 0 8px; margin: 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-sys-btn[hidden] { display: none !important; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-sys-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-sys-btn[data-active="1"] { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-accent); font-weight: 600; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-icon-btn { width: 26px; height: 26px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-icon-btn:not(:disabled):hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-scroll { flex: 1 1 0%; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }`,
@@ -2376,6 +2431,47 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID} .pw-md-quote { margin: 4px 0 6px; padding: 6px 9px; background-color: var(--pw-surface0); border: 1px solid var(--pw-border); color: var(--pw-muted); font-size: 12.5px; }`,
     `#${PROJECT_THREAD_ID} .pw-md-link { color: var(--pw-accent); text-decoration: underline; }`,
     `#${PROJECT_THREAD_ID} .pw-md-link:focus-visible { background-color: var(--pw-focus-bg); color: var(--pw-fg); }`,
+    // Inline media cards & decision records inside Web Project Focused View
+    `#${PROJECT_THREAD_ID} .pw-pt-rich-root { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-card { border: 1px solid var(--pw-border); background-color: var(--pw-surface); min-width: 0; max-width: 100%; overflow: hidden; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 5px 10px; background-color: var(--pw-focus-bg); border-bottom: 1px solid var(--pw-border); min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-head-left { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--pw-muted); flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-title { font-size: 12px; font-weight: 600; color: var(--pw-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-head-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-kind { font-size: 11px; font-weight: 500; color: var(--pw-muted); white-space: nowrap; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-icon-btn { width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid transparent; background: transparent; color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-icon-btn:hover { background-color: var(--pw-surface); border-color: var(--pw-border); color: var(--pw-fg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-dl-btn { height: 24px; padding: 0 7px; margin: 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: 1px solid var(--pw-border); background: transparent; color: var(--pw-muted); font-size: 11px; font-weight: 600; white-space: nowrap; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-dl-btn:hover { background-color: var(--pw-surface); border-color: var(--pw-accent); color: var(--pw-fg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-body { background-color: var(--pw-surface0); min-width: 0; max-width: 100%; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-loading { padding: 14px 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-loading[data-image="1"] { min-height: 120px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-loading-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--pw-muted); font-variant-numeric: tabular-nums; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-progress { width: 100%; max-width: 220px; height: 2px; background-color: var(--pw-focus-bg); overflow: hidden; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-progress-fill { height: 100%; width: 0%; background-color: var(--pw-accent); transition: width 120ms ease; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-status { padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-status-left { display: flex; align-items: center; gap: 7px; flex: 1 1 160px; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-status-btns { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-inline-btn { height: 26px; padding: 0 9px; margin: 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-media-inline-btn:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decisions { display: flex; flex-direction: column; gap: 6px; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision { border: 1px solid var(--pw-border); background-color: var(--pw-surface); min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision[data-decision-status="open"], #${PROJECT_THREAD_ID} .pw-pt-decision[data-decision-status="resolving"] { border-color: var(--pw-accent); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-tag { font-size: 11px; font-weight: 600; white-space: nowrap; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-title { font-size: 12px; font-weight: 600; color: var(--pw-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-locate { height: 22px; padding: 0 6px; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); font-size: 11px; font-weight: 500; white-space: nowrap; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-locate:hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-accent); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-body { border-top: 1px solid var(--pw-border); background-color: var(--pw-surface0); padding: 7px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; line-height: 1.5; color: var(--pw-muted); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-body[hidden] { display: none !important; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-opts { display: flex; flex-wrap: wrap; gap: 5px; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-opt { font-size: 11px; padding: 2px 6px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-opt[data-recommended="1"] { border-color: var(--pw-accent); color: var(--pw-accent); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-decision-note { font-size: 11.5px; color: var(--pw-fg); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-composer { flex: 0 0 auto; padding: 10px 14px; border-top: 1px solid var(--pw-border); background-color: var(--pw-surface); display: flex; flex-direction: column; gap: 6px; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-composer-row { display: flex; align-items: flex-end; gap: 8px; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-input { flex: 1 1 auto; min-width: 0; height: 36px; min-height: 36px; max-height: 120px; padding: 7px 10px; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-fg); font-size: 13px; line-height: 20px; resize: none; overflow-y: hidden; }`,
@@ -2848,11 +2944,26 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let pendingLocateMessageId: string | null = null;
   let threadFetchGen = 0;
   let threadSendGen = 0;
+  const projectThreadMediaDisposers = new Set<() => void>();
+  const disposeProjectThreadMedia = () => {
+    for (const dispose of projectThreadMediaDisposers) {
+      try {
+        dispose();
+      } catch {
+        // Ignore individual media cleanup errors.
+      }
+    }
+    projectThreadMediaDisposers.clear();
+  };
   const threadScopeKey = (entry: HostTabRegistration | null, projectKey: string | null): string | null =>
     entry && projectKey ? JSON.stringify([entry.key, entry.serverId ?? null, projectKey]) : null;
   let threadState: {
     scopeKey: string | null;
     projectKey: string | null;
+    watchBotId?: string;
+    includeSystemCards: boolean;
+    hiddenSystemCardCount: number;
+    knownHasSystemCards: boolean;
     loading: boolean;
     loadingMore: boolean;
     error: string | null;
@@ -2865,12 +2976,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     decisions: WatchDecisionRecord[];
     expandedCards: Set<string>;
     expandedQuotes: Set<string>;
+    expandedDecisions: Set<string>;
     draft: string;
     sending: boolean;
     sendError: string | null;
   } = {
     scopeKey: null,
     projectKey: null,
+    watchBotId: undefined,
+    includeSystemCards: false,
+    hiddenSystemCardCount: 0,
+    knownHasSystemCards: false,
     loading: false,
     loadingMore: false,
     error: null,
@@ -2883,6 +2999,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     decisions: [],
     expandedCards: new Set(),
     expandedQuotes: new Set(),
+    expandedDecisions: new Set(),
     draft: "",
     sending: false,
     sendError: null,
@@ -2922,6 +3039,20 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>';
   const SVG_BELL =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg>';
+  const SVG_IMAGE =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="0"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+  const SVG_FILM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="0"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/></svg>';
+  const SVG_AUDIO =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
+  const SVG_FILE_TEXT =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+  const SVG_MAXIMIZE =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+  const SVG_DOWNLOAD =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+  const SVG_ROTATE_CCW =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>';
 
   const hideSelQuote = () => {
     selQuotePayload = null;
@@ -3789,12 +3920,448 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
   };
 
+  const mediaKindMeta = (kind: WatchMediaKind): { label: string; icon: string; placeholder: string } => {
+    switch (kind) {
+      case "image":
+        return { label: "图片", icon: SVG_IMAGE, placeholder: "图片文件" };
+      case "video":
+        return { label: "视频", icon: SVG_FILM, placeholder: "视频文件 · 点击加载内联预览或下载" };
+      case "audio":
+        return { label: "音频", icon: SVG_AUDIO, placeholder: "音频文件 · 点击加载内联播放或下载" };
+      case "pdf":
+        return { label: "PDF", icon: SVG_FILE_TEXT, placeholder: "PDF 文档 · 点击加载内联预览或下载" };
+      case "text":
+        return { label: "文本", icon: SVG_FILE_TEXT, placeholder: "文本文件 · 点击加载内容预览或下载" };
+      case "file":
+        return { label: "文件", icon: SVG_FILE_TEXT, placeholder: "附件文件 · 不支持内联预览，可点击下载到本地" };
+    }
+  };
+
+  const renderProjectMediaCard = (
+    seg: Extract<WatchRichSegment, { kind: "media" }>,
+    opts: {
+      mediaRpc?: WebWatchMediaRpc;
+      serverId?: string | null;
+      agentId?: string;
+      eventId?: string;
+      requireConsent?: boolean;
+    },
+  ): DomElement => {
+    const leafName = seg.src.trim().split(/[?#]/)[0]?.split(/[\\/]/).filter(Boolean).pop() || seg.src;
+    let resolvedKind: WatchMediaKind = seg.mediaKind;
+    let resolvedName = seg.title?.trim() || leafName;
+    let resolvedUrl: string | null = seg.isLocal ? null : seg.src;
+    let disposed = false;
+    let activeController: AbortController | null = null;
+    let activeTransferId: string | null = null;
+    let createdBlobUrl: string | null = null;
+    let unmountStage: (() => void) | null = null;
+
+    const cleanupCurrent = () => {
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+      if (activeTransferId && opts.mediaRpc) {
+        const tid = activeTransferId;
+        activeTransferId = null;
+        void opts.mediaRpc.cancelMedia({ transferId: tid }).catch(() => {});
+      }
+      if (unmountStage) {
+        try { unmountStage(); } catch { /* ignore */ }
+        unmountStage = null;
+      }
+      if (createdBlobUrl) {
+        revokeWebBlobUrl(createdBlobUrl);
+        createdBlobUrl = null;
+      }
+    };
+
+    const disposeCard = () => {
+      if (disposed) return;
+      disposed = true;
+      cleanupCurrent();
+      projectThreadMediaDisposers.delete(disposeCard);
+    };
+    projectThreadMediaDisposers.add(disposeCard);
+
+    const card = document.createElement("div");
+    card.setAttribute("class", "pw-pt-media-card");
+    card.setAttribute("data-testid", "paseo-watch-project-media-card");
+    card.setAttribute("data-media-kind", resolvedKind);
+
+    const head = document.createElement("div");
+    head.setAttribute("class", "pw-pt-media-head");
+
+    const headLeft = document.createElement("div");
+    headLeft.setAttribute("class", "pw-pt-media-head-left");
+    const iconSpan = document.createElement("span");
+    iconSpan.setAttribute("class", "pw-pt-media-icon");
+    const titleSpan = document.createElement("span");
+    titleSpan.setAttribute("class", "pw-pt-media-title");
+    headLeft.appendChild(iconSpan);
+    headLeft.appendChild(titleSpan);
+
+    const headRight = document.createElement("div");
+    headRight.setAttribute("class", "pw-pt-media-head-right");
+    const kindSpan = document.createElement("span");
+    kindSpan.setAttribute("class", "pw-pt-media-kind");
+    const actionsSpan = document.createElement("span");
+    actionsSpan.setAttribute("class", "pw-pt-media-actions");
+    headRight.appendChild(kindSpan);
+    headRight.appendChild(actionsSpan);
+
+    head.appendChild(headLeft);
+    head.appendChild(headRight);
+
+    const body = document.createElement("div");
+    body.setAttribute("class", "pw-pt-media-body");
+
+    card.appendChild(head);
+    card.appendChild(body);
+
+    const syncHeader = () => {
+      const meta = mediaKindMeta(resolvedKind);
+      setAttrIfChanged(card, "data-media-kind", resolvedKind);
+      iconSpan.innerHTML = meta.icon;
+      titleSpan.textContent = resolvedName;
+      setAttrIfChanged(titleSpan, "title", resolvedName);
+      kindSpan.textContent = meta.label;
+      actionsSpan.innerHTML = "";
+      if (resolvedUrl) {
+        const url = resolvedUrl;
+        if (resolvedKind === "image") {
+          const maxBtn = document.createElement("button");
+          maxBtn.setAttribute("type", "button");
+          maxBtn.setAttribute("class", "pw-pt-media-icon-btn");
+          maxBtn.setAttribute("aria-label", "放大查看图片");
+          maxBtn.setAttribute("title", "放大查看图片");
+          maxBtn.innerHTML = SVG_MAXIMIZE;
+          maxBtn.addEventListener("click", () => {
+            openWatchImageLightbox({ url, title: resolvedName, theme: manager.theme });
+          });
+          actionsSpan.appendChild(maxBtn);
+        }
+        const dlBtn = document.createElement("button");
+        dlBtn.setAttribute("type", "button");
+        dlBtn.setAttribute("class", "pw-pt-media-dl-btn");
+        dlBtn.setAttribute("data-testid", "paseo-watch-project-media-download");
+        dlBtn.setAttribute("aria-label", "下载媒体文件");
+        dlBtn.innerHTML = `${SVG_DOWNLOAD}<span>下载</span>`;
+        dlBtn.addEventListener("click", () => triggerWebDownload(url, resolvedName));
+        actionsSpan.appendChild(dlBtn);
+      }
+    };
+
+    const renderFallback = (message: string, allowRetry: boolean) => {
+      resolvedUrl = null;
+      syncHeader();
+      setAttrIfChanged(card, "data-pw-media-state", "error");
+      body.innerHTML = "";
+      const row = document.createElement("div");
+      row.setAttribute("class", "pw-pt-media-status");
+      row.setAttribute("data-testid", "paseo-watch-project-media-fallback");
+      const left = document.createElement("div");
+      left.setAttribute("class", "pw-pt-media-status-left");
+      const warnIcon = document.createElement("span");
+      Object.assign(warnIcon.style, { display: "inline-flex", color: "var(--pw-warning)", flex: "0 0 auto" });
+      warnIcon.innerHTML = SVG_ALERT_CIRCLE;
+      const msg = document.createElement("span");
+      msg.textContent = message;
+      left.appendChild(warnIcon);
+      left.appendChild(msg);
+      row.appendChild(left);
+      if (allowRetry) {
+        const btns = document.createElement("div");
+        btns.setAttribute("class", "pw-pt-media-status-btns");
+        const retryBtn = document.createElement("button");
+        retryBtn.setAttribute("type", "button");
+        retryBtn.setAttribute("class", "pw-pt-media-inline-btn");
+        retryBtn.setAttribute("data-testid", "paseo-watch-project-media-retry");
+        retryBtn.setAttribute("aria-label", "重试加载媒体");
+        retryBtn.innerHTML = `${SVG_ROTATE_CCW}<span>重试</span>`;
+        retryBtn.addEventListener("click", () => { void startLoad(false); });
+        btns.appendChild(retryBtn);
+        row.appendChild(btns);
+      }
+      body.appendChild(row);
+    };
+
+    const renderReady = (url: string, textPreview?: string) => {
+      resolvedUrl = url;
+      syncHeader();
+      setAttrIfChanged(card, "data-pw-media-state", "ready");
+      body.innerHTML = "";
+      if (resolvedKind === "file") {
+        const row = document.createElement("div");
+        row.setAttribute("class", "pw-pt-media-status");
+        const left = document.createElement("div");
+        left.setAttribute("class", "pw-pt-media-status-left");
+        const ic = document.createElement("span");
+        Object.assign(ic.style, { display: "inline-flex", flex: "0 0 auto" });
+        ic.innerHTML = SVG_FILE_TEXT;
+        const txt = document.createElement("span");
+        txt.textContent = `${resolvedName} 支持直接下载到本地保存`;
+        left.appendChild(ic);
+        left.appendChild(txt);
+        const btns = document.createElement("div");
+        btns.setAttribute("class", "pw-pt-media-status-btns");
+        const dlBtn = document.createElement("button");
+        dlBtn.setAttribute("type", "button");
+        dlBtn.setAttribute("class", "pw-pt-media-inline-btn");
+        dlBtn.innerHTML = `${SVG_DOWNLOAD}<span>下载文件</span>`;
+        dlBtn.addEventListener("click", () => triggerWebDownload(url, resolvedName));
+        btns.appendChild(dlBtn);
+        row.appendChild(left);
+        row.appendChild(btns);
+        body.appendChild(row);
+        return;
+      }
+      const stage = document.createElement("div");
+      body.appendChild(stage);
+      const t = manager.theme;
+      unmountStage = mountWatchWebMedia(stage, {
+        kind: resolvedKind,
+        url,
+        title: resolvedName,
+        borderColor: t.border,
+        bgColor: t.surface0,
+        textColor: t.foreground,
+        text: textPreview,
+        onOpenLightbox:
+          resolvedKind === "image"
+            ? () => openWatchImageLightbox({ url, title: resolvedName, theme: manager.theme })
+            : undefined,
+      });
+      if (resolvedKind === "image") {
+        const imgEl = stage.querySelector?.("img");
+        imgEl?.addEventListener("error", () => {
+          if (!disposed) renderFallback("图片文件损坏或已失效，暂无法预览", true);
+        });
+      }
+    };
+
+    const startLoad = async (downloadAfter: boolean) => {
+      if (disposed) return;
+      cleanupCurrent();
+      if (!seg.isLocal) {
+        renderReady(seg.src);
+        if (downloadAfter) triggerWebDownload(seg.src, resolvedName);
+        return;
+      }
+      const rpc = opts.mediaRpc;
+      if (!rpc) {
+        renderFallback("当前环境暂不支持内联媒体加载", false);
+        return;
+      }
+      setAttrIfChanged(card, "data-pw-media-state", "loading");
+      syncHeader();
+      body.innerHTML = "";
+      const loadBox = document.createElement("div");
+      loadBox.setAttribute("class", "pw-pt-media-loading");
+      if (resolvedKind === "image") loadBox.setAttribute("data-image", "1");
+      const loadRow = document.createElement("div");
+      loadRow.setAttribute("class", "pw-pt-media-loading-row");
+      const loadIcon = document.createElement("span");
+      Object.assign(loadIcon.style, { display: "inline-flex", flex: "0 0 auto" });
+      loadIcon.innerHTML = mediaKindMeta(resolvedKind).icon;
+      const loadText = document.createElement("span");
+      loadText.textContent = "正在加载媒体… 0%";
+      loadRow.appendChild(loadIcon);
+      loadRow.appendChild(loadText);
+      const track = document.createElement("div");
+      track.setAttribute("class", "pw-pt-media-progress");
+      const fill = document.createElement("div");
+      fill.setAttribute("class", "pw-pt-media-progress-fill");
+      track.appendChild(fill);
+      loadBox.appendChild(loadRow);
+      loadBox.appendChild(track);
+      body.appendChild(loadBox);
+
+      const controller = new AbortController();
+      const transferId = `pt-media-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      activeController = controller;
+      activeTransferId = transferId;
+      const targetServerId = seg.serverId ?? opts.serverId ?? null;
+      const target: WebWatchMediaTarget = {
+        path: seg.src,
+        transferId,
+        serverId: targetServerId,
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.eventId ? { eventId: opts.eventId } : {}),
+      };
+
+      try {
+        const info = targetServerId
+          ? await rpc.fetchMedia(target)
+          : await retryRead(() => rpc.inspectMedia(target), controller.signal);
+        if (disposed || activeController !== controller) return;
+        const readTarget: WebWatchMediaTarget = targetServerId
+          ? { path: info.path, transferId }
+          : target;
+        if (info.size > 128 * 1024 * 1024) throw new Error("文件超过预览上限");
+        const parts: Uint8Array[] = [];
+        for (let offset = 0; offset < info.size; offset += 512 * 1024) {
+          if (disposed || activeController !== controller) return;
+          const length = Math.min(512 * 1024, info.size - offset);
+          const bytes = await retryRead(
+            () => rpc.readChunk({ ...readTarget, offset, length, version: info.version }),
+            controller.signal,
+          );
+          if (disposed || activeController !== controller) return;
+          if (bytes.length !== length) throw new Error("媒体分片不完整，请重试");
+          parts.push(bytes);
+          const pct = Math.max(0, Math.min(100, Math.round(((offset + bytes.length) / Math.max(1, info.size)) * 100)));
+          loadText.textContent = `正在加载媒体… ${pct}%`;
+          fill.style.width = `${pct}%`;
+        }
+        if (disposed || activeController !== controller) return;
+        activeTransferId = null;
+        resolvedKind = info.kind;
+        if (!seg.title?.trim() && info.title) resolvedName = info.title;
+        let textPreview: string | undefined;
+        if (info.kind === "text") {
+          const buf = new Uint8Array(Math.min(info.size, 64 * 1024));
+          let written = 0;
+          for (const part of parts) {
+            const count = Math.min(part.length, buf.length - written);
+            buf.set(part.subarray(0, count), written);
+            written += count;
+            if (written >= buf.length) break;
+          }
+          textPreview =
+            decodeMediaText(buf) +
+            (info.size > buf.length ? "\n… 预览截取前 64 KiB，请下载完整文件" : "");
+        }
+        const blobUrl = createWebMediaUrl(parts, info.mime);
+        if (!blobUrl) throw new Error("此客户端不支持媒体 Blob 预览");
+        createdBlobUrl = blobUrl;
+        renderReady(blobUrl, textPreview);
+        if (downloadAfter) triggerWebDownload(blobUrl, resolvedName);
+      } catch (err) {
+        if (disposed || activeController !== controller) return;
+        activeTransferId = null;
+        renderFallback(formatWatchMediaError(err), true);
+      }
+    };
+
+    const renderDeferredPlaceholder = (hintText: string, loadLabel: string | null) => {
+      syncHeader();
+      setAttrIfChanged(card, "data-pw-media-state", "placeholder");
+      body.innerHTML = "";
+      const row = document.createElement("div");
+      row.setAttribute("class", "pw-pt-media-status");
+      row.setAttribute("data-testid", "paseo-watch-project-media-placeholder");
+      const left = document.createElement("div");
+      left.setAttribute("class", "pw-pt-media-status-left");
+      const ic = document.createElement("span");
+      Object.assign(ic.style, { display: "inline-flex", flex: "0 0 auto" });
+      ic.innerHTML = mediaKindMeta(resolvedKind).icon;
+      const txt = document.createElement("span");
+      txt.textContent = hintText;
+      left.appendChild(ic);
+      left.appendChild(txt);
+      const btns = document.createElement("div");
+      btns.setAttribute("class", "pw-pt-media-status-btns");
+      if (loadLabel) {
+        const loadBtn = document.createElement("button");
+        loadBtn.setAttribute("type", "button");
+        loadBtn.setAttribute("class", "pw-pt-media-inline-btn");
+        loadBtn.setAttribute("data-testid", "paseo-watch-project-media-load");
+        loadBtn.innerHTML = `${mediaKindMeta(resolvedKind).icon}<span>${loadLabel}</span>`;
+        loadBtn.addEventListener("click", () => { void startLoad(false); });
+        btns.appendChild(loadBtn);
+      }
+      const dlBtn = document.createElement("button");
+      dlBtn.setAttribute("type", "button");
+      dlBtn.setAttribute("class", "pw-pt-media-inline-btn");
+      dlBtn.innerHTML = `${SVG_DOWNLOAD}<span>${loadLabel ? "下载" : "下载文件"}</span>`;
+      dlBtn.addEventListener("click", () => { void startLoad(true); });
+      btns.appendChild(dlBtn);
+      row.appendChild(left);
+      row.appendChild(btns);
+      body.appendChild(row);
+    };
+
+    syncHeader();
+    if (opts.requireConsent) {
+      renderDeferredPlaceholder("转发内容中的媒体默认不自动拉取", "加载此媒体文件");
+    } else if (seg.isLocal && seg.mediaKind !== "image") {
+      renderDeferredPlaceholder(
+        mediaKindMeta(seg.mediaKind).placeholder,
+        seg.mediaKind === "file" ? null : "加载预览",
+      );
+    } else {
+      void startLoad(false);
+    }
+    return card;
+  };
+
+  const renderProjectRichContentInto = (
+    container: DomElement,
+    raw: string,
+    opts: {
+      mediaRpc?: WebWatchMediaRpc;
+      serverId?: string | null;
+      agentId?: string;
+      eventId?: string;
+      requireConsent?: boolean;
+    },
+  ): void => {
+    container.innerHTML = "";
+    const parsed = parseWatchRichContent(raw || "");
+    const segments: WatchRichSegment[] = opts.requireConsent
+      ? parsed.segments.flatMap((seg) =>
+          seg.kind === "markdown" ? parseForwardedMarkdownImages(seg.text) : [seg],
+        )
+      : parsed.segments;
+    const hasMedia = segments.some((seg) => seg.kind === "media");
+    if (!hasMedia) {
+      renderSafeMarkdownInto(container, raw);
+      return;
+    }
+    const richRoot = document.createElement("div");
+    richRoot.setAttribute("class", "pw-pt-rich-root");
+    for (const seg of segments) {
+      if (seg.kind === "markdown") {
+        const mdEl = document.createElement("div");
+        mdEl.setAttribute("class", "pw-pt-md-seg");
+        renderSafeMarkdownInto(mdEl, seg.text);
+        richRoot.appendChild(mdEl);
+      } else {
+        richRoot.appendChild(renderProjectMediaCard(seg, opts));
+      }
+    }
+    container.appendChild(richRoot);
+  };
+
+  const toggleProjectSystemCards = (nextInclude: boolean) => {
+    const key = activeEntry?.activeProjectKey;
+    if (!key) return;
+    threadFetchGen += 1;
+    disposeProjectThreadMedia();
+    threadState.includeSystemCards = nextInclude;
+    threadState.items = [];
+    threadState.totalCount = 0;
+    threadState.hiddenSystemCardCount = 0;
+    threadState.hasMore = false;
+    threadState.nextBeforeMessageId = undefined;
+    threadState.partial = false;
+    threadState.partialReason = undefined;
+    threadState.error = null;
+    threadState.loadingMore = false;
+    threadState.expandedCards = new Set();
+    threadState.expandedQuotes = new Set();
+    void loadProjectThreadPage(key, undefined, false);
+  };
+
   const updateProjectThreadChrome = () => {
     if (!projectThreadEl || !activeEntry || !activeEntry.activeProjectKey) return;
     const key = activeEntry.activeProjectKey;
     const projectName = resolveProjectLabelFromList(key, activeEntry.projects);
     const barMeta = projectThreadEl.querySelector?.(".pw-pt-meta");
     const barDec = projectThreadEl.querySelector?.(".pw-pt-dec");
+    const sysToggleEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-system-toggle"]');
     const refreshEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-refresh"]');
     const partialEl = projectThreadEl.querySelector?.('[data-testid="paseo-watch-project-partial"]');
     const partialTextEl = projectThreadEl.querySelector?.("[data-pw-pt-partial-text]");
@@ -3805,8 +4372,32 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (barMeta) {
       barMeta.textContent =
         threadState.loading && threadState.items.length === 0
-          ? "加载项目记录…"
-          : `项目记录 · ${threadState.totalCount} 条`;
+          ? (threadState.includeSystemCards ? "加载项目记录…" : "加载项目汇报…")
+          : threadState.includeSystemCards
+            ? `项目记录 · ${threadState.totalCount} 条`
+            : `项目汇报 · ${threadState.totalCount} 条`;
+    }
+    if (sysToggleEl) {
+      const showSysToggle =
+        threadState.includeSystemCards ||
+        threadState.hiddenSystemCardCount > 0 ||
+        threadState.knownHasSystemCards;
+      if (showSysToggle) {
+        removeAttrIfPresent(sysToggleEl, "hidden");
+        sysToggleEl.textContent = threadState.includeSystemCards ? "已含流水" : "含流水";
+        setAttrIfChanged(sysToggleEl, "aria-pressed", threadState.includeSystemCards ? "true" : "false");
+        setAttrIfChanged(sysToggleEl, "data-active", threadState.includeSystemCards ? "1" : "0");
+        setAttrIfChanged(sysToggleEl, "data-hidden-count", String(threadState.hiddenSystemCardCount));
+        const tip = threadState.includeSystemCards
+          ? "点击仅看项目汇报（隐藏派发与回执流水）"
+          : threadState.hiddenSystemCardCount > 0
+            ? `显示派发与回执流水（已隐藏 ${threadState.hiddenSystemCardCount} 条）`
+            : "显示派发与回执流水";
+        setAttrIfChanged(sysToggleEl, "title", tip);
+        setAttrIfChanged(sysToggleEl, "aria-label", tip);
+      } else {
+        setAttrIfChanged(sysToggleEl, "hidden", "");
+      }
     }
     if (partialEl) {
       if (threadState.partial && threadState.items.length > 0) {
@@ -3867,6 +4458,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const scrollEl = projectThreadEl.querySelector?.(".pw-pt-scroll");
     updateProjectThreadChrome();
     if (!scrollEl) return false;
+    disposeProjectThreadMedia();
     scrollEl.innerHTML = "";
 
     if (threadState.loading && threadState.items.length === 0) {
@@ -3875,7 +4467,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       box.setAttribute("data-testid", "paseo-watch-project-loading");
       const t = document.createElement("div");
       t.setAttribute("class", "pw-pt-state-hint");
-      t.textContent = "正在载入项目对话…";
+      t.textContent = threadState.includeSystemCards ? "正在载入项目记录…" : "正在载入项目汇报…";
       box.appendChild(t);
       scrollEl.appendChild(box);
       return false;
@@ -3912,24 +4504,41 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       return false;
     }
 
-    if (threadState.items.length === 0) {
+    const visibleDecisions = threadState.decisions.filter(
+      (d) => d.status === "open" || d.status === "resolving" || d.status === "resolved",
+    );
+    if (threadState.items.length === 0 && visibleDecisions.length === 0) {
       const box = document.createElement("div");
       box.setAttribute("class", "pw-pt-state");
       box.setAttribute("data-testid", "paseo-watch-project-empty");
+      const hasHiddenSys = !threadState.includeSystemCards && threadState.hiddenSystemCardCount > 0;
       const title = document.createElement("div");
       title.setAttribute("class", "pw-pt-state-title");
-      title.textContent = "该项目暂无关联对话记录";
+      title.textContent = hasHiddenSys ? "该项目暂无项目汇报" : "该项目暂无关联对话记录";
       const hint = document.createElement("div");
       hint.setAttribute("class", "pw-pt-state-hint");
-      hint.textContent = `直接在下方发话即可自动归属到「${projectName}」。`;
+      hint.textContent = hasHiddenSys
+        ? `已隐藏 ${threadState.hiddenSystemCardCount} 条派发/回执流水；可查看含流水记录，或在下方直接发话。`
+        : `直接在下方发话即可自动归属到「${projectName}」。`;
+      const btnRow = document.createElement("div");
+      Object.assign(btnRow.style, { display: "flex", gap: "8px", marginTop: "4px" });
+      if (hasHiddenSys) {
+        const showSysBtn = document.createElement("button");
+        showSysBtn.setAttribute("type", "button");
+        showSysBtn.setAttribute("class", "pw-pt-state-btn");
+        showSysBtn.textContent = "查看含流水";
+        showSysBtn.addEventListener("click", () => toggleProjectSystemCards(true));
+        btnRow.appendChild(showSysBtn);
+      }
       const backBtn = document.createElement("button");
       backBtn.setAttribute("type", "button");
       backBtn.setAttribute("class", "pw-pt-state-btn");
       backBtn.textContent = "切回全部";
       backBtn.addEventListener("click", () => selectProjectFilter(null));
+      btnRow.appendChild(backBtn);
       box.appendChild(title);
       box.appendChild(hint);
-      box.appendChild(backBtn);
+      box.appendChild(btnRow);
       scrollEl.appendChild(box);
       return false;
     }
@@ -3968,6 +4577,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       );
     };
 
+    const currentMediaRpc = activeEntry.mediaRpc;
+
     for (const item of threadState.items) {
       const row = document.createElement("div");
       row.setAttribute("class", "pw-pt-row");
@@ -3980,6 +4591,21 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (isCard) {
         row.setAttribute("data-pw-card", "1");
         const summary = summarizeWebCard(item);
+        const cardKind = item.card?.kind ?? "";
+        const cardData =
+          item.card?.data && typeof item.card.data === "object"
+            ? (item.card.data as Record<string, unknown>)
+            : {};
+        const cardMediaOpts = {
+          mediaRpc: currentMediaRpc,
+          serverId: typeof cardData.serverId === "string" ? cardData.serverId : null,
+          agentId:
+            typeof cardData.agentId === "string"
+              ? cardData.agentId
+              : (item.watchBotId ?? threadState.watchBotId),
+          eventId: typeof cardData.eventId === "string" ? cardData.eventId : undefined,
+          requireConsent: cardKind === "watch-forward",
+        };
         const isOpen = threadState.expandedCards.has(item.messageId);
         row.setAttribute("data-expanded", isOpen ? "1" : "0");
 
@@ -4051,7 +4677,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         body.setAttribute("class", "pw-pt-card-body");
         let bodyRendered = false;
         if (isOpen) {
-          renderSafeMarkdownInto(body, summary.body);
+          renderProjectRichContentInto(body, summary.body, cardMediaOpts);
           bodyRendered = true;
         } else {
           body.setAttribute("hidden", "");
@@ -4063,7 +4689,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           if (nextOpen) {
             threadState.expandedCards.add(item.messageId);
             if (!bodyRendered) {
-              renderSafeMarkdownInto(body, summary.body);
+              renderProjectRichContentInto(body, summary.body, cardMediaOpts);
               bodyRendered = true;
             }
             removeAttrIfPresent(body, "hidden");
@@ -4152,11 +4778,159 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
         const body = document.createElement("div");
         body.setAttribute("class", "pw-pt-body");
-        renderSafeMarkdownInto(body, item.text || item.snippetPreview);
+        renderProjectRichContentInto(body, item.text || item.snippetPreview, {
+          mediaRpc: currentMediaRpc,
+          agentId: item.watchBotId ?? threadState.watchBotId,
+          requireConsent: false,
+        });
         row.appendChild(body);
       }
 
       scrollEl.appendChild(row);
+    }
+
+    if (visibleDecisions.length > 0) {
+      const sortedDecisions = [
+        ...visibleDecisions.filter((d) => d.status === "open" || d.status === "resolving"),
+        ...visibleDecisions.filter((d) => d.status === "resolved"),
+      ];
+      const decList = document.createElement("div");
+      decList.setAttribute("class", "pw-pt-decisions");
+      decList.setAttribute("data-testid", "paseo-watch-project-decisions");
+
+      for (const dec of sortedDecisions) {
+        const isResolved = dec.status === "resolved";
+        const isOpenDec = !isResolved || threadState.expandedDecisions.has(dec.id);
+        const card = document.createElement("div");
+        card.setAttribute("class", "pw-pt-decision");
+        card.setAttribute("data-testid", "paseo-watch-project-decision-item");
+        card.setAttribute("data-decision-id", dec.id);
+        card.setAttribute("data-decision-status", dec.status);
+        card.setAttribute("data-expanded", isOpenDec ? "1" : "0");
+
+        const statusMeta =
+          dec.status === "open"
+            ? { label: "待拍板", color: "var(--pw-accent)" }
+            : dec.status === "resolving"
+              ? { label: "确认中", color: "var(--pw-warning)" }
+              : { label: "已拍板", color: "var(--pw-success)" };
+
+        const body = document.createElement("div");
+        body.setAttribute("class", "pw-pt-decision-body");
+        if (!isOpenDec) body.setAttribute("hidden", "");
+        const promptEl = document.createElement("div");
+        promptEl.textContent = dec.prompt;
+        body.appendChild(promptEl);
+        if (dec.status === "resolving" && dec.answerIntent?.text) {
+          const intentEl = document.createElement("div");
+          intentEl.setAttribute("class", "pw-pt-decision-note");
+          intentEl.textContent = `已提交：${dec.answerIntent.text}`;
+          body.appendChild(intentEl);
+        } else if (dec.status === "open" && dec.options.length > 0) {
+          const optsWrap = document.createElement("div");
+          optsWrap.setAttribute("class", "pw-pt-decision-opts");
+          for (const opt of dec.options) {
+            const chip = document.createElement("span");
+            chip.setAttribute("class", "pw-pt-decision-opt");
+            if (opt.recommended) chip.setAttribute("data-recommended", "1");
+            chip.textContent = opt.recommended ? `${opt.label}（推荐）` : opt.label;
+            optsWrap.appendChild(chip);
+          }
+          body.appendChild(optsWrap);
+        } else if (isResolved && dec.resolutionNote?.trim()) {
+          const noteEl = document.createElement("div");
+          noteEl.setAttribute("class", "pw-pt-decision-note");
+          noteEl.textContent = `结论：${dec.resolutionNote.trim()}`;
+          body.appendChild(noteEl);
+        }
+
+        if (isResolved) {
+          const stripBtn = document.createElement("button");
+          stripBtn.setAttribute("type", "button");
+          stripBtn.setAttribute("class", "pw-pt-card-strip");
+          stripBtn.setAttribute("aria-expanded", isOpenDec ? "true" : "false");
+          const left = document.createElement("span");
+          left.setAttribute("class", "pw-pt-decision-left");
+          const tag = document.createElement("span");
+          tag.setAttribute("class", "pw-pt-decision-tag");
+          tag.style.color = statusMeta.color;
+          tag.textContent = statusMeta.label;
+          const title = document.createElement("span");
+          title.setAttribute("class", "pw-pt-decision-title");
+          appendDomText(title, dec.title);
+          if (dec.resolutionNote?.trim()) {
+            const snip = document.createElement("span");
+            snip.setAttribute("class", "pw-pt-card-snip");
+            snip.textContent = ` · ${compactOneLineText(dec.resolutionNote, 48)}`;
+            title.appendChild(snip);
+          }
+          left.appendChild(tag);
+          left.appendChild(title);
+          const right = document.createElement("span");
+          right.setAttribute("class", "pw-pt-decision-right");
+          const tm = document.createElement("span");
+          tm.setAttribute("class", "pw-pt-time");
+          tm.textContent = formatShortClock(dec.resolvedAt ?? dec.createdAt);
+          const chev = document.createElement("span");
+          chev.setAttribute("class", "pw-pt-card-chevron");
+          chev.innerHTML = SVG_CHEVRON_DOWN;
+          right.appendChild(tm);
+          right.appendChild(chev);
+          stripBtn.appendChild(left);
+          stripBtn.appendChild(right);
+          stripBtn.addEventListener("click", () => {
+            const nextOpen = !threadState.expandedDecisions.has(dec.id);
+            if (nextOpen) {
+              threadState.expandedDecisions.add(dec.id);
+              removeAttrIfPresent(body, "hidden");
+            } else {
+              threadState.expandedDecisions.delete(dec.id);
+              setAttrIfChanged(body, "hidden", "");
+            }
+            setAttrIfChanged(card, "data-expanded", nextOpen ? "1" : "0");
+            setAttrIfChanged(stripBtn, "aria-expanded", nextOpen ? "true" : "false");
+          });
+          card.appendChild(stripBtn);
+        } else {
+          const head = document.createElement("div");
+          head.setAttribute("class", "pw-pt-decision-head");
+          const left = document.createElement("div");
+          left.setAttribute("class", "pw-pt-decision-left");
+          const tag = document.createElement("span");
+          tag.setAttribute("class", "pw-pt-decision-tag");
+          tag.style.color = statusMeta.color;
+          tag.textContent = statusMeta.label;
+          const title = document.createElement("span");
+          title.setAttribute("class", "pw-pt-decision-title");
+          title.textContent = dec.title;
+          left.appendChild(tag);
+          left.appendChild(title);
+          const right = document.createElement("div");
+          right.setAttribute("class", "pw-pt-decision-right");
+          if (dec.sourceMessageId) {
+            const srcId = dec.sourceMessageId;
+            const locBtn = document.createElement("button");
+            locBtn.setAttribute("type", "button");
+            locBtn.setAttribute("class", "pw-pt-decision-locate");
+            locBtn.setAttribute("aria-label", "定位决策关联汇报");
+            locBtn.innerHTML = `${SVG_JUMP}<span>定位</span>`;
+            locBtn.addEventListener("click", () => { scrollToWatchMessageInDom(srcId); });
+            right.appendChild(locBtn);
+          }
+          const tm = document.createElement("span");
+          tm.setAttribute("class", "pw-pt-time");
+          tm.textContent = formatShortClock(dec.createdAt);
+          right.appendChild(tm);
+          head.appendChild(left);
+          head.appendChild(right);
+          card.appendChild(head);
+        }
+
+        card.appendChild(body);
+        decList.appendChild(card);
+      }
+
+      scrollEl.appendChild(decList);
     }
 
     let didLocate = false;
@@ -4187,12 +4961,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       renderProjectThreadBody();
       return;
     }
+    const reqIncludeSystemCards = threadState.includeSystemCards;
     const gen = ++threadFetchGen;
     const isCurrentFetch = () =>
       !disposedManager &&
       gen === threadFetchGen &&
       activeEntry === reqEntry &&
-      threadScopeKey(activeEntry, activeEntry?.activeProjectKey ?? null) === reqScopeKey;
+      threadScopeKey(activeEntry, activeEntry?.activeProjectKey ?? null) === reqScopeKey &&
+      threadState.includeSystemCards === reqIncludeSystemCards;
 
     const prevScrollEl = projectThreadEl?.querySelector?.(".pw-pt-scroll") ?? null;
     const prevHeight = appendOlder && prevScrollEl ? (prevScrollEl.scrollHeight ?? 0) : 0;
@@ -4210,6 +4986,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         projectKey,
         ...(beforeMessageId ? { beforeMessageId } : { offset: 0 }),
         limit: 100,
+        includeSystemCards: reqIncludeSystemCards,
       });
       if (!isCurrentFetch()) return;
       if (!res.ok) {
@@ -4218,8 +4995,16 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (res.projects.length > 0) {
           reqEntry.projects = res.projects;
         }
+        if (res.watchBotId) {
+          threadState.watchBotId = res.watchBotId;
+        }
         threadState.decisions = res.decisions;
         threadState.totalCount = res.totalCount;
+        threadState.hiddenSystemCardCount =
+          typeof res.hiddenSystemCardCount === "number" ? res.hiddenSystemCardCount : 0;
+        threadState.knownHasSystemCards = reqIncludeSystemCards
+          ? true
+          : threadState.hiddenSystemCardCount > 0;
         threadState.hasMore = res.hasMore;
         threadState.nextBeforeMessageId =
           res.nextBeforeMessageId ?? (res.hasMore ? res.items[0]?.messageId : undefined);
@@ -4276,6 +5061,17 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
     const right = document.createElement("div");
     right.setAttribute("class", "pw-pt-bar-right");
+    const sysToggleBtn = document.createElement("button");
+    sysToggleBtn.setAttribute("type", "button");
+    sysToggleBtn.setAttribute("class", "pw-pt-sys-btn");
+    sysToggleBtn.setAttribute("data-testid", "paseo-watch-project-system-toggle");
+    sysToggleBtn.setAttribute("aria-pressed", "false");
+    sysToggleBtn.setAttribute("data-active", "0");
+    sysToggleBtn.setAttribute("hidden", "");
+    sysToggleBtn.textContent = "含流水";
+    sysToggleBtn.addEventListener("click", () => {
+      toggleProjectSystemCards(!threadState.includeSystemCards);
+    });
     const refreshBtn = document.createElement("button");
     refreshBtn.setAttribute("type", "button");
     refreshBtn.setAttribute("class", "pw-pt-icon-btn");
@@ -4286,6 +5082,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     refreshBtn.addEventListener("click", () => {
       if (activeEntry?.activeProjectKey) void loadProjectThreadPage(activeEntry.activeProjectKey, undefined, false);
     });
+    right.appendChild(sysToggleBtn);
     right.appendChild(refreshBtn);
 
     topBar.appendChild(left);
@@ -4433,6 +5230,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       threadFetchGen += 1;
       threadSendGen += 1;
     }
+    disposeProjectThreadMedia();
     renderedThreadScopeKey = null;
     if (projectThreadEl) {
       projectThreadEl.remove();
@@ -4572,9 +5370,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       renderedThreadScopeKey = scopeKey;
       threadFetchGen += 1;
       threadSendGen += 1;
+      disposeProjectThreadMedia();
       threadState = {
         scopeKey,
         projectKey: key,
+        watchBotId: undefined,
+        includeSystemCards: false,
+        hiddenSystemCardCount: 0,
+        knownHasSystemCards: false,
         loading: true,
         loadingMore: false,
         error: null,
@@ -4587,6 +5390,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         decisions: [],
         expandedCards: new Set(),
         expandedQuotes: new Set(),
+        expandedDecisions: new Set(),
         draft: "",
         sending: false,
         sendError: null,
@@ -5920,7 +6724,9 @@ export function mountWebTopTabs(options: {
     beforeMessageId?: string;
     limit?: number;
     offset?: number;
+    includeSystemCards?: boolean;
   }) => Promise<WebProjectThreadResponse>;
+  mediaRpc?: WebWatchMediaRpc;
   onSendBotReply?: (input: {
     replyText: string;
     quoteRef?: QuoteRef;
@@ -5953,6 +6759,7 @@ export function mountWebTopTabs(options: {
     onSelectProject: options.onSelectProject,
     onRefreshProjects: options.onRefreshProjects,
     onLoadProjectThread: options.onLoadProjectThread,
+    mediaRpc: options.mediaRpc,
     onSendBotReply: options.onSendBotReply,
     onFillQuoteDraft: options.onFillQuoteDraft,
     onQuoteDraftChange: options.onQuoteDraftChange,
