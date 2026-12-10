@@ -229,6 +229,25 @@ export const WatchMemoryCategorySchema = z.enum([
 ]);
 export type WatchMemoryCategory = z.infer<typeof WatchMemoryCategorySchema>;
 
+export const WatchMemoryStatusSchema = z.enum(["active", "resolved"]);
+export const WatchMemoryExpirySchema = z.string().datetime({ offset: true });
+export const WatchMemorySummarySchema = z.string().trim().min(1).max(80);
+
+export function memorySingleLine(text: string) {
+  return text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
+}
+
+function memorySummary(content: string, supplied?: string) {
+  const body = memorySingleLine(content);
+  const summary = memorySingleLine(supplied ?? "");
+  if (summary && !summary.includes(body)) return summary;
+  const first = body.match(/^.+?[。！？!?](?=.|$)|^.+?\.(?= |$)/u)?.[0];
+  if (first && first.length <= 80 && first !== body) return first;
+  if (body.length <= 12) return "短记忆，按 key 查看正文";
+  const prefix = body.slice(0, Math.min(79, Math.ceil(body.length * 0.65))).replace(/[\uD800-\uDBFF]$/, "");
+  return prefix.trimEnd() + "…";
+}
+
 export const WatchMemoryItemSchema = z.object({
   id: z.string(),
   key: z.string().min(1).max(80),
@@ -238,7 +257,15 @@ export const WatchMemoryItemSchema = z.object({
   source: z.enum(["bot", "user"]).default("bot"),
   createdAt: z.string(),
   updatedAt: z.string(),
-});
+  summary: WatchMemorySummarySchema.optional(),
+  status: WatchMemoryStatusSchema.default("active"),
+  expiresAt: WatchMemoryExpirySchema.optional(),
+  lastAccessedAt: WatchMemoryExpirySchema.optional(),
+  pinned: z.boolean().optional(),
+}).transform(memory => ({
+  ...memory,
+  summary: memorySummary(memory.content, memory.summary),
+}));
 export type WatchMemoryItem = z.infer<typeof WatchMemoryItemSchema>;
 
 export const WatchStateSchema = z.object({

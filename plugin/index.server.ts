@@ -182,6 +182,7 @@ export default function contribute(server: PluginServerContext) {
 
   const reconcileTimer = setInterval(() => {
     try {
+      store.cleanMemories();
       const live = getLiveSession();
       const patrolApi = live?.paseo ?? dutyApi;
       if (patrolApi) {
@@ -289,7 +290,8 @@ export default function contribute(server: PluginServerContext) {
       liveFailed: localSummary.liveFailed,
     });
     const remoteAgents = remoteHosts.getCachedRemoteActiveAgents();
-    const { seq, events, botMessages } = store.state;
+    store.cleanMemories();
+    const { seq, events, botMessages, memories } = store.state;
     return {
       latestSeq: seq,
       countsRevision: store.counts().countsRevision,
@@ -301,7 +303,7 @@ export default function contribute(server: PluginServerContext) {
       counts: store.counts(),
       events,
       botMessages,
-      memories: store.state.memories,
+      memories,
       botStatus: store.status(values),
       activeAgents: [...localSummary.agents, ...remoteAgents],
       providers: options,

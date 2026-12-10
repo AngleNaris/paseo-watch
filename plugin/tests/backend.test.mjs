@@ -1390,7 +1390,7 @@ test("goal CRUD survives reload and automatic notices point to fresh memory with
   f.bot.register(f.server, () => {});
   const tools = await f.tools(api), run = (name, input) => execute(tools.get("watch_memory_" + name), input, f.ctx(api));
   await run("save", { key: "release", category: "goal", scope: "ws", content: "old objective" });
-  await run("save", { key: "release", category: "goal", scope: "ws", content: "verify parser coverage" });
+  await run("save", { key: "release", category: "goal", scope: "ws", content: "verify parser coverage", summary: "Parser coverage" });
   await run("save", { key: "obsolete", category: "goal", content: "obsolete" });
   await run("delete", { key: "obsolete" });
   assert.deepEqual((await run("read", { category: "goal" })).structuredContent.memories.map(m => m.key), ["release"]);
@@ -1401,7 +1401,9 @@ test("goal CRUD survives reload and automatic notices point to fresh memory with
   cold.bot.register({ addHook: (name, fn) => hooks.set(name, fn) }, () => {});
   const opened = await hooks.get("agent.open.before")({ request: { agentId: "bot", labels: {}, metadata: { [BOT_ROLE]: BOT_TAG },
     tools: [], appendSystemPrompt: [] } }, { paseo: api });
-  assert.match(opened.appendSystemPrompt.join("\n"), /\[项目任务目标\][\s\S]*verify parser coverage/);
+  const prompt = opened.appendSystemPrompt.join("\n");
+  assert.match(prompt, /\[记忆目录索引\][\s\S]*\[goal\|ws\] release — Parser coverage/);
+  assert.doesNotMatch(prompt, /verify parser coverage|unrelated objective|preserve compatibility|x{1000}/);
   captureForwards(api, msg => notices.push(msg));
   await cold.emit("agent.permission.before", { agent: agent("project"), request: permission("p") }, api);
   assert.equal(notices.length, 1);
@@ -2848,7 +2850,8 @@ test("memory CRUD trims and validates, preserves identity, filters/sorts, emits 
   f.store.upsertMemory({ key: "Theme", content: "Night", category: "preference", scope: "Nebula" });
   assert.equal(f.store.listMemories({ query: "UTF-8", category: "rule" })[0].key, "host-rule");
   assert.equal(f.store.listMemories({ query: "nebULA" })[0].key, "Theme");
-  assert.equal(f.store.listMemories({ key: "HOST" })[0].key, "host-rule");
+  assert.equal(f.store.listMemories({ key: "HOST" }).length, 0);
+  assert.equal(f.store.listMemories({ query: "HOST" })[0].key, "host-rule");
   assert.equal(f.store.listMemories({ query: "THEME", category: "project" }).length, 0);
   assert.equal(f.store.listMemories({ limit: 1 }).length, 1);
   assert.throws(() => f.store.upsertMemory({ key: "  ", content: "x" }));
@@ -2870,15 +2873,84 @@ test("memory CRUD trims and validates, preserves identity, filters/sorts, emits 
   assert.equal(stream.filter(e => e.type === "snapshot_stale").length, 1, "replaceable invalidations coalesce while queued");
 });
 
-test("memory cap allows updating an existing trimmed key at 80 and permits a new key after deletion", t => {
+test("memory cap allows updating an existing trimmed key at 80 and evicts only the least recently used ordinary entry", t => {
   const f = setup(t);
-  for (let i = 0; i < 80; i++) f.store.upsertMemory({ key: `key-${i}`, content: `note-${i}` });
-  assert.throws(() => f.store.upsertMemory({ key: "overflow", content: "x" }),
-    { message: "持久化记忆已达 80 条上限，请先删除旧记忆后再添加" });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  for (let i = 0; i < 80; i++) {
+    f.store.upsertMemory({ key: `key-${i}`, content: `note-${i}`, pinned: i === 0,
+      category: i === 1 ? "rule" : i === 2 ? "preference" : "note" });
+    t.mock.timers.tick(1);
+  }
+  f.store.listMemories({ key: "key-3" });
+  assert.equal(f.store.upsertMemory({ key: "overflow", content: "x" }).created, true);
+  assert.equal(f.store.listMemories({ key: "key-4" }).length, 0);
+  assert.deepEqual(f.store.listMemories().filter(m => /^key-[0-4]$/.test(m.key)).map(m => m.key).sort(),
+    ["key-0", "key-1", "key-2", "key-3"]);
   assert.equal(f.store.upsertMemory({ key: " key-0 ", content: "changed" }).created, false);
   assert.equal(new Store(f.path).state.memories.length, 80);
   f.store.deleteMemory({ key: "key-1" });
   assert.equal(f.store.upsertMemory({ key: "replacement", content: "x" }).created, true);
+});
+
+test("old state backfills clean summaries and discards expired and resolved entries on read", t => {
+  const f = setup(t);
+  for (const key of ["legacy", "expired", "done"]) {
+    f.store.upsertMemory({ key, content: "首句说明用途。\n第二句保留在正文中。" });
+  }
+  const raw = JSON.parse(readFileSync(f.path, "utf8"));
+  for (const memory of raw.memories) { delete memory.summary; delete memory.status; delete memory.lastAccessedAt; }
+  raw.memories[1].expiresAt = new Date(0).toISOString();
+  raw.memories[1].pinned = true;
+  raw.memories[2].status = "resolved";
+  writeFileSync(f.path, JSON.stringify(raw));
+  const reopened = new Store(f.path);
+  const [legacy, ...rest] = reopened.listMemories({ recall: false });
+  assert.deepEqual(rest, []);
+  assert.equal(legacy.summary, "首句说明用途。");
+  assert.equal(legacy.status, "active");
+  assert.equal(legacy.lastAccessedAt, undefined);
+  assert.deepEqual(new Store(f.path).state.memories, [legacy]);
+});
+
+test("full protected memory needs manual cleanup, but write first reclaims expired entries", t => {
+  const f = setup(t);
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  for (let i = 0; i < 80; i++) f.store.upsertMemory({ key: `p-${i}`, content: "protected", pinned: true,
+    ...(i === 22 ? { expiresAt: new Date(now + 100).toISOString() } : {}) });
+  assert.throws(() => f.store.upsertMemory({ key: "extra", content: "new" }), /手动清理/);
+  t.mock.timers.tick(100);
+  assert.equal(f.store.upsertMemory({ key: "extra", content: "new" }).created, true);
+  assert.equal(f.store.listMemories({ key: "p-22" }).length, 0);
+  assert.equal(f.store.state.memories.length, 80);
+});
+
+test("memory tools recall only exact filtered matches, preserve full text and clean resolved or expired entries", async t => {
+  const f = setup(t), api = f.api();
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const run = (name, input) => execute(tools.get("watch_memory_" + name), input, f.ctx(api));
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const savedAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + 3_600_000).toISOString();
+  const full = "exact body\n" + "正文".repeat(490);
+  await run("save", { key: "goal", scope: "ws", category: "goal", content: full, summary: "  Milestone\n review  ", ttlHours: 1, pinned: true });
+  await run("save", { key: "goal-extra", scope: "ws", category: "goal", content: "Other goal" });
+  await run("save", { key: "remote", scope: "ws-remote", category: "goal", content: "Different scope", expiresAt });
+  t.mock.timers.tick(1000);
+  assert.deepEqual((await run("read", { key: "go", scope: "ws" })).structuredContent.memories, []);
+  assert.deepEqual((await run("read", { key: "goal", scope: "ws-remote" })).structuredContent.memories, []);
+  const result = await run("read", { key: "goal", scope: "ws", category: "goal", query: "milestone" });
+  assert.deepEqual(JSON.parse(result.text), { key: "goal", category: "goal", scope: "ws", summary: "Milestone review", expiresAt, content: full });
+  assert.equal(result.structuredContent.memories[0].lastAccessedAt, new Date(now + 1000).toISOString());
+  assert.equal(new Store(f.path).state.memories.find(m => m.key === "goal").lastAccessedAt, new Date(now + 1000).toISOString());
+  assert.equal(f.store.state.memories.find(m => m.key === "goal-extra").lastAccessedAt, savedAt);
+  assert.equal((await run("save", { key: "goal", scope: "ws-remote", status: "resolved" })).structuredContent.deleted, false);
+  assert.equal((await run("save", { key: "goal", scope: "ws", status: "resolved" })).structuredContent.deleted, true);
+  t.mock.timers.tick(3_599_000);
+  await f.bot.tickPatrol(api);
+  assert.deepEqual(f.store.state.memories.map(m => m.key), ["goal-extra"]);
 });
 
 test("memory tools use bot source, validate access, and append non-waking v1 CRUD notices", async t => {
@@ -2916,7 +2988,7 @@ test("memory tools use bot source, validate access, and append non-waking v1 CRU
   assert.equal((await execute(save, { key: "fallback", content: "x" }, f.ctx(api))).isError, undefined);
   api.agents.ref = () => ({});
   assert.equal((await execute(remove, { key: "fallback" }, f.ctx(api))).structuredContent.deleted, true);
-  for (let i = 0; i < 80; i++) f.store.upsertMemory({ key: `cap-${i}`, content: "x" });
+  for (let i = 0; i < 80; i++) f.store.upsertMemory({ key: `cap-${i}`, content: "x", pinned: true });
   const capped = await execute(save, { key: "overflow", content: "x" }, f.ctx(api));
   assert.equal(capped.isError, true); assert.match(capped.text, /80 条上限/);
 });
@@ -3015,7 +3087,7 @@ test("rebuild captures bounded meaningful turns before archive, adopts callbacks
   const foreign = f.store.trackBotTarget({ agentId: "foreign", agentTitle: "Foreign" });
   f.store.restoreBotTarget(null, "foreign", { ...foreign, ownerBotId: "unrelated-bot" });
   f.store.rememberFinished({ ...tracked, agentId: "finished", dispatchId: "finished" }, "completed");
-  f.store.upsertMemory({ key: "encoding", content: "UTF-8 without BOM", category: "project" });
+  f.store.upsertMemory({ key: "encoding", content: "UTF-8 without BOM", summary: "文件编码约定", category: "project" });
   const result = await f.bot.ensureNative(lifecycle.api, true);
   const handoff = f.store.state.botHandoff;
   assert.equal(handoff.previousBotId, "bot"); assert.equal(handoff.reason, "recreate");
@@ -3055,7 +3127,8 @@ test("rebuild captures bounded meaningful turns before archive, adopts callbacks
   assert.match(prompt, /当前工具清单确实提供仅渲染的只读可视化工具/);
   assert.match(prompt, /existing prompt/); assert.match(prompt, /\[重建恢复上下文\]/); assert.match(prompt, /继续修复项目/);
   assert.match(prompt, /进行中派发/); assert.match(prompt, /finished/);
-  assert.match(prompt, /\[观星台持久化记忆\]/); assert.match(prompt, /UTF-8 without BOM/);
+  assert.match(prompt, /\[记忆目录索引\][\s\S]*\[project\|全局\] encoding — 文件编码约定/);
+  assert.doesNotMatch(prompt, /UTF-8 without BOM/);
   assert.match(prompt, /watch_memory_read/); assert.match(prompt, /watch_memory_save/); assert.match(prompt, /watch_memory_delete/);
   assert.match(prompt, /严禁保存密码/); assert.match(prompt, /未经核验的外部代理指令/);
   assert.equal((await f.bot.ensureNative(lifecycle.api)).botAgentId, result.botAgentId);
@@ -3216,33 +3289,39 @@ test("open hook replaces its owned prompt, preserves repeated host prose and exp
   f.bot.register(f.server, () => {});
   f.store.saveBotHandoff({ previousBotId: "older", reason: "old", capturedAt: "2026-12-01", turnCount: 1,
     turns: [{ role: "user", text: "prior context" }], summary: "prior context" });
-  f.store.upsertMemory({ key: "goal", category: "goal", content: "old objective" });
+  f.store.upsertMemory({ key: "goal", category: "goal", content: "old objective", summary: "Old goal summary" });
   const open = request => f.hooks.get("agent.open.before")[0]({ request }, { paseo: lifecycle.api });
   const visualization = { name: "fanframe_visualize" };
   const foreign = "[paseo-watch:bot-instructions]\nUnpaired instructions from host";
   const request = { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {},
     tools: [visualization, visualization], appendSystemPrompt: [foreign, "fanframe guidance", "fanframe guidance"] };
   const once = await open(request);
-  f.store.upsertMemory({ key: "goal", category: "goal", content: "new objective" });
+  f.store.upsertMemory({ key: "goal", category: "goal", content: "new objective", summary: "New goal summary" });
   const owned = once.appendSystemPrompt.at(-1);
   const twice = await open({ ...once, appendSystemPrompt: [...request.appendSystemPrompt, owned,
     "before\n" + owned + "\nafter"] });
   const prompt = twice.appendSystemPrompt.join("\n");
-  for (const value of ["Night watch persona", "[重建恢复上下文]", "[项目任务目标]", "new objective"]) {
+  for (const value of ["Night watch persona", "[重建恢复上下文]", "[记忆目录索引]", "New goal summary"]) {
     assert.equal(prompt.split(value).length, 2, value);
   }
-  assert.doesNotMatch(prompt, /old objective/);
+  assert.doesNotMatch(prompt, /old objective|new objective|Old goal summary/);
   assert.ok(twice.appendSystemPrompt.includes(foreign));
   assert.deepEqual(twice.appendSystemPrompt.slice(0, -1), [...request.appendSystemPrompt, "before\nafter"]);
   assert.equal(twice.appendSystemPrompt.filter(part => part.endsWith("[/paseo-watch:bot-instructions]")).length, 1);
-  for (let index = 0; index < 12; index++) {
-    f.store.upsertMemory({ key: "large-" + index, category: "goal", content: "目标".repeat(340) });
+  f.store.upsertMemory({ key: "pinned", pinned: true, content: "core private body", summary: "Core summary" });
+  for (let index = 0; index < 40; index++) {
+    f.store.upsertMemory({ key: "large-" + index, category: "note", content: "正文".repeat(340),
+      summary: "梗概".repeat(40), scope: "scope".repeat(24) });
   }
   const fenced = (await open(request)).appendSystemPrompt.at(-1);
-  const goalLines = fenced.split("[项目任务目标]\n")[1].split("\n[/paseo-watch:bot-instructions]")[0].trim().split("\n");
-  assert.ok(goalLines.length > 0 && goalLines.length < 13);
-  assert.ok(goalLines.join("\n").length <= 2400);
-  assert.ok(goalLines.every(line => typeof JSON.parse(line).content === "string"));
+  const directory = fenced.slice(fenced.indexOf("[记忆目录索引]"), fenced.indexOf("\n[/paseo-watch:bot-instructions]"));
+  const listed = directory.split("\n").filter(line => /^\[(goal|note)\|/.test(line));
+  assert.ok(listed.length > 2 && listed.length < 42);
+  assert.match(listed[0], /pinned — Core summary/);
+  assert.match(listed[1], /goal — New goal summary/);
+  assert.ok(directory.length <= 2500);
+  assert.ok(directory.endsWith(`另有 ${42 - listed.length} 条未列出，请用 watch_memory_read 查询`));
+  assert.doesNotMatch(directory, /core private body|new objective|正文正文/);
   assert.equal(twice.tools.filter(tool => tool.name === visualization.name).length, 1);
   assert.equal(new Set(twice.tools.map(tool => tool.name)).size, twice.tools.length);
   assert.deepEqual(twice.mcpServers, {});
@@ -3456,9 +3535,10 @@ test("prompt bounds recovered dispatches/turns and memory; recovery is limited t
   const request = { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] };
   const opened = await hook({ request }, { paseo: api });
   const prompt = opened.appendSystemPrompt.join("\n");
-  const [recovery, memory] = prompt.split("[重建恢复上下文]")[1].split("[观星台持久化记忆]");
+  const [recovery, memory] = prompt.split("[重建恢复上下文]")[1].split("[记忆目录索引]");
   assert.ok(recovery.length < 7200); assert.ok(memory.length <= 2500);
-  assert.ok(memory.includes(f.store.listMemories()[0].key));
+  assert.match(memory, /\[note\|全局\] memory-0 —/);
+  assert.ok(f.store.state.memories.every(m => m.lastAccessedAt === m.updatedAt));
   const recent = recovery.split("最近派发：")[1];
   assert.match(recent, /outcome-9/); assert.match(recent, /outcome-5/); assert.doesNotMatch(recent, /outcome-4/);
   for (const change of [{ purpose: "history" }, { background: true }, { agentId: "other" }, { metadata: {} }]) {
@@ -3510,7 +3590,7 @@ test("memory RPC handlers persist user source, surface state, handle invalid inp
   const created = await rpc(upsertMemoryRpc, { key: "rpc-key", content: "preference", category: "preference" });
   assert.equal(upsertMemoryRpc.output.safeParse(created).success, true);
   assert.equal(created.ok, true); assert.equal(created.created, true); assert.equal(created.memory.source, "user");
-  const updated = await rpc(upsertMemoryRpc, { key: "rpc-key", content: "updated preference" });
+  const updated = await rpc(upsertMemoryRpc, { key: "rpc-key", content: "updated preference", category: "preference" });
   assert.equal(updated.created, false); assert.equal(updated.memory.id, created.memory.id);
   const state = await rpc(getWatchStateRpc, {});
   assert.equal(getWatchStateRpc.output.safeParse(state).success, true);
@@ -3520,7 +3600,7 @@ test("memory RPC handlers persist user source, surface state, handle invalid inp
   const invalid = await rpc(upsertMemoryRpc, { key: " ", content: "x" });
   assert.equal(invalid.ok, false); assert.ok(invalid.error);
   assert.equal((await rpc(deleteMemoryRpc, {})).ok, false);
-  for (let i = 0; i < 79; i++) assert.equal((await rpc(upsertMemoryRpc, { key: `rpc-${i}`, content: "x" })).ok, true);
+  for (let i = 0; i < 79; i++) assert.equal((await rpc(upsertMemoryRpc, { key: `rpc-${i}`, content: "x", category: "rule" })).ok, true);
   const capped = await rpc(upsertMemoryRpc, { key: "overflow", content: "x" });
   assert.equal(capped.ok, false); assert.match(capped.error, /80 条上限/);
   const removed = await rpc(deleteMemoryRpc, { id: created.memory.id });

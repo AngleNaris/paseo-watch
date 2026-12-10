@@ -722,36 +722,74 @@ export class Store {
     const parsed = botHandoffSchema.parse(handoff);
     this.commit((s, seq) => { s.botHandoff = parsed; return { type: "snapshot_stale", seq }; });
   }
-  listMemories({ query, category, key, limit = 80 }: {
-    query?: string; category?: WatchMemoryItem["category"]; key?: string; limit?: number;
+  cleanMemories(now = Date.now()) {
+    const live = this.value.memories.filter(m => m.status !== "resolved" &&
+      (!m.expiresAt || Date.parse(m.expiresAt) > now));
+    if (live.length !== this.value.memories.length) this.commit((s, seq) => {
+      s.memories = live;
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  listMemories({ query, category, key, scope, limit = 80, recall = true }: {
+    query?: string; category?: WatchMemoryItem["category"]; key?: string; scope?: string; limit?: number; recall?: boolean;
   } = {}) {
+    const now = Date.now();
+    this.cleanMemories(now);
     const needle = query?.trim().toLowerCase();
-    const keyNeedle = key?.trim().toLowerCase();
-    return this.value.memories.filter(m => (!category || m.category === category) &&
-      (!keyNeedle || m.key.toLowerCase().includes(keyNeedle)) &&
-      (!needle || [m.key, m.content, m.scope].some(s => s?.toLowerCase().includes(needle))))
+    const matches = this.value.memories.filter(m => (!category || m.category === category) &&
+      (key === undefined || m.key === key.trim()) &&
+      (scope === undefined || (m.scope ?? "") === scope.trim()) &&
+      (!needle || [m.key, m.content, m.scope, m.summary].some(s => s?.toLowerCase().includes(needle))))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, Math.max(0, Math.min(80, limit)));
+    if (!recall || !matches.length) return matches;
+    const at = new Date(now).toISOString();
+    const touched = matches.map(m => ({ ...m, lastAccessedAt: at }));
+    if (matches.some(m => m.lastAccessedAt !== at)) {
+      const byId = new Map(touched.map(m => [m.id, m]));
+      this.commit((s, seq) => {
+        s.memories = s.memories.map(m => byId.get(m.id) ?? m);
+        return { type: "snapshot_stale", seq };
+      });
+    }
+    return touched;
   }
   upsertMemory(input: Pick<WatchMemoryItem, "key" | "content"> &
-    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source">>) {
+    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source" | "summary" | "status" | "expiresAt" | "pinned">>) {
+    const time = Date.now();
+    this.cleanMemories(time);
     const key = input.key.trim();
     const previous = this.value.memories.find(m => m.key === key);
-    if (!previous && this.value.memories.length >= 80) {
-      throw new Error("持久化记忆已达 80 条上限，请先删除旧记忆后再添加");
-    }
-    const now = new Date().toISOString();
-    const memory = WatchMemoryItemSchema.parse({ ...previous, ...input, key, content: input.content.trim(),
+    const now = new Date(time).toISOString();
+    const content = input.content.trim();
+    const memory = WatchMemoryItemSchema.parse({ ...previous, ...input, key, content,
+      summary: input.summary ?? (previous?.content === content ? previous.summary : undefined),
       scope: input.scope === undefined ? previous?.scope : input.scope.trim(),
-      id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now });
+      id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now, lastAccessedAt: now });
+    if (memory.status === "resolved" || (memory.expiresAt && Date.parse(memory.expiresAt) <= time)) {
+      if (previous) this.deleteMemory({ id: previous.id });
+      return { created: false, memory, removed: true as const };
+    }
+    const evict = new Set<string>();
+    if (!previous && this.value.memories.length >= 80) {
+      const needed = this.value.memories.length - 79;
+      const candidates = this.value.memories.filter(m => !m.pinned && m.category !== "preference" && m.category !== "rule")
+        .sort((a, b) => Date.parse(a.lastAccessedAt ?? a.updatedAt) - Date.parse(b.lastAccessedAt ?? b.updatedAt) ||
+          a.updatedAt.localeCompare(b.updatedAt));
+      if (candidates.length < needed) throw new Error("持久化记忆已达 80 条上限，全部剩余条目受保护，请手动清理");
+      for (const item of candidates.slice(0, needed)) evict.add(item.id);
+    }
     this.commit((s, seq) => {
-      s.memories = previous ? s.memories.map(m => m.id === previous.id ? memory : m) : [...s.memories, memory];
+      s.memories = previous ? s.memories.map(m => m.id === previous.id ? memory : m) :
+        [...s.memories.filter(m => !evict.has(m.id)), memory];
       return { type: "snapshot_stale", seq };
     });
     return { created: !previous, memory };
   }
-  deleteMemory({ id, key }: { id?: string; key?: string }) {
+  deleteMemory({ id, key, scope }: { id?: string; key?: string; scope?: string }) {
+    this.cleanMemories();
     if (!id && !key?.trim()) throw new Error("请指定记忆 id 或 key");
-    const memory = this.value.memories.find(m => id ? m.id === id : m.key === key?.trim());
+    const memory = this.value.memories.find(m => (id ? m.id === id : m.key === key?.trim()) &&
+      (scope === undefined || (m.scope ?? "") === scope.trim()));
     if (memory) this.commit((s, seq) => {
       s.memories = s.memories.filter(m => m.id !== memory.id);
       return { type: "snapshot_stale", seq };
