@@ -138,6 +138,7 @@ export function IconTooltipButton({
 
       {showTip ? (
         <View
+          testID="pw-tooltip-box"
           pointerEvents="none"
           style={[
             styles.tooltipBox,

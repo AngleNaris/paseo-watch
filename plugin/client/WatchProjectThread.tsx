@@ -446,11 +446,16 @@ export function WatchProjectThread({
             >
               {displayName}
             </Text>
-            <Icon
-              name={pickerOpen ? "ChevronUp" : "ChevronDown"}
-              size={12}
-              color={theme.colors.foregroundMuted}
-            />
+            <View
+              testID={pickerOpen ? "pw-chevron-open" : "pw-chevron-closed"}
+              style={styles.chevronWrap}
+            >
+              <Icon
+                name="ChevronDown"
+                size={12}
+                color={theme.colors.foregroundMuted}
+              />
+            </View>
           </Pressable>
           <Text
             style={[styles.countText, { color: theme.colors.foregroundMuted }]}
@@ -575,6 +580,7 @@ export function WatchProjectThread({
 
       {pickerOpen ? (
         <View
+          testID="pw-rn-pt-picker-menu"
           style={[
             styles.pickerMenu,
             {
@@ -993,6 +999,7 @@ export function WatchProjectThread({
                     </View>
                     {open ? (
                       <View
+                        testID="pw-collapse-open"
                         style={[
                           styles.cardBody,
                           {
@@ -1179,11 +1186,16 @@ export function WatchProjectThread({
                             <Text style={[styles.msgTime, { color: theme.colors.foregroundMuted }]}>
                               {formatRelativeTime(dec.resolvedAt ?? dec.createdAt)}
                             </Text>
-                            <Icon
-                              name={openDec ? "ChevronUp" : "ChevronDown"}
-                              size={12}
-                              color={theme.colors.foregroundMuted}
-                            />
+                            <View
+                              testID={openDec ? "pw-chevron-open" : "pw-chevron-closed"}
+                              style={styles.chevronWrap}
+                            >
+                              <Icon
+                                name="ChevronDown"
+                                size={12}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            </View>
                           </View>
                         </Pressable>
                       ) : (
@@ -1232,6 +1244,7 @@ export function WatchProjectThread({
                       )}
                       {openDec ? (
                         <View
+                          testID="pw-collapse-open"
                           style={[
                             styles.decisionBody,
                             {
@@ -1482,6 +1495,11 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "500",
   },
+  chevronWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   pickerMenu: {
     borderBottomWidth: 1,
   },
@@ -1526,10 +1544,17 @@ const styles = StyleSheet.create({
   },
   stateBtnRow: {
     flexDirection: "row",
+    width: "100%",
+    maxWidth: 280,
     gap: 8,
     marginTop: 4,
   },
   stateBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
+    alignItems: "center",
+    justifyContent: "center",
     borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 6,

@@ -433,13 +433,12 @@ export function WatchMemoryPanel({
             </Text>
           ) : null}
 
-          <View style={styles.formActions}>
+          <View testID="pw-mem-form-actions" style={styles.formActions}>
             <Pressable
               accessibilityRole="button"
               onPress={() => resetForm(true)}
               style={[
                 styles.actionBtn,
-                styles.cancelBtn,
                 NO_OUTLINE_WEB,
                 {
                   backgroundColor: theme.colors.surface1,
@@ -447,7 +446,7 @@ export function WatchMemoryPanel({
                 },
               ]}
             >
-              <Text style={[styles.actionBtnText, { color: theme.colors.foregroundMuted }]}>
+              <Text style={[styles.actionBtnText, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                 取消
               </Text>
             </Pressable>
@@ -473,7 +472,7 @@ export function WatchMemoryPanel({
               ) : (
                 <Icon name="Bookmark" size={12} color={theme.colors.accentForeground} />
               )}
-              <Text style={[styles.actionBtnText, { color: theme.colors.accentForeground }]}>
+              <Text style={[styles.actionBtnText, { color: theme.colors.accentForeground }]} numberOfLines={1}>
                 {editingKey ? "更新记忆" : "写入记忆"}
               </Text>
             </Pressable>
@@ -874,18 +873,17 @@ const styles = StyleSheet.create({
   formActions: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "flex-end",
     width: "100%",
+    minWidth: 0,
     gap: 8,
   },
-  cancelBtn: {
-    flexShrink: 0,
-  },
   actionBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    flexShrink: 0,
     gap: 5,
     borderWidth: 1,
     minHeight: 34,

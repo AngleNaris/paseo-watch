@@ -4772,3 +4772,503 @@ test(
     await context.close();
   },
 );
+
+async function bundleResponsiveQueuePolishApp() {
+  const entry = `
+    import React, { useState, useEffect } from "react";
+    import { createRoot } from "react-dom/client";
+    import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+    import { WatchQueuePanel } from "./client/WatchQueuePanel";
+    import { WatchMemoryPanel } from "./client/WatchMemoryPanel";
+    import { DispatchPoolEditor } from "./client/DispatchPoolEditor";
+    import { ensureWatchCardStyles } from "./client/web";
+
+    const THEMES = {
+      dark: {
+        surface0: "#121518", surface1: "#181C20", surface2: "#252B33", border: "#2E353F",
+        foreground: "#EDF0F5", foregroundMuted: "#949EAE", accent: "#916DB0", accentForeground: "#FFFFFF",
+        statusSuccess: "#4ADE80", statusWarning: "#F59E0B", statusDanger: "#F87171",
+      },
+      light: {
+        surface0: "#F7F8FA", surface1: "#FFFFFF", surface2: "#EEF1F5", border: "#D6DCE4",
+        foreground: "#161B22", foregroundMuted: "#57606A", accent: "#7C4DA8", accentForeground: "#FFFFFF",
+        statusSuccess: "#1A7F37", statusWarning: "#9A6700", statusDanger: "#CF222E",
+      },
+    };
+
+    const PROJ_A = JSON.stringify([null, "wks_paseo_watch"]);
+    const nowIso = new Date().toISOString();
+
+    const stateData = {
+      latestSeq: 20,
+      unreadCount: 2,
+      localHostLabel: "THEBLUETREE",
+      counts: {
+        running: 2, question: 1, permission: 1, failed: 0, completed: 0, totalActive: 2, openDecisions: 2,
+        hosts: [
+          { serverId: "local", hostLabel: "THEBLUETREE", running: 1, question: 1, permission: 0, failed: 0, completed: 0, totalActive: 1, authoritative: true },
+          { serverId: "srv_mac", hostLabel: "Mac-Studio", running: 1, question: 0, permission: 1, failed: 0, completed: 0, totalActive: 1, authoritative: false },
+        ],
+      },
+      events: [
+        {
+          id: "evt-perm-1", seq: 19, createdAt: nowIso, category: "permission",
+          serverId: "srv_mac", hostLabel: "Mac-Studio", agentId: "ag-mac-1", agentTitle: "Starcode 后端构建",
+          workspaceId: "wks_starcode", workspaceName: "starcode", provider: "codex",
+          summary: "请求执行 npm run test 进行全量回归验证", handled: false,
+          permission: { requestId: "req-1", title: "运行测试命令", toolName: "shell", resolved: false },
+        },
+        {
+          id: "evt-done-1", seq: 18, createdAt: nowIso, category: "completed",
+          serverId: null, hostLabel: "THEBLUETREE", agentId: "ag-win-1", agentTitle: "前端动效打磨",
+          workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", provider: "codex",
+          summary: "已完成决策卡展开锚点与全量等宽按钮排布，请查阅确认效果。",
+          detail: "已完成决策卡展开锚点与全量等宽按钮排布，请查阅确认效果。\\n第二段详情：验证卡片正文展开呼吸动效与零焦点外框规范。",
+          handled: false,
+        },
+      ],
+      botMessages: [],
+      botStatus: { running: false, botAgentId: "bot-1", botWorkspaceId: "bot", provider: "codex", model: "gpt-5", modeId: "full-access", thinkingOptionId: null, error: null },
+      activeAgents: [],
+      providers: [],
+      memories: [
+        { id: "m1", key: "pref.style", category: "preference", content: "零圆角 FanFrame 高级炭灰质感", updatedAt: nowIso },
+      ],
+    };
+
+    const decisions = [
+      {
+        id: "dec-opt-1", title: "前端合入策略拍板", prompt: "动效打磨与等宽按钮改造已完成自测，请拍板发布节奏：",
+        workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", projectKey: PROJ_A,
+        sourceMessageId: "msg-bot-1", status: "open", createdAt: nowIso,
+        options: [
+          { id: "opt-a", label: "A · 实拍复核后直接合入", recommended: true },
+          { id: "opt-b", label: "B · 本机热重载试用半天再合入" },
+        ],
+      },
+      {
+        id: "dec-free-2", title: "无选项开放决策校验", prompt: "请补充下一阶段的观察指标：",
+        workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", projectKey: PROJ_A,
+        sourceMessageId: "msg-bot-2", status: "open", createdAt: nowIso,
+        options: [],
+      },
+    ];
+
+    window.__harness = {
+      toasts: [],
+      rpcCalls: [],
+      streamCb: null,
+      async invokeRpc(name, input) {
+        window.__harness.rpcCalls.push({ name, input });
+        if (name === "watch.get-state") return stateData;
+        if (name === "watch.get-project-thread") {
+          return { ok: true, watchBotId: "bot-1", projects: [], decisions, items: [], totalCount: 0, hasMore: false };
+        }
+        return { ok: true };
+      },
+    };
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const providers = [
+      { id: "codex", label: "Codex", available: true, models: [{ id: "gpt-5", label: "GPT-5", thinkingOptions: ["low", "high"] }], modes: [] },
+    ];
+
+    function App() {
+      const [mode, setMode] = useState("dark");
+      const [pool, setPool] = useState([{ provider: "codex" }]);
+      const [compact, setCompact] = useState(window.innerWidth < 640);
+      useEffect(() => {
+        ensureWatchCardStyles();
+        window.__setTheme = (m) => {
+          setMode(m);
+          document.body.style.background = THEMES[m].surface0;
+          document.body.style.color = THEMES[m].foreground;
+        };
+        const onResize = () => setCompact(window.innerWidth < 640);
+        window.addEventListener("resize", onResize);
+        return () => window.removeEventListener("resize", onResize);
+      }, []);
+      const theme = { colors: THEMES[mode] };
+      const host = { id: "local", label: "THEBLUETREE" };
+      const layout = { compact, platform: "web" };
+      return React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(
+          "div",
+          { style: { minHeight: "100vh", display: "flex", flexDirection: "column", background: theme.colors.surface0, color: theme.colors.foreground } },
+          React.createElement(WatchQueuePanel, {
+            theme, host, layout, params: {}, dockMode: false,
+            navigation: { openAgent() {} },
+            onOpenWatch() {},
+            onOpenSettings() {},
+          }),
+          React.createElement(
+            "div",
+            { id: "extra-panels", style: { padding: compact ? "10px" : "12px", display: "flex", flexDirection: "column", gap: "12px", borderTop: "1px solid " + theme.colors.border } },
+            React.createElement(WatchMemoryPanel, {
+              theme,
+              memories: stateData.memories,
+              onSave: async () => true,
+              onDelete: async () => {},
+            }),
+            React.createElement(DispatchPoolEditor, {
+              theme, compact, defaultExpanded: true,
+              pool, savedPool: [], providers,
+              loadingCatalog: false, catalogError: null, saving: false, saveError: null, savedFeedback: null,
+              catalogServerId: null,
+              onRefreshCatalog() {}, onChangePool: setPool, onSave() {}, onDiscard() {},
+            }),
+          ),
+        ),
+      );
+    }
+
+    createRoot(document.getElementById("root")).render(React.createElement(App));
+  `;
+  return bundleEntry(entry);
+}
+
+test(
+  "decision reply anchor constancy, equal-width multi-button rows (<=1px), and restrained motion across 1440px / 760px / 390px dark & light themes",
+  { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 150000 },
+  async (t) => {
+    let server, browserServer, browser, browserProfile;
+    const ownedPids = new Set();
+    const ports = [];
+    const captureTree = async () => {
+      if (!browserServer) return;
+      ownedPids.add(browserServer.process().pid);
+      const ps = await processTree();
+      for (let old = -1; old !== ownedPids.size; ) {
+        old = ownedPids.size;
+        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+      }
+    };
+    t.after(async () => {
+      const cleanupErrors = [];
+      const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+      await clean(captureTree);
+      await clean(() => browser?.close());
+      await clean(() => browserServer?.close());
+      await clean(async () => {
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        }
+      });
+      for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
+      await clean(async () =>
+        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
+      );
+      assert.deepEqual(cleanupErrors, []);
+    });
+
+    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+    browserProfile = browserServer
+      .process()
+      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+    browser = await chromium.connect(browserServer.wsEndpoint());
+    await captureTree();
+
+    const wideBundle = await bundleMajorUxApp();
+    const responsiveBundle = await bundleResponsiveQueuePolishApp();
+
+    const responsiveHtml = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <style>*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:#121518;color:#EDF0F5;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}</style>
+      <body><div id="root"></div><script src="/responsive-bundle.js"></script></body>`;
+
+    server = createServer((req, res) => {
+      if (req.url === "/bundle.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(wideBundle);
+        return;
+      }
+      if (req.url === "/responsive-bundle.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(responsiveBundle);
+        return;
+      }
+      if (req.url?.startsWith("/responsive")) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(responsiveHtml);
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(HTML_SHELL);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const httpPort = server.address().port;
+    ports.push(httpPort);
+
+    const shotDir = process.env.CAPTURE_POLISH_SHOT_DIR || null;
+    if (shotDir) await mkdir(shotDir, { recursive: true });
+    const pageErrors = [];
+
+    const assertEqualWidthRow = (rowLabel, widths, expectedCount) => {
+      assert.equal(widths.length, expectedCount, `${rowLabel}: expected ${expectedCount} buttons, got ${widths.length}`);
+      const maxW = Math.max(...widths);
+      const minW = Math.min(...widths);
+      assert.ok(maxW - minW <= 1.0, `${rowLabel}: non-equal widths (${widths.join(", ")}), diff=${(maxW - minW).toFixed(2)}px`);
+      assert.ok(minW >= 40, `${rowLabel}: button unexpectedly narrow (${minW}px)`);
+    };
+
+    const verifyQueueButtonsAndAnchor = async (page, label) => {
+      await page.waitForSelector('[data-testid="pw-decision-card"]');
+      await page.waitForSelector('[data-testid="pw-event-permission-row"]');
+      await page.waitForTimeout(240);
+
+      // 1. Measure decision card BEFORE expanding reply
+      const beforeExpand = await page.evaluate(() => {
+        const card = document.querySelector('[data-testid="pw-decision-card"]');
+        const opt = card.querySelector('[data-testid^="pw-decision-option-"]');
+        const toggleBtn = card.querySelector('[data-testid="pw-decision-expand-reply"]');
+        const statusBtn = document.querySelector('[data-testid="pw-queue-status-filter"]');
+        const hostBtn = document.querySelector('[data-testid="pw-queue-host-filter"]');
+        const permRow = document.querySelector('[data-testid="pw-event-permission-row"]');
+        const permBtns = [...permRow.querySelectorAll("button")].map((b) => b.getBoundingClientRect());
+        const secRow = document.querySelector('[data-testid="pw-event-primary-actions"]');
+        const secBtns = [...secRow.querySelectorAll("button")].map((b) => b.getBoundingClientRect());
+        const iconBtns = [...document.querySelectorAll('[data-testid="pw-event-secondary-row"] [data-testid="pw-icon-btn"]')].map((b) => b.getBoundingClientRect());
+        const oRect = opt.getBoundingClientRect();
+        const tRect = toggleBtn.getBoundingClientRect();
+        const pRowRect = permRow.getBoundingClientRect();
+        return {
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+          optLeft: oRect.left,
+          optRight: oRect.right,
+          optWidth: oRect.width,
+          toggleLeft: tRect.left,
+          toggleRight: tRect.right,
+          toggleWidth: tRect.width,
+          toggleHeight: Math.round(tRect.height),
+          filterWidths: [statusBtn.getBoundingClientRect().width, hostBtn.getBoundingClientRect().width],
+          permRowLeft: pRowRect.left,
+          permRowRight: pRowRect.right,
+          permBtns: permBtns.map((r) => ({ left: r.left, right: r.right, width: r.width })),
+          secWidths: secBtns.map((r) => r.width),
+          iconSquares: iconBtns.map((r) => ({ w: Math.round(r.width), h: Math.round(r.height) })),
+        };
+      });
+
+      assert.equal(beforeExpand.overflow, false, `${label}: horizontal overflow before expand`);
+      assert.ok(Math.abs(beforeExpand.toggleLeft - beforeExpand.optLeft) <= 1.5, `${label}: collapsed reply button left misaligned (${beforeExpand.toggleLeft} vs ${beforeExpand.optLeft})`);
+      assert.ok(Math.abs(beforeExpand.toggleRight - beforeExpand.optRight) <= 1.5, `${label}: collapsed reply button did not fill full row width (${beforeExpand.toggleRight} vs ${beforeExpand.optRight})`);
+      assert.equal(beforeExpand.toggleHeight, 30, `${label}: collapsed reply button expected 30px height`);
+      assertEqualWidthRow(`${label} top filter triggers`, beforeExpand.filterWidths, 2);
+      assertEqualWidthRow(`${label} permission row`, beforeExpand.permBtns.map((b) => b.width), 2);
+      assert.ok(Math.abs(beforeExpand.permBtns[0].left - beforeExpand.permRowLeft) <= 1.5, `${label}: permission row left edge not flush`);
+      assert.ok(Math.abs(beforeExpand.permBtns[1].right - beforeExpand.permRowRight) <= 1.5, `${label}: permission row right edge not flush`);
+      assertEqualWidthRow(`${label} event secondary row`, beforeExpand.secWidths, 2);
+      for (const sq of beforeExpand.iconSquares) {
+        assert.ok(Math.abs(sq.w - sq.h) <= 1, `${label}: icon button lost square geometry (${sq.w}x${sq.h})`);
+      }
+
+      // 2. Click "输入回复" -> verify smooth panel open + identical horizontal span + strictly equal-width [收起] & [发送拍板]
+      const firstDecision = page.locator('[data-testid="pw-decision-card"]').first();
+      await firstDecision.locator('[data-testid="pw-decision-expand-reply"]').click();
+      await firstDecision.locator('[data-testid="pw-decision-reply-panel"][data-open="1"]').waitFor();
+      await page.waitForTimeout(240);
+
+      const afterExpand = await page.evaluate(() => {
+        const card = document.querySelector('[data-testid="pw-decision-card"]');
+        const panel = card.querySelector('[data-testid="pw-decision-reply-panel"]');
+        const collapseBtn = card.querySelector('[data-testid="pw-decision-collapse-reply"]');
+        const sendBtn = card.querySelector('[data-testid="pw-decision-send-btn"]');
+        const cRect = collapseBtn.getBoundingClientRect();
+        const sRect = sendBtn.getBoundingClientRect();
+        const pStyle = getComputedStyle(panel);
+        return {
+          panelDisplay: pStyle.display,
+          panelOpacity: pStyle.opacity,
+          panelTransition: pStyle.transitionProperty,
+          collapseLeft: cRect.left,
+          collapseRight: cRect.right,
+          collapseWidth: cRect.width,
+          collapseHeight: Math.round(cRect.height),
+          sendLeft: sRect.left,
+          sendRight: sRect.right,
+          sendWidth: sRect.width,
+          sendHeight: Math.round(sRect.height),
+        };
+      });
+
+      assert.equal(afterExpand.panelDisplay, "grid", `${label}: decision reply panel must use grid reveal`);
+      assert.equal(afterExpand.panelOpacity, "1", `${label}: decision reply panel did not fade in to opacity 1`);
+      assert.ok(Math.abs(afterExpand.collapseLeft - beforeExpand.toggleLeft) <= 1.5, `${label}: expanded action row left edge jumped (${beforeExpand.toggleLeft} -> ${afterExpand.collapseLeft})`);
+      assert.ok(Math.abs(afterExpand.sendRight - beforeExpand.toggleRight) <= 1.5, `${label}: expanded action row right edge jumped (${beforeExpand.toggleRight} -> ${afterExpand.sendRight})`);
+      assertEqualWidthRow(`${label} decision expanded actions`, [afterExpand.collapseWidth, afterExpand.sendWidth], 2);
+      assert.equal(afterExpand.collapseHeight, 30);
+      assert.equal(afterExpand.sendHeight, 30);
+
+      // 3. Click event card "回复" -> verify smooth inline reply panel + equal-width behavior chips & [取消]/[发送] row
+      await page.locator('[data-testid="pw-event-card"]').first().getByRole("button", { name: /^直接回复/ }).click();
+      await page.waitForSelector('[data-testid="pw-inline-reply-panel"][data-open="1"]');
+      await page.waitForTimeout(240);
+
+      const inlineMetrics = await page.evaluate(() => {
+        const box = document.querySelector('[data-testid="pw-inline-reply-box"]');
+        const behaviors = box.querySelector('[data-testid="pw-inline-reply-behaviors"]');
+        const actions = box.querySelector('[data-testid="pw-inline-reply-actions"]');
+        const attachBtn = behaviors.querySelector('[data-testid="pw-icon-btn"]');
+        const chipBtns = [...behaviors.querySelectorAll("button")].filter((b) => b !== attachBtn);
+        const actionBtns = [...actions.querySelectorAll("button")];
+        const aRect = actions.getBoundingClientRect();
+        return {
+          attachRect: attachBtn ? attachBtn.getBoundingClientRect() : null,
+          chipWidths: chipBtns.map((b) => b.getBoundingClientRect().width),
+          actionWidths: actionBtns.map((b) => b.getBoundingClientRect().width),
+          actionLeftDiff: Math.abs(actionBtns[0].getBoundingClientRect().left - aRect.left),
+          actionRightDiff: Math.abs(actionBtns[1].getBoundingClientRect().right - aRect.right),
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+      assert.equal(inlineMetrics.overflow, false, `${label}: inline reply caused overflow`);
+      if (inlineMetrics.attachRect) {
+        assert.ok(Math.abs(inlineMetrics.attachRect.width - inlineMetrics.attachRect.height) <= 1, `${label}: attach icon lost square shape`);
+      }
+      assertEqualWidthRow(`${label} inline reply behavior chips`, inlineMetrics.chipWidths, 2);
+      assertEqualWidthRow(`${label} inline reply actions`, inlineMetrics.actionWidths, 2);
+      assert.ok(inlineMetrics.actionLeftDiff <= 1.5 && inlineMetrics.actionRightDiff <= 1.5, `${label}: inline reply actions did not span full width`);
+
+      // 4. Audit zero outline & zero box-shadow across all buttons
+      const focusAudit = await auditIconCenteringAndZeroOutline(page, [
+        '[data-testid="pw-decision-collapse-reply"]',
+        '[data-testid="pw-decision-send-btn"]',
+        '[data-testid="pw-event-permission-row"] button',
+        '[data-testid="pw-inline-reply-actions"] button',
+        '[data-testid="pw-queue-status-filter"]',
+        '[data-testid="pw-queue-host-filter"]',
+      ]);
+      assert.deepEqual(focusAudit.outlineViolations, [], `${label}: focus outline/box-shadow violation`);
+
+      // 5. Collapse decision reply smoothly & verify clean unmount + full-width toggle restored
+      await firstDecision.locator('[data-testid="pw-decision-collapse-reply"]').click();
+      await firstDecision.locator('[data-testid="pw-decision-reply-panel"]').waitFor({ state: "detached" });
+      const restoredToggle = await firstDecision.locator('[data-testid="pw-decision-expand-reply"]').boundingBox();
+      assert.ok(restoredToggle && Math.abs(restoredToggle.x - beforeExpand.toggleLeft) <= 1.5 && Math.abs(restoredToggle.width - beforeExpand.toggleWidth) <= 1.5, `${label}: restored toggle geometry drifted`);
+      // Re-expand for visual inspection screenshots
+      await firstDecision.locator('[data-testid="pw-decision-expand-reply"]').click();
+      await firstDecision.locator('[data-testid="pw-decision-reply-panel"][data-open="1"]').waitFor();
+      await page.waitForTimeout(230);
+    };
+
+    // === Part A: 1440px Wide Desktop Split (Dark & Light) + Web Overlays & Motion Verification ===
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: shotDir ? 2 : 1 });
+      const page = await ctx.newPage();
+      page.on("pageerror", (e) => pageErrors.push(`1440px: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error") pageErrors.push(`1440px: ${m.text()}`); });
+      await page.goto(`http://127.0.0.1:${httpPort}/h/local/workspace/bot`);
+      await verifyQueueButtonsAndAnchor(page, "1440px-dark");
+
+      // Verify Web dropdown open/close animation attributes + zero box-shadow + 0px corners
+      await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+      await page.waitForSelector('#paseo-watch-project-dropdown[data-pw-state="open"]');
+      const menuMotion = await page.evaluate(() => {
+        const menu = document.getElementById("paseo-watch-project-dropdown");
+        const cs = getComputedStyle(menu);
+        return { animName: cs.animationName, shadow: cs.boxShadow, borderRadius: cs.borderRadius };
+      });
+      assert.equal(menuMotion.animName, "pwWebMenuEnter");
+      assert.equal(menuMotion.shadow, "none");
+      assert.equal(menuMotion.borderRadius, "0px");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('#paseo-watch-project-dropdown', { state: "detached" });
+
+      // Trigger hover quote + selection quote to verify smooth animated attributes
+      await page.evaluate(() => {
+        const s = document.querySelector('[data-testid="agent-chat-scroll"]');
+        if (s) s.scrollTop = 520;
+      });
+      await page.waitForTimeout(60);
+      await page.locator('[data-message-id="msg-bot-2"]').hover();
+      await page.waitForSelector('#paseo-watch-hover-quote-btn[data-pw-state="open"]');
+      await page.evaluate(() => {
+        const p = document.querySelector('[data-message-id="msg-bot-1"] p');
+        const text = p.firstChild.textContent;
+        const idx = text.indexOf("第二阶段按方案 B 落地");
+        const r = document.createRange();
+        r.setStart(p.firstChild, idx);
+        r.setEnd(p.firstChild, idx + "第二阶段按方案 B 落地".length);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      await page.waitForSelector('#paseo-watch-selection-quote-btn[data-pw-state="open"]');
+      await page.waitForTimeout(180);
+
+      if (shotDir) {
+        await page.screenshot({ path: join(shotDir, "01-desktop-1440-dark.png") });
+      }
+      await page.evaluate(() => window.__setTheme("light"));
+      await page.waitForTimeout(180);
+      if (shotDir) {
+        await page.screenshot({ path: join(shotDir, "02-desktop-1440-light.png") });
+      }
+
+      // Verify reduced-motion disables animations cleanly
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+      await page.waitForSelector('#paseo-watch-project-dropdown');
+      const reducedAnim = await page.evaluate(() => ({
+        menuAnim: getComputedStyle(document.getElementById("paseo-watch-project-dropdown")).animationName,
+        panelTrans: getComputedStyle(document.querySelector('[data-testid="pw-decision-reply-panel"]')).transitionProperty,
+      }));
+      assert.equal(reducedAnim.menuAnim, "none", "prefers-reduced-motion must disable dropdown animation");
+      assert.equal(reducedAnim.panelTrans, "none", "prefers-reduced-motion must disable reply panel transition");
+      await page.keyboard.press("Escape");
+      await ctx.close();
+    }
+
+    // === Part B: Narrow Desktop 760px & Mobile 390px (Dark & Light) + Extra Panels Equal-Width Verification ===
+    for (const vp of [
+      { label: "narrow-760", width: 760, height: 900, mobile: false, darkFile: "03-narrow-760-dark.png", lightFile: "04-narrow-760-light.png" },
+      { label: "mobile-390", width: 390, height: 844, mobile: true, darkFile: "05-mobile-390-dark.png", lightFile: "06-mobile-390-light.png" },
+    ]) {
+      const ctx = await browser.newContext({
+        viewport: { width: vp.width, height: vp.height },
+        deviceScaleFactor: shotDir ? 2 : 1,
+        ...(vp.mobile ? { isMobile: true, hasTouch: true } : {}),
+      });
+      const page = await ctx.newPage();
+      page.on("pageerror", (e) => pageErrors.push(`${vp.label}: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error") pageErrors.push(`${vp.label}: ${m.text()}`); });
+      await page.goto(`http://127.0.0.1:${httpPort}/responsive`);
+      await verifyQueueButtonsAndAnchor(page, `${vp.label}-dark`);
+
+      // Also verify memory editor form actions & dispatch pool footer actions fill full row equally
+      await page.locator('[data-testid="pw-mem-add-btn"]').click();
+      await page.waitForSelector('[data-testid="pw-mem-form-actions"]');
+      await page.waitForTimeout(160);
+      const extraRowMetrics = await page.evaluate(() => {
+        const memRow = document.querySelector('[data-testid="pw-mem-form-actions"]');
+        const memBtns = [...memRow.querySelectorAll("button")].map((b) => b.getBoundingClientRect());
+        const poolFooter = document.querySelector('[data-testid="pw-dispatch-pool"] button[aria-label="撤销模型池修改"]')?.parentElement;
+        const poolBtns = poolFooter ? [...poolFooter.querySelectorAll("button")].map((b) => b.getBoundingClientRect()) : [];
+        return {
+          memWidths: memBtns.map((r) => r.width),
+          memLeftDiff: Math.abs(memBtns[0].left - memRow.getBoundingClientRect().left),
+          memRightDiff: Math.abs(memBtns[1].right - memRow.getBoundingClientRect().right),
+          poolWidths: poolBtns.map((r) => r.width),
+        };
+      });
+      assertEqualWidthRow(`${vp.label} memory form actions`, extraRowMetrics.memWidths, 2);
+      assert.ok(extraRowMetrics.memLeftDiff <= 1.5 && extraRowMetrics.memRightDiff <= 1.5, `${vp.label} memory form actions did not span full width`);
+      assertEqualWidthRow(`${vp.label} dispatch pool footer actions`, extraRowMetrics.poolWidths, 2);
+
+      if (shotDir) {
+        await page.screenshot({ path: join(shotDir, vp.darkFile), fullPage: true });
+      }
+      await page.evaluate(() => window.__setTheme("light"));
+      await page.waitForTimeout(180);
+      if (shotDir) {
+        await page.screenshot({ path: join(shotDir, vp.lightFile), fullPage: true });
+      }
+      await ctx.close();
+    }
+
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
+  },
+);

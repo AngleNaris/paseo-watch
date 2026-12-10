@@ -116,6 +116,7 @@ export interface EventCardProps {
   canOpenAgent: boolean;
   resolvingDecision: "allow" | "deny" | null;
   dismissing: boolean;
+  exiting?: boolean;
   actionError?: string | null;
   onResolvePermission: (event: WatchEventItem, decision: "allow" | "deny") => void;
   onAnswerQuestion?: (event: WatchEventItem, answers: Record<string, string>) => Promise<void>;
@@ -135,6 +136,7 @@ export const EventCard = memo(function EventCard({
   canOpenAgent,
   resolvingDecision,
   dismissing,
+  exiting = false,
   actionError,
   onResolvePermission,
   onAnswerQuestion,
@@ -258,6 +260,9 @@ export const EventCard = memo(function EventCard({
   return (
     <View
       ref={cardRef as never}
+      testID="pw-event-card"
+      {...(Platform.OS === "web" && exiting ? ({ "data-pw-exiting": "1" } as Record<string, unknown>) : {})}
+      pointerEvents={exiting ? "none" : undefined}
       style={[
         styles.card,
         {
@@ -552,36 +557,34 @@ export const EventCard = memo(function EventCard({
       ) : null}
 
       <View style={[styles.actionBar, { borderTopColor: theme.colors.border }]}>
-        <View style={styles.primaryActions}>
-          {pendingQuestion && questions?.length ? (
-            <CardActionButton icon="Send" label="提交回答" accessibilityLabel="提交问题回答" variant="accent"
-              loading={answering} disabled={answering || !onAnswerQuestion} onPress={() => { void submitAnswer(); }} theme={theme} />
-          ) : null}
-          {pendingPermission ? (
-            <>
-              <CardActionButton
-                icon="Check"
-                label={botProposal?.decision === "allow" ? "确认批准" : "批准"}
-                accessibilityLabel="批准该权限请求"
-                variant="accent"
-                disabled={resolvingDecision !== null}
-                loading={resolvingDecision === "allow"}
-                onPress={() => onResolvePermission(event, "allow")}
-                theme={theme}
-              />
+        {pendingPermission ? (
+          <View testID="pw-event-permission-row" style={styles.fullWidthBtnRow}>
+            <CardActionButton
+              icon="Check"
+              label={botProposal?.decision === "allow" ? "确认批准" : "批准"}
+              accessibilityLabel="批准该权限请求"
+              variant="accent"
+              disabled={resolvingDecision !== null}
+              loading={resolvingDecision === "allow"}
+              onPress={() => onResolvePermission(event, "allow")}
+              theme={theme}
+            />
 
-              <CardActionButton
-                icon="X"
-                label={botProposal?.decision === "deny" ? "确认拒绝" : "拒绝"}
-                accessibilityLabel="拒绝该权限请求"
-                variant="danger"
-                disabled={resolvingDecision !== null}
-                loading={resolvingDecision === "deny"}
-                onPress={() => onResolvePermission(event, "deny")}
-                theme={theme}
-              />
-            </>
-          ) : resolvedDecision ? (
+            <CardActionButton
+              icon="X"
+              label={botProposal?.decision === "deny" ? "确认拒绝" : "拒绝"}
+              accessibilityLabel="拒绝该权限请求"
+              variant="danger"
+              disabled={resolvingDecision !== null}
+              loading={resolvingDecision === "deny"}
+              onPress={() => onResolvePermission(event, "deny")}
+              theme={theme}
+            />
+          </View>
+        ) : null}
+
+        <View testID="pw-event-secondary-row" style={styles.actionMainRow}>
+          {resolvedDecision ? (
             <View
               style={[
                 styles.resolvedPill,
@@ -616,71 +619,78 @@ export const EventCard = memo(function EventCard({
             </View>
           ) : null}
 
-          {!pendingQuestion ? <CardActionButton
-            icon="CornerDownLeft"
-            label="回复"
-            accessibilityLabel={`直接回复 ${event.agentTitle}`}
-            variant={isReplySelected ? "accent" : "neutral"}
-            onPress={() => onReplyTarget(event)}
-            theme={theme}
-          /> : null}
+          <View testID="pw-event-primary-actions" style={styles.primaryActions}>
+            {pendingQuestion && questions?.length ? (
+              <CardActionButton icon="Send" label="提交回答" accessibilityLabel="提交问题回答" variant="accent"
+                loading={answering} disabled={answering || !onAnswerQuestion} onPress={() => { void submitAnswer(); }} theme={theme} />
+            ) : null}
 
-          <CardActionButton
-            icon="Bot"
-            label={event.forwardDelivered && !isBotFocused ? "再次转交" : "交给 Bot"}
-            accessibilityLabel={`交给观星 Bot 处理 ${event.agentTitle}`}
-            variant={isBotFocused ? "accent" : "neutral"}
-            muted={Boolean(event.forwardDelivered && !isBotFocused)}
-            onPress={() => onFocusBot(event)}
-            theme={theme}
-          />
-
-          {canExpand && !questions?.length ? (
-            <IconTooltipButton
+            {!pendingQuestion ? <CardActionButton
+              icon="CornerDownLeft"
+              label="回复"
+              accessibilityLabel={`直接回复 ${event.agentTitle}`}
+              variant={isReplySelected ? "accent" : "neutral"}
+              onPress={() => onReplyTarget(event)}
               theme={theme}
-              icon={expanded ? "ChevronUp" : "ChevronDown"}
-              iconColor={expanded ? theme.colors.foreground : theme.colors.accent}
-              tooltip={expanded ? "收起完整回复" : "展开完整回复"}
-              size={30}
-              backgroundColor={expanded ? theme.colors.surface2 : theme.colors.surface0}
-              placement="top"
-              align="left"
-              onPress={handleToggleExpand}
+            /> : null}
+
+            <CardActionButton
+              icon="Bot"
+              label={event.forwardDelivered && !isBotFocused ? "再次转交" : "交给 Bot"}
+              accessibilityLabel={`交给观星 Bot 处理 ${event.agentTitle}`}
+              variant={isBotFocused ? "accent" : "neutral"}
+              muted={Boolean(event.forwardDelivered && !isBotFocused)}
+              onPress={() => onFocusBot(event)}
+              theme={theme}
             />
-          ) : null}
-        </View>
+          </View>
 
-        <View style={styles.utilityActions}>
-          {canOpenAgent && onOpenAgent ? (
+          <View style={styles.utilityActions}>
+            {canExpand && !questions?.length ? (
+              <IconTooltipButton
+                theme={theme}
+                icon={expanded ? "ChevronUp" : "ChevronDown"}
+                iconColor={expanded ? theme.colors.foreground : theme.colors.accent}
+                tooltip={expanded ? "收起完整回复" : "展开完整回复"}
+                size={30}
+                backgroundColor={expanded ? theme.colors.surface2 : theme.colors.surface0}
+                placement="top"
+                align="right"
+                onPress={handleToggleExpand}
+              />
+            ) : null}
+
+            {canOpenAgent && onOpenAgent ? (
+              <IconTooltipButton
+                theme={theme}
+                icon="ExternalLink"
+                tooltip="打开原对话"
+                size={30}
+                backgroundColor={theme.colors.surface0}
+                placement="top"
+                align="right"
+                onPress={() => onOpenAgent(event.agentId, event.serverId)}
+              />
+            ) : null}
+
             <IconTooltipButton
               theme={theme}
-              icon="ExternalLink"
-              tooltip="打开原对话"
+              icon={event.handled ? "RotateCcw" : "CheckCircle"}
+              iconColor={
+                event.handled
+                  ? theme.colors.foregroundMuted
+                  : theme.colors.statusSuccess
+              }
+              tooltip={event.handled ? "恢复为待处理" : "标为已处理"}
               size={30}
               backgroundColor={theme.colors.surface0}
               placement="top"
               align="right"
-              onPress={() => onOpenAgent(event.agentId, event.serverId)}
+              disabled={dismissing}
+              loading={dismissing}
+              onPress={() => onToggleHandled(event)}
             />
-          ) : null}
-
-          <IconTooltipButton
-            theme={theme}
-            icon={event.handled ? "RotateCcw" : "CheckCircle"}
-            iconColor={
-              event.handled
-                ? theme.colors.foregroundMuted
-                : theme.colors.statusSuccess
-            }
-            tooltip={event.handled ? "恢复为待处理" : "标为已处理"}
-            size={30}
-            backgroundColor={theme.colors.surface0}
-            placement="top"
-            align="right"
-            disabled={dismissing}
-            loading={dismissing}
-            onPress={() => onToggleHandled(event)}
-          />
+          </View>
         </View>
       </View>
     </View>
@@ -882,21 +892,32 @@ const styles = StyleSheet.create({
     lineHeight: 17,
   },
   actionBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    flexWrap: "wrap",
+    flexDirection: "column",
     gap: 6,
     width: "100%",
     paddingTop: 10,
     borderTopWidth: 1,
+  },
+  fullWidthBtnRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    width: "100%",
+    minWidth: 0,
+    gap: 6,
+  },
+  actionMainRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    width: "100%",
+    minWidth: 0,
   },
   primaryActions: {
     flex: 1,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
     gap: 6,
   },
   utilityActions: {
@@ -906,8 +927,9 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   actionButton: {
-    flexGrow: 1,
-    flexShrink: 0,
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",

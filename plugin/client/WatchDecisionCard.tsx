@@ -13,9 +13,9 @@ import {
 } from "react-native";
 import type { WatchDecisionRecord } from "../shared/contracts";
 import { IconTooltipButton } from "./IconTooltipButton";
-import { WatchCollapsible } from "./WatchCollapsible";
 import { resolveProjectDisplayName } from "./watchCollabBus";
 import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
+import { prefersReducedMotion, scheduleWebFrame } from "./watchMotion";
 import { ensureWatchCardStyles } from "./web";
 
 const NO_OUTLINE_WEB =
@@ -40,6 +40,7 @@ export interface WatchDecisionCardProps {
   hostLabel?: string | null;
   theme: PluginTheme;
   compact: boolean;
+  exiting?: boolean;
   onAnswer: (
     decision: WatchDecisionRecord,
     payload: WatchDecisionAnswerPayload,
@@ -54,6 +55,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   hostLabel,
   theme,
   compact,
+  exiting = false,
   onAnswer,
   onDismiss,
   onLocateSource,
@@ -64,6 +66,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const lockedReplyText = isResolving ? (decision.answerIntent?.replyText?.trim() || null) : null;
 
   const [replyExpanded, setReplyExpanded] = useState(!hasOptions);
+  const [composerMounted, setComposerMounted] = useState(!hasOptions);
+  const [composerOpen, setComposerOpen] = useState(!hasOptions);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
@@ -76,6 +80,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const [errorText, setErrorText] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const replyInputRef = useRef<unknown>(null);
+  const prevReplyExpandedRef = useRef(replyExpanded);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -89,6 +95,46 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
     if (!hasOptions) setReplyExpanded(true);
   }, [hasOptions]);
 
+  // Smooth height + opacity reveal on expand and clean unmount after collapse transition
+  // so collapsed cards leave zero duplicate inputs in the DOM.
+  useEffect(() => {
+    const wasExpanded = prevReplyExpandedRef.current;
+    prevReplyExpandedRef.current = replyExpanded;
+
+    if (isResolving) {
+      setComposerOpen(false);
+      setComposerMounted(false);
+      return;
+    }
+
+    const reduced = Platform.OS !== "web" || prefersReducedMotion();
+    if (replyExpanded) {
+      setComposerMounted(true);
+      if (reduced) {
+        setComposerOpen(true);
+        return;
+      }
+      if (!wasExpanded) {
+        setComposerOpen(false);
+        return scheduleWebFrame(() => {
+          if (mountedRef.current) setComposerOpen(true);
+        });
+      }
+      setComposerOpen(true);
+      return;
+    }
+
+    setComposerOpen(false);
+    if (reduced || !wasExpanded) {
+      setComposerMounted(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (mountedRef.current) setComposerMounted(false);
+    }, 190);
+    return () => clearTimeout(timer);
+  }, [isResolving, replyExpanded]);
+
   const projectName = resolveProjectDisplayName(
     decision.projectKey,
     hostId,
@@ -97,7 +143,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const isLongPrompt =
     decision.prompt.length > 130 || decision.prompt.split(/\r?\n/).length > 3;
   const relativeTime = formatRelativeTime(decision.createdAt);
-  const busy = isResolving || submittingReply || Boolean(submittingOptionId) || dismissing;
+  const busy = exiting || isResolving || submittingReply || Boolean(submittingOptionId) || dismissing;
 
   const submitAnswer = useCallback(
     async (payload: WatchDecisionAnswerPayload, optionIdForSpinner?: string) => {
@@ -182,6 +228,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   return (
     <View
       testID="pw-decision-card"
+      {...(Platform.OS === "web" && exiting ? ({ "data-pw-exiting": "1" } as Record<string, unknown>) : {})}
+      pointerEvents={exiting ? "none" : undefined}
       style={[
         styles.card,
         {
@@ -329,7 +377,10 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
           </Pressable>
         </View>
       ) : (
-        <View style={styles.promptWrap}>
+        <View
+          testID={isLongPrompt ? "pw-collapse-open" : undefined}
+          style={styles.promptWrap}
+        >
           <Text style={[styles.prompt, { color: theme.colors.foregroundMuted }]}>
             {decision.prompt}
           </Text>
@@ -444,7 +495,9 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                   {isSubmitting || isLockedOption ? (
                     <ActivityIndicator size="small" color={theme.colors.accent} />
                   ) : isSelected ? (
-                    <Icon name="Check" size={13} color={theme.colors.accent} />
+                    <View testID="pw-check-pop" style={styles.checkPopSlot}>
+                      <Icon name="Check" size={13} color={theme.colors.accent} />
+                    </View>
                   ) : null}
                   <Text
                     style={[
@@ -500,8 +553,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving && hasOptions && !replyExpanded ? (
-        <View style={styles.footerRow}>
+      {!isResolving && hasOptions && !replyExpanded && !composerMounted ? (
+        <View testID="pw-decision-footer-row" style={styles.footerRow}>
           <Pressable
             testID="pw-decision-expand-reply"
             accessibilityRole="button"
@@ -550,6 +603,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                       : theme.colors.foregroundMuted,
                 },
               ]}
+              numberOfLines={1}
             >
               输入回复
             </Text>
@@ -557,157 +611,167 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving ? (
-        <WatchCollapsible open={replyExpanded}>
-          <View style={styles.replyComposer}>
-            <TextInput
-              testID="pw-decision-reply-input"
-              value={replyDraft}
-              onChangeText={setReplyDraft}
-              onFocus={() => setInputFocused(true)}
-              onBlur={() => setInputFocused(false)}
-              multiline
-              placeholder={
-                selectedOptionId
-                  ? "补充说明（将与已选选项一并发送给观星 Bot）…"
-                  : "直接输入决策答复（发送后自动引用原提问并销项）…"
-              }
-              placeholderTextColor={theme.colors.foregroundMuted}
-              textAlignVertical="top"
-              editable={!busy}
-              style={[
-                styles.replyInput,
-                NO_OUTLINE_WEB,
-                {
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: inputFocused ? theme.colors.accent : theme.colors.border,
-                },
-              ]}
-            />
-            <View style={styles.replyActions}>
-              {hasOptions ? (
+      {!isResolving && composerMounted ? (
+        <View
+          testID="pw-decision-reply-panel"
+          {...(Platform.OS === "web"
+            ? ({ "data-open": composerOpen ? "1" : "0" } as Record<string, unknown>)
+            : {})}
+          style={styles.replyPanelOuter}
+        >
+          <View testID="pw-decision-reply-panel-inner" style={styles.replyPanelInner}>
+            <View style={styles.replyComposer}>
+              <TextInput
+                ref={replyInputRef as never}
+                testID="pw-decision-reply-input"
+                value={replyDraft}
+                onChangeText={setReplyDraft}
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                multiline
+                placeholder={
+                  selectedOptionId
+                    ? "补充说明（将与已选选项一并发送给观星 Bot）…"
+                    : "直接输入决策答复（发送后自动引用原提问并销项）…"
+                }
+                placeholderTextColor={theme.colors.foregroundMuted}
+                textAlignVertical="top"
+                editable={!busy}
+                style={[
+                  styles.replyInput,
+                  NO_OUTLINE_WEB,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: inputFocused ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              />
+              <View testID="pw-decision-reply-actions" style={styles.replyActions}>
+                {hasOptions ? (
+                  <Pressable
+                    testID="pw-decision-collapse-reply"
+                    accessibilityRole="button"
+                    accessibilityLabel="收起回复输入框"
+                    disabled={busy}
+                    onHoverIn={() => setHoveredControl("collapse-reply")}
+                    onHoverOut={() =>
+                      setHoveredControl((prev) => (prev === "collapse-reply" ? null : prev))
+                    }
+                    onFocus={() => setFocusedControl("collapse-reply")}
+                    onBlur={() =>
+                      setFocusedControl((prev) => (prev === "collapse-reply" ? null : prev))
+                    }
+                    onPress={() => {
+                      setReplyExpanded(false);
+                      setSelectedOptionId(null);
+                      setErrorText(null);
+                    }}
+                    style={({ pressed }) => [
+                      styles.replyActionBtn,
+                      NO_OUTLINE_WEB,
+                      busy ? WEB_CURSOR_DEFAULT : WEB_CURSOR_POINTER,
+                      {
+                        backgroundColor:
+                          !busy && (collapseReplyHovered || collapseReplyFocused)
+                            ? theme.colors.surface2
+                            : theme.colors.surface0,
+                        borderColor:
+                          !busy && collapseReplyFocused
+                            ? theme.colors.accent
+                            : !busy && collapseReplyHovered
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
+                        opacity: busy ? 0.5 : pressed ? 0.78 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.replyActionText,
+                        {
+                          color:
+                            !busy && (collapseReplyHovered || collapseReplyFocused)
+                              ? theme.colors.foreground
+                              : theme.colors.foregroundMuted,
+                        },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      收起
+                    </Text>
+                  </Pressable>
+                ) : null}
                 <Pressable
-                  testID="pw-decision-collapse-reply"
+                  testID="pw-decision-send-btn"
                   accessibilityRole="button"
-                  accessibilityLabel="收起回复输入框"
-                  disabled={busy}
-                  onHoverIn={() => setHoveredControl("collapse-reply")}
+                  accessibilityLabel="发送决策回复"
+                  disabled={!canSendExpanded}
+                  onHoverIn={() => setHoveredControl("send-reply")}
                   onHoverOut={() =>
-                    setHoveredControl((prev) => (prev === "collapse-reply" ? null : prev))
+                    setHoveredControl((prev) => (prev === "send-reply" ? null : prev))
                   }
-                  onFocus={() => setFocusedControl("collapse-reply")}
+                  onFocus={() => setFocusedControl("send-reply")}
                   onBlur={() =>
-                    setFocusedControl((prev) => (prev === "collapse-reply" ? null : prev))
+                    setFocusedControl((prev) => (prev === "send-reply" ? null : prev))
                   }
-                  onPress={() => {
-                    setReplyExpanded(false);
-                    setSelectedOptionId(null);
-                    setErrorText(null);
-                  }}
+                  onPress={handleSendReply}
                   style={({ pressed }) => [
                     styles.replyActionBtn,
                     NO_OUTLINE_WEB,
-                    busy ? WEB_CURSOR_DEFAULT : WEB_CURSOR_POINTER,
+                    !canSendExpanded ? WEB_CURSOR_DEFAULT : WEB_CURSOR_POINTER,
                     {
-                      backgroundColor:
-                        !busy && (collapseReplyHovered || collapseReplyFocused)
-                          ? theme.colors.surface2
-                          : theme.colors.surface0,
-                      borderColor:
-                        !busy && collapseReplyFocused
+                      backgroundColor: canSendExpanded
+                        ? theme.colors.accent
+                        : theme.colors.surface2,
+                      borderColor: canSendExpanded
+                        ? sendReplyFocused
+                          ? theme.colors.foreground
+                          : theme.colors.accent
+                        : sendReplyFocused
                           ? theme.colors.accent
-                          : !busy && collapseReplyHovered
-                            ? theme.colors.foregroundMuted
-                            : theme.colors.border,
-                      opacity: busy ? 0.5 : pressed ? 0.78 : 1,
+                          : theme.colors.border,
+                      opacity: !canSendExpanded
+                        ? 0.55
+                        : pressed
+                          ? 0.8
+                          : sendReplyHovered
+                            ? 0.92
+                            : 1,
                     },
                   ]}
                 >
+                  {submittingReply ? (
+                    <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+                  ) : (
+                    <Icon
+                      name="Send"
+                      size={12}
+                      color={
+                        canSendExpanded
+                          ? theme.colors.accentForeground
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                  )}
                   <Text
                     style={[
                       styles.replyActionText,
                       {
-                        color:
-                          !busy && (collapseReplyHovered || collapseReplyFocused)
-                            ? theme.colors.foreground
-                            : theme.colors.foregroundMuted,
+                        color: canSendExpanded
+                          ? theme.colors.accentForeground
+                          : theme.colors.foregroundMuted,
                       },
                     ]}
+                    numberOfLines={1}
                   >
-                    收起
+                    {selectedOptionId && replyDraft.trim() ? "选项+回复发送" : "发送拍板"}
                   </Text>
                 </Pressable>
-              ) : null}
-              <Pressable
-                testID="pw-decision-send-btn"
-                accessibilityRole="button"
-                accessibilityLabel="发送决策回复"
-                disabled={!canSendExpanded}
-                onHoverIn={() => setHoveredControl("send-reply")}
-                onHoverOut={() =>
-                  setHoveredControl((prev) => (prev === "send-reply" ? null : prev))
-                }
-                onFocus={() => setFocusedControl("send-reply")}
-                onBlur={() =>
-                  setFocusedControl((prev) => (prev === "send-reply" ? null : prev))
-                }
-                onPress={handleSendReply}
-                style={({ pressed }) => [
-                  styles.replyActionBtn,
-                  styles.replySendBtn,
-                  NO_OUTLINE_WEB,
-                  !canSendExpanded ? WEB_CURSOR_DEFAULT : WEB_CURSOR_POINTER,
-                  {
-                    backgroundColor: canSendExpanded
-                      ? theme.colors.accent
-                      : theme.colors.surface2,
-                    borderColor: canSendExpanded
-                      ? sendReplyFocused
-                        ? theme.colors.foreground
-                        : theme.colors.accent
-                      : sendReplyFocused
-                        ? theme.colors.accent
-                        : theme.colors.border,
-                    opacity: !canSendExpanded
-                      ? 0.55
-                      : pressed
-                        ? 0.8
-                        : sendReplyHovered
-                          ? 0.92
-                          : 1,
-                  },
-                ]}
-              >
-                {submittingReply ? (
-                  <ActivityIndicator size="small" color={theme.colors.accentForeground} />
-                ) : (
-                  <Icon
-                    name="Send"
-                    size={12}
-                    color={
-                      canSendExpanded
-                        ? theme.colors.accentForeground
-                        : theme.colors.foregroundMuted
-                    }
-                  />
-                )}
-                <Text
-                  style={[
-                    styles.replyActionText,
-                    {
-                      color: canSendExpanded
-                        ? theme.colors.accentForeground
-                        : theme.colors.foregroundMuted,
-                    },
-                  ]}
-                >
-                  {selectedOptionId && replyDraft.trim() ? "选项+回复发送" : "发送拍板"}
-                </Text>
-              </Pressable>
+              </View>
             </View>
           </View>
-        </WatchCollapsible>
+        </View>
       ) : null}
 
       {errorText ? (
@@ -839,6 +903,11 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
+  checkPopSlot: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   optionLabel: {
     fontSize: 12.5,
     lineHeight: 17,
@@ -867,23 +936,40 @@ const styles = StyleSheet.create({
   footerRow: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "flex-start",
+    width: "100%",
+    minWidth: 0,
   },
   replyToggleBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "center",
     gap: 5,
-    height: 28,
-    paddingHorizontal: 9,
+    height: 30,
+    paddingHorizontal: 10,
     borderWidth: 1,
   },
   replyToggleText: {
     fontSize: 12,
-    fontWeight: "500",
+    fontWeight: "600",
+  },
+  replyPanelOuter: {
+    width: "100%",
+    minWidth: 0,
+  },
+  replyPanelInner: {
+    overflow: "hidden",
+    minHeight: 0,
+    minWidth: 0,
+    width: "100%",
   },
   replyComposer: {
     gap: 7,
     paddingTop: 2,
+    width: "100%",
+    minWidth: 0,
   },
   replyInput: {
     minHeight: 54,
@@ -893,14 +979,19 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     fontSize: 12.5,
     lineHeight: 18,
+    width: "100%",
   },
   replyActions: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "flex-end",
+    width: "100%",
+    minWidth: 0,
     gap: 6,
   },
   replyActionBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -908,9 +999,6 @@ const styles = StyleSheet.create({
     height: 30,
     paddingHorizontal: 10,
     borderWidth: 1,
-  },
-  replySendBtn: {
-    minWidth: 88,
   },
   replyActionText: {
     fontSize: 12,

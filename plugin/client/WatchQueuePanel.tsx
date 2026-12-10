@@ -57,6 +57,7 @@ import {
   filterWatchEvents,
   formatWatchSubscriptionNotice,
 } from "./watchTypes";
+import { prefersReducedMotion, scheduleWebFrame } from "./watchMotion";
 import {
   bindWebPasteFiles,
   disableWebScrollAnchoring,
@@ -129,11 +130,90 @@ export function WatchQueuePanel({
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [visibleCount, setVisibleCount] = useState<number>(QUEUE_PAGE_SIZE);
   const [openDropdown, setOpenDropdown] = useState<"status" | "host" | null>(null);
+  const [closingDropdown, setClosingDropdown] = useState<"status" | "host" | null>(null);
+  const dropdownCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
+  const [inlineMountedEventId, setInlineMountedEventId] = useState<string | null>(null);
+  const [inlinePanelOpen, setInlinePanelOpen] = useState(false);
   const [inlineDraft, setInlineDraft] = useState("");
   const [inlineAttachments, setInlineAttachments] = useState<PickedReplyAttachment[]>([]);
   const [inlineBehavior, setInlineBehavior] = useState<ActiveTurnBehavior>("steer");
   const [inlineInputFocused, setInlineInputFocused] = useState(false);
+
+  const closeDropdownSmooth = useCallback((immediate = false) => {
+    if (dropdownCloseTimerRef.current) {
+      clearTimeout(dropdownCloseTimerRef.current);
+      dropdownCloseTimerRef.current = null;
+    }
+    setOpenDropdown((prev) => {
+      if (!prev) return null;
+      if (immediate || Platform.OS !== "web" || prefersReducedMotion()) {
+        setClosingDropdown(null);
+      } else {
+        setClosingDropdown(prev);
+        dropdownCloseTimerRef.current = setTimeout(() => {
+          dropdownCloseTimerRef.current = null;
+          setClosingDropdown(null);
+        }, 125);
+      }
+      return null;
+    });
+  }, []);
+
+  const toggleDropdown = useCallback(
+    (which: "status" | "host") => {
+      if (dropdownCloseTimerRef.current) {
+        clearTimeout(dropdownCloseTimerRef.current);
+        dropdownCloseTimerRef.current = null;
+      }
+      setClosingDropdown(null);
+      setOpenDropdown((prev) => {
+        if (prev === which) {
+          if (Platform.OS === "web" && !prefersReducedMotion()) {
+            setClosingDropdown(which);
+            dropdownCloseTimerRef.current = setTimeout(() => {
+              dropdownCloseTimerRef.current = null;
+              setClosingDropdown(null);
+            }, 125);
+          }
+          return null;
+        }
+        return which;
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (dropdownCloseTimerRef.current) clearTimeout(dropdownCloseTimerRef.current);
+    };
+  }, []);
+
+  // Smooth height + opacity reveal/collapse for inline event reply composer.
+  useEffect(() => {
+    const reduced = Platform.OS !== "web" || prefersReducedMotion();
+    if (inlineReplyEventId) {
+      setInlineMountedEventId(inlineReplyEventId);
+      if (reduced) {
+        setInlinePanelOpen(true);
+        return;
+      }
+      setInlinePanelOpen(false);
+      return scheduleWebFrame(() => {
+        setInlinePanelOpen(true);
+      });
+    }
+    setInlinePanelOpen(false);
+    if (reduced) {
+      setInlineMountedEventId(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setInlineMountedEventId(null);
+    }, 190);
+    return () => clearTimeout(timer);
+  }, [inlineReplyEventId]);
   const scrollRef = useRef<unknown>(null);
   const inlineBoxRef = useRef<unknown>(null);
   const inlineInputRef = useRef<unknown>(null);
@@ -391,6 +471,137 @@ export function WatchQueuePanel({
     () => hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 1 : 0), 0),
     [hostScopedEvents],
   );
+
+  // Smooth in-place exit convergence for dismissed/resolved decisions & handled events in the same view scope.
+  const queueScopeSig = `${host.id}|${filter}|${hostFilter}`;
+  const prevDecisionsRef = useRef<{ scope: string; items: WatchDecisionRecord[] }>({
+    scope: queueScopeSig,
+    items: [],
+  });
+  const [exitingDecisions, setExitingDecisions] = useState<
+    Array<{ item: WatchDecisionRecord; index: number }>
+  >([]);
+  const decisionExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const prevEventsRef = useRef<{ scope: string; items: WatchEventItem[] }>({
+    scope: queueScopeSig,
+    items: [],
+  });
+  const [exitingEvents, setExitingEvents] = useState<
+    Array<{ item: WatchEventItem; index: number }>
+  >([]);
+  const eventExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    const decisionTimers = decisionExitTimersRef.current;
+    const eventTimers = eventExitTimersRef.current;
+    return () => {
+      for (const t of decisionTimers.values()) clearTimeout(t);
+      decisionTimers.clear();
+      for (const t of eventTimers.values()) clearTimeout(t);
+      eventTimers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const prev = prevDecisionsRef.current;
+    prevDecisionsRef.current = { scope: queueScopeSig, items: visibleDecisions };
+    if (prev.scope !== queueScopeSig || Platform.OS !== "web" || prefersReducedMotion()) {
+      for (const t of decisionExitTimersRef.current.values()) clearTimeout(t);
+      decisionExitTimersRef.current.clear();
+      setExitingDecisions([]);
+      return;
+    }
+    const currentIds = new Set(visibleDecisions.map((d) => d.id));
+    setExitingDecisions((cur) => {
+      const kept = cur.filter((entry) => !currentIds.has(entry.item.id));
+      for (const entry of cur) {
+        if (currentIds.has(entry.item.id)) {
+          const t = decisionExitTimersRef.current.get(entry.item.id);
+          if (t) {
+            clearTimeout(t);
+            decisionExitTimersRef.current.delete(entry.item.id);
+          }
+        }
+      }
+      const added: Array<{ item: WatchDecisionRecord; index: number }> = [];
+      prev.items.forEach((item, index) => {
+        if (!currentIds.has(item.id) && !kept.some((k) => k.item.id === item.id)) {
+          added.push({ item, index });
+          const timer = setTimeout(() => {
+            decisionExitTimersRef.current.delete(item.id);
+            setExitingDecisions((list) => list.filter((x) => x.item.id !== item.id));
+          }, 175);
+          decisionExitTimersRef.current.set(item.id, timer);
+        }
+      });
+      if (added.length === 0) return kept.length === cur.length ? cur : kept;
+      return [...kept, ...added];
+    });
+  }, [queueScopeSig, visibleDecisions]);
+
+  useEffect(() => {
+    const prev = prevEventsRef.current;
+    prevEventsRef.current = { scope: queueScopeSig, items: visibleEvents };
+    if (prev.scope !== queueScopeSig || Platform.OS !== "web" || prefersReducedMotion()) {
+      for (const t of eventExitTimersRef.current.values()) clearTimeout(t);
+      eventExitTimersRef.current.clear();
+      setExitingEvents([]);
+      return;
+    }
+    const currentIds = new Set(visibleEvents.map((e) => e.id));
+    setExitingEvents((cur) => {
+      const kept = cur.filter((entry) => !currentIds.has(entry.item.id));
+      for (const entry of cur) {
+        if (currentIds.has(entry.item.id)) {
+          const t = eventExitTimersRef.current.get(entry.item.id);
+          if (t) {
+            clearTimeout(t);
+            eventExitTimersRef.current.delete(entry.item.id);
+          }
+        }
+      }
+      const added: Array<{ item: WatchEventItem; index: number }> = [];
+      prev.items.forEach((item, index) => {
+        if (!currentIds.has(item.id) && !kept.some((k) => k.item.id === item.id)) {
+          added.push({ item, index });
+          const timer = setTimeout(() => {
+            eventExitTimersRef.current.delete(item.id);
+            setExitingEvents((list) => list.filter((x) => x.item.id !== item.id));
+          }, 175);
+          eventExitTimersRef.current.set(item.id, timer);
+        }
+      });
+      if (added.length === 0) return kept.length === cur.length ? cur : kept;
+      return [...kept, ...added];
+    });
+  }, [queueScopeSig, visibleEvents]);
+
+  const renderedDecisions = useMemo(() => {
+    if (exitingDecisions.length === 0) {
+      return visibleDecisions.map((item) => ({ item, exiting: false }));
+    }
+    const list = visibleDecisions.map((item) => ({ item, exiting: false }));
+    const sortedExiting = [...exitingDecisions].sort((a, b) => a.index - b.index);
+    for (const entry of sortedExiting) {
+      const pos = Math.max(0, Math.min(list.length, entry.index));
+      list.splice(pos, 0, { item: entry.item, exiting: true });
+    }
+    return list;
+  }, [exitingDecisions, visibleDecisions]);
+
+  const renderedEvents = useMemo(() => {
+    if (exitingEvents.length === 0) {
+      return visibleEvents.map((item) => ({ item, exiting: false }));
+    }
+    const list = visibleEvents.map((item) => ({ item, exiting: false }));
+    const sortedExiting = [...exitingEvents].sort((a, b) => a.index - b.index);
+    for (const entry of sortedExiting) {
+      const pos = Math.max(0, Math.min(list.length, entry.index));
+      list.splice(pos, 0, { item: entry.item, exiting: true });
+    }
+    return list;
+  }, [exitingEvents, visibleEvents]);
 
   useEffect(() => {
     if (hostFilter !== "all" && monitoredHosts.length > 0 && !monitoredHosts.some((h) => h.serverId === hostFilter)) {
@@ -979,7 +1190,8 @@ export function WatchQueuePanel({
                   testID="pw-queue-status-filter"
                   accessibilityRole="button"
                   accessibilityLabel="筛选状态"
-                  onPress={() => setOpenDropdown((prev) => (prev === "status" ? null : "status"))}
+                  aria-expanded={isOpen}
+                  onPress={() => toggleDropdown("status")}
                   style={[
                     styles.dropdownBtn,
                     NO_OUTLINE_WEB,
@@ -995,11 +1207,16 @@ export function WatchQueuePanel({
                 >
                   {activeCount > 0 ? `${activeTab.label} ${activeCount}` : activeTab.label}
                 </Text>
-                <Icon
-                  name={isOpen ? "ChevronUp" : "ChevronDown"}
-                  size={12}
-                  color={theme.colors.foregroundMuted}
-                />
+                <View
+                  testID={isOpen ? "pw-chevron-open" : "pw-chevron-closed"}
+                  style={styles.dropdownChevron}
+                >
+                  <Icon
+                    name="ChevronDown"
+                    size={12}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
               </Pressable>
             );
           })()}
@@ -1019,7 +1236,8 @@ export function WatchQueuePanel({
                       testID="pw-queue-host-filter"
                       accessibilityRole="button"
                       accessibilityLabel="筛选主机"
-                      onPress={() => setOpenDropdown((prev) => (prev === "host" ? null : "host"))}
+                      aria-expanded={isOpen}
+                      onPress={() => toggleDropdown("host")}
                       style={[
                         styles.dropdownBtn,
                         styles.hostDropdownBtn,
@@ -1036,11 +1254,16 @@ export function WatchQueuePanel({
                     >
                       {hostBtnLabel}
                     </Text>
-                    <Icon
-                      name={isOpen ? "ChevronUp" : "ChevronDown"}
-                      size={12}
-                      color={theme.colors.foregroundMuted}
-                    />
+                    <View
+                      testID={isOpen ? "pw-chevron-open" : "pw-chevron-closed"}
+                      style={styles.dropdownChevron}
+                    >
+                      <Icon
+                        name="ChevronDown"
+                        size={12}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </View>
                   </Pressable>
                 );
               })()
@@ -1050,15 +1273,20 @@ export function WatchQueuePanel({
         {!dockMode && webTopTabsActive ? toolbarActionsEl : null}
       </View>
 
-      {openDropdown ? (
-        <View style={[styles.dropdownOverlay, { top: dropdownTop }]}>
+      {openDropdown || closingDropdown ? (() => {
+        const activeMenu = openDropdown ?? closingDropdown;
+        const isClosing = !openDropdown && Boolean(closingDropdown);
+        return (
+        <View style={[styles.dropdownOverlay, { top: dropdownTop }]} pointerEvents={isClosing ? "none" : undefined}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭下拉菜单"
-            onPress={() => setOpenDropdown(null)}
+            onPress={() => closeDropdownSmooth()}
             style={styles.dropdownBackdrop}
           />
           <View
+            testID="pw-queue-dropdown-menu"
+            {...(Platform.OS === "web" && isClosing ? ({ "data-pw-closing": "1" } as Record<string, unknown>) : {})}
             style={[
               styles.dropdownMenu,
               {
@@ -1068,7 +1296,7 @@ export function WatchQueuePanel({
               },
             ]}
           >
-            {openDropdown === "status"
+            {activeMenu === "status"
               ? EVENT_FILTER_TABS.map((tab, idx) => {
                   const active = filter === tab.key;
                   const raw = countWatchEventsForFilter(hostScopedEvents, tab.key);
@@ -1090,10 +1318,11 @@ export function WatchQueuePanel({
                       accessibilityRole="button"
                       onPress={() => {
                         setFilter(tab.key);
-                        setOpenDropdown(null);
+                        closeDropdownSmooth();
                       }}
                       style={[
                         styles.dropdownItem,
+                        NO_OUTLINE_WEB,
                         idx > 0 ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : null,
                         { backgroundColor: active ? theme.colors.surface2 : "transparent" },
                       ]}
@@ -1141,10 +1370,11 @@ export function WatchQueuePanel({
                       accessibilityRole="button"
                       onPress={() => {
                         setHostFilter("all");
-                        setOpenDropdown(null);
+                        closeDropdownSmooth();
                       }}
                       style={[
                         styles.dropdownItem,
+                        NO_OUTLINE_WEB,
                         { backgroundColor: hostFilter === "all" ? theme.colors.surface2 : "transparent" },
                       ]}
                     >
@@ -1187,10 +1417,11 @@ export function WatchQueuePanel({
                           accessibilityRole="button"
                           onPress={() => {
                             setHostFilter(h.serverId);
-                            setOpenDropdown(null);
+                            closeDropdownSmooth();
                           }}
                           style={[
                             styles.dropdownItem,
+                            NO_OUTLINE_WEB,
                             {
                               borderTopWidth: 1,
                               borderTopColor: theme.colors.border,
@@ -1237,7 +1468,8 @@ export function WatchQueuePanel({
                 )}
           </View>
         </View>
-      ) : null}
+        );
+      })() : null}
 
       {loadError && state ? (
         <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
@@ -1296,7 +1528,7 @@ export function WatchQueuePanel({
               </Text>
             </Pressable>
           </View>
-        ) : filteredEvents.length === 0 && visibleDecisions.length === 0 ? (
+        ) : renderedEvents.length === 0 && renderedDecisions.length === 0 ? (
           <View style={styles.emptyState}>
             <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
@@ -1308,7 +1540,7 @@ export function WatchQueuePanel({
           </View>
         ) : (
           <>
-            {visibleDecisions.length > 0 ? (
+            {renderedDecisions.length > 0 ? (
               <View
                 testID="pw-decision-section"
                 style={[
@@ -1341,7 +1573,7 @@ export function WatchQueuePanel({
                     },
                   ]}
                 >
-                  {visibleDecisions.map((decision) => (
+                  {renderedDecisions.map(({ item: decision, exiting }) => (
                     <WatchDecisionCard
                       key={decision.id}
                       decision={decision}
@@ -1353,6 +1585,7 @@ export function WatchQueuePanel({
                       }
                       theme={theme}
                       compact={layout.compact}
+                      exiting={exiting}
                       onAnswer={handleAnswerDecision}
                       onDismiss={handleDismissDecision}
                       onLocateSource={handleLocateDecisionSource}
@@ -1361,8 +1594,9 @@ export function WatchQueuePanel({
                 </View>
               </View>
             ) : null}
-            {visibleEvents.map((event) => {
-              const replyOpen = inlineReplyEventId === event.id;
+            {renderedEvents.map(({ item: event, exiting }) => {
+              const replyOpen = !exiting && inlineReplyEventId === event.id;
+              const replyMounted = !exiting && inlineMountedEventId === event.id;
               return (
                 <View key={event.id}>
                   <EventCard
@@ -1375,6 +1609,7 @@ export function WatchQueuePanel({
                     canOpenAgent={canOpenAgent}
                     resolvingDecision={resolvingMap[event.id] ?? null}
                     dismissing={Boolean(dismissingMap[event.id])}
+                    exiting={exiting}
                     actionError={cardErrors[event.id] ?? null}
                     onAnswerQuestion={handleAnswerQuestion}
                     onResolvePermission={handleResolvePermissionSync}
@@ -1384,9 +1619,18 @@ export function WatchQueuePanel({
                     onOpenAgent={canOpenAgent ? handleOpenAgent : undefined}
                   />
 
-                {replyOpen ? (
+                {replyMounted ? (
+                  <View
+                    testID="pw-inline-reply-panel"
+                    {...(Platform.OS === "web"
+                      ? ({ "data-open": replyOpen && inlinePanelOpen ? "1" : "0" } as Record<string, unknown>)
+                      : {})}
+                    style={styles.inlinePanelOuter}
+                  >
+                  <View testID="pw-inline-reply-panel-inner" style={styles.inlinePanelInner}>
                   <View
                     ref={inlineBoxRef as never}
+                    testID="pw-inline-reply-box"
                     style={[
                       styles.inlineReplyBox,
                       {
@@ -1407,6 +1651,7 @@ export function WatchQueuePanel({
                       textAlignVertical="top"
                       style={[
                         styles.inlineInput,
+                        NO_OUTLINE_WEB,
                         {
                           color: theme.colors.foreground,
                           backgroundColor: theme.colors.surface0,
@@ -1462,7 +1707,7 @@ export function WatchQueuePanel({
                     ) : null}
 
                     <View style={styles.inlineFooter}>
-                      <View style={styles.inlineBehaviors}>
+                      <View testID="pw-inline-reply-behaviors" style={styles.inlineBehaviors}>
                         {Platform.OS === "web" ? (
                           <IconTooltipButton
                             theme={theme}
@@ -1486,6 +1731,7 @@ export function WatchQueuePanel({
                               onPress={() => setInlineBehavior(b)}
                               style={[
                                 styles.behaviorChip,
+                                NO_OUTLINE_WEB,
                                 {
                                   backgroundColor: active
                                     ? theme.colors.surface2
@@ -1503,8 +1749,10 @@ export function WatchQueuePanel({
                                     color: active
                                       ? theme.colors.foreground
                                       : theme.colors.foregroundMuted,
+                                    fontWeight: active ? "600" : "500",
                                   },
                                 ]}
+                                numberOfLines={1}
                               >
                                 {b === "steer" ? "插话" : "打断"}
                               </Text>
@@ -1513,7 +1761,7 @@ export function WatchQueuePanel({
                         })}
                       </View>
 
-                      <View style={styles.inlineBtns}>
+                      <View testID="pw-inline-reply-actions" style={styles.inlineBtns}>
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => {
@@ -1527,10 +1775,14 @@ export function WatchQueuePanel({
                           }}
                           style={[
                             styles.inlineBtn,
-                            { borderColor: theme.colors.border },
+                            NO_OUTLINE_WEB,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
                           ]}
                         >
-                          <Text style={[styles.inlineBtnText, { color: theme.colors.foregroundMuted }]}>
+                          <Text style={[styles.inlineBtnText, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                             取消
                           </Text>
                         </Pressable>
@@ -1545,6 +1797,7 @@ export function WatchQueuePanel({
                           }}
                           style={[
                             styles.inlineBtn,
+                            NO_OUTLINE_WEB,
                             {
                               backgroundColor:
                                 inlineDraft.trim() || inlineAttachments.length > 0
@@ -1565,7 +1818,15 @@ export function WatchQueuePanel({
                           {replyMutation.isPending ? (
                             <ActivityIndicator size="small" color={theme.colors.accentForeground} />
                           ) : (
-                            <Icon name="Send" size={12} color={theme.colors.accentForeground} />
+                            <Icon
+                              name="Send"
+                              size={12}
+                              color={
+                                inlineDraft.trim() || inlineAttachments.length > 0
+                                  ? theme.colors.accentForeground
+                                  : theme.colors.foregroundMuted
+                              }
+                            />
                           )}
                           <Text
                             style={[
@@ -1577,12 +1838,15 @@ export function WatchQueuePanel({
                                     : theme.colors.foregroundMuted,
                               },
                             ]}
+                            numberOfLines={1}
                           >
                             发送
                           </Text>
                         </Pressable>
                       </View>
                     </View>
+                  </View>
+                  </View>
                   </View>
                 ) : null}
               </View>
@@ -1911,6 +2175,8 @@ const styles = StyleSheet.create({
   },
   viewTab: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -2002,6 +2268,16 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 14,
   },
+  inlinePanelOuter: {
+    width: "100%",
+    minWidth: 0,
+  },
+  inlinePanelInner: {
+    overflow: "hidden",
+    minHeight: 0,
+    minWidth: 0,
+    width: "100%",
+  },
   inlineReplyBox: {
     paddingHorizontal: 14,
     paddingVertical: 10,
@@ -2050,41 +2326,48 @@ const styles = StyleSheet.create({
     padding: 2,
   },
   inlineFooter: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
+    flexDirection: "column",
+    gap: 7,
     width: "100%",
+    minWidth: 0,
   },
   inlineBehaviors: {
     flexDirection: "row",
     alignItems: "center",
+    width: "100%",
+    minWidth: 0,
     gap: 6,
   },
   behaviorChip: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
+    height: 28,
     borderWidth: 1,
     paddingHorizontal: 8,
-    paddingVertical: 5,
+    alignItems: "center",
+    justifyContent: "center",
   },
   behaviorText: {
     fontSize: 11.5,
   },
   inlineBtns: {
-    flex: 1,
-    minWidth: 160,
+    width: "100%",
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 6,
   },
   inlineBtn: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 5,
     borderWidth: 1,
-    height: 32,
+    height: 30,
     paddingHorizontal: 12,
   },
   inlineBtnText: {
@@ -2129,6 +2412,8 @@ const styles = StyleSheet.create({
   },
   modalBtn: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -2151,6 +2436,7 @@ const styles = StyleSheet.create({
   },
   dropdownBtn: {
     flex: 1,
+    flexBasis: 0,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
@@ -2160,8 +2446,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     borderWidth: 1,
   },
+  dropdownChevron: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   hostDropdownBtn: {
     flex: 1,
+    flexBasis: 0,
     minWidth: 0,
   },
   dropdownBtnText: {

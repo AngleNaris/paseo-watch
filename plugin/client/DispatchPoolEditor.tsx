@@ -795,11 +795,16 @@ export function DispatchPoolEditor({
                             >
                               {statusLabel}
                             </Text>
-                            <Icon
-                              name={isExpanded ? "ChevronUp" : "ChevronDown"}
-                              size={14}
-                              color={theme.colors.foregroundMuted}
-                            />
+                            <View
+                              testID={isExpanded ? "pw-chevron-open" : "pw-chevron-closed"}
+                              style={styles.chevronWrap}
+                            >
+                              <Icon
+                                name="ChevronDown"
+                                size={14}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            </View>
                           </Pressable>
                         </View>
 
@@ -1382,10 +1387,14 @@ const styles = StyleSheet.create({
   actionFooter: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "flex-end",
+    width: "100%",
+    minWidth: 0,
     gap: 8,
   },
   secondaryBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     borderWidth: 1,
     minHeight: 34,
     paddingHorizontal: 12,
@@ -1394,13 +1403,16 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   primaryBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
     borderWidth: 1,
     minHeight: 34,
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 6,
   },
   btnText: {
