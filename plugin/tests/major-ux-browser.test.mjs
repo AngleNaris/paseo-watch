@@ -1645,7 +1645,7 @@ test(
     // Hover collapsible forward card -> verify Tier 2 quote button revealed & capture 3x VER-1b crop (P0-5, P1-2)
     const fwdCard = page.locator('[data-testid="paseo-watch-forward-card"]').first();
     await fwdCard.hover();
-    await page.waitForTimeout(180);
+    await page.waitForTimeout(230);
     const fwdHover = await page.evaluate(() => {
       const c = document.querySelector('[data-testid="paseo-watch-forward-card"]');
       const acts = c.querySelector('[data-testid="pw-card-quote-actions"]');
@@ -1662,7 +1662,7 @@ test(
     // Hover decision card -> 0px shift, actions fade in, time fades out; hover collapsed option -> shows "拍板" (P1-2, P2-1)
     const firstCard = page.locator('[data-testid="pw-decision-card"]').first();
     await firstCard.hover();
-    await page.waitForTimeout(180);
+    await page.waitForTimeout(230);
     const hoverCheck = await page.evaluate(() => {
       const card = document.querySelector('[data-testid="pw-decision-card"]');
       const actions = card.querySelector('[data-testid="pw-decision-actions"]');
@@ -1814,7 +1814,7 @@ test(
     // 3. Test F2: P0-1 hover quote placement & exclusion, P1-7 selection bubble contrast & scroll hide, P2-2 unified virtualized fallback, P1-3 quote bar fixes
     // Hover WatchQuotedReplyCard -> #paseo-watch-hover-quote-btn must NOT appear; inline pw-quoted-reply-quote-btn appears without overlapping jump cue!
     await page.locator('[data-message-id="msg-quoted-live"]').hover();
-    await page.waitForTimeout(160);
+    await page.waitForTimeout(230);
     const quotedCardHover = await page.evaluate(() => {
       const floating = document.getElementById("paseo-watch-hover-quote-btn");
       const floatingVis = Boolean(floating && getComputedStyle(floating).display !== "none");
@@ -2267,7 +2267,7 @@ test(
 
     // Project Focused View reuses Paseo native composer & attachments (ZERO second input box!)
     await page.locator('#paseo-watch-project-thread [data-message-id="msg-bot-1"]').hover();
-    await page.waitForTimeout(160);
+    await page.waitForTimeout(230);
     await captureCrop("项目视图行内引用按钮(pw-pt-row-quote-btn)", '#paseo-watch-project-thread [data-message-id="msg-bot-1"] [data-testid="pw-pt-row-quote-btn"]');
     const ptHoverCheck = await page.evaluate(() => {
       const floating = document.getElementById("paseo-watch-hover-quote-btn");
@@ -2600,7 +2600,7 @@ test(
 
     // Hover RN row -> reveals inline quote button
     await page.locator('#rn-thread-box [data-testid="pw-rn-pt-row"]').first().hover();
-    await page.waitForTimeout(160);
+    await page.waitForTimeout(230);
     assert.equal(
       await page.evaluate(() => getComputedStyle(document.querySelector('#rn-thread-box [data-testid="pw-rn-pt-row-actions"]')).opacity),
       "1",
@@ -6109,6 +6109,365 @@ test(
     assert.equal(topMenuKbd, 1, "Topbar project menu ArrowDown must highlight 1 item");
     await page.keyboard.press("Escape");
     await page.waitForSelector('#paseo-watch-project-dropdown', { state: "detached" });
+
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
+    await ctx.close();
+  },
+);
+
+test(
+  "real-Chromium mid-frame animation interpolation: quote selection/hover/pills/remove-ghost/jump-glow, dropdown unfurl/retract, and decision expand/check/collapse",
+  { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120_000 },
+  async (t) => {
+    let browserServer;
+    let browser;
+    let server;
+    let browserProfile = "";
+    const ports = [];
+    const ownedPids = new Set();
+    const captureTree = async () => {
+      const rootPid = browserServer?.process()?.pid;
+      if (!rootPid) return;
+      ownedPids.add(rootPid);
+      const ps = await processTree();
+      for (let old = -1; old !== ownedPids.size; ) {
+        old = ownedPids.size;
+        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+      }
+    };
+    t.after(async () => {
+      const cleanupErrors = [];
+      const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+      await clean(captureTree);
+      await clean(() => browser?.close());
+      await clean(() => browserServer?.close());
+      await clean(async () => {
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        }
+      });
+      for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
+      await clean(async () =>
+        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
+      );
+      assert.deepEqual(cleanupErrors, []);
+    });
+
+    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+    browserProfile = browserServer
+      .process()
+      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+    browser = await chromium.connect(browserServer.wsEndpoint());
+    await captureTree();
+
+    const wideBundle = await bundleMajorUxApp();
+    server = createServer((req, res) => {
+      if (req.url === "/bundle.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(wideBundle);
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(HTML_SHELL);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const httpPort = server.address().port;
+    ports.push(httpPort);
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await ctx.newPage();
+    const pageErrors = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+    page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    await page.goto(`http://127.0.0.1:${httpPort}/h/local/workspace/bot`);
+    await page.waitForSelector('[data-testid="pw-decision-card"]');
+    await page.waitForSelector('[data-testid="agent-chat-scroll"]');
+    await page.waitForTimeout(260);
+
+    // Helper injected into page: samples real rAF frames across [0..durationMs] while triggerFn runs.
+    const installSampler = async () => {
+      await page.evaluate(() => {
+        window.__sampleFrames = (selector, durationMs, triggerFn) =>
+          new Promise((resolve) => {
+            const frames = [];
+            const start = performance.now();
+            if (typeof triggerFn === "function") triggerFn();
+            const tick = () => {
+              const now = performance.now() - start;
+              const el = typeof selector === "function" ? selector() : document.querySelector(selector);
+              if (el) {
+                const cs = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                frames.push({
+                  t: Math.round(now),
+                  display: cs.display,
+                  opacity: Number(cs.opacity),
+                  transform: cs.transform,
+                  height: Math.round(r.height * 10) / 10,
+                  width: Math.round(r.width * 10) / 10,
+                  bg: cs.backgroundColor,
+                  animName: cs.animationName,
+                  state: el.getAttribute("data-pw-state") || "",
+                });
+              } else {
+                frames.push({ t: Math.round(now), missing: true });
+              }
+              if (now < durationMs) {
+                requestAnimationFrame(tick);
+              } else {
+                resolve(frames);
+              }
+            };
+            requestAnimationFrame(tick);
+          });
+      });
+    };
+    await installSampler();
+
+    const hasMidOpacity = (frames) =>
+      frames.filter((f) => !f.missing && f.display !== "none" && f.opacity > 0.02 && f.opacity < 0.98).length;
+    const hasNonIdentityTransform = (frames) =>
+      frames.filter(
+        (f) =>
+          !f.missing &&
+          f.display !== "none" &&
+          f.transform &&
+          f.transform !== "none" &&
+          f.transform !== "matrix(1, 0, 0, 1, 0, 0)",
+      ).length;
+
+    // 1. Selection [引用] float bubble: real mid-frame enter interpolation (opacity + transform)
+    await page.evaluate(() => {
+      const s = document.querySelector('[data-testid="agent-chat-scroll"]');
+      if (s) s.scrollTop = 520;
+    });
+    await page.waitForTimeout(40);
+    const selEnterFrames = await page.evaluate(() =>
+      window.__sampleFrames("#paseo-watch-selection-quote-btn", 280, () => {
+        const p = document.querySelector('[data-message-id="msg-bot-1"] p');
+        const text = p.firstChild.textContent;
+        const idx = text.indexOf("第二阶段按方案 B 落地");
+        const r = document.createRange();
+        r.setStart(p.firstChild, idx);
+        r.setEnd(p.firstChild, idx + "第二阶段按方案 B 落地".length);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event("selectionchange"));
+      }),
+    );
+    assert.ok(hasMidOpacity(selEnterFrames) >= 2, `Selection quote enter must interpolate opacity across frames: ${JSON.stringify(selEnterFrames.slice(0, 14))}`);
+    assert.ok(hasNonIdentityTransform(selEnterFrames) >= 2, `Selection quote enter must interpolate transform across frames`);
+    assert.equal(selEnterFrames.at(-1)?.opacity, 1, "Selection quote must settle at opacity 1");
+
+    // 2. Click [引用] -> selection bubble smoothly fades out AND Plan 2A native quote pill smoothly enters!
+    const clickQuoteFrames = await page.evaluate(() =>
+      new Promise((resolve) => {
+        const selExit = [];
+        const pillEnter = [];
+        const start = performance.now();
+        document.getElementById("paseo-watch-selection-quote-btn")?.click();
+        const tick = () => {
+          const t = Math.round(performance.now() - start);
+          const selEl = document.getElementById("paseo-watch-selection-quote-btn");
+          if (selEl) {
+            const cs = getComputedStyle(selEl);
+            selExit.push({ t, display: cs.display, opacity: Number(cs.opacity), transform: cs.transform, state: selEl.getAttribute("data-pw-state") || "" });
+          }
+          const pillWrap = document.querySelector(".paseo-att-wrap") || document.querySelector('[data-testid="composer-plugin-resource-attachment-pill"]');
+          if (pillWrap) {
+            const cs = getComputedStyle(pillWrap);
+            const r = pillWrap.getBoundingClientRect();
+            pillEnter.push({ t, display: cs.display, opacity: Number(cs.opacity), transform: cs.transform, height: Math.round(r.height * 10) / 10 });
+          }
+          if (t < 290) requestAnimationFrame(tick);
+          else resolve({ selExit, pillEnter });
+        };
+        requestAnimationFrame(tick);
+      }),
+    );
+    assert.ok(hasMidOpacity(clickQuoteFrames.selExit) >= 2, `Selection quote exit must fade smoothly instead of snapping: ${JSON.stringify(clickQuoteFrames.selExit.slice(0, 12))}`);
+    assert.equal(clickQuoteFrames.selExit.at(-1)?.display, "none", "Selection quote must hide after exit");
+    assert.ok(hasMidOpacity(clickQuoteFrames.pillEnter) >= 2, `Plan 2A quote pill must interpolate opacity on add: ${JSON.stringify(clickQuoteFrames.pillEnter.slice(0, 12))}`);
+    assert.ok(hasNonIdentityTransform(clickQuoteFrames.pillEnter) >= 2, `Plan 2A quote pill must interpolate transform on add`);
+    assert.equal(clickQuoteFrames.pillEnter.at(-1)?.opacity, 1, "Plan 2A quote pill must settle at opacity 1");
+
+    // 3. Hover native message row -> #paseo-watch-hover-quote-btn interpolates smoothly on enter, then adds 2nd pill & fades out
+    const hoverRowBox = await page.locator('[data-message-id="msg-bot-2"]').boundingBox();
+    const hoverSamplePromise = page.evaluate(() => window.__sampleFrames("#paseo-watch-hover-quote-btn", 260));
+    await page.mouse.move(hoverRowBox.x + 40, hoverRowBox.y + 12);
+    const hoverEnterFrames = await hoverSamplePromise;
+    assert.ok(hasMidOpacity(hoverEnterFrames) >= 2, `Hover quote button must interpolate opacity on enter: ${JSON.stringify(hoverEnterFrames.slice(0, 12))}`);
+    assert.ok(hasNonIdentityTransform(hoverEnterFrames) >= 2, `Hover quote button must interpolate transform on enter`);
+    await page.locator("#paseo-watch-hover-quote-btn").click();
+    await page.waitForTimeout(260);
+    const pillCountAfterSecond = await page.locator('[data-testid="composer-plugin-resource-attachment-pill"]').count();
+    assert.equal(pillCountAfterSecond, 2, "Second quote pill must be attached");
+
+    // 4. Remove 1st quote pill (×) -> inert exit ghost smoothly fades out AND 2nd pill FLIP-slides smoothly!
+    const removeFirstFrames = await page.evaluate(() =>
+      new Promise((resolve) => {
+        const ghostFrames = [];
+        const survivorFrames = [];
+        const start = performance.now();
+        const closeBtn = document.querySelectorAll('[data-testid="composer-attachment-remove"]')[0];
+        closeBtn?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        closeBtn?.click();
+        const tick = () => {
+          const t = Math.round(performance.now() - start);
+          const ghost = document.querySelector('[data-testid="pw-quote-pill-exit-ghost"]');
+          if (ghost) {
+            const cs = getComputedStyle(ghost);
+            ghostFrames.push({ t, display: cs.display, opacity: Number(cs.opacity), transform: cs.transform });
+          }
+          const survivor = document.querySelector(".paseo-att-wrap");
+          if (survivor) {
+            const cs = getComputedStyle(survivor);
+            survivorFrames.push({ t, display: cs.display, opacity: Number(cs.opacity), transform: cs.transform });
+          }
+          if (t < 290) requestAnimationFrame(tick);
+          else resolve({ ghostFrames, survivorFrames, ghostsLeft: document.querySelectorAll('[data-testid="pw-quote-pill-exit-ghost"]').length });
+        };
+        requestAnimationFrame(tick);
+      }),
+    );
+    assert.ok(hasMidOpacity(removeFirstFrames.ghostFrames) >= 2, `Removing quote pill must spawn smoothly fading exit ghost: ${JSON.stringify(removeFirstFrames.ghostFrames.slice(0, 12))}`);
+    assert.ok(hasNonIdentityTransform(removeFirstFrames.survivorFrames) >= 2, `Surviving quote pill must FLIP-slide into vacated slot: ${JSON.stringify(removeFirstFrames.survivorFrames.slice(0, 12))}`);
+    assert.equal(removeFirstFrames.ghostsLeft, 0, "Exit ghost must clean itself up after finish");
+
+    // Remove last pill -> composer root smoothly collapses height & exit ghost cleans up
+    const removeLastFrames = await page.evaluate(() =>
+      new Promise((resolve) => {
+        const rootHeights = [];
+        const ghostFrames = [];
+        const start = performance.now();
+        const closeBtn = document.querySelector('[data-testid="composer-attachment-remove"]');
+        closeBtn?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        closeBtn?.click();
+        const tick = () => {
+          const t = Math.round(performance.now() - start);
+          const root = document.querySelector('[data-testid="message-input-root"]');
+          if (root) rootHeights.push({ t, height: Math.round(root.getBoundingClientRect().height * 10) / 10 });
+          const ghost = document.querySelector('[data-testid="pw-quote-pill-exit-ghost"]');
+          if (ghost) {
+            const cs = getComputedStyle(ghost);
+            ghostFrames.push({ t, display: cs.display, opacity: Number(cs.opacity), transform: cs.transform });
+          }
+          if (t < 290) requestAnimationFrame(tick);
+          else resolve({ rootHeights, ghostFrames, ghostsLeft: document.querySelectorAll('[data-testid="pw-quote-pill-exit-ghost"]').length });
+        };
+        requestAnimationFrame(tick);
+      }),
+    );
+    assert.ok(hasMidOpacity(removeLastFrames.ghostFrames) >= 2, "Removing last quote pill must animate exit ghost smoothly");
+    const lastPillHeights = removeLastFrames.rootHeights.map((x) => x.height);
+    const maxRootH = Math.max(...lastPillHeights);
+    const minRootH = Math.min(...lastPillHeights);
+    const midRootH = lastPillHeights.filter((h) => h > minRootH + 2 && h < maxRootH - 2);
+    assert.ok(midRootH.length >= 2, `Removing last quote pill must smoothly interpolate composer height (${minRootH}..${maxRootH}): ${JSON.stringify(lastPillHeights.slice(0, 12))}`);
+    assert.equal(removeLastFrames.ghostsLeft, 0, "Last exit ghost must clean up completely");
+
+    // 5. Quoted reply jump-back glow -> target row runs smooth pwWebMsgLocateGlow with zero outline/box-shadow
+    const jumpGlow = await page.evaluate(() =>
+      new Promise((resolve) => {
+        const samples = [];
+        const start = performance.now();
+        document.querySelector('[data-message-id="msg-quoted-live"] [data-testid="pw-quote-jump-box"]')?.click();
+        const tick = () => {
+          const t = Math.round(performance.now() - start);
+          const target = document.querySelector('[data-message-id="msg-bot-1"]');
+          if (target) {
+            const cs = getComputedStyle(target);
+            samples.push({ t, flash: target.getAttribute("data-pw-msg-flash"), animName: cs.animationName, bg: cs.backgroundColor, outline: cs.outlineStyle, shadow: cs.boxShadow });
+          }
+          if (t < 320) requestAnimationFrame(tick);
+          else resolve(samples);
+        };
+        requestAnimationFrame(tick);
+      }),
+    );
+    const nonTransparentGlow = jumpGlow.filter((s) => s.flash === "1" && s.bg && s.bg !== "rgba(0, 0, 0, 0)" && s.bg !== "transparent");
+    assert.ok(nonTransparentGlow.length >= 3, `Jump-back target row must play smooth accent highlight glow: ${JSON.stringify(jumpGlow.slice(0, 10))}`);
+    assert.match(nonTransparentGlow[0].animName, /MsgLocateGlow/, "Jump-back glow must use MsgLocateGlow keyframe");
+    assert.equal(nonTransparentGlow[0].outline, "none");
+    assert.equal(nonTransparentGlow[0].shadow, "none");
+
+    // 6. Queue "全部主机" dropdown open & close mid-frame unfurl + topbar project dropdown unfurl
+    const hostDropdownOpenFrames = await page.evaluate(() =>
+      window.__sampleFrames('[data-testid="pw-queue-dropdown-menu"]', 250, () => {
+        document.querySelector('[data-testid="pw-queue-host-filter"]')?.click();
+      }),
+    );
+    assert.ok(hasMidOpacity(hostDropdownOpenFrames) >= 2, `Host dropdown open must interpolate opacity across frames: ${JSON.stringify(hostDropdownOpenFrames.slice(0, 12))}`);
+    assert.ok(hasNonIdentityTransform(hostDropdownOpenFrames) >= 2, `Host dropdown open must unfurl scaleY across frames`);
+
+    const hostDropdownCloseFrames = await page.evaluate(() =>
+      window.__sampleFrames('[data-testid="pw-queue-dropdown-menu-closing"]', 230, () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      }),
+    );
+    assert.ok(hasMidOpacity(hostDropdownCloseFrames) >= 2, `Host dropdown close must retract smoothly: ${JSON.stringify(hostDropdownCloseFrames.slice(0, 12))}`);
+    assert.equal(hostDropdownCloseFrames.at(-1)?.missing, true, "Host dropdown must unmount after retract");
+
+    const topDropdownOpenFrames = await page.evaluate(() =>
+      window.__sampleFrames("#paseo-watch-project-dropdown", 250, () => {
+        document.querySelector('[data-testid="paseo-watch-project-filter"]')?.click();
+      }),
+    );
+    assert.ok(hasMidOpacity(topDropdownOpenFrames) >= 2, `Topbar project dropdown open must interpolate opacity: ${JSON.stringify(topDropdownOpenFrames.slice(0, 12))}`);
+    assert.ok(hasNonIdentityTransform(topDropdownOpenFrames) >= 2, `Topbar project dropdown open must unfurl scaleY`);
+    const topDropdownCloseFrames = await page.evaluate(() =>
+      window.__sampleFrames("#paseo-watch-project-dropdown", 230, () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      }),
+    );
+    assert.ok(hasMidOpacity(topDropdownCloseFrames) >= 2, "Topbar project dropdown close must retract smoothly");
+    assert.equal(topDropdownCloseFrames.at(-1)?.missing, true, "Topbar project dropdown must detach after retract");
+
+    // 7. Decision card expand ("输入回复") -> REAL mid-frame exact height interpolation, option check glide, & collapse ("收起")!
+    const decisionExpandFrames = await page.evaluate(() =>
+      window.__sampleFrames('[data-testid="pw-decision-reply-panel"]', 270, () => {
+        document.querySelector('[data-testid="pw-decision-card"] [data-testid="pw-decision-expand-reply"]')?.click();
+      }),
+    );
+    const expHeights = decisionExpandFrames.filter((f) => !f.missing).map((f) => f.height);
+    const finalExpH = expHeights.at(-1) || 0;
+    const midExpH = expHeights.filter((h) => h > 2 && h < finalExpH - 4);
+    assert.ok(finalExpH >= 80, `Decision reply panel must settle at real height >= 80px (got ${finalExpH})`);
+    assert.ok(midExpH.length >= 2, `Decision reply panel expand must smoothly interpolate real height across frames (final=${finalExpH}): ${JSON.stringify(expHeights.slice(0, 14))}`);
+    assert.ok(hasMidOpacity(decisionExpandFrames) >= 2, "Decision reply panel expand must interpolate opacity across frames");
+
+    // Check option -> checkmark slot smoothly glides width 0 -> 14px AND "已选" cue animates cleanly
+    const checkGlideFrames = await page.evaluate(() =>
+      window.__sampleFrames(
+        () => document.querySelector('[data-testid="pw-decision-card"] [data-testid^="pw-decision-option-"] [data-testid^="pw-check-slot-"]'),
+        250,
+        () => {
+          document.querySelector('[data-testid="pw-decision-card"] [data-testid^="pw-decision-option-"]')?.click();
+        },
+      ),
+    );
+    const checkWidths = checkGlideFrames.filter((f) => !f.missing).map((f) => f.width);
+    const midCheckW = checkWidths.filter((w) => w > 0.5 && w < 13.5);
+    assert.ok(midCheckW.length >= 2, `Decision option check slot must smoothly glide width 0->14px: ${JSON.stringify(checkWidths.slice(0, 14))}`);
+    assert.ok((checkWidths.at(-1) || 0) >= 13.5, `Check slot must settle at ~14px (got ${checkWidths.at(-1)})`);
+    const hasSelectedCue = await page.locator('[data-testid="pw-decision-cue-badge"]', { hasText: "已选" }).count();
+    assert.ok(hasSelectedCue >= 1, "Checked decision option must render animated 已选 cue");
+
+    // Collapse ("收起") -> smooth exact-height collapse before unmounting
+    const decisionCollapseFrames = await page.evaluate(() =>
+      window.__sampleFrames('[data-testid="pw-decision-reply-panel-closing"]', 240, () => {
+        document.querySelector('[data-testid="pw-decision-card"] [data-testid="pw-decision-collapse-reply"]')?.click();
+      }),
+    );
+    const colHeights = decisionCollapseFrames.filter((f) => !f.missing).map((f) => f.height);
+    const startColH = Math.max(0, ...colHeights);
+    const midColH = colHeights.filter((h) => h > 2 && h < startColH - 4);
+    assert.ok(midColH.length >= 2, `Decision reply panel collapse must interpolate real height down (start=${startColH}): ${JSON.stringify(colHeights.slice(0, 14))}`);
+    assert.equal(decisionCollapseFrames.at(-1)?.missing, true, "Collapsed reply panel must cleanly unmount");
 
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
     await ctx.close();

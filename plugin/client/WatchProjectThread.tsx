@@ -8,7 +8,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -41,6 +41,11 @@ import {
   subscribeActiveQuoteDraft,
   type WatchProjectSummary,
 } from "./watchCollabBus";
+import {
+  animateWebCollapseHeight,
+  animateWebRevealHeight,
+  prefersReducedMotion,
+} from "./watchMotion";
 import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
 import { WatchRichContent } from "./WatchMediaBlock";
 import { ensureWatchCardStyles } from "./web";
@@ -141,11 +146,15 @@ export function WatchProjectThread({
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [expandedDecisions, setExpandedDecisions] = useState<Record<string, boolean>>({});
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [closingPicker, setClosingPicker] = useState(false);
+  const pickerCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
   const [hoveredControl, setHoveredControl] = useState<string | null>(null);
   const [focusedControl, setFocusedControl] = useState<string | null>(null);
   const [closingQuoteSnippet, setClosingQuoteSnippet] = useState<string | null>(null);
   const quoteCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quoteBarRef = useRef<unknown>(null);
+  const prevQuoteVisibleRef = useRef(false);
 
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
@@ -176,8 +185,68 @@ export function WatchProjectThread({
       setPrimaryLoadingActive("watch-project-rn", false);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
       if (quoteCloseTimerRef.current) clearTimeout(quoteCloseTimerRef.current);
+      if (pickerCloseTimerRef.current) clearTimeout(pickerCloseTimerRef.current);
     };
   }, []);
+
+  const closePickerSmooth = useCallback(() => {
+    if (pickerCloseTimerRef.current) {
+      clearTimeout(pickerCloseTimerRef.current);
+      pickerCloseTimerRef.current = null;
+    }
+    setPickerOpen((prev) => {
+      if (!prev) return false;
+      if (Platform.OS === "web" && !prefersReducedMotion()) {
+        setClosingPicker(true);
+        pickerCloseTimerRef.current = setTimeout(() => {
+          pickerCloseTimerRef.current = null;
+          if (mountedRef.current) setClosingPicker(false);
+        }, 175);
+      } else {
+        setClosingPicker(false);
+      }
+      return false;
+    });
+  }, []);
+
+  const togglePicker = useCallback(() => {
+    if (pickerCloseTimerRef.current) {
+      clearTimeout(pickerCloseTimerRef.current);
+      pickerCloseTimerRef.current = null;
+    }
+    setPickerOpen((prev) => {
+      if (prev) {
+        if (Platform.OS === "web" && !prefersReducedMotion()) {
+          setClosingPicker(true);
+          pickerCloseTimerRef.current = setTimeout(() => {
+            pickerCloseTimerRef.current = null;
+            if (mountedRef.current) setClosingPicker(false);
+          }, 175);
+        } else {
+          setClosingPicker(false);
+        }
+        return false;
+      }
+      setClosingPicker(false);
+      return true;
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    const isVisible = Boolean(effectiveQuote);
+    const wasVisible = prevQuoteVisibleRef.current;
+    prevQuoteVisibleRef.current = isVisible;
+    if (Platform.OS !== "web") return;
+    if (isVisible && !wasVisible) {
+      animateWebRevealHeight(quoteBarRef.current, { duration: 210, translateY: 6 });
+    } else if (!isVisible && closingQuoteSnippet) {
+      animateWebCollapseHeight(quoteBarRef.current, {
+        duration: 185,
+        translateY: 4,
+        fadeStop: 0.45,
+      });
+    }
+  }, [closingQuoteSnippet, effectiveQuote]);
 
   useEffect(() => {
     if (propProjectKey !== undefined) {
@@ -431,7 +500,7 @@ export function WatchProjectThread({
             accessibilityRole="button"
             accessibilityLabel="切换筛选项目"
             {...bindInteractive("picker-trigger")}
-            onPress={() => setPickerOpen((prev) => !prev)}
+            onPress={togglePicker}
             style={({ pressed }) => [
               styles.projectTrigger,
               NO_OUTLINE_WEB,
@@ -591,9 +660,10 @@ export function WatchProjectThread({
         </View>
       </View>
 
-      {pickerOpen ? (
+      {pickerOpen || closingPicker ? (
         <View
-          testID="pw-rn-pt-picker-menu"
+          testID={pickerOpen ? "pw-rn-pt-picker-menu" : "pw-rn-pt-picker-menu-closing"}
+          pointerEvents={pickerOpen ? undefined : "none"}
           style={[
             styles.pickerMenu,
             {
@@ -607,7 +677,7 @@ export function WatchProjectThread({
             aria-selected={!selectedProjectKey}
             {...bindInteractive("picker-all")}
             onPress={() => {
-              setPickerOpen(false);
+              closePickerSmooth();
               handleBack();
             }}
             style={[
@@ -653,7 +723,7 @@ export function WatchProjectThread({
                 aria-selected={active}
                 {...bindInteractive(pid)}
                 onPress={() => {
-                  setPickerOpen(false);
+                  closePickerSmooth();
                   setSelectedProjectKey(p.projectKey);
                   setActiveProjectFilter(host.id, p.projectKey);
                 }}
@@ -1078,9 +1148,17 @@ export function WatchProjectThread({
                     {
                       backgroundColor: isUser ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: flashed ? theme.colors.accent : theme.colors.border,
+                      position: "relative",
                     },
                   ]}
                 >
+                  {flashed && Platform.OS === "web" ? (
+                    <View
+                      testID="pw-rn-pt-row-flashing"
+                      pointerEvents="none"
+                      style={[StyleSheet.absoluteFill, { borderWidth: 1, borderColor: "transparent" }]}
+                    />
+                  ) : null}
                   <View style={styles.msgMeta}>
                     <Text
                       style={[
@@ -1349,6 +1427,7 @@ export function WatchProjectThread({
       >
         {effectiveQuote || closingQuoteSnippet ? (
           <View
+            ref={quoteBarRef as never}
             testID={effectiveQuote ? "pw-quote-bar" : "pw-quote-bar-closing"}
             pointerEvents={effectiveQuote ? undefined : "none"}
             style={[
@@ -1359,13 +1438,19 @@ export function WatchProjectThread({
               },
             ]}
           >
-            <Icon name="Quote" size={11} color={theme.colors.accent} />
-            <Text
-              style={[styles.quotePreviewText, { color: theme.colors.foregroundMuted }]}
-              numberOfLines={1}
+            <View
+              key={effectiveQuote?.quoteRef.refId ?? "closing"}
+              testID="pw-quote-bar-content"
+              style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}
             >
-              {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuoteSnippet}
-            </Text>
+              <Icon name="Quote" size={11} color={theme.colors.accent} />
+              <Text
+                style={[styles.quotePreviewText, { color: theme.colors.foregroundMuted }]}
+                numberOfLines={1}
+              >
+                {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuoteSnippet}
+              </Text>
+            </View>
             <IconTooltipButton
               theme={theme}
               icon="X"
@@ -1377,13 +1462,13 @@ export function WatchProjectThread({
                 if (!effectiveQuote) return;
                 const snippet = effectiveQuote.quoteRef.snippet;
                 clearActiveQuoteDraft(host.id);
-                if (Platform.OS === "web") {
+                if (Platform.OS === "web" && !prefersReducedMotion()) {
                   if (quoteCloseTimerRef.current) clearTimeout(quoteCloseTimerRef.current);
                   setClosingQuoteSnippet(snippet);
                   quoteCloseTimerRef.current = setTimeout(() => {
                     quoteCloseTimerRef.current = null;
                     setClosingQuoteSnippet(null);
-                  }, 150);
+                  }, 190);
                 }
               }}
             />

@@ -5,10 +5,15 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
 import { IconTooltipButton } from "./IconTooltipButton";
+import {
+  animateWebCollapseHeight,
+  animateWebRevealHeight,
+  prefersReducedMotion,
+} from "./watchMotion";
 import {
   getCachedProjects,
   getWatchBotAgentId,
@@ -1056,6 +1061,9 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
   const [fallbackHovered, setFallbackHovered] = useState(false);
   const [fallbackFocused, setFallbackFocused] = useState(false);
   const [expandedFallback, setExpandedFallback] = useState(false);
+  const [closingFallback, setClosingFallback] = useState(false);
+  const fallbackRef = useRef<unknown>(null);
+  const fallbackCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cardRef = useRef<unknown>(null);
   const hostId = host?.id ?? null;
 
@@ -1081,13 +1089,47 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
 
   useEffect(() => {
     if (Platform.OS === "web") ensureWatchCardStyles();
+    return () => {
+      if (fallbackCloseTimerRef.current) {
+        clearTimeout(fallbackCloseTimerRef.current);
+        fallbackCloseTimerRef.current = null;
+      }
+    };
   }, []);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    if (expandedFallback) {
+      animateWebRevealHeight(fallbackRef.current, { duration: 210, translateY: 0 });
+    } else if (closingFallback) {
+      animateWebCollapseHeight(fallbackRef.current, { duration: 180, translateY: 0, fadeStop: 0.45 });
+    }
+  }, [closingFallback, expandedFallback]);
 
   const handleJump = useCallback(() => {
     blurActiveWebElement();
     const located = scrollToWatchMessageInDom(quoteRef.refId);
     if (!located) {
-      setExpandedFallback((prev) => !prev);
+      if (fallbackCloseTimerRef.current) {
+        clearTimeout(fallbackCloseTimerRef.current);
+        fallbackCloseTimerRef.current = null;
+      }
+      setExpandedFallback((prev) => {
+        if (prev) {
+          if (Platform.OS === "web" && !prefersReducedMotion()) {
+            setClosingFallback(true);
+            fallbackCloseTimerRef.current = setTimeout(() => {
+              fallbackCloseTimerRef.current = null;
+              setClosingFallback(false);
+            }, 185);
+          } else {
+            setClosingFallback(false);
+          }
+          return false;
+        }
+        setClosingFallback(false);
+        return true;
+      });
     }
   }, [quoteRef.refId]);
 
@@ -1219,9 +1261,15 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
           </Text>
         </Pressable>
 
-        {expandedFallback ? (
+        {expandedFallback || closingFallback ? (
           <View
-            testID="pw-quote-virtualized-fallback"
+            ref={fallbackRef as never}
+            testID={
+              expandedFallback
+                ? "pw-quote-virtualized-fallback"
+                : "pw-quote-virtualized-fallback-closing"
+            }
+            pointerEvents={expandedFallback ? undefined : "none"}
             style={[
               styles.quoteFallbackBar,
               {

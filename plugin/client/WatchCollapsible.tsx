@@ -1,13 +1,12 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Platform, StyleSheet, View } from "react-native";
+import { animateWebRevealHeight } from "./watchMotion";
 import { ensureWatchCardStyles } from "./web";
 
 /**
  * Shared single-commit expand/collapse region (KFL MOT-3/MOT-4/MOT-5).
- * Avoids multi-frame CSS height/grid-template-rows layout animation and delayed unmounts
- * that fight scroll anchoring and virtualized timeline ResizeObservers, eliminating collapse bounce.
- * Uses a compositor-only opacity fade-in on expand (honoring prefers-reduced-motion) and
- * an instant single-frame snap on collapse.
+ * Uses a fail-open exact-height WAAPI reveal on user expand (honoring prefers-reduced-motion)
+ * with zero delayed unmounts or permanent height/overflow locks, preventing collapse bounce.
  */
 export function WatchCollapsible({
   open,
@@ -18,9 +17,20 @@ export function WatchCollapsible({
   keepMounted?: boolean;
   children: ReactNode;
 }) {
+  const outerRef = useRef<unknown>(null);
+  const prevOpenRef = useRef(open);
+
   useEffect(() => {
     if (Platform.OS === "web") ensureWatchCardStyles();
   }, []);
+
+  useLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (Platform.OS === "web" && open && !wasOpen) {
+      animateWebRevealHeight(outerRef.current, { duration: 205, translateY: -4 });
+    }
+  }, [open]);
 
   if (!open) {
     if (!keepMounted) return null;
@@ -39,6 +49,7 @@ export function WatchCollapsible({
 
   return (
     <View
+      ref={outerRef as never}
       testID="pw-collapse-open"
       style={styles.outer}
     >

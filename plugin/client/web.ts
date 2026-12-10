@@ -40,17 +40,26 @@ interface DomElement {
   scrollTop?: number;
   scrollHeight?: number;
   clientHeight?: number;
+  offsetWidth?: number;
+  offsetHeight?: number;
+  previousElementSibling?: DomElement | null;
   classList?: { contains(name: string): boolean };
   setAttribute(name: string, value: string): void;
   getAttribute?(name: string): string | null;
   removeAttribute(name: string): void;
   appendChild(child: DomElement): DomElement;
   insertBefore?(newNode: DomElement, refNode: DomElement | null): DomElement;
+  cloneNode?(deep?: boolean): DomElement;
   remove(): void;
   click?(): void;
   blur?(): void;
   focus?(options?: { preventScroll?: boolean }): void;
   scrollIntoView?(options?: { behavior?: string; block?: string; inline?: string }): void;
+  animate?(
+    keyframes: Array<Record<string, string | number>>,
+    options: { duration: number; easing: string; fill?: string },
+  ): { cancel?: () => void; onfinish?: (() => void) | null; finish?: () => void };
+  getAnimations?(): Array<{ cancel?: () => void }>;
   closest?(selector: string): DomElement | null;
   matches?(selector: string): boolean;
   querySelector?(selector: string): DomElement | null;
@@ -140,6 +149,10 @@ interface DomWindow {
     paddingRight?: string;
     overflowY?: string;
     overflow?: string;
+    backgroundColor?: string;
+    border?: string;
+    color?: string;
+    font?: string;
   };
   addEventListener(event: string, listener: (ev: any) => void, options?: any): void;
   removeEventListener(event: string, listener: (ev: any) => void, options?: any): void;
@@ -352,7 +365,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 34;
+const SHARED_MANAGER_REVISION = 35;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -414,7 +427,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "10";
+const CARD_STYLE_REV = "11";
 
 export function ensureWatchCardStyles(): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
@@ -426,73 +439,82 @@ export function ensureWatchCardStyles(): void {
   el.id = CARD_STYLE_ID;
   el.setAttribute("data-rev", CARD_STYLE_REV);
   el.textContent = [
-    `@keyframes pwCollapseFadeIn { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwPanelReveal { from { opacity: 0; max-height: 0px; transform: translate3d(0, -4px, 0); } to { opacity: 1; max-height: 360px; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwCardEnter { from { opacity: 0; max-height: 0px; transform: translate3d(0, -6px, 0); } to { opacity: 1; max-height: 460px; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwCardExit { 0% { opacity: 1; max-height: 460px; transform: translate3d(0, 0, 0) scale(1); } 45% { opacity: 0; max-height: 460px; transform: translate3d(0, -4px, 0) scale(0.985); } 100% { opacity: 0; max-height: 0px; transform: translate3d(0, -6px, 0) scale(0.98); } }`,
-    `@keyframes pwQuoteBarEnter { from { opacity: 0; max-height: 0px; transform: translate3d(0, 4px, 0); } to { opacity: 1; max-height: 88px; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwQuoteBarExit { from { opacity: 1; max-height: 88px; transform: translate3d(0, 0, 0); } to { opacity: 0; max-height: 0px; transform: translate3d(0, 3px, 0); } }`,
-    `@keyframes pwCheckPop { from { opacity: 0; transform: scale(0.72); } to { opacity: 1; transform: scale(1); } }`,
-    `@keyframes pwQueueMenuEnter { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwQueueMenuExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -3px, 0); } }`,
-    `@keyframes pwTooltipIn { from { opacity: 0; transform: translate3d(0, 2px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwCollapseFadeIn { from { opacity: 0; transform: translate3d(0, -4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwPanelReveal { from { opacity: 0; transform: translate3d(0, -5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwPanelCollapse { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -4px, 0); } }`,
+    `@keyframes pwCardEnter { from { opacity: 0; transform: translate3d(0, -8px, 0) scale(0.985); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `@keyframes pwCardExit { 0% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } 45% { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.98); } 100% { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.98); } }`,
+    `@keyframes pwQuoteBarEnter { from { opacity: 0; transform: translate3d(0, 6px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwQuoteBarExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, 4px, 0); } }`,
+    `@keyframes pwCheckPop { from { opacity: 0; transform: translate3d(4px, 0, 0) scale(0.84); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `@keyframes pwQueueMenuEnter { from { opacity: 0; transform: scaleY(0.92); clip-path: inset(0 0 24% 0); } to { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } }`,
+    `@keyframes pwQueueMenuExit { from { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } to { opacity: 0; transform: scaleY(0.93); clip-path: inset(0 0 22% 0); } }`,
+    `@keyframes pwTooltipIn { from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `@keyframes pwMsgLocateGlow { 0% { background-color: transparent; } 14% { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)); border-color: var(--pw-accent, #916DB0); } 50% { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-focus-bg, #252B33)); border-color: color-mix(in srgb, var(--pw-accent, #916DB0) 70%, var(--pw-border, transparent)); } 100% { background-color: transparent; } }`,
     `[data-testid="pw-collapse-closed"] { display: none !important; }`,
-    `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; animation: pwCollapseFadeIn 185ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; animation: pwCollapseFadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
-    // Fail-open smooth height+opacity reveal panels: always visible full-height flex in real React Native Web without stripped data-* attributes.
-    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; animation: pwPanelReveal 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    // Fail-open smooth reveal/collapse panels (WAAPI drives exact height while CSS ensures opacity/reduced-motion baseline).
+    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; animation: pwPanelReveal 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-decision-reply-panel-closing"], [data-testid="pw-inline-reply-panel-closing"] { display: flex; flex-direction: column; min-width: 0; width: 100%; overflow: hidden; pointer-events: none !important; animation: pwPanelCollapse 185ms cubic-bezier(0.4, 0, 0.2, 1) forwards; }`,
     `[data-testid="pw-decision-reply-panel-inner"], [data-testid="pw-inline-reply-panel-inner"] { min-width: 0; width: 100%; }`,
-    `[data-testid="pw-decision-locked-reply"] { overflow: hidden; animation: pwPanelReveal 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
-    `[data-testid="pw-quote-bar"] { overflow: hidden; animation: pwQuoteBarEnter 185ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
-    `[data-testid="pw-quote-bar-closing"] { overflow: hidden; animation: pwQuoteBarExit 145ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-decision-footer-row"] { animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-decision-locked-reply"] { overflow: hidden; animation: pwPanelReveal 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-quote-bar"] { animation: pwQuoteBarEnter 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-quote-bar-closing"] { overflow: hidden; animation: pwQuoteBarExit 180ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-quote-bar-content"] { animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `@keyframes pwFallbackReveal { from { opacity: 0; } to { opacity: 1; } }`,
+    `[data-testid="pw-quote-virtualized-fallback"] { animation: pwFallbackReveal 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-quote-virtualized-fallback-closing"] { overflow: hidden; animation: pwFallbackReveal 180ms cubic-bezier(0.4, 0, 0.2, 1) reverse forwards !important; pointer-events: none !important; }`,
     // Smooth horizontal layout glide for decision option checkmarks (zero abrupt text jump).
-    `[data-testid="pw-check-slot-off"] { width: 0px; margin-right: 0px; opacity: 0; transform: scale(0.7); transition: width 165ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 165ms cubic-bezier(0.22, 1, 0.36, 1), opacity 145ms ease, transform 165ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-check-slot-on"] { width: 13px; margin-right: 6px; opacity: 1; transform: scale(1); transition: width 165ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 165ms cubic-bezier(0.22, 1, 0.36, 1), opacity 145ms ease, transform 165ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-check-slot-off"] { width: 0px !important; margin-right: 0px !important; opacity: 0; transform: scale(0.6); transition: width 195ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 195ms cubic-bezier(0.22, 1, 0.36, 1), opacity 165ms ease, transform 195ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-check-slot-on"] { width: 14px !important; margin-right: 6px !important; opacity: 1; transform: scale(1); transition: width 195ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 195ms cubic-bezier(0.22, 1, 0.36, 1), opacity 165ms ease, transform 195ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-decision-cue-badge"] { display: inline-block; animation: pwCheckPop 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     // Cards never attach an entrance animation to their permanent testID (prevents replay/flicker on polling or layout updates).
-    `[data-testid="pw-decision-card"], [data-testid="pw-event-card"] { transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease; }`,
-    `[data-testid="pw-card-slot-entering"] { overflow: hidden; animation: pwCardEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
-    `[data-testid="pw-card-slot-exiting"] { overflow: hidden; animation: pwCardExit 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
-    `[data-testid="pw-check-pop"] { animation: pwCheckPop 155ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-queue-dropdown-menu"], [data-testid="pw-rn-pt-picker-menu"] { transform-origin: top center; animation: pwQueueMenuEnter 165ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-queue-dropdown-menu-closing"] { transform-origin: top center; animation: pwQueueMenuExit 125ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-decision-card"], [data-testid="pw-event-card"] { transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 170ms ease; }`,
+    `[data-testid="pw-card-slot-entering"] { animation: pwCardEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-card-slot-exiting"] { overflow: hidden; animation: pwCardExit 240ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-check-pop"] { animation: pwCheckPop 185ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-queue-dropdown-menu"], [data-testid="pw-rn-pt-picker-menu"] { transform-origin: top center; animation: pwQueueMenuEnter 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `[data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu-closing"] { transform-origin: top center; animation: pwQueueMenuExit 170ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
     // Queue dropdown 3-tier KFL separation: resting / hover+keyboard highlight / selected accent tint (zero outline/shadow).
-    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"] { cursor: pointer; transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), color 120ms ease; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"] { cursor: pointer; transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease; }`,
     `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-surface, #181C20)) !important; }`,
     `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-current="true"] { background-color: var(--pw-focus-bg, #252B33) !important; color: var(--pw-fg, inherit) !important; }`,
     `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"][aria-current="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)) !important; }`,
-    `[data-testid="pw-tooltip-box"] { animation: pwTooltipIn 135ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
+    `[data-testid="pw-tooltip-box"] { animation: pwTooltipIn 155ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 195ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
-    `[data-testid="pw-decision-card"] button, [data-testid="pw-decision-card"] [role="button"], [data-testid="pw-event-card"] button, [data-testid="pw-event-card"] [role="button"], [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-dock"] [role="button"], [data-testid="paseo-watch-queue-root"] button, [data-testid="paseo-watch-queue-root"] [role="button"], [data-testid="pw-project-thread-root"] button, [data-testid="pw-project-thread-root"] [role="button"], [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"], [data-testid="pw-icon-btn"] { transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-decision-card"] button, [data-testid="pw-decision-card"] [role="button"], [data-testid="pw-event-card"] button, [data-testid="pw-event-card"] [role="button"], [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-dock"] [role="button"], [data-testid="paseo-watch-queue-root"] button, [data-testid="paseo-watch-queue-root"] [role="button"], [data-testid="pw-project-thread-root"] button, [data-testid="pw-project-thread-root"] [role="button"], [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"], [data-testid="pw-icon-btn"] { transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease, transform 120ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `[data-testid="pw-decision-card"] button:active:not(:disabled), [data-testid="pw-event-card"] button:active:not(:disabled), [data-testid="paseo-watch-queue-dock"] button:active:not(:disabled), [data-testid="paseo-watch-queue-root"] button:active:not(:disabled), [data-testid="pw-project-thread-root"] button:active:not(:disabled), [data-testid="pw-settings-root"] button:active:not(:disabled), [data-testid="pw-mem-root"] button:active:not(:disabled), [data-testid="pw-dispatch-pool"] button:active:not(:disabled) { transform: scale(0.985); }`,
     `[data-testid="pw-icon-btn"]:active:not(:disabled) { transform: scale(0.94); }`,
-    `[data-testid="pw-decision-card"] textarea, [data-testid="pw-event-card"] textarea, [data-testid="paseo-watch-queue-dock"] textarea, [data-testid="paseo-watch-queue-root"] textarea, [data-testid="pw-project-thread-root"] textarea, [data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input { transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease; }`,
+    `[data-testid="pw-decision-card"] textarea, [data-testid="pw-event-card"] textarea, [data-testid="paseo-watch-queue-dock"] textarea, [data-testid="paseo-watch-queue-root"] textarea, [data-testid="pw-project-thread-root"] textarea, [data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input { transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease; }`,
     `[data-testid="paseo-watch-forward-card"], [data-testid="paseo-watch-receipt-card"], [data-testid="paseo-watch-dispatch-status-bar"], [data-testid="paseo-watch-handoff-card"], [data-testid="paseo-watch-context-restored-card"], [data-testid="paseo-watch-memory-notice-bar"], [data-testid="paseo-watch-patrol-card"], [data-testid="paseo-watch-quoted-reply-card"], [data-testid="paseo-watch-project-reply-card"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-project-thread-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="paseo-watch-queue-root"] { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
     `[data-testid="pw-timeline-strip-toggle"], [data-testid="paseo-watch-forward-card"] button, [data-testid="paseo-watch-receipt-card"] button, [data-testid="paseo-watch-dispatch-status-bar"] button, [data-testid="paseo-watch-handoff-card"] button, [data-testid="paseo-watch-context-restored-card"] button, [data-testid="paseo-watch-memory-notice-bar"] button, [data-testid="paseo-watch-patrol-card"] button, [data-testid="paseo-watch-quoted-reply-card"] button, [data-testid="paseo-watch-quoted-reply-card"] [role="button"], [data-testid="paseo-watch-project-reply-card"] button, [data-testid="paseo-watch-project-reply-card"] [role="button"], [data-testid="pw-decision-card"] button, [data-testid="pw-decision-card"] [role="button"], [data-testid="pw-decision-card"] textarea, [data-testid="pw-decision-card"] input, [data-testid="pw-event-card"] button, [data-testid="pw-event-card"] [role="button"], [data-testid="pw-event-card"] textarea, [data-testid="pw-event-card"] input, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-dock"] [role="button"], [data-testid="paseo-watch-queue-dock"] textarea, [data-testid="paseo-watch-queue-root"] button, [data-testid="paseo-watch-queue-root"] [role="button"], [data-testid="paseo-watch-queue-root"] textarea, [data-testid="pw-project-thread-root"] button, [data-testid="pw-project-thread-root"] [role="button"], [data-testid="pw-project-thread-root"] textarea, [data-testid="pw-project-thread-root"] input { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="paseo-watch-forward-card"] p, [data-testid="paseo-watch-forward-card"] li, [data-testid="paseo-watch-forward-card"] code, [data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] p, [data-testid="paseo-watch-handoff-card"] code, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-receipt-card"] span, [data-testid="paseo-watch-context-restored-card"] span, [data-testid="paseo-watch-quoted-reply-card"] p, [data-testid="paseo-watch-quoted-reply-card"] code, [data-testid="paseo-watch-quoted-reply-card"] pre, [data-testid="paseo-watch-queue-dock"] p, [data-testid="paseo-watch-queue-dock"] li, [data-testid="paseo-watch-queue-dock"] code, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] p, [data-testid="paseo-watch-queue-root"] li, [data-testid="paseo-watch-queue-root"] code, [data-testid="paseo-watch-queue-root"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `[data-testid="paseo-watch-forward-card"] pre, [data-testid="paseo-watch-handoff-card"] pre, [data-testid="paseo-watch-quoted-reply-card"] pre, [data-testid="paseo-watch-queue-dock"] pre, [data-testid="paseo-watch-queue-root"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     // Tier 2 hover/focus-within slots with zero resting width so timestamps stay strictly right-aligned (KFL MIN-7, P1-2, P1-6).
-    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 0; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"], [data-testid="pw-mem-card-editing"] [data-testid="pw-mem-actions"] { opacity: 1; }`,
+    `[data-testid="pw-mem-card"] [data-testid="pw-mem-actions"] { opacity: 0; transform: translate3d(5px, 0, 0); transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-mem-card"]:hover [data-testid="pw-mem-actions"], [data-testid="pw-mem-card"]:focus-within [data-testid="pw-mem-actions"], [data-testid="pw-mem-card-editing"] [data-testid="pw-mem-actions"] { opacity: 1; transform: translate3d(0, 0, 0); }`,
     `[data-testid="pw-decision-meta-right"] { position: relative; min-height: 24px; }`,
-    `[data-testid="pw-decision-card"] [data-testid="pw-decision-time"] { opacity: 1; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-decision-card"] [data-testid="pw-decision-actions"] { position: absolute; right: 0; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
-    `[data-testid="pw-decision-card"]:hover [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="pw-decision-card"] [data-testid="pw-decision-time"] { opacity: 1; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-decision-card"] [data-testid="pw-decision-actions"] { position: absolute; right: 0; top: 50%; transform: translate3d(5px, -50%, 0); opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
+    `[data-testid="pw-decision-card"]:hover [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-actions"] { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }`,
     `[data-testid="pw-decision-card"]:hover [data-testid="pw-decision-time"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-time"] { opacity: 0; }`,
-    `[data-testid="pw-strip-time-slot"] { opacity: 1; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-card-quote-actions"] { position: absolute; right: 28px; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
-    `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-card-quote-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="pw-strip-time-slot"] { opacity: 1; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-card-quote-actions"] { position: absolute; right: 28px; top: 50%; transform: translate3d(5px, -50%, 0); opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
+    `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-card-quote-actions"] { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }`,
     `[data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"] { opacity: 0; }`,
-    `[data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"] { opacity: 0; pointer-events: none; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="paseo-watch-quoted-reply-card"]:hover [data-testid="pw-quoted-reply-actions"], [data-testid="paseo-watch-quoted-reply-card"]:focus-within [data-testid="pw-quoted-reply-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"] { opacity: 0; transform: translate3d(5px, 0, 0); pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="paseo-watch-quoted-reply-card"]:hover [data-testid="pw-quoted-reply-actions"], [data-testid="paseo-watch-quoted-reply-card"]:focus-within [data-testid="pw-quoted-reply-actions"] { opacity: 1; transform: translate3d(0, 0, 0); pointer-events: auto; }`,
     `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-right"] { position: relative; min-height: 22px; }`,
-    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { opacity: 1; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); }`,
-    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: absolute; right: 0; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
-    `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-actions"] { opacity: 1; pointer-events: auto; }`,
+    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { opacity: 1; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: absolute; right: 0; top: 50%; transform: translate3d(5px, -50%, 0); opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
+    `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-actions"] { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }`,
     `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 0; }`,
     `@media (pointer: coarse), (hover: none), (max-width: 639.98px) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: static; transform: none; opacity: 1; pointer-events: auto; } [data-testid="pw-card-quote-actions"] { padding-right: 8px; } [data-testid="pw-decision-card"]:hover [data-testid="pw-decision-time"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-time"], [data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 1; } }`,
-    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-decision-locked-reply"], [data-testid="pw-quote-bar"], [data-testid="pw-quote-bar-closing"], [data-testid="pw-card-slot-entering"], [data-testid="pw-card-slot-exiting"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-tooltip-box"] { animation: none !important; } [data-testid="pw-check-slot-off"], [data-testid="pw-check-slot-on"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
-    `[data-pw-msg-flash="1"] { background-color: var(--pw-focus-bg, #252B33) !important; border-color: var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-reply-panel"], [data-testid="pw-decision-reply-panel-closing"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-inline-reply-panel-closing"], [data-testid="pw-decision-footer-row"], [data-testid="pw-decision-locked-reply"], [data-testid="pw-quote-bar"], [data-testid="pw-quote-bar-closing"], [data-testid="pw-quote-bar-content"], [data-testid="pw-quote-virtualized-fallback"], [data-testid="pw-quote-virtualized-fallback-closing"], [data-testid="pw-decision-cue-badge"], [data-testid="pw-card-slot-entering"], [data-testid="pw-card-slot-exiting"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-rn-pt-picker-menu-closing"], [data-testid="pw-tooltip-box"], [data-pw-msg-flash="1"], [data-testid="pw-rn-pt-row-flashing"] { animation: none !important; } [data-testid="pw-check-slot-off"], [data-testid="pw-check-slot-on"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
+    `[data-pw-msg-flash="1"], [data-testid="pw-rn-pt-row-flashing"] { outline: none !important; box-shadow: none !important; animation: pwMsgLocateGlow 1850ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] button, [data-testid="paseo-watch-dock-actions"] [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"] svg, [data-testid="paseo-watch-dock-actions"] svg, [data-testid="paseo-watch-media-card"] button svg, [data-testid="paseo-watch-media-card"] [role="button"] svg, [data-testid="pw-mem-actions"] svg, [data-testid="pw-decision-actions"] svg, [data-testid="pw-card-quote-actions"] svg, [data-testid="pw-quoted-reply-actions"] svg, [data-testid="pw-rn-pt-row-actions"] svg, [data-testid="pw-project-thread-root"] svg, [data-testid="pw-dispatch-pool"] button svg, [data-testid="pw-dispatch-pool"] [role="button"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
@@ -555,11 +577,13 @@ export function scrollToWatchMessageInDom(
   }
   const prevTimer = msgFlashTimers.get(target);
   if (prevTimer) clearTimeout(prevTimer);
+  removeAttrIfPresent(target, "data-pw-msg-flash");
+  void target.offsetWidth;
   target.setAttribute("data-pw-msg-flash", "1");
   const timer = setTimeout(() => {
     msgFlashTimers.delete(target!);
     removeAttrIfPresent(target!, "data-pw-msg-flash");
-  }, 2000);
+  }, 1900);
   msgFlashTimers.set(target, timer);
   return true;
 }
@@ -2353,17 +2377,21 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   styleEl.id = STYLE_ID;
   styleEl.textContent = [
     `#${BAR_ID}, #${BAR_ID} *, #${HOST_MENU_ID}, #${HOST_MENU_ID} *, #${PROJECT_MENU_ID}, #${PROJECT_MENU_ID} *, #${SEL_QUOTE_ID}, #${SEL_QUOTE_ID} *, #${HOVER_QUOTE_ID}, #${HOVER_QUOTE_ID} *, #${NOTICE_ID}, #${NOTICE_ID} *, #${PROJECT_THREAD_ID}, #${PROJECT_THREAD_ID} * { box-sizing: border-box; font-family: inherit; }`,
-    `@keyframes pwWebMenuEnter { from { opacity: 0; transform: translate3d(0, -2px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwWebMenuExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -2px, 0); } }`,
-    `@keyframes pwWebFloatEnter { from { opacity: 0; transform: translate3d(0, 2px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwWebFloatExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, 2px, 0); } }`,
-    `@keyframes pwWebNoticeEnter { from { opacity: 0; transform: translate3d(0, 6px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwWebMenuEnter { from { opacity: 0; transform: scaleY(0.92); clip-path: inset(0 0 24% 0); } to { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } }`,
+    `@keyframes pwWebMenuExit { from { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } to { opacity: 0; transform: scaleY(0.93); clip-path: inset(0 0 22% 0); } }`,
+    `@keyframes pwWebSelFloatEnter { from { opacity: 0; transform: translate3d(0, 7px, 0) scale(0.92); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `@keyframes pwWebSelFloatExit { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, 5px, 0) scale(0.93); } }`,
+    `@keyframes pwWebFloatEnter { from { opacity: 0; transform: translate3d(0, 2px, 0) scale(0.88); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `@keyframes pwWebFloatExit { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, 2px, 0) scale(0.9); } }`,
+    `@keyframes pwWebNoticeEnter { from { opacity: 0; transform: translate3d(0, 7px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwWebNoticeExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -4px, 0); } }`,
-    `@keyframes pwWebViewEnter { from { opacity: 0; transform: translate3d(0, 4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwWebBodyReveal { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwWebViewEnter { from { opacity: 0; transform: translate3d(0, 5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwWebBodyReveal { from { opacity: 0; transform: translate3d(0, -4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwWebRowEnter { from { opacity: 0; transform: translate3d(0, 4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwWebQuotePillEnter { from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
-    `html[${ATTR_MODE}="bot"] [data-attachment-source="paseo-watch:watch-quote"], html[${ATTR_MODE}="bot"] .paseo-att-pill, [data-testid="paseo-watch-quote-pill"] { animation: pwWebQuotePillEnter 185ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `@keyframes pwWebQuotePillEnter { from { opacity: 0; transform: translate3d(0, 7px, 0) scale(0.93); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `@keyframes pwWebMsgLocateGlow { 0% { background-color: transparent; } 14% { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)); border-color: var(--pw-accent, #916DB0); } 50% { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-focus-bg, #252B33)); border-color: color-mix(in srgb, var(--pw-accent, #916DB0) 70%, var(--pw-border, transparent)); } 100% { background-color: transparent; } }`,
+    `html[${ATTR_MODE}="bot"] [data-testid="composer-plugin-resource-attachment-pill"], html[${ATTR_MODE}="bot"] [data-testid="composer-image-attachment-pill"], html[${ATTR_MODE}="bot"] [data-attachment-source="paseo-watch:watch-quote"], html[${ATTR_MODE}="bot"] .paseo-att-pill, [data-testid="paseo-watch-quote-pill"] { animation: pwWebQuotePillEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-pw-ghost="1"] * { animation: none !important; transition: none !important; }`,
     `#${BAR_ID} svg, #${PROJECT_MENU_ID} svg, #${SEL_QUOTE_ID} svg, #${HOVER_QUOTE_ID} svg, #${NOTICE_ID} svg, #${PROJECT_THREAD_ID} svg, [data-testid="paseo-watch-dock-header"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `#${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button { border: none; outline: none; cursor: pointer; transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `#${BAR_ID} button:active:not(:disabled), #${PROJECT_THREAD_ID} button:active:not(:disabled) { transform: scale(0.98); }`,
@@ -2371,8 +2399,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-pw-project-chevron="1"], #${BAR_ID} [data-pw-host-chevron="1"] { transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `#${BAR_ID} [aria-expanded="true"] [data-pw-project-chevron="1"], #${BAR_ID} [aria-expanded="true"] [data-pw-host-chevron="1"] { transform: rotate(180deg); }`,
     `#${HOST_MENU_ID}, #${PROJECT_MENU_ID} { transform-origin: top right; outline: none !important; box-shadow: none !important; }`,
-    `#${HOST_MENU_ID}[data-pw-state="open"], #${PROJECT_MENU_ID}[data-pw-state="open"] { animation: pwWebMenuEnter 175ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `#${HOST_MENU_ID}[data-pw-state="closing"], #${PROJECT_MENU_ID}[data-pw-state="closing"] { animation: pwWebMenuExit 125ms cubic-bezier(0.4, 0, 1, 1) forwards; pointer-events: none !important; }`,
+    `#${HOST_MENU_ID}[data-pw-state="open"], #${PROJECT_MENU_ID}[data-pw-state="open"] { animation: pwWebMenuEnter 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `#${HOST_MENU_ID}[data-pw-state="closing"], #${PROJECT_MENU_ID}[data-pw-state="closing"] { animation: pwWebMenuExit 170ms cubic-bezier(0.4, 0, 0.2, 1) forwards; pointer-events: none !important; }`,
     `[data-pw-view-enter="1"] { animation: pwWebViewEnter 185ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `#${BAR_ID} button:disabled, #${PROJECT_THREAD_ID} button:disabled { cursor: default; opacity: 0.55; }`,
     `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus, #${PROJECT_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} input:focus, #${SEL_QUOTE_ID}:focus, #${SEL_QUOTE_ID}:focus-visible, #${HOVER_QUOTE_ID}:focus, #${HOVER_QUOTE_ID}:focus-visible, #${PROJECT_THREAD_ID} button:focus, #${PROJECT_THREAD_ID} button:focus-visible, #${PROJECT_THREAD_ID} a:focus, #${PROJECT_THREAD_ID} a:focus-visible { outline: none !important; box-shadow: none !important; }`,
@@ -2429,14 +2457,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `  #${BAR_ID} [data-testid="paseo-watch-project-clear"] { flex: 0 0 30px !important; width: 30px !important; height: 30px !important; }`,
     `}`,
     // Floating selection & hover quote buttons (P0-1, P1-7) — write directly into Paseo native composer, zero second input box
-    `#${SEL_QUOTE_ID} { position: fixed; z-index: 99980; height: 26px; padding: 0 9px; display: none; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-accent); background-color: var(--pw-focus-bg); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; }`,
-    `#${SEL_QUOTE_ID}[data-pw-state="open"] { animation: pwWebFloatEnter 155ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `#${SEL_QUOTE_ID}[data-pw-state="closing"] { animation: pwWebFloatExit 115ms cubic-bezier(0.4, 0, 1, 1) forwards; pointer-events: none; }`,
+    `#${SEL_QUOTE_ID} { position: fixed; z-index: 99980; height: 26px; padding: 0 9px; display: none; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-accent); background-color: var(--pw-focus-bg); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; transform-origin: bottom center; }`,
+    `#${SEL_QUOTE_ID}[data-pw-state="open"] { animation: pwWebSelFloatEnter 195ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `#${SEL_QUOTE_ID}[data-pw-state="closing"] { animation: pwWebSelFloatExit 165ms cubic-bezier(0.4, 0, 0.2, 1) forwards; pointer-events: none; }`,
     `#${SEL_QUOTE_ID}:hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); }`,
     `#${SEL_QUOTE_ID}:focus-visible { background-color: var(--pw-focus-bg); border-color: var(--pw-fg); color: var(--pw-fg); }`,
-    `#${HOVER_QUOTE_ID} { position: fixed; z-index: 99970; width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); }`,
-    `#${HOVER_QUOTE_ID}[data-pw-state="open"] { animation: pwWebFloatEnter 150ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `#${HOVER_QUOTE_ID}[data-pw-state="closing"] { animation: pwWebFloatExit 115ms cubic-bezier(0.4, 0, 1, 1) forwards; pointer-events: none; }`,
+    `#${HOVER_QUOTE_ID} { position: fixed; z-index: 99970; width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); transform-origin: bottom center; }`,
+    `#${HOVER_QUOTE_ID}[data-pw-state="open"] { animation: pwWebFloatEnter 190ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `#${HOVER_QUOTE_ID}[data-pw-state="closing"] { animation: pwWebFloatExit 165ms cubic-bezier(0.4, 0, 0.2, 1) forwards; pointer-events: none; }`,
     `#${HOVER_QUOTE_ID}:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
     `#${HOVER_QUOTE_ID}:focus-visible { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
     // Restrained non-blocking status notice (zero outline, zero box-shadow, theme-inheriting)
@@ -2490,9 +2518,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID} .pw-pt-head-right { position: relative; display: flex; align-items: center; justify-content: flex-end; min-height: 22px; flex: 0 0 auto; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-role { font-size: 11.5px; font-weight: 600; color: var(--pw-accent); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-row[data-watch-role="user"] .pw-pt-role { color: var(--pw-fg); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-time { font-size: 11px; color: var(--pw-muted); font-variant-numeric: tabular-nums; transition: opacity 140ms ease; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-row-actions { position: absolute; right: 0; top: 50%; transform: translateY(-50%); display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 140ms ease; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-row-actions { opacity: 1; pointer-events: auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-time { font-size: 11px; color: var(--pw-muted); font-variant-numeric: tabular-nums; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row-actions { position: absolute; right: 0; top: 50%; transform: translate3d(5px, -50%, 0); display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-row-actions { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-head-right .pw-pt-time { opacity: 0; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-quote-btn { width: 22px; height: 22px; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface0); color: var(--pw-muted); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-quote-btn:hover { background-color: var(--pw-focus-bg); color: var(--pw-fg); border-color: var(--pw-accent); }`,
@@ -2514,14 +2542,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID} .pw-pt-card-time { font-size: 11px; color: var(--pw-muted); font-variant-numeric: tabular-nums; transition: opacity 140ms ease; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-card-chevron { display: inline-flex; align-items: center; justify-content: center; color: var(--pw-muted); transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease; transform: rotate(0deg); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-row[data-expanded="1"] .pw-pt-card-chevron, #${PROJECT_THREAD_ID} .pw-pt-decision[data-expanded="1"] .pw-pt-card-chevron { transform: rotate(180deg); color: var(--pw-fg); }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-card-actions { position: absolute; right: 28px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-actions { opacity: 1; pointer-events: auto; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-actions { position: absolute; right: 28px; top: 50%; transform: translate3d(5px, -50%, 0); display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 190ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 4; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-actions { opacity: 1; transform: translate3d(0, -50%, 0); pointer-events: auto; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-time { opacity: 0; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-card-body { border-top: 1px solid var(--pw-border); background-color: var(--pw-surface0); padding: 9px 11px; font-size: 12.5px; line-height: 1.55; color: var(--pw-fg); overflow-wrap: anywhere; user-select: text; }`,
-    `#${PROJECT_THREAD_ID} .pw-pt-card-body:not([hidden]) { animation: pwWebBodyReveal 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `#${PROJECT_THREAD_ID} .pw-pt-card-body:not([hidden]) { animation: pwWebBodyReveal 195ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-card-body[hidden] { display: none !important; }`,
     `@media (pointer: coarse), (hover: none), (max-width: 639.98px) { #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions { position: static; transform: none; opacity: 1; pointer-events: auto; margin-left: 6px; } #${PROJECT_THREAD_ID} .pw-pt-card-actions { margin-right: 8px; } #${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-time { opacity: 1; } }`,
-    `@media (prefers-reduced-motion: reduce) { #${HOST_MENU_ID}, #${PROJECT_MENU_ID}, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${NOTICE_ID}, [data-pw-view-enter="1"], #${PROJECT_THREAD_ID} .pw-pt-scroll, #${PROJECT_THREAD_ID} .pw-pt-partial, #${PROJECT_THREAD_ID} .pw-pt-card-body, #${PROJECT_THREAD_ID} .pw-pt-decision-body, html[${ATTR_MODE}="bot"] [data-attachment-source="paseo-watch:watch-quote"], html[${ATTR_MODE}="bot"] .paseo-att-pill, [data-testid="paseo-watch-quote-pill"] { animation: none !important; } #${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button, #${BAR_ID} [data-pw-project-chevron="1"], #${BAR_ID} [data-pw-host-chevron="1"], #${PROJECT_THREAD_ID} .pw-pt-card-chevron, #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-card-time { transition: none !important; } }`,
+    `@media (prefers-reduced-motion: reduce) { #${HOST_MENU_ID}, #${PROJECT_MENU_ID}, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${NOTICE_ID}, [data-pw-view-enter="1"], [data-pw-msg-flash="1"], #${PROJECT_THREAD_ID} .pw-pt-scroll, #${PROJECT_THREAD_ID} .pw-pt-partial, #${PROJECT_THREAD_ID} .pw-pt-card-body, #${PROJECT_THREAD_ID} .pw-pt-decision-body, html[${ATTR_MODE}="bot"] [data-testid="composer-plugin-resource-attachment-pill"], html[${ATTR_MODE}="bot"] [data-testid="composer-image-attachment-pill"], html[${ATTR_MODE}="bot"] [data-attachment-source="paseo-watch:watch-quote"], html[${ATTR_MODE}="bot"] .paseo-att-pill, [data-testid="paseo-watch-quote-pill"] { animation: none !important; } #${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button, #${BAR_ID} [data-pw-project-chevron="1"], #${BAR_ID} [data-pw-host-chevron="1"], #${PROJECT_THREAD_ID} .pw-pt-card-chevron, #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-card-time { transition: none !important; } }`,
     // Safe Markdown styles inside Web Project Focused View
     `#${PROJECT_THREAD_ID} .pw-md-p { margin: 0 0 6px; }`,
     `#${PROJECT_THREAD_ID} .pw-md-p:last-child, #${PROJECT_THREAD_ID} .pw-md-list:last-child, #${PROJECT_THREAD_ID} .pw-md-pre:last-child, #${PROJECT_THREAD_ID} .pw-md-quote:last-child, #${PROJECT_THREAD_ID} .pw-md-h:last-child { margin-bottom: 0; }`,
@@ -2578,7 +2606,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID} .pw-pt-decision-opt { font-size: 11px; padding: 2px 6px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-decision-opt[data-recommended="1"] { border-color: var(--pw-accent); color: var(--pw-accent); }`,
     `#${PROJECT_THREAD_ID} .pw-pt-decision-note { font-size: 11.5px; color: var(--pw-fg); }`,
-    `[data-pw-msg-flash="1"] { background-color: var(--pw-focus-bg, #252B33) !important; border-color: var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; }`,
+    `[data-pw-msg-flash="1"] { outline: none !important; box-shadow: none !important; animation: pwWebMsgLocateGlow 1850ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important; }`,
     // In wide layout (split expanded OR dock collapsed by user), hide top view-switcher tabs cleanly while preserving title + dock toggle + settings button; restore tabs automatically when narrow.
     `html[${ATTR_WIDE}="1"] #${BAR_ID} [role="tablist"] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-split-title"] { flex: 1 1 0%; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
@@ -3023,7 +3051,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           hostMenuCloseTimer = null;
           if (closingHostMenuEl === target) closingHostMenuEl = null;
           target.remove();
-        }, 125);
+        }, 175);
       }
     }
     setAttrIfChanged(hostSwitchBtn, "aria-expanded", "false");
@@ -3055,7 +3083,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           projectMenuCloseTimer = null;
           if (closingProjectMenuEl === target) closingProjectMenuEl = null;
           target.remove();
-        }, 125);
+        }, 175);
       }
     }
     projectSearchQuery = "";
@@ -3194,6 +3222,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const SVG_ROTATE_CCW =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>';
 
+  const triggerWebStateAnim = (el: DomElement, state: "open" | "closing") => {
+    removeAttrIfPresent(el, "data-pw-state");
+    // Flush style so CSS @keyframes restart reliably when switching rows or interrupting close.
+    void el.offsetWidth;
+    el.setAttribute("data-pw-state", state);
+  };
+
   const hideSelQuote = () => {
     selQuotePayload = null;
     if (selCloseTimer) {
@@ -3213,15 +3248,16 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       hideSelQuote();
       return;
     }
+    if (selQuoteBtn.getAttribute?.("data-pw-state") === "closing" && selCloseTimer) return;
     if (selCloseTimer) clearTimeout(selCloseTimer);
-    selQuoteBtn.setAttribute("data-pw-state", "closing");
+    triggerWebStateAnim(selQuoteBtn, "closing");
     selCloseTimer = setTimeout(() => {
       selCloseTimer = null;
       if (selQuoteBtn && !selQuotePayload) {
         removeAttrIfPresent(selQuoteBtn, "data-pw-state");
         selQuoteBtn.style.display = "none";
       }
-    }, 115);
+    }, 170);
   };
 
   const hideHoverQuote = () => {
@@ -3251,15 +3287,417 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       hideHoverQuote();
       return;
     }
+    if (hoverQuoteBtn.getAttribute?.("data-pw-state") === "closing" && hoverCloseTimer) return;
     if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
-    hoverQuoteBtn.setAttribute("data-pw-state", "closing");
+    triggerWebStateAnim(hoverQuoteBtn, "closing");
     hoverCloseTimer = setTimeout(() => {
       hoverCloseTimer = null;
       if (hoverQuoteBtn && !hoverQuoteRow) {
         removeAttrIfPresent(hoverQuoteBtn, "data-pw-state");
         hoverQuoteBtn.style.display = "none";
       }
-    }, 115);
+    }, 170);
+  };
+
+  // Native Paseo composer attachment pill motion controller (Plan 2A):
+  // Observes ONLY the active [data-testid="message-input-root"] while in Watch Bot mode,
+  // animating newly mounted quote pills (enter + tray reveal), surviving sibling FLIP reflow,
+  // and removed pills via an inert document.body exit ghost (zero React fiber mutations!).
+  interface TrackedComposerPill {
+    key: string;
+    el: DomElement;
+    rect: { left: number; top: number; width: number; height: number };
+    cloneHtml: string;
+    className: string;
+    bg: string;
+    border: string;
+    color: string;
+    font: string;
+  }
+  let observedComposerRoot: DomElement | null = null;
+  let composerAttachmentObserver: { observe: (t: DomElement, o: { childList?: boolean; subtree?: boolean }) => void; disconnect: () => void } | null = null;
+  let trackedComposerPills = new Map<string, TrackedComposerPill>();
+  let trackedComposerHeight = 0;
+  let composerMotionRaf = 0;
+  const activeExitGhosts = new Set<DomElement>();
+
+  const clearComposerExitGhosts = () => {
+    for (const ghost of activeExitGhosts) {
+      try { ghost.remove(); } catch { /* ignore */ }
+    }
+    activeExitGhosts.clear();
+  };
+
+  const resolvePillWrapper = (pill: DomElement, root: DomElement): DomElement => {
+    if (pill.classList?.contains?.("paseo-att-wrap")) return pill;
+    const wrap = pill.closest?.(".paseo-att-wrap");
+    if (wrap && root.contains?.(wrap)) return wrap;
+    const parent = pill.parentElement;
+    if (
+      parent &&
+      parent !== root &&
+      root.contains?.(parent) &&
+      (parent.children?.length ?? 0) <= 2 &&
+      !parent.matches?.('[data-testid="composer-attachment-tray"],[data-testid="message-input-root"]')
+    ) {
+      const pRect = parent.getBoundingClientRect();
+      const cRect = pill.getBoundingClientRect();
+      if (
+        pRect.width > 0 &&
+        pRect.height > 0 &&
+        pRect.width <= cRect.width + 44 &&
+        pRect.height <= cRect.height + 24
+      ) {
+        return parent;
+      }
+    }
+    return pill;
+  };
+
+  const findComposerAttachmentState = (
+    root: DomElement,
+  ): { tray: DomElement | null; pills: Array<{ key: string; el: DomElement }> } => {
+    const pills: Array<{ key: string; el: DomElement }> = [];
+    const seenEl = new Set<DomElement>();
+    const seenKey = new Map<string, number>();
+    let tray: DomElement | null = root.querySelector?.('[data-testid="composer-attachment-tray"]') ?? null;
+
+    const addPill = (candidate: DomElement) => {
+      const wrapper = resolvePillWrapper(candidate, root);
+      if (seenEl.has(wrapper) || wrapper === root) return;
+      seenEl.add(wrapper);
+      if (!tray && wrapper.parentElement && wrapper.parentElement !== root) {
+        tray = wrapper.parentElement;
+      }
+      const itemId =
+        candidate.getAttribute?.("data-item-id") ||
+        wrapper.getAttribute?.("data-item-id") ||
+        candidate.getAttribute?.("aria-label") ||
+        wrapper.getAttribute?.("aria-label") ||
+        (wrapper.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80) ||
+        "pill";
+      const dup = seenKey.get(itemId) ?? 0;
+      seenKey.set(itemId, dup + 1);
+      const key = dup === 0 ? itemId : `${itemId}#${dup}`;
+      pills.push({ key, el: wrapper });
+    };
+
+    const explicit = root.querySelectorAll?.(
+      '[data-testid="composer-plugin-resource-attachment-pill"],[data-testid="composer-image-attachment-pill"],[data-attachment-source],.paseo-att-pill',
+    );
+    if (explicit && explicit.length > 0) {
+      for (let i = 0; i < explicit.length; i += 1) {
+        const node = explicit[i];
+        if (node) addPill(node);
+      }
+      return { tray, pills };
+    }
+
+    // Structural fallback for real Paseo RNW DOM where native pills may omit custom testIDs/classes:
+    // find the horizontal attachment strip rendered immediately above the textarea/input branch.
+    const inputEl = root.querySelector?.('textarea,[contenteditable="true"],[data-composer-input]');
+    if (!inputEl) return { tray: null, pills };
+    let cur: DomElement | null = inputEl;
+    for (let depth = 0; depth < 4 && cur && cur !== root; depth += 1) {
+      let sib = cur.previousElementSibling ?? null;
+      while (sib) {
+        const sibRect = sib.getBoundingClientRect();
+        if (sibRect.height >= 24 && sibRect.height <= 180 && sibRect.width >= 36) {
+          const btns = sib.querySelectorAll?.('button,[role="button"]');
+          if (btns && btns.length > 0) {
+            // Walk single-child RNW wrappers down to the row holding individual pills.
+            let container: DomElement = sib;
+            for (let d = 0; d < 4; d += 1) {
+              const kids = container.children;
+              if (!kids || kids.length !== 1) break;
+              const only = kids[0]!;
+              const onlyBtns = only.querySelectorAll?.('button,[role="button"]');
+              if (!onlyBtns || onlyBtns.length !== btns.length) break;
+              const oRect = only.getBoundingClientRect();
+              if (oRect.width < 36 || oRect.height < 24) break;
+              container = only;
+            }
+            const rowChildren = container.children;
+            if (rowChildren && rowChildren.length > 0) {
+              tray = container;
+              for (let c = 0; c < rowChildren.length; c += 1) {
+                const child = rowChildren[c]!;
+                const cRect = child.getBoundingClientRect();
+                if (cRect.width >= 32 && cRect.height >= 24 && cRect.height <= 96) {
+                  addPill(child);
+                }
+              }
+            }
+            if (pills.length > 0) return { tray, pills };
+          }
+        }
+        sib = sib.previousElementSibling ?? null;
+      }
+      cur = cur.parentElement;
+    }
+    return { tray, pills };
+  };
+
+  const snapshotComposerPills = (root: DomElement): Map<string, TrackedComposerPill> => {
+    const next = new Map<string, TrackedComposerPill>();
+    const { pills } = findComposerAttachmentState(root);
+    for (const { key, el } of pills) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const cs = window.getComputedStyle(el);
+      next.set(key, {
+        key,
+        el,
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        cloneHtml: el.innerHTML ?? "",
+        className: el.getAttribute?.("class") ?? "",
+        bg: cs.backgroundColor || "",
+        border: cs.border || "",
+        color: cs.color || "",
+        font: cs.font || "",
+      });
+    }
+    return next;
+  };
+
+  const spawnPillExitGhost = (snap: TrackedComposerPill, root: DomElement) => {
+    if (!document.body || prefersReducedMotion() || disposedManager) return;
+    if (snap.rect.width <= 0 || snap.rect.height <= 0) return;
+    const ghost = document.createElement("div");
+    ghost.setAttribute("data-testid", "pw-quote-pill-exit-ghost");
+    ghost.setAttribute("data-pw-ghost", "1");
+    ghost.setAttribute("aria-hidden", "true");
+    if (snap.className) ghost.setAttribute("class", snap.className);
+    ghost.innerHTML = snap.cloneHtml;
+    // Strip data-testid & id from cloned children so pill-count queries never see exiting ghosts.
+    const innerNodes = ghost.querySelectorAll?.("[data-testid],[id]");
+    if (innerNodes) {
+      for (let i = 0; i < innerNodes.length; i += 1) {
+        innerNodes[i]?.removeAttribute("data-testid");
+        innerNodes[i]?.removeAttribute("id");
+      }
+    }
+    // Copy local composer CSS variables (--pw-att-*) so ghost looks identical on document.body.
+    const rootStyle = root.style;
+    if (rootStyle && typeof rootStyle.getPropertyValue === "function" && typeof ghost.style.setProperty === "function") {
+      for (const v of [
+        "--pw-att-surface1",
+        "--pw-att-surface2",
+        "--pw-att-border",
+        "--pw-att-border-accent",
+        "--pw-att-fg",
+        "--pw-att-muted",
+        "--pw-att-accent",
+      ]) {
+        const val = rootStyle.getPropertyValue(v);
+        if (val) ghost.style.setProperty(v, val);
+      }
+    }
+    Object.assign(ghost.style, {
+      position: "fixed",
+      left: `${Math.round(snap.rect.left)}px`,
+      top: `${Math.round(snap.rect.top)}px`,
+      width: `${Math.round(snap.rect.width)}px`,
+      height: `${Math.round(snap.rect.height)}px`,
+      margin: "0",
+      pointerEvents: "none",
+      zIndex: "99960",
+      overflow: "hidden",
+      boxSizing: "border-box",
+      transformOrigin: "left center",
+      backgroundColor: snap.bg || "transparent",
+      color: snap.color || "inherit",
+      font: snap.font || "inherit",
+    });
+    document.body.appendChild(ghost);
+    activeExitGhosts.add(ghost);
+    const cleanup = () => {
+      activeExitGhosts.delete(ghost);
+      try { ghost.remove(); } catch { /* ignore */ }
+    };
+    if (typeof ghost.animate === "function") {
+      const anim = ghost.animate(
+        [
+          { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)", clipPath: "inset(0 0 0 0)" },
+          { opacity: 0, transform: "translate3d(0, 5px, 0) scale(0.9)", clipPath: "inset(0 18% 0 0)" },
+        ],
+        { duration: 205, easing: "cubic-bezier(0.4, 0, 0.2, 1)", fill: "forwards" },
+      );
+      if (anim) {
+        anim.onfinish = cleanup;
+      }
+      setTimeout(cleanup, 260);
+    } else {
+      cleanup();
+    }
+  };
+
+  const handleComposerPointerPreSnapshot = () => {
+    if (!observedComposerRoot || !observedComposerRoot.isConnected) return;
+    trackedComposerPills = snapshotComposerPills(observedComposerRoot);
+    trackedComposerHeight = Math.round(observedComposerRoot.getBoundingClientRect().height);
+  };
+
+  const reconcileComposerAttachmentMotion = () => {
+    const root = observedComposerRoot;
+    if (!root || !root.isConnected || disposedManager) return;
+    const prevPills = trackedComposerPills;
+    const prevHeight = trackedComposerHeight;
+    const { tray, pills } = findComposerAttachmentState(root);
+    const nextHeight = Math.round(root.getBoundingClientRect().height);
+    const nextPills = new Map<string, TrackedComposerPill>();
+    for (const { key, el } of pills) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const cs = window.getComputedStyle(el);
+      nextPills.set(key, {
+        key,
+        el,
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        cloneHtml: el.innerHTML ?? "",
+        className: el.getAttribute?.("class") ?? "",
+        bg: cs.backgroundColor || "",
+        border: cs.border || "",
+        color: cs.color || "",
+        font: cs.font || "",
+      });
+    }
+
+    if (!prefersReducedMotion()) {
+      // 1. Newly added pills -> smooth slide-up + scale + fade enter (+ tray reveal if first pill).
+      let addedCount = 0;
+      for (const [key, cur] of nextPills.entries()) {
+        if (!prevPills.has(key)) {
+          addedCount += 1;
+          if (typeof cur.el.animate === "function") {
+            try {
+              cur.el.getAnimations?.().forEach((a) => a.cancel?.());
+              cur.el.animate(
+                [
+                  { opacity: 0, transform: "translate3d(0, 8px, 0) scale(0.92)" },
+                  { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+                ],
+                { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
+              );
+            } catch { /* ignore */ }
+          }
+        } else {
+          // 2. Surviving pill that moved -> smooth FLIP slide into its new slot.
+          const old = prevPills.get(key)!;
+          const dx = Math.round(old.rect.left - cur.rect.left);
+          const dy = Math.round(old.rect.top - cur.rect.top);
+          if ((Math.abs(dx) >= 2 || Math.abs(dy) >= 2) && typeof cur.el.animate === "function") {
+            try {
+              cur.el.getAnimations?.().forEach((a) => a.cancel?.());
+              cur.el.animate(
+                [
+                  { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                  { transform: "translate3d(0, 0, 0)" },
+                ],
+                { duration: 210, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+              );
+            } catch { /* ignore */ }
+          }
+        }
+      }
+
+      if (prevPills.size === 0 && addedCount > 0 && tray && typeof tray.animate === "function") {
+        const trayH = Math.ceil(tray.getBoundingClientRect().height);
+        if (trayH > 0) {
+          try {
+            tray.animate(
+              [
+                { height: "0px", opacity: 0, overflow: "hidden", transform: "translate3d(0, 6px, 0)" },
+                { height: `${trayH}px`, opacity: 1, overflow: "hidden", transform: "translate3d(0, 0, 0)" },
+              ],
+              { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+            );
+          } catch { /* ignore */ }
+        }
+      }
+
+      // 3. Removed pills -> fixed visual exit ghost + smooth composer height collapse if tray closed.
+      let removedCount = 0;
+      for (const [key, old] of prevPills.entries()) {
+        if (!nextPills.has(key)) {
+          removedCount += 1;
+          spawnPillExitGhost(old, root);
+        }
+      }
+      if (
+        removedCount > 0 &&
+        nextPills.size === 0 &&
+        prevHeight > 0 &&
+        nextHeight > 0 &&
+        prevHeight - nextHeight > 12 &&
+        typeof root.animate === "function"
+      ) {
+        try {
+          root.animate(
+            [
+              { height: `${prevHeight}px`, overflow: "hidden" },
+              { height: `${nextHeight}px`, overflow: "hidden" },
+            ],
+            { duration: 210, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          );
+        } catch { /* ignore */ }
+      }
+    }
+
+    trackedComposerPills = nextPills;
+    trackedComposerHeight = nextHeight;
+  };
+
+  const detachComposerAttachmentMotion = () => {
+    if (composerMotionRaf && window.cancelAnimationFrame) {
+      window.cancelAnimationFrame(composerMotionRaf);
+      composerMotionRaf = 0;
+    }
+    if (observedComposerRoot) {
+      observedComposerRoot.removeEventListener("pointerdown", handleComposerPointerPreSnapshot, true);
+      observedComposerRoot.removeEventListener("pointerenter", handleComposerPointerPreSnapshot);
+      observedComposerRoot = null;
+    }
+    composerAttachmentObserver?.disconnect();
+    composerAttachmentObserver = null;
+    trackedComposerPills.clear();
+    trackedComposerHeight = 0;
+    clearComposerExitGhosts();
+  };
+
+  const syncComposerAttachmentMotion = (active: boolean) => {
+    if (!active || disposedManager) {
+      detachComposerAttachmentMotion();
+      return;
+    }
+    const candidates = document.querySelectorAll('[data-testid="message-input-root"]');
+    let liveRoot: DomElement | null = null;
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const c = candidates[i];
+      if (c && !isInsideInactiveRoute(c) && isVisibleOnScreen(c)) {
+        liveRoot = c;
+        break;
+      }
+    }
+    if (!liveRoot) {
+      if (observedComposerRoot && !observedComposerRoot.isConnected) {
+        detachComposerAttachmentMotion();
+      }
+      return;
+    }
+    if (liveRoot === observedComposerRoot && liveRoot.isConnected) return;
+    detachComposerAttachmentMotion();
+    observedComposerRoot = liveRoot;
+    trackedComposerPills = snapshotComposerPills(liveRoot);
+    trackedComposerHeight = Math.round(liveRoot.getBoundingClientRect().height);
+    liveRoot.addEventListener("pointerdown", handleComposerPointerPreSnapshot, true);
+    liveRoot.addEventListener("pointerenter", handleComposerPointerPreSnapshot);
+    if (window.MutationObserver) {
+      composerAttachmentObserver = new window.MutationObserver(() => {
+        reconcileComposerAttachmentMotion();
+      });
+      composerAttachmentObserver.observe(liveRoot, { childList: true, subtree: true });
+    }
   };
 
   const isValidProjectHostRect = (el: DomElement | null): boolean => {
@@ -3559,9 +3997,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
 
   const applyQuoteDraft = (draft: WebQuoteDraft | null) => {
-    hideSelQuote();
-    hideHoverQuote();
+    fadeOutSelQuote();
+    fadeOutHoverQuote();
     if (!draft || activeMode !== "bot" || !activeEntry) return;
+    syncComposerAttachmentMotion(true);
+    handleComposerPointerPreSnapshot();
     const projectLabel =
       draft.projectLabel?.trim() ||
       (draft.quoteRef.projectKey
@@ -3629,37 +4069,37 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const anchorEl = toEl(sel.anchorNode);
     const focusEl = toEl(sel.focusNode);
     if (!anchorEl || !focusEl) {
-      hideSelQuote();
+      fadeOutSelQuote();
       return;
     }
     if (
       anchorEl.closest?.(`#${BAR_ID}, #${PROJECT_MENU_ID}, #${HOST_MENU_ID}, [data-testid="message-input-root"], input, textarea`) ||
       focusEl.closest?.(`#${BAR_ID}, #${PROJECT_MENU_ID}, #${HOST_MENU_ID}, [data-testid="message-input-root"], input, textarea`)
     ) {
-      hideSelQuote();
+      fadeOutSelQuote();
       return;
     }
     const rowA = anchorEl.closest?.("[data-message-id]");
     const rowB = focusEl.closest?.("[data-message-id]");
     if (!rowA || rowA !== rowB) {
-      hideSelQuote();
+      fadeOutSelQuote();
       return;
     }
     const inTimeline =
       Boolean(rowA.closest?.('[data-testid="agent-chat-scroll"]')) ||
       Boolean(rowA.closest?.(`#${PROJECT_THREAD_ID}`));
     if (!inTimeline) {
-      hideSelQuote();
+      fadeOutSelQuote();
       return;
     }
     const meta = extractRowQuoteMeta(rowA, raw);
     if (!meta) {
-      hideSelQuote();
+      fadeOutSelQuote();
       return;
     }
     const rect = sel.getRangeAt(0).getBoundingClientRect();
     if (rect.width <= 0 && rect.height <= 0) {
-      hideSelQuote();
+      fadeOutSelQuote();
       return;
     }
     selQuotePayload = { ...meta, restoreFocusTarget: document.activeElement ?? rowA };
@@ -3676,7 +4116,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     btn.style.top = `${top}px`;
     btn.style.display = "flex";
     if (wasHidden) {
-      btn.setAttribute("data-pw-state", "open");
+      triggerWebStateAnim(btn, "open");
     }
   };
 
@@ -3771,8 +4211,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     btn.style.left = `${left}px`;
     btn.style.display = "flex";
     if (shouldAnimate) {
-      removeAttrIfPresent(btn, "data-pw-state");
-      btn.setAttribute("data-pw-state", "open");
+      triggerWebStateAnim(btn, "open");
     }
   };
 
@@ -5818,7 +6257,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
     }
     if (selQuoteBtn && selQuoteBtn.style.display !== "none" && !target?.closest?.(`#${SEL_QUOTE_ID}`)) {
-      hideSelQuote();
+      fadeOutSelQuote();
     }
   };
   const handleWindowKeyDown = (ev: { key?: string; preventDefault?: () => void }) => {
@@ -5826,7 +6265,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (key === "Escape") {
       if (hostMenuEl) closeHostMenu();
       if (projectMenuEl) closeProjectMenu();
-      if (selQuoteBtn && selQuoteBtn.style.display !== "none") hideSelQuote();
+      if (selQuoteBtn && selQuoteBtn.style.display !== "none") fadeOutSelQuote();
       return;
     }
     const activeMenu = projectMenuEl ?? hostMenuEl;
@@ -6106,6 +6545,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     closeProjectMenu(true);
     hideSelQuote();
     hideHoverQuote();
+    detachComposerAttachmentMotion();
     hideNotice(true);
     unmountProjectThread();
     if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
@@ -6383,10 +6823,12 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
       if (onBot) {
         syncProjectThread();
+        syncComposerAttachmentMotion(true);
       } else {
         hideSelQuote();
         hideHoverQuote();
         unmountProjectThread();
+        syncComposerAttachmentMotion(false);
       }
 
       if (splitCapable) {
@@ -6635,7 +7077,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (records) {
           for (let i = 0; i < records.length; i += 1) {
             const { target, type, attributeName, addedNodes, removedNodes } = records[i]!;
-            if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID},#${PROJECT_MENU_ID},#${SEL_QUOTE_ID},#${HOVER_QUOTE_ID},#${QUOTE_BAR_ID},#${NOTICE_ID},#${PROJECT_THREAD_ID}`)) continue;
+            if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID},#${PROJECT_MENU_ID},#${SEL_QUOTE_ID},#${HOVER_QUOTE_ID},#${QUOTE_BAR_ID},#${NOTICE_ID},#${PROJECT_THREAD_ID},[data-pw-ghost="1"]`)) continue;
             if (type === "attributes") {
               if (
                 (attributeName === "data-testid" || attributeName === "aria-label") &&

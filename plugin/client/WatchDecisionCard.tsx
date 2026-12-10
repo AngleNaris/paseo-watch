@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -14,6 +14,13 @@ import {
 import type { WatchDecisionRecord } from "../shared/contracts";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { resolveProjectDisplayName } from "./watchCollabBus";
+import {
+  animateWebCollapseHeight,
+  animateWebHeightDelta,
+  animateWebRevealHeight,
+  measureWebHeight,
+  prefersReducedMotion,
+} from "./watchMotion";
 import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
 import { ensureWatchCardStyles } from "./web";
 
@@ -65,6 +72,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const lockedReplyText = isResolving ? (decision.answerIntent?.replyText?.trim() || null) : null;
 
   const [replyExpanded, setReplyExpanded] = useState(!hasOptions);
+  const [closingReplyPanel, setClosingReplyPanel] = useState(false);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
@@ -77,21 +85,53 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const [errorText, setErrorText] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const cardRef = useRef<unknown>(null);
+  const pendingCardPrevHeightRef = useRef<number>(0);
   const replyPanelRef = useRef<unknown>(null);
   const replyInputRef = useRef<unknown>(null);
+  const closingReplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevReplyExpandedRef = useRef(replyExpanded);
+  const shouldRevealPanelRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     if (Platform.OS === "web") ensureWatchCardStyles();
     return () => {
       mountedRef.current = false;
+      if (closingReplyTimerRef.current) {
+        clearTimeout(closingReplyTimerRef.current);
+        closingReplyTimerRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
-    if (!hasOptions) setReplyExpanded(true);
+    if (!hasOptions) {
+      setClosingReplyPanel(false);
+      setReplyExpanded(true);
+    }
   }, [hasOptions]);
+
+  // Smooth exact-height reveal when the reply composer opens, smooth collapse when closing,
+  // and smooth in-place card height transition whenever option check / prompt toggle alters height.
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    if (shouldRevealPanelRef.current && replyExpanded && !isResolving) {
+      shouldRevealPanelRef.current = false;
+      animateWebRevealHeight(replyPanelRef.current, { duration: 220, translateY: -6 });
+    } else if (closingReplyPanel && !replyExpanded && !isResolving) {
+      animateWebCollapseHeight(replyPanelRef.current, { duration: 185, translateY: -4, fadeStop: 0.45 });
+    }
+  }, [closingReplyPanel, isResolving, replyExpanded]);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    const prevH = pendingCardPrevHeightRef.current;
+    if (prevH > 0) {
+      pendingCardPrevHeightRef.current = 0;
+      animateWebHeightDelta(cardRef.current, prevH, { duration: 210 });
+    }
+  }, [closingReplyPanel, promptExpanded, replyExpanded, selectedOptionId]);
 
   // Auto-scroll and focus the reply textarea whenever the user explicitly expands the reply composer.
   useEffect(() => {
@@ -197,6 +237,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
       if (busy || isResolving) return;
       setErrorText(null);
       if (replyExpanded) {
+        pendingCardPrevHeightRef.current = measureWebHeight(cardRef.current);
         setSelectedOptionId((prev) => (prev === optionId ? null : optionId));
         return;
       }
@@ -204,6 +245,35 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
     },
     [busy, isResolving, replyExpanded, submitAnswer],
   );
+
+  const handleExpandReply = useCallback(() => {
+    if (closingReplyTimerRef.current) {
+      clearTimeout(closingReplyTimerRef.current);
+      closingReplyTimerRef.current = null;
+    }
+    setClosingReplyPanel(false);
+    shouldRevealPanelRef.current = true;
+    setReplyExpanded(true);
+  }, []);
+
+  const handleCollapseReply = useCallback(() => {
+    if (closingReplyTimerRef.current) {
+      clearTimeout(closingReplyTimerRef.current);
+      closingReplyTimerRef.current = null;
+    }
+    setSelectedOptionId(null);
+    setErrorText(null);
+    if (Platform.OS === "web" && !prefersReducedMotion()) {
+      setClosingReplyPanel(true);
+      setReplyExpanded(false);
+      closingReplyTimerRef.current = setTimeout(() => {
+        closingReplyTimerRef.current = null;
+        if (mountedRef.current) setClosingReplyPanel(false);
+      }, 190);
+      return;
+    }
+    setReplyExpanded(false);
+  }, []);
 
   const handleSendReply = useCallback(() => {
     if (busy || isResolving) return;
@@ -247,6 +317,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
 
   return (
     <View
+      ref={cardRef as never}
       testID="pw-decision-card"
       pointerEvents={exiting ? "none" : undefined}
       style={[
@@ -366,7 +437,10 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
             onHoverOut={() => setHoveredControl((prev) => (prev === "prompt-toggle" ? null : prev))}
             onFocus={() => setFocusedControl("prompt-toggle")}
             onBlur={() => setFocusedControl((prev) => (prev === "prompt-toggle" ? null : prev))}
-            onPress={() => setPromptExpanded(true)}
+            onPress={() => {
+              pendingCardPrevHeightRef.current = measureWebHeight(cardRef.current);
+              setPromptExpanded(true);
+            }}
             style={[
               styles.expandLink,
               NO_OUTLINE_WEB,
@@ -412,7 +486,10 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
               onHoverOut={() => setHoveredControl((prev) => (prev === "prompt-toggle" ? null : prev))}
               onFocus={() => setFocusedControl("prompt-toggle")}
               onBlur={() => setFocusedControl((prev) => (prev === "prompt-toggle" ? null : prev))}
-              onPress={() => setPromptExpanded(false)}
+              onPress={() => {
+                pendingCardPrevHeightRef.current = measureWebHeight(cardRef.current);
+                setPromptExpanded(false);
+              }}
               style={[
                 styles.expandLink,
                 NO_OUTLINE_WEB,
@@ -520,11 +597,10 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                   ) : Platform.OS === "web" ? (
                     <View
                       testID={isSelected || isLockedOption ? "pw-check-slot-on" : "pw-check-slot-off"}
+                      aria-hidden={!(isSelected || isLockedOption)}
                       style={styles.checkSlideSlot}
                     >
-                      {isSelected || isLockedOption ? (
-                        <Icon name="Check" size={13} color={theme.colors.accent} />
-                      ) : null}
+                      <Icon name="Check" size={13} color={theme.colors.accent} />
                     </View>
                   ) : isSelected || isLockedOption ? (
                     <View testID="pw-check-pop" style={styles.checkPopSlot}>
@@ -545,19 +621,21 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                   </Text>
                 </View>
                 {rightCueText ? (
-                  <Text
-                    style={[
-                      styles.recommendedText,
-                      {
-                        color:
-                          isLockedOption || isSelected || opt.recommended
-                            ? theme.colors.accent
-                            : theme.colors.foregroundMuted,
-                      },
-                    ]}
-                  >
-                    {rightCueText}
-                  </Text>
+                  <View testID={replyExpanded && isSelected ? "pw-decision-cue-badge" : undefined}>
+                    <Text
+                      style={[
+                        styles.recommendedText,
+                        {
+                          color:
+                            isLockedOption || isSelected || opt.recommended
+                              ? theme.colors.accent
+                              : theme.colors.foregroundMuted,
+                        },
+                      ]}
+                    >
+                      {rightCueText}
+                    </Text>
+                  </View>
                 ) : null}
               </Pressable>
             );
@@ -585,7 +663,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving && hasOptions && !replyExpanded ? (
+      {!isResolving && hasOptions && !replyExpanded && !closingReplyPanel ? (
         <View testID="pw-decision-footer-row" style={styles.footerRow}>
           <Pressable
             testID="pw-decision-expand-reply"
@@ -596,7 +674,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
             onHoverOut={() => setHoveredControl((prev) => (prev === "expand-reply" ? null : prev))}
             onFocus={() => setFocusedControl("expand-reply")}
             onBlur={() => setFocusedControl((prev) => (prev === "expand-reply" ? null : prev))}
-            onPress={() => setReplyExpanded(true)}
+            onPress={handleExpandReply}
             style={({ pressed }) => [
               styles.replyToggleBtn,
               NO_OUTLINE_WEB,
@@ -643,10 +721,11 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving && replyExpanded ? (
+      {!isResolving && (replyExpanded || closingReplyPanel) ? (
         <View
           ref={replyPanelRef as never}
-          testID="pw-decision-reply-panel"
+          testID={replyExpanded ? "pw-decision-reply-panel" : "pw-decision-reply-panel-closing"}
+          pointerEvents={replyExpanded ? undefined : "none"}
           style={styles.replyPanelOuter}
         >
           <View testID="pw-decision-reply-panel-inner" style={styles.replyPanelInner}>
@@ -692,11 +771,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                     onBlur={() =>
                       setFocusedControl((prev) => (prev === "collapse-reply" ? null : prev))
                     }
-                    onPress={() => {
-                      setReplyExpanded(false);
-                      setSelectedOptionId(null);
-                      setErrorText(null);
-                    }}
+                    onPress={handleCollapseReply}
                     style={({ pressed }) => [
                       styles.replyActionBtn,
                       NO_OUTLINE_WEB,

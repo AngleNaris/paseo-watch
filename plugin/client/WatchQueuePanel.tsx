@@ -11,7 +11,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -67,7 +67,11 @@ import {
   filterWatchEvents,
   formatWatchSubscriptionNotice,
 } from "./watchTypes";
-import { prefersReducedMotion } from "./watchMotion";
+import {
+  animateWebCollapseHeight,
+  animateWebRevealHeight,
+  prefersReducedMotion,
+} from "./watchMotion";
 import {
   bindWebPasteFiles,
   disableWebScrollAnchoring,
@@ -103,6 +107,98 @@ function pickSafeDefaultMode(modes: ReadonlyArray<{ id: string }>): string {
     (m) => m.id !== "full-access" && m.id !== "bypassPermissions",
   );
   return nonDangerous?.id ?? modes[0]?.id ?? "";
+}
+
+function AnimatedQueueCardSlot({
+  entering,
+  exiting,
+  children,
+}: {
+  entering: boolean;
+  exiting: boolean;
+  children: ReactNode;
+}) {
+  const slotRef = useRef<unknown>(null);
+  const prevStateRef = useRef<{ entering: boolean; exiting: boolean }>({
+    entering: false,
+    exiting: false,
+  });
+
+  useLayoutEffect(() => {
+    const prev = prevStateRef.current;
+    prevStateRef.current = { entering, exiting };
+    if (Platform.OS !== "web") return;
+    if (exiting && !prev.exiting) {
+      animateWebCollapseHeight(slotRef.current, {
+        duration: 240,
+        translateY: -5,
+        scale: 0.98,
+        fadeStop: 0.42,
+      });
+    } else if (entering && !prev.entering && !exiting) {
+      animateWebRevealHeight(slotRef.current, {
+        duration: 240,
+        translateY: -8,
+        scale: 0.985,
+      });
+    }
+  }, [entering, exiting]);
+
+  const slotTestId = exiting
+    ? "pw-card-slot-exiting"
+    : entering
+      ? "pw-card-slot-entering"
+      : "pw-card-slot";
+  return (
+    <View ref={slotRef as never} testID={slotTestId}>
+      {children}
+    </View>
+  );
+}
+
+function AnimatedInlineReplySlot({
+  closing,
+  style,
+  children,
+}: {
+  closing: boolean;
+  style: ViewStyle;
+  children: ReactNode;
+}) {
+  const panelRef = useRef<unknown>(null);
+  const didRevealRef = useRef(false);
+  const didCollapseRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    if (closing) {
+      if (!didCollapseRef.current) {
+        didCollapseRef.current = true;
+        animateWebCollapseHeight(panelRef.current, {
+          duration: 185,
+          translateY: -4,
+          fadeStop: 0.45,
+        });
+      }
+      return;
+    }
+    didCollapseRef.current = false;
+    if (!didRevealRef.current) {
+      didRevealRef.current = true;
+      animateWebRevealHeight(panelRef.current, { duration: 220, translateY: -6 });
+    }
+  }, [closing]);
+
+  return (
+    <View
+      ref={panelRef as never}
+      testID={closing ? "pw-inline-reply-panel-closing" : "pw-inline-reply-panel"}
+      pointerEvents={closing ? "none" : undefined}
+      style={style}
+    >
+      {children}
+    </View>
+  );
 }
 
 export function WatchQueuePanel({
@@ -163,6 +259,8 @@ export function WatchQueuePanel({
   const statusBtnRef = useRef<unknown>(null);
   const hostBtnRef = useRef<unknown>(null);
   const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
+  const [closingInlineReplyEventId, setClosingInlineReplyEventId] = useState<string | null>(null);
+  const inlineCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [inlineDraft, setInlineDraft] = useState("");
   const [inlineAttachments, setInlineAttachments] = useState<PickedReplyAttachment[]>([]);
   const [inlineBehavior, setInlineBehavior] = useState<ActiveTurnBehavior>("steer");
@@ -218,7 +316,7 @@ export function WatchQueuePanel({
         dropdownCloseTimerRef.current = setTimeout(() => {
           dropdownCloseTimerRef.current = null;
           setClosingDropdown(null);
-        }, 125);
+        }, 175);
       }
       return null;
     });
@@ -240,7 +338,7 @@ export function WatchQueuePanel({
             dropdownCloseTimerRef.current = setTimeout(() => {
               dropdownCloseTimerRef.current = null;
               setClosingDropdown(null);
-            }, 125);
+            }, 175);
           }
           return null;
         }
@@ -252,9 +350,27 @@ export function WatchQueuePanel({
     [measureDropdownAnchor],
   );
 
+  const closeInlineReplySmooth = useCallback((closingId: string | null) => {
+    if (inlineCloseTimerRef.current) {
+      clearTimeout(inlineCloseTimerRef.current);
+      inlineCloseTimerRef.current = null;
+    }
+    setInlineReplyEventId(null);
+    if (closingId && Platform.OS === "web" && !prefersReducedMotion()) {
+      setClosingInlineReplyEventId(closingId);
+      inlineCloseTimerRef.current = setTimeout(() => {
+        inlineCloseTimerRef.current = null;
+        setClosingInlineReplyEventId(null);
+      }, 190);
+    } else {
+      setClosingInlineReplyEventId(null);
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (dropdownCloseTimerRef.current) clearTimeout(dropdownCloseTimerRef.current);
+      if (inlineCloseTimerRef.current) clearTimeout(inlineCloseTimerRef.current);
       setPrimaryLoadingActive(primaryLoadingOwnerId, false);
     };
   }, [primaryLoadingOwnerId]);
@@ -577,7 +693,7 @@ export function WatchQueuePanel({
     const prev = prevDecisionsRef.current;
     const scopeChanged = prev.scope !== queueScopeSig;
     const wasSeeded = !scopeChanged && prev.seeded;
-    const nowSeeded = wasSeeded || visibleDecisions.length > 0;
+    const nowSeeded = wasSeeded || Boolean(state);
     prevDecisionsRef.current = { scope: queueScopeSig, items: visibleDecisions, seeded: nowSeeded };
 
     if (scopeChanged || Platform.OS !== "web" || prefersReducedMotion()) {
@@ -613,7 +729,7 @@ export function WatchQueuePanel({
               next.delete(id);
               return next;
             });
-          }, 240);
+          }, 250);
           decisionEnterTimersRef.current.set(id, timer);
         }
       }
@@ -637,20 +753,20 @@ export function WatchQueuePanel({
           const timer = setTimeout(() => {
             decisionExitTimersRef.current.delete(item.id);
             setExitingDecisions((list) => list.filter((x) => x.item.id !== item.id));
-          }, 225);
+          }, 250);
           decisionExitTimersRef.current.set(item.id, timer);
         }
       });
       if (added.length === 0) return kept.length === cur.length ? cur : kept;
       return [...kept, ...added];
     });
-  }, [queueScopeSig, visibleDecisions]);
+  }, [queueScopeSig, state, visibleDecisions]);
 
   useEffect(() => {
     const prev = prevEventsRef.current;
     const scopeChanged = prev.scope !== queueScopeSig;
     const wasSeeded = !scopeChanged && prev.seeded;
-    const nowSeeded = wasSeeded || visibleEvents.length > 0;
+    const nowSeeded = wasSeeded || Boolean(state);
     prevEventsRef.current = { scope: queueScopeSig, items: visibleEvents, seeded: nowSeeded };
 
     if (scopeChanged || Platform.OS !== "web" || prefersReducedMotion()) {
@@ -686,7 +802,7 @@ export function WatchQueuePanel({
               next.delete(id);
               return next;
             });
-          }, 240);
+          }, 250);
           eventEnterTimersRef.current.set(id, timer);
         }
       }
@@ -710,14 +826,14 @@ export function WatchQueuePanel({
           const timer = setTimeout(() => {
             eventExitTimersRef.current.delete(item.id);
             setExitingEvents((list) => list.filter((x) => x.item.id !== item.id));
-          }, 225);
+          }, 250);
           eventExitTimersRef.current.set(item.id, timer);
         }
       });
       if (added.length === 0) return kept.length === cur.length ? cur : kept;
       return [...kept, ...added];
     });
-  }, [queueScopeSig, visibleEvents]);
+  }, [queueScopeSig, state, visibleEvents]);
 
   const renderedDecisions = useMemo(() => {
     if (exitingDecisions.length === 0) {
@@ -954,7 +1070,7 @@ export function WatchQueuePanel({
         };
         setInlineDraft("");
         setInlineAttachments([]);
-        setInlineReplyEventId(null);
+        closeInlineReplySmooth(event.id);
         toast.show(`已回复 ${event.agentTitle}`, { variant: "success" });
       } catch (err) {
         setCardErrors((prev) => ({
@@ -963,7 +1079,7 @@ export function WatchQueuePanel({
         }));
       }
     },
-    [host.id, inlineAttachments, inlineBehavior, inlineDraft, replyMutation, toast],
+    [closeInlineReplySmooth, host.id, inlineAttachments, inlineBehavior, inlineDraft, replyMutation, toast],
   );
 
   const handleHandToNativeBot = useCallback(
@@ -1153,6 +1269,10 @@ export function WatchQueuePanel({
 
   const handleReplyTarget = useCallback(
     (item: WatchEventItem) => {
+      if (inlineCloseTimerRef.current) {
+        clearTimeout(inlineCloseTimerRef.current);
+        inlineCloseTimerRef.current = null;
+      }
       setInlineReplyEventId((prev) => {
         const nextId = prev === item.id ? null : item.id;
         draftSessionRef.current = {
@@ -1160,6 +1280,15 @@ export function WatchQueuePanel({
           eventId: nextId,
           gen: draftSessionRef.current.gen + 1,
         };
+        if (nextId === null && prev === item.id && Platform.OS === "web" && !prefersReducedMotion()) {
+          setClosingInlineReplyEventId(item.id);
+          inlineCloseTimerRef.current = setTimeout(() => {
+            inlineCloseTimerRef.current = null;
+            setClosingInlineReplyEventId(null);
+          }, 190);
+        } else {
+          setClosingInlineReplyEventId(null);
+        }
         return nextId;
       });
       setInlineDraft("");
@@ -1524,6 +1653,7 @@ export function WatchQueuePanel({
             style={styles.dropdownBackdrop}
           />
           <View
+            key={activeMenu ?? "menu"}
             testID={isClosing ? "pw-queue-dropdown-menu-closing" : "pw-queue-dropdown-menu"}
             style={[
               styles.dropdownMenu,
@@ -1887,13 +2017,13 @@ export function WatchQueuePanel({
                   ]}
                 >
                   {renderedDecisions.map(({ item: decision, exiting }) => {
-                    const slotTestId = exiting
-                      ? "pw-card-slot-exiting"
-                      : enteringDecisionIds.has(decision.id)
-                        ? "pw-card-slot-entering"
-                        : "pw-card-slot";
+                    const entering = !exiting && enteringDecisionIds.has(decision.id);
                     return (
-                      <View key={decision.id} testID={slotTestId}>
+                      <AnimatedQueueCardSlot
+                        key={decision.id}
+                        entering={entering}
+                        exiting={exiting}
+                      >
                         <WatchDecisionCard
                           decision={decision}
                           hostId={host.id}
@@ -1909,7 +2039,7 @@ export function WatchQueuePanel({
                           onDismiss={handleDismissDecision}
                           onLocateSource={handleLocateDecisionSource}
                         />
-                      </View>
+                      </AnimatedQueueCardSlot>
                     );
                   })}
                 </View>
@@ -1917,13 +2047,14 @@ export function WatchQueuePanel({
             ) : null}
             {renderedEvents.map(({ item: event, exiting }) => {
               const replyOpen = !exiting && inlineReplyEventId === event.id;
-              const slotTestId = exiting
-                ? "pw-card-slot-exiting"
-                : enteringEventIds.has(event.id)
-                  ? "pw-card-slot-entering"
-                  : "pw-card-slot";
+              const replyClosing = !exiting && !replyOpen && closingInlineReplyEventId === event.id;
+              const entering = !exiting && enteringEventIds.has(event.id);
               return (
-                <View key={event.id} testID={slotTestId}>
+                <AnimatedQueueCardSlot
+                  key={event.id}
+                  entering={entering}
+                  exiting={exiting}
+                >
                   <EventCard
                     event={event}
                     defaultHostLabel={state?.localHostLabel ?? null}
@@ -1944,9 +2075,9 @@ export function WatchQueuePanel({
                     onOpenAgent={canOpenAgent ? handleOpenAgent : undefined}
                   />
 
-                {replyOpen ? (
-                  <View
-                    testID="pw-inline-reply-panel"
+                {replyOpen || replyClosing ? (
+                  <AnimatedInlineReplySlot
+                    closing={replyClosing}
                     style={styles.inlinePanelOuter}
                   >
                   <View testID="pw-inline-reply-panel-inner" style={styles.inlinePanelInner}>
@@ -2092,7 +2223,7 @@ export function WatchQueuePanel({
                               eventId: null,
                               gen: draftSessionRef.current.gen + 1,
                             };
-                            setInlineReplyEventId(null);
+                            closeInlineReplySmooth(event.id);
                             setInlineAttachments([]);
                           }}
                           style={[
@@ -2169,9 +2300,9 @@ export function WatchQueuePanel({
                     </View>
                   </View>
                   </View>
-                  </View>
+                  </AnimatedInlineReplySlot>
                 ) : null}
-              </View>
+              </AnimatedQueueCardSlot>
             );
           })}
           {remainingCount > 0 ? (
