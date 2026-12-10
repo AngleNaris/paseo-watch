@@ -155,6 +155,7 @@ export function DispatchPoolEditor({
   // Every Provider accordion defaults to collapsed so expanding the pool stays calm and scannable.
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
+  const [hoveredHostChoice, setHoveredHostChoice] = useState<string | null>(null);
 
   const unavailableRules = useMemo(
     () => (Array.isArray(pool) ? findUnavailableRules(pool, providers) : []),
@@ -433,11 +434,15 @@ export function DispatchPoolEditor({
               </Text>
               <View style={styles.pillWrap}>
                 {hostChoices.map((choice) => {
+                  const choiceKey = choice.serverId ?? "__local__";
                   const active = choice.serverId === catalogServerId;
+                  const hovered = hoveredHostChoice === choiceKey;
                   return (
                     <Pressable
-                      key={choice.serverId ?? "__local__"}
+                      key={choiceKey}
                       accessibilityRole="button"
+                      onHoverIn={() => setHoveredHostChoice(choiceKey)}
+                      onHoverOut={() => setHoveredHostChoice((prev) => (prev === choiceKey ? null : prev))}
                       onPress={() => {
                         onChangeCatalogServerId(choice.serverId);
                         setHostMenuOpen(false);
@@ -445,9 +450,14 @@ export function DispatchPoolEditor({
                       style={[
                         styles.pill,
                         NO_OUTLINE_WEB,
+                        Platform.OS === "web" ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined,
                         {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active || hovered ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active
+                            ? theme.colors.accent
+                            : hovered
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
                         },
                       ]}
                     >
@@ -455,8 +465,8 @@ export function DispatchPoolEditor({
                         style={[
                           styles.pillText,
                           {
-                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                            fontWeight: active ? "600" : "400",
+                            color: active || hovered ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontWeight: active ? "600" : hovered ? "500" : "400",
                           },
                         ]}
                       >

@@ -467,13 +467,15 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                 : theme.colors.surface0;
             const rightCueText = isLockedOption
               ? "确认中"
-              : showActHint
-                ? opt.recommended
-                  ? "推荐 · 拍板"
-                  : "拍板"
-                : opt.recommended
-                  ? "推荐"
-                  : null;
+              : replyExpanded && isSelected
+                ? "已选"
+                : showActHint
+                  ? opt.recommended
+                    ? "推荐 · 拍板"
+                    : "拍板"
+                  : opt.recommended
+                    ? "推荐"
+                    : null;
             return (
               <Pressable
                 key={opt.id}
@@ -512,7 +514,18 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
               >
                 <View style={styles.optionLeft}>
                   {isSubmitting ? (
-                    <ActivityIndicator size="small" color={theme.colors.accent} />
+                    <View style={styles.checkPopSlot}>
+                      <ActivityIndicator size="small" color={theme.colors.accent} />
+                    </View>
+                  ) : Platform.OS === "web" ? (
+                    <View
+                      testID={isSelected || isLockedOption ? "pw-check-slot-on" : "pw-check-slot-off"}
+                      style={styles.checkSlideSlot}
+                    >
+                      {isSelected || isLockedOption ? (
+                        <Icon name="Check" size={13} color={theme.colors.accent} />
+                      ) : null}
+                    </View>
                   ) : isSelected || isLockedOption ? (
                     <View testID="pw-check-pop" style={styles.checkPopSlot}>
                       <Icon name="Check" size={13} color={theme.colors.accent} />
@@ -537,7 +550,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
                       styles.recommendedText,
                       {
                         color:
-                          isLockedOption || opt.recommended
+                          isLockedOption || isSelected || opt.recommended
                             ? theme.colors.accent
                             : theme.colors.foregroundMuted,
                       },
@@ -916,7 +929,6 @@ const styles = StyleSheet.create({
   optionLeft: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
     flex: 1,
     minWidth: 0,
   },
@@ -924,6 +936,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
+    marginRight: 6,
+  },
+  checkSlideSlot: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+    overflow: "hidden",
   },
   optionLabel: {
     fontSize: 12.5,

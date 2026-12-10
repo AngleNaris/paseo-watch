@@ -144,6 +144,8 @@ export function WatchProjectThread({
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
   const [hoveredControl, setHoveredControl] = useState<string | null>(null);
   const [focusedControl, setFocusedControl] = useState<string | null>(null);
+  const [closingQuoteSnippet, setClosingQuoteSnippet] = useState<string | null>(null);
+  const quoteCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
@@ -173,6 +175,7 @@ export function WatchProjectThread({
       sendGenRef.current += 1;
       setPrimaryLoadingActive("watch-project-rn", false);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (quoteCloseTimerRef.current) clearTimeout(quoteCloseTimerRef.current);
     };
   }, []);
 
@@ -601,6 +604,7 @@ export function WatchProjectThread({
         >
           <Pressable
             accessibilityRole="button"
+            aria-selected={!selectedProjectKey}
             {...bindInteractive("picker-all")}
             onPress={() => {
               setPickerOpen(false);
@@ -614,22 +618,39 @@ export function WatchProjectThread({
                 borderWidth: 1,
                 borderColor: isFocused("picker-all") ? theme.colors.accent : "transparent",
                 backgroundColor:
-                  !selectedProjectKey || isHovered("picker-all") || isFocused("picker-all")
+                  isHovered("picker-all") || isFocused("picker-all")
                     ? theme.colors.surface2
-                    : "transparent",
+                    : !selectedProjectKey
+                      ? theme.colors.surface0
+                      : "transparent",
               },
             ]}
           >
-            <Text style={[styles.pickerLabel, { color: theme.colors.foreground }]}>全部项目</Text>
+            <Text
+              style={[
+                styles.pickerLabel,
+                {
+                  color:
+                    !selectedProjectKey || isHovered("picker-all") || isFocused("picker-all")
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                  fontWeight: !selectedProjectKey ? "600" : isHovered("picker-all") ? "500" : "400",
+                },
+              ]}
+            >
+              全部项目
+            </Text>
           </Pressable>
           {projects.map((p) => {
             const active = p.projectKey === selectedProjectKey;
             const pid = `picker:${p.projectKey}`;
             const name = resolveProjectDisplayName(p.projectKey, host.id, p.workspaceName);
+            const hovered = isHovered(pid) || isFocused(pid);
             return (
               <Pressable
                 key={p.projectKey}
                 accessibilityRole="button"
+                aria-selected={active}
                 {...bindInteractive(pid)}
                 onPress={() => {
                   setPickerOpen(false);
@@ -644,9 +665,10 @@ export function WatchProjectThread({
                     borderWidth: 1,
                     borderColor: isFocused(pid) ? theme.colors.accent : "transparent",
                     borderTopColor: isFocused(pid) ? theme.colors.accent : theme.colors.border,
-                    backgroundColor:
-                      active || isHovered(pid) || isFocused(pid)
-                        ? theme.colors.surface2
+                    backgroundColor: hovered
+                      ? theme.colors.surface2
+                      : active
+                        ? theme.colors.surface0
                         : "transparent",
                   },
                 ]}
@@ -656,10 +678,10 @@ export function WatchProjectThread({
                     styles.pickerLabel,
                     {
                       color:
-                        active || isHovered(pid) || isFocused(pid)
+                        active || hovered
                           ? theme.colors.foreground
                           : theme.colors.foregroundMuted,
-                      fontWeight: active ? "600" : "400",
+                      fontWeight: active ? "600" : hovered ? "500" : "400",
                     },
                   ]}
                   numberOfLines={1}
@@ -1325,8 +1347,10 @@ export function WatchProjectThread({
           },
         ]}
       >
-        {effectiveQuote ? (
+        {effectiveQuote || closingQuoteSnippet ? (
           <View
+            testID={effectiveQuote ? "pw-quote-bar" : "pw-quote-bar-closing"}
+            pointerEvents={effectiveQuote ? undefined : "none"}
             style={[
               styles.quotePreviewRow,
               {
@@ -1340,7 +1364,7 @@ export function WatchProjectThread({
               style={[styles.quotePreviewText, { color: theme.colors.foregroundMuted }]}
               numberOfLines={1}
             >
-              {effectiveQuote.quoteRef.snippet}
+              {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuoteSnippet}
             </Text>
             <IconTooltipButton
               theme={theme}
@@ -1349,7 +1373,19 @@ export function WatchProjectThread({
               size={22}
               iconSize={11}
               backgroundColor={theme.colors.surface1}
-              onPress={() => clearActiveQuoteDraft(host.id)}
+              onPress={() => {
+                if (!effectiveQuote) return;
+                const snippet = effectiveQuote.quoteRef.snippet;
+                clearActiveQuoteDraft(host.id);
+                if (Platform.OS === "web") {
+                  if (quoteCloseTimerRef.current) clearTimeout(quoteCloseTimerRef.current);
+                  setClosingQuoteSnippet(snippet);
+                  quoteCloseTimerRef.current = setTimeout(() => {
+                    quoteCloseTimerRef.current = null;
+                    setClosingQuoteSnippet(null);
+                  }, 150);
+                }
+              }}
             />
           </View>
         ) : null}

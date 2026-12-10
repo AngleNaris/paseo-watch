@@ -30,6 +30,9 @@ const NO_OUTLINE_WEB =
   Platform.OS === "web"
     ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
     : undefined;
+
+const WEB_CURSOR_POINTER =
+  Platform.OS === "web" ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined;
 import {
   getWatchStateRpc,
   type ProviderOption,
@@ -145,18 +148,67 @@ export function WatchQueuePanel({
   const [visibleCount, setVisibleCount] = useState<number>(QUEUE_PAGE_SIZE);
   const [openDropdown, setOpenDropdown] = useState<"status" | "host" | null>(null);
   const [closingDropdown, setClosingDropdown] = useState<"status" | "host" | null>(null);
+  const [dropdownAnchor, setDropdownAnchor] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    align: "left" | "right";
+  } | null>(null);
+  const [hoveredTrigger, setHoveredTrigger] = useState<"status" | "host" | null>(null);
+  const [focusedTrigger, setFocusedTrigger] = useState<"status" | "host" | null>(null);
+  const [hoveredDropdownKey, setHoveredDropdownKey] = useState<string | null>(null);
+  const [kbdDropdownIndex, setKbdDropdownIndex] = useState<number>(-1);
   const dropdownCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queueRootRef = useRef<unknown>(null);
+  const statusBtnRef = useRef<unknown>(null);
+  const hostBtnRef = useRef<unknown>(null);
   const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
   const [inlineDraft, setInlineDraft] = useState("");
   const [inlineAttachments, setInlineAttachments] = useState<PickedReplyAttachment[]>([]);
   const [inlineBehavior, setInlineBehavior] = useState<ActiveTurnBehavior>("steer");
   const [inlineInputFocused, setInlineInputFocused] = useState(false);
 
+  const measureDropdownAnchor = useCallback(
+    (which: "status" | "host") => {
+      if (Platform.OS !== "web") return null;
+      const rootEl = queueRootRef.current as {
+        getBoundingClientRect?: () => { left: number; top: number; width: number; right: number };
+      } | null;
+      const btnEl = (which === "status" ? statusBtnRef.current : hostBtnRef.current) as {
+        getBoundingClientRect?: () => { left: number; top: number; width: number; right: number; bottom: number };
+      } | null;
+      const rootRect = rootEl?.getBoundingClientRect?.();
+      const btnRect = btnEl?.getBoundingClientRect?.();
+      if (!rootRect || !btnRect || rootRect.width <= 0 || btnRect.width <= 0) return null;
+      const pad = layout.compact ? 10 : 12;
+      const rootW = Math.round(rootRect.width);
+      const btnLeft = Math.round(btnRect.left - rootRect.left);
+      const btnRight = Math.round(btnRect.right - rootRect.left);
+      const btnW = Math.round(btnRect.width);
+      const maxAvail = Math.max(160, rootW - pad * 2);
+      const width = Math.min(maxAvail, Math.max(btnW, 188));
+      const left =
+        which === "host"
+          ? Math.max(pad, Math.min(rootW - pad - width, btnRight - width))
+          : Math.max(pad, Math.min(rootW - pad - width, btnLeft));
+      const top = Math.max(32, Math.round(btnRect.bottom - rootRect.top + 4));
+      return {
+        left,
+        top,
+        width,
+        align: which === "host" ? ("right" as const) : ("left" as const),
+      };
+    },
+    [layout.compact],
+  );
+
   const closeDropdownSmooth = useCallback((immediate = false) => {
     if (dropdownCloseTimerRef.current) {
       clearTimeout(dropdownCloseTimerRef.current);
       dropdownCloseTimerRef.current = null;
     }
+    setHoveredDropdownKey(null);
+    setKbdDropdownIndex(-1);
     setOpenDropdown((prev) => {
       if (!prev) return null;
       if (immediate || Platform.OS !== "web" || prefersReducedMotion()) {
@@ -179,6 +231,8 @@ export function WatchQueuePanel({
         dropdownCloseTimerRef.current = null;
       }
       setClosingDropdown(null);
+      setHoveredDropdownKey(null);
+      setKbdDropdownIndex(-1);
       setOpenDropdown((prev) => {
         if (prev === which) {
           if (Platform.OS === "web" && !prefersReducedMotion()) {
@@ -190,10 +244,12 @@ export function WatchQueuePanel({
           }
           return null;
         }
+        const anchor = measureDropdownAnchor(which);
+        if (anchor) setDropdownAnchor(anchor);
         return which;
       });
     },
-    [],
+    [measureDropdownAnchor],
   );
 
   useEffect(() => {
@@ -557,7 +613,7 @@ export function WatchQueuePanel({
               next.delete(id);
               return next;
             });
-          }, 220);
+          }, 240);
           decisionEnterTimersRef.current.set(id, timer);
         }
       }
@@ -581,7 +637,7 @@ export function WatchQueuePanel({
           const timer = setTimeout(() => {
             decisionExitTimersRef.current.delete(item.id);
             setExitingDecisions((list) => list.filter((x) => x.item.id !== item.id));
-          }, 175);
+          }, 225);
           decisionExitTimersRef.current.set(item.id, timer);
         }
       });
@@ -630,7 +686,7 @@ export function WatchQueuePanel({
               next.delete(id);
               return next;
             });
-          }, 220);
+          }, 240);
           eventEnterTimersRef.current.set(id, timer);
         }
       }
@@ -654,7 +710,7 @@ export function WatchQueuePanel({
           const timer = setTimeout(() => {
             eventExitTimersRef.current.delete(item.id);
             setExitingEvents((list) => list.filter((x) => x.item.id !== item.id));
-          }, 175);
+          }, 225);
           eventExitTimersRef.current.set(item.id, timer);
         }
       });
@@ -694,6 +750,70 @@ export function WatchQueuePanel({
       setHostFilter("all");
     }
   }, [hostFilter, monitoredHosts]);
+
+  // Keep queue dropdown menu anchored flush to its trigger button on resize and handle keyboard arrow/Enter/Escape nav.
+  useEffect(() => {
+    if (Platform.OS !== "web" || !openDropdown) return;
+    const syncAnchor = () => {
+      const anchor = measureDropdownAnchor(openDropdown);
+      if (anchor) setDropdownAnchor(anchor);
+    };
+    syncAnchor();
+    const g = globalThis as unknown as {
+      addEventListener?: (t: string, fn: (ev: { key?: string; preventDefault?: () => void }) => void) => void;
+      removeEventListener?: (t: string, fn: (ev: { key?: string; preventDefault?: () => void }) => void) => void;
+    };
+    const itemCount = openDropdown === "status" ? EVENT_FILTER_TABS.length : 1 + monitoredHosts.length;
+    const onKeyDown = (ev: { key?: string; preventDefault?: () => void }) => {
+      const key = ev.key;
+      if (key === "Escape") {
+        ev.preventDefault?.();
+        closeDropdownSmooth();
+        return;
+      }
+      if (itemCount <= 0) return;
+      if (key === "ArrowDown") {
+        ev.preventDefault?.();
+        setHoveredDropdownKey(null);
+        setKbdDropdownIndex((prev) => (prev < 0 ? 0 : (prev + 1) % itemCount));
+      } else if (key === "ArrowUp") {
+        ev.preventDefault?.();
+        setHoveredDropdownKey(null);
+        setKbdDropdownIndex((prev) => (prev < 0 ? itemCount - 1 : (prev - 1 + itemCount) % itemCount));
+      } else if (key === "Home") {
+        ev.preventDefault?.();
+        setHoveredDropdownKey(null);
+        setKbdDropdownIndex(0);
+      } else if (key === "End") {
+        ev.preventDefault?.();
+        setHoveredDropdownKey(null);
+        setKbdDropdownIndex(itemCount - 1);
+      } else if (key === "Enter" || key === " ") {
+        setKbdDropdownIndex((idx) => {
+          if (idx < 0 || idx >= itemCount) return idx;
+          ev.preventDefault?.();
+          if (openDropdown === "status") {
+            const tab = EVENT_FILTER_TABS[idx];
+            if (tab) setFilter(tab.key);
+          } else if (idx === 0) {
+            setHostFilter("all");
+          } else {
+            const h = monitoredHosts[idx - 1];
+            if (h) setHostFilter(h.serverId);
+          }
+          closeDropdownSmooth();
+          return -1;
+        });
+      }
+    };
+    g.addEventListener?.("resize", syncAnchor);
+    g.addEventListener?.("keydown", onKeyDown);
+    return () => {
+      g.removeEventListener?.("resize", syncAnchor);
+      g.removeEventListener?.("keydown", onKeyDown);
+    };
+  }, [closeDropdownSmooth, measureDropdownAnchor, monitoredHosts, openDropdown]);
+
   const canOpenAgent = Boolean(navigation?.openAgent);
 
   const handleResolvePermission = useCallback(
@@ -1157,6 +1277,7 @@ export function WatchQueuePanel({
 
   return (
     <View
+      ref={queueRootRef as never}
       testID={dockMode ? "paseo-watch-queue-dock" : "paseo-watch-queue-root"}
       style={[styles.root, { backgroundColor: theme.colors.surface0 }]}
     >
@@ -1269,19 +1390,31 @@ export function WatchQueuePanel({
                 ? baseCount + hostScopedDecisions.length
                 : baseCount;
             const isOpen = openDropdown === "status";
+            const isHovered = hoveredTrigger === "status";
+            const isFocused = focusedTrigger === "status";
             return (
                 <Pressable
+                  ref={statusBtnRef as never}
                   testID="pw-queue-status-filter"
                   accessibilityRole="button"
                   accessibilityLabel="筛选状态"
                   aria-expanded={isOpen}
+                  onHoverIn={() => setHoveredTrigger("status")}
+                  onHoverOut={() => setHoveredTrigger((p) => (p === "status" ? null : p))}
+                  onFocus={() => setFocusedTrigger("status")}
+                  onBlur={() => setFocusedTrigger((p) => (p === "status" ? null : p))}
                   onPress={() => toggleDropdown("status")}
                   style={[
                     styles.dropdownBtn,
                     NO_OUTLINE_WEB,
+                    WEB_CURSOR_POINTER,
                     {
-                      backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: isOpen || isHovered ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: isOpen || isFocused
+                        ? theme.colors.accent
+                        : isHovered
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
                     },
                   ]}
                 >
@@ -1315,20 +1448,32 @@ export function WatchQueuePanel({
                   ? selectedHost.hostLabel
                   : `全部主机 (${monitoredHosts.length})`;
                 const isOpen = openDropdown === "host";
+                const isHovered = hoveredTrigger === "host";
+                const isFocused = focusedTrigger === "host";
                 return (
                     <Pressable
+                      ref={hostBtnRef as never}
                       testID="pw-queue-host-filter"
                       accessibilityRole="button"
                       accessibilityLabel="筛选主机"
                       aria-expanded={isOpen}
+                      onHoverIn={() => setHoveredTrigger("host")}
+                      onHoverOut={() => setHoveredTrigger((p) => (p === "host" ? null : p))}
+                      onFocus={() => setFocusedTrigger("host")}
+                      onBlur={() => setFocusedTrigger((p) => (p === "host" ? null : p))}
                       onPress={() => toggleDropdown("host")}
                       style={[
                         styles.dropdownBtn,
                         styles.hostDropdownBtn,
                         NO_OUTLINE_WEB,
+                        WEB_CURSOR_POINTER,
                         {
-                          backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: isOpen || isHovered ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: isOpen || isFocused
+                            ? theme.colors.accent
+                            : isHovered
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
                         },
                       ]}
                     >
@@ -1360,8 +1505,18 @@ export function WatchQueuePanel({
       {openDropdown || closingDropdown ? (() => {
         const activeMenu = openDropdown ?? closingDropdown;
         const isClosing = !openDropdown && Boolean(closingDropdown);
+        const pad = layout.compact ? 10 : 12;
+        const menuPositionStyle = dropdownAnchor
+          ? {
+              top: dropdownAnchor.top,
+              left: dropdownAnchor.left,
+              width: dropdownAnchor.width,
+            }
+          : activeMenu === "host"
+            ? { top: dropdownTop + 4, right: pad, minWidth: 204 }
+            : { top: dropdownTop + 4, left: pad, minWidth: 204 };
         return (
-        <View style={[styles.dropdownOverlay, { top: dropdownTop }]} pointerEvents={isClosing ? "none" : undefined}>
+        <View style={styles.dropdownOverlay} pointerEvents={isClosing ? "none" : undefined}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭下拉菜单"
@@ -1372,8 +1527,8 @@ export function WatchQueuePanel({
             testID={isClosing ? "pw-queue-dropdown-menu-closing" : "pw-queue-dropdown-menu"}
             style={[
               styles.dropdownMenu,
+              menuPositionStyle,
               {
-                left: layout.compact ? 10 : 12,
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.border,
               },
@@ -1382,6 +1537,8 @@ export function WatchQueuePanel({
             {activeMenu === "status"
               ? EVENT_FILTER_TABS.map((tab, idx) => {
                   const active = filter === tab.key;
+                  const itemKey = `status:${tab.key}`;
+                  const highlighted = hoveredDropdownKey === itemKey || kbdDropdownIndex === idx;
                   const raw = countWatchEventsForFilter(hostScopedEvents, tab.key);
                   const decisionDelta =
                     tab.key === "pending" || tab.key === "all" ? hostScopedDecisions.length : 0;
@@ -1398,7 +1555,19 @@ export function WatchQueuePanel({
                   return (
                     <Pressable
                       key={tab.key}
+                      testID={`pw-queue-dropdown-item-status-${tab.key}`}
                       accessibilityRole="button"
+                      aria-selected={active}
+                      aria-current={highlighted ? "true" : undefined}
+                      onHoverIn={() => {
+                        setKbdDropdownIndex(-1);
+                        setHoveredDropdownKey(itemKey);
+                      }}
+                      onHoverOut={() =>
+                        setHoveredDropdownKey((p) => (p === itemKey ? null : p))
+                      }
+                      onFocus={() => setKbdDropdownIndex(idx)}
+                      onBlur={() => setKbdDropdownIndex((p) => (p === idx ? -1 : p))}
                       onPress={() => {
                         setFilter(tab.key);
                         closeDropdownSmooth();
@@ -1406,8 +1575,15 @@ export function WatchQueuePanel({
                       style={[
                         styles.dropdownItem,
                         NO_OUTLINE_WEB,
+                        WEB_CURSOR_POINTER,
                         idx > 0 ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : null,
-                        { backgroundColor: active ? theme.colors.surface2 : "transparent" },
+                        {
+                          backgroundColor: highlighted
+                            ? theme.colors.surface2
+                            : active
+                              ? theme.colors.surface0
+                              : "transparent",
+                        },
                       ]}
                     >
                       <View style={styles.dropdownItemLeft}>
@@ -1420,8 +1596,11 @@ export function WatchQueuePanel({
                           style={[
                             styles.dropdownItemLabel,
                             {
-                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                              fontWeight: active ? "600" : "400",
+                              color:
+                                active || highlighted
+                                  ? theme.colors.foreground
+                                  : theme.colors.foregroundMuted,
+                              fontWeight: active ? "600" : highlighted ? "500" : "400",
                             },
                           ]}
                         >
@@ -1449,42 +1628,71 @@ export function WatchQueuePanel({
                 })
               : (
                   <>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setHostFilter("all");
-                        closeDropdownSmooth();
-                      }}
-                      style={[
-                        styles.dropdownItem,
-                        NO_OUTLINE_WEB,
-                        { backgroundColor: hostFilter === "all" ? theme.colors.surface2 : "transparent" },
-                      ]}
-                    >
-                      <View style={styles.dropdownItemLeft}>
-                        <View style={styles.dropdownCheckSlot}>
-                          {hostFilter === "all" ? (
-                            <Icon name="Check" size={13} color={theme.colors.accent} />
-                          ) : null}
-                        </View>
-                        <Text
+                    {(() => {
+                      const active = hostFilter === "all";
+                      const itemKey = "host:all";
+                      const highlighted = hoveredDropdownKey === itemKey || kbdDropdownIndex === 0;
+                      return (
+                        <Pressable
+                          testID="pw-queue-dropdown-item-host-all"
+                          accessibilityRole="button"
+                          aria-selected={active}
+                          aria-current={highlighted ? "true" : undefined}
+                          onHoverIn={() => {
+                            setKbdDropdownIndex(-1);
+                            setHoveredDropdownKey(itemKey);
+                          }}
+                          onHoverOut={() =>
+                            setHoveredDropdownKey((p) => (p === itemKey ? null : p))
+                          }
+                          onFocus={() => setKbdDropdownIndex(0)}
+                          onBlur={() => setKbdDropdownIndex((p) => (p === 0 ? -1 : p))}
+                          onPress={() => {
+                            setHostFilter("all");
+                            closeDropdownSmooth();
+                          }}
                           style={[
-                            styles.dropdownItemLabel,
+                            styles.dropdownItem,
+                            NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
-                              color:
-                                hostFilter === "all"
-                                  ? theme.colors.foreground
-                                  : theme.colors.foregroundMuted,
-                              fontWeight: hostFilter === "all" ? "600" : "400",
+                              backgroundColor: highlighted
+                                ? theme.colors.surface2
+                                : active
+                                  ? theme.colors.surface0
+                                  : "transparent",
                             },
                           ]}
                         >
-                          {`全部主机 (${monitoredHosts.length})`}
-                        </Text>
-                      </View>
-                    </Pressable>
-                    {monitoredHosts.map((h) => {
+                          <View style={styles.dropdownItemLeft}>
+                            <View style={styles.dropdownCheckSlot}>
+                              {active ? (
+                                <Icon name="Check" size={13} color={theme.colors.accent} />
+                              ) : null}
+                            </View>
+                            <Text
+                              style={[
+                                styles.dropdownItemLabel,
+                                {
+                                  color:
+                                    active || highlighted
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  fontWeight: active ? "600" : highlighted ? "500" : "400",
+                                },
+                              ]}
+                            >
+                              {`全部主机 (${monitoredHosts.length})`}
+                            </Text>
+                          </View>
+                        </Pressable>
+                      );
+                    })()}
+                    {monitoredHosts.map((h, hIdx) => {
                       const active = hostFilter === h.serverId;
+                      const itemKey = `host:${h.serverId}`;
+                      const kbdIdx = hIdx + 1;
+                      const highlighted = hoveredDropdownKey === itemKey || kbdDropdownIndex === kbdIdx;
                       const hostDecisionCount = openDecisions.filter(
                         (d) => (d.serverId ?? localServerId) === h.serverId,
                       ).length;
@@ -1497,7 +1705,19 @@ export function WatchQueuePanel({
                       return (
                         <Pressable
                           key={h.serverId}
+                          testID={`pw-queue-dropdown-item-host-${h.serverId}`}
                           accessibilityRole="button"
+                          aria-selected={active}
+                          aria-current={highlighted ? "true" : undefined}
+                          onHoverIn={() => {
+                            setKbdDropdownIndex(-1);
+                            setHoveredDropdownKey(itemKey);
+                          }}
+                          onHoverOut={() =>
+                            setHoveredDropdownKey((p) => (p === itemKey ? null : p))
+                          }
+                          onFocus={() => setKbdDropdownIndex(kbdIdx)}
+                          onBlur={() => setKbdDropdownIndex((p) => (p === kbdIdx ? -1 : p))}
                           onPress={() => {
                             setHostFilter(h.serverId);
                             closeDropdownSmooth();
@@ -1505,10 +1725,15 @@ export function WatchQueuePanel({
                           style={[
                             styles.dropdownItem,
                             NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
                               borderTopWidth: 1,
                               borderTopColor: theme.colors.border,
-                              backgroundColor: active ? theme.colors.surface2 : "transparent",
+                              backgroundColor: highlighted
+                                ? theme.colors.surface2
+                                : active
+                                  ? theme.colors.surface0
+                                  : "transparent",
                             },
                           ]}
                         >
@@ -1523,8 +1748,11 @@ export function WatchQueuePanel({
                               style={[
                                 styles.dropdownItemLabel,
                                 {
-                                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                                  fontWeight: active ? "600" : "400",
+                                  color:
+                                    active || highlighted
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  fontWeight: active ? "600" : highlighted ? "500" : "400",
                                 },
                               ]}
                             >
@@ -2217,6 +2445,7 @@ export function WatchQueuePanel({
 
 const styles = StyleSheet.create({
   root: {
+    position: "relative",
     flex: 1,
     minWidth: 0,
   },
@@ -2557,7 +2786,7 @@ const styles = StyleSheet.create({
   },
   dropdownOverlay: {
     position: "absolute",
-    top: 41,
+    top: 0,
     left: 0,
     right: 0,
     bottom: 0,
@@ -2572,9 +2801,6 @@ const styles = StyleSheet.create({
   },
   dropdownMenu: {
     position: "absolute",
-    top: 4,
-    minWidth: 204,
-    maxWidth: 280,
     borderWidth: 1,
   },
   dropdownItem: {

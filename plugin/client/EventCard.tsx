@@ -392,9 +392,12 @@ export const EventCard = memo(function EventCard({
                             ? (selected ? values.filter(v => v !== option.label) : [...values, option.label]).join(", ") : option.label };
                         }); }}
                         style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [styles.questionOption, NO_OUTLINE_WEB,
+                          Platform.OS === "web" && !answering ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined,
                           { borderColor: selected || focused || hovered ? theme.colors.accent : theme.colors.border,
-                            backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0, opacity: pressed ? 0.78 : 1 }]}>
-                        <Icon name={selected ? "CircleCheck" : "Circle"} size={14} color={selected ? theme.colors.accent : theme.colors.foregroundMuted} />
+                            backgroundColor: selected || hovered ? theme.colors.surface2 : theme.colors.surface0, opacity: pressed ? 0.78 : 1 }]}>
+                        <View testID={selected ? "pw-check-pop" : undefined}>
+                          <Icon name={selected ? "CircleCheck" : "Circle"} size={14} color={selected ? theme.colors.accent : theme.colors.foregroundMuted} />
+                        </View>
                         <View style={styles.optionCopy}>
                           <Text style={[styles.summaryText, { color: theme.colors.foreground }]}>{option.label}</Text>
                           {option.description ? <Text style={[styles.questionHeader, { color: theme.colors.foregroundMuted }]}>{option.description}</Text> : null}

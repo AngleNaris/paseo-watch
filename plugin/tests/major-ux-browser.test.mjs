@@ -5373,11 +5373,12 @@ async function bundleRealDeviceThreeBugsApp() {
       unreadCount: 1,
       localHostLabel: "THEBLUETREE",
       counts: {
-        running: 1, question: 0, permission: 0, failed: 0, completed: 1, totalActive: 1,
+        running: 2, question: 0, permission: 0, failed: 0, completed: 1, totalActive: 2,
         openDecisions: decisions.filter((d) => d.status === "open" || d.status === "resolving").length,
         countsRevision: seqCounter,
         hosts: [
           { serverId: "local", hostLabel: "THEBLUETREE", running: 1, question: 0, permission: 0, failed: 0, completed: 1, totalActive: 1, authoritative: true },
+          { serverId: "srv_mac", hostLabel: "Mac-Studio", running: 1, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 1, authoritative: false },
         ],
       },
       events: [
@@ -5462,12 +5463,26 @@ async function bundleRealDeviceThreeBugsApp() {
     harness.holdNextState();
     harness.holdNextProject();
 
+    const LIGHT = {
+      surface0: "#F7F8FA", surface1: "#FFFFFF", surface2: "#EEF1F5", border: "#D6DCE4",
+      foreground: "#161B22", foregroundMuted: "#57606A", accent: "#7C4DA8", accentForeground: "#FFFFFF",
+      statusSuccess: "#1A7F37", statusWarning: "#9A6700", statusDanger: "#CF222E",
+    };
+
     function App() {
+      const [mode, setMode] = useState("dark");
       const [activeProject, setActiveProject] = useState(null);
       const [showPoolLoading, setShowPoolLoading] = useState(false);
       useEffect(() => {
         ensureWatchCardStyles();
         updateWebTopTabsTheme(DARK);
+        window.__setTheme = (m) => {
+          setMode(m);
+          const c = m === "light" ? LIGHT : DARK;
+          updateWebTopTabsTheme(c);
+          document.body.style.background = c.surface0;
+          document.body.style.color = c.foreground;
+        };
         window.__setShowPoolLoading = setShowPoolLoading;
         const ctrl = mountWebTopTabs({
           supportsSplit: true,
@@ -5493,7 +5508,8 @@ async function bundleRealDeviceThreeBugsApp() {
         window.__webTopTabs?.update({ activeProjectKey: activeProject, projects });
       }, [activeProject]);
 
-      const theme = { colors: DARK };
+      const colors = mode === "light" ? LIGHT : DARK;
+      const theme = { colors };
       const host = { id: "local", label: "THEBLUETREE" };
       const layout = { compact: false, platform: "web" };
       return React.createElement(
@@ -5501,7 +5517,7 @@ async function bundleRealDeviceThreeBugsApp() {
         { client: qc },
         React.createElement(
           "div",
-          { style: { display: "flex", height: "100vh", width: "100vw", background: DARK.surface0, color: DARK.foreground } },
+          { style: { display: "flex", height: "100vh", width: "100vw", background: colors.surface0, color: colors.foreground } },
           React.createElement(
             "div",
             { "data-testid": "workspace-pane-main", style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column" } },
@@ -5510,7 +5526,7 @@ async function bundleRealDeviceThreeBugsApp() {
               { "data-testid": "composer-dock-header" },
               React.createElement(
                 "div",
-                { style: { height: 36, display: "flex", alignItems: "center", padding: "0 12px", borderBottom: "1px solid " + DARK.border, background: DARK.surface1 } },
+                { style: { height: 36, display: "flex", alignItems: "center", padding: "0 12px", borderBottom: "1px solid " + colors.border, background: colors.surface1 } },
                 React.createElement("button", { "data-testid": "menu-button", type: "button" }, "≡"),
                 React.createElement("span", { "data-testid": "plugin-surface-title" }, "观星台"),
               ),
@@ -5523,12 +5539,12 @@ async function bundleRealDeviceThreeBugsApp() {
                 { "data-testid": "agent-chat-scroll", style: { flex: 1, overflowY: "auto", padding: 14 } },
                 React.createElement("div", { "data-message-id": "msg-bot-1" }, "项目汇报正常就绪。"),
               ),
-              React.createElement("div", { "data-testid": "message-input-root", style: { height: 48, borderTop: "1px solid " + DARK.border } }),
+              React.createElement("div", { "data-testid": "message-input-root", style: { height: 48, borderTop: "1px solid " + colors.border } }),
             ),
             showPoolLoading
               ? React.createElement(
                   "div",
-                  { id: "pool-loading-probe", style: { padding: 10, borderTop: "1px solid " + DARK.border } },
+                  { id: "pool-loading-probe", style: { padding: 10, borderTop: "1px solid " + colors.border } },
                   React.createElement(DispatchPoolEditor, {
                     theme, compact: false, defaultExpanded: true,
                     pool: [{ provider: "codex" }], savedPool: [{ provider: "codex" }],
@@ -5542,7 +5558,7 @@ async function bundleRealDeviceThreeBugsApp() {
           ),
           React.createElement(
             "div",
-            { style: { width: 420, borderLeft: "1px solid " + DARK.border, display: "flex", flexDirection: "column", minHeight: 0 } },
+            { style: { width: 420, borderLeft: "1px solid " + colors.border, display: "flex", flexDirection: "column", minHeight: 0 } },
             React.createElement(WatchQueuePanel, {
               theme, host, layout, params: {}, dockMode: true,
               navigation: { openAgent() {} },
@@ -5626,7 +5642,9 @@ test(
     const httpPort = server.address().port;
     ports.push(httpPort);
 
-    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const shotDir = process.env.CAPTURE_DROPDOWN_SHOT_DIR || null;
+    if (shotDir) await mkdir(shotDir, { recursive: true });
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: shotDir ? 2 : 1 });
     const page = await ctx.newPage();
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
@@ -5872,12 +5890,12 @@ test(
     assert.ok(bug2Result.minHeight > 80, `Bug 2: decision card height flickered to ${bug2Result.minHeight}`);
     assert.equal(bug2Result.freshSurvivedStaleRpc, true, "Bug 2: newly pushed decision vanished when stale out-of-order RPC resolved");
 
-    // === BUG 1: Real-RNW prop-stripped decision card reply expand -> visible height > 0, auto-focused, real typing + submit works! ===
+    // === BUG 1 & BUG 4 Path B: Expand reply + option selection glide + typing + submit ===
     const stableCardLoc = page.locator('[data-testid="pw-decision-card"]').filter({ hasText: "稳定常驻拍板测试" });
     await stableCardLoc.locator('[data-testid="pw-decision-expand-reply"]').click();
     const replyPanel = stableCardLoc.locator('[data-testid="pw-decision-reply-panel"]');
     await replyPanel.waitFor();
-    await page.waitForTimeout(210);
+    await page.waitForTimeout(230);
 
     const bug1Geom = await stableCardLoc.evaluate((card) => {
       const panel = card.querySelector('[data-testid="pw-decision-reply-panel"]');
@@ -5896,12 +5914,201 @@ test(
     assert.ok(bug1Geom.inputHeight >= 40, `Bug 1: decision reply textarea height=${bug1Geom.inputHeight}`);
     assert.equal(bug1Geom.inputFocused, true, "Bug 1: decision reply textarea did not auto-focus");
 
+    // Select preset option while expanded -> verify smooth checkmark slide slot animates open (width 13px, opacity 1) + "已选" cue
+    await stableCardLoc.locator('[data-testid="pw-decision-option-opt-a"]').click();
+    await page.waitForTimeout(190);
+    const checkGlide = await stableCardLoc.evaluate((card) => {
+      const slot = card.querySelector('[data-testid="pw-check-slot-on"]');
+      const opt = card.querySelector('[data-testid="pw-decision-option-opt-a"]');
+      return {
+        hasOnSlot: Boolean(slot),
+        slotWidth: slot ? Math.round(slot.getBoundingClientRect().width) : 0,
+        slotOpacity: slot ? getComputedStyle(slot).opacity : "0",
+        optText: opt ? opt.textContent : "",
+      };
+    });
+    assert.equal(checkGlide.hasOnSlot, true, "Anim 1: selecting option did not activate pw-check-slot-on");
+    assert.ok(checkGlide.slotWidth >= 12, `Anim 1: check slot width did not expand (${checkGlide.slotWidth})`);
+    assert.equal(checkGlide.slotOpacity, "1");
+    assert.match(checkGlide.optText, /已选/);
+
+    await stableCardLoc.locator('[data-testid="pw-decision-reply-input"]').focus();
     await page.keyboard.type("真机急救验证：直接打字发送通过");
     await stableCardLoc.locator('[data-testid="pw-decision-send-btn"]').click();
     await page.waitForFunction(() => window.__harness.answeredPayloads.length === 1);
     const answered = await page.evaluate(() => window.__harness.answeredPayloads[0]);
     assert.equal(answered.decisionId, "dec-stable-1");
+    assert.equal(answered.optionId, "opt-a");
     assert.equal(answered.replyText, "真机急救验证：直接打字发送通过");
+    // Wait for smooth exit collapse animation to finish and card to cleanly unmount
+    await stableCardLoc.waitFor({ state: "detached" });
+
+    // === BUG 4 Path A & Anim 3: Push a fresh decision card (verify pwCardEnter plays once!) -> directly click preset option button (1-click submit!) -> verify smooth pwCardExit collapse ===
+    await page.evaluate(() => {
+      window.__harness.pushLiveDecision({
+        id: "dec-oneclick-1",
+        title: "一键预设选项直发测试",
+        prompt: "未展开回复框时直接点预设选项必须立刻提交并平滑销项。",
+        workspaceId: "wks_paseo_watch",
+        workspaceName: "paseo-watch",
+        projectKey: JSON.stringify([null, "wks_paseo_watch"]),
+        status: "open",
+        createdAt: "2026-12-10T10:10:00.000Z",
+        options: [
+          { id: "opt-go", label: "立刻执行", recommended: true },
+          { id: "opt-hold", label: "暂缓" },
+        ],
+      });
+    });
+    const oneClickCard = page.locator('[data-testid="pw-decision-card"]').filter({ hasText: "一键预设选项直发测试" });
+    await oneClickCard.waitFor();
+    const enterSlotAnim = await page.evaluate(() => {
+      const slot = document.querySelector('[data-testid="pw-card-slot-entering"]');
+      return slot ? getComputedStyle(slot).animationName : "none";
+    });
+    assert.equal(enterSlotAnim, "pwCardEnter", "Anim 3: newly arrived decision card must play pwCardEnter");
+    // Wait for entering slot to settle to permanent non-animated slot
+    await page.waitForTimeout(270);
+    await oneClickCard.locator('[data-testid="pw-decision-option-opt-go"]').click();
+    await page.waitForFunction(() => window.__harness.answeredPayloads.length === 2);
+    const oneClickRes = await page.evaluate(() => window.__harness.answeredPayloads[1]);
+    assert.equal(oneClickRes.decisionId, "dec-oneclick-1");
+    assert.equal(oneClickRes.optionId, "opt-go");
+    const exitSlotAnim = await page.evaluate(() => {
+      const slot = document.querySelector('[data-testid="pw-card-slot-exiting"]');
+      return slot ? getComputedStyle(slot).animationName : "none";
+    });
+    assert.equal(exitSlotAnim, "pwCardExit", "Anim 3: resolved decision card must play smooth pwCardExit");
+    await oneClickCard.waitFor({ state: "detached" });
+
+    // === BUG 5 & BUG 6: Queue Status & Host Dropdown Alignment + 3-Tier Hover/Selected/Keyboard Nav + Pixel Screenshots ===
+    const verifyQueueDropdowns = async (themeLabel) => {
+      // 1. Open left "待处理" status dropdown
+      const statusBtn = page.locator('[data-testid="pw-queue-status-filter"]');
+      const hostBtn = page.locator('[data-testid="pw-queue-host-filter"]');
+      await statusBtn.click();
+      const menuLoc = page.locator('[data-testid="pw-queue-dropdown-menu"]');
+      await menuLoc.waitFor();
+      await page.waitForTimeout(180);
+
+      // Hover an unselected item ("完成") and verify 3 distinct visual states + flush left/width alignment
+      const hoverStatusItem = page.locator('[data-testid="pw-queue-dropdown-item-status-completed"]');
+      await hoverStatusItem.hover();
+      await page.waitForTimeout(140);
+      const statusCheck = await page.evaluate(() => {
+        const btn = document.querySelector('[data-testid="pw-queue-status-filter"]').getBoundingClientRect();
+        const menu = document.querySelector('[data-testid="pw-queue-dropdown-menu"]').getBoundingClientRect();
+        const selected = document.querySelector('[data-testid="pw-queue-dropdown-item-status-pending"]');
+        const hovered = document.querySelector('[data-testid="pw-queue-dropdown-item-status-completed"]');
+        const resting = document.querySelector('[data-testid="pw-queue-dropdown-item-status-failed"]');
+        const selCs = getComputedStyle(selected);
+        const hovCs = getComputedStyle(hovered);
+        const rstCs = getComputedStyle(resting);
+        return {
+          leftDiff: Math.abs(menu.left - btn.left),
+          rightDiff: Math.abs(menu.right - btn.right),
+          widthDiff: Math.abs(menu.width - btn.width),
+          topGap: Math.round(menu.top - btn.bottom),
+          selBg: selCs.backgroundColor,
+          hovBg: hovCs.backgroundColor,
+          rstBg: rstCs.backgroundColor,
+          hovCursor: hovCs.cursor,
+          hovOutline: hovCs.outlineStyle,
+          hovShadow: hovCs.boxShadow,
+        };
+      });
+      assert.ok(statusCheck.leftDiff <= 1.5, `${themeLabel} status menu left misaligned: ${statusCheck.leftDiff}px`);
+      assert.ok(statusCheck.rightDiff <= 1.5, `${themeLabel} status menu right misaligned: ${statusCheck.rightDiff}px`);
+      assert.ok(statusCheck.topGap >= 2 && statusCheck.topGap <= 7, `${themeLabel} status menu topGap=${statusCheck.topGap}`);
+      assert.notEqual(statusCheck.hovBg, statusCheck.rstBg, `${themeLabel} status menu hover bg must differ from resting`);
+      assert.notEqual(statusCheck.selBg, statusCheck.rstBg, `${themeLabel} status menu selected bg must differ from resting`);
+      assert.notEqual(statusCheck.hovBg, statusCheck.selBg, `${themeLabel} status menu hover bg must differ from selected`);
+      assert.equal(statusCheck.hovCursor, "pointer");
+      assert.equal(statusCheck.hovOutline, "none");
+      assert.equal(statusCheck.hovShadow, "none");
+
+      if (shotDir) {
+        const dockBox = await page.locator('[data-testid="paseo-watch-queue-dock"]').boundingBox();
+        if (dockBox) {
+          await page.screenshot({
+            path: join(shotDir, `dropdown-status-hover-${themeLabel}.png`),
+            clip: { x: dockBox.x, y: dockBox.y, width: dockBox.width, height: 340 },
+          });
+        }
+      }
+
+      // Verify keyboard ArrowDown moves highlight & Escape closes cleanly
+      await page.keyboard.press("ArrowDown");
+      await page.waitForTimeout(40);
+      const kbdHighlighted = await page.locator('[data-testid="pw-queue-dropdown-menu"] [aria-current="true"]').count();
+      assert.equal(kbdHighlighted, 1, `${themeLabel} status menu ArrowDown must highlight 1 item`);
+      await page.keyboard.press("Escape");
+      await menuLoc.waitFor({ state: "detached" });
+      await page.waitForTimeout(150);
+
+      // 2. Open RIGHT "全部主机" host dropdown -> MUST align flush with right hostBtn (NEVER stuck on left!)
+      await hostBtn.click();
+      await menuLoc.waitFor();
+      await page.waitForTimeout(180);
+      const hoverHostItem = page.locator('[data-testid="pw-queue-dropdown-item-host-srv_mac"]');
+      await hoverHostItem.hover();
+      await page.waitForTimeout(140);
+      const hostCheck = await page.evaluate(() => {
+        const sBtn = document.querySelector('[data-testid="pw-queue-status-filter"]').getBoundingClientRect();
+        const hBtn = document.querySelector('[data-testid="pw-queue-host-filter"]').getBoundingClientRect();
+        const menu = document.querySelector('[data-testid="pw-queue-dropdown-menu"]').getBoundingClientRect();
+        const selected = document.querySelector('[data-testid="pw-queue-dropdown-item-host-all"]');
+        const hovered = document.querySelector('[data-testid="pw-queue-dropdown-item-host-srv_mac"]');
+        const resting = document.querySelector('[data-testid="pw-queue-dropdown-item-host-local"]');
+        return {
+          leftDiff: Math.abs(menu.left - hBtn.left),
+          rightDiff: Math.abs(menu.right - hBtn.right),
+          topGap: Math.round(menu.top - hBtn.bottom),
+          notStuckOnLeftBtn: menu.left > sBtn.left + 80,
+          selBg: getComputedStyle(selected).backgroundColor,
+          hovBg: getComputedStyle(hovered).backgroundColor,
+          rstBg: getComputedStyle(resting).backgroundColor,
+          hovCursor: getComputedStyle(hovered).cursor,
+        };
+      });
+      assert.equal(hostCheck.notStuckOnLeftBtn, true, `${themeLabel} host menu must NOT sit on the left under status button!`);
+      assert.ok(hostCheck.leftDiff <= 1.5, `${themeLabel} host menu left misaligned: ${hostCheck.leftDiff}px`);
+      assert.ok(hostCheck.rightDiff <= 1.5, `${themeLabel} host menu right misaligned: ${hostCheck.rightDiff}px`);
+      assert.ok(hostCheck.topGap >= 2 && hostCheck.topGap <= 7, `${themeLabel} host menu topGap=${hostCheck.topGap}`);
+      assert.notEqual(hostCheck.hovBg, hostCheck.rstBg, `${themeLabel} host menu hover bg must differ from resting`);
+      assert.notEqual(hostCheck.selBg, hostCheck.rstBg, `${themeLabel} host menu selected bg must differ from resting`);
+      assert.notEqual(hostCheck.hovBg, hostCheck.selBg, `${themeLabel} host menu hover bg must differ from selected`);
+      assert.equal(hostCheck.hovCursor, "pointer");
+
+      if (shotDir) {
+        const dockBox = await page.locator('[data-testid="paseo-watch-queue-dock"]').boundingBox();
+        if (dockBox) {
+          await page.screenshot({
+            path: join(shotDir, `dropdown-host-hover-${themeLabel}.png`),
+            clip: { x: dockBox.x, y: dockBox.y, width: dockBox.width, height: 280 },
+          });
+        }
+      }
+
+      await page.keyboard.press("Escape");
+      await menuLoc.waitFor({ state: "detached" });
+      await page.waitForTimeout(140);
+    };
+
+    await verifyQueueDropdowns("dark");
+    await page.evaluate(() => window.__setTheme("light"));
+    await page.waitForTimeout(160);
+    await verifyQueueDropdowns("light");
+
+    // Verify topbar project dropdown keyboard ArrowDown + 3-tier hover/selected distinction
+    await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await page.waitForSelector('#paseo-watch-project-dropdown');
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(60);
+    const topMenuKbd = await page.locator('#paseo-watch-project-dropdown [data-pw-kbd-active="1"]').count();
+    assert.equal(topMenuKbd, 1, "Topbar project menu ArrowDown must highlight 1 item");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('#paseo-watch-project-dropdown', { state: "detached" });
 
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
     await ctx.close();

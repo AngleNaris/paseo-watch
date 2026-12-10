@@ -352,7 +352,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 33;
+const SHARED_MANAGER_REVISION = 34;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -414,7 +414,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "9";
+const CARD_STYLE_REV = "10";
 
 export function ensureWatchCardStyles(): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
@@ -427,26 +427,39 @@ export function ensureWatchCardStyles(): void {
   el.setAttribute("data-rev", CARD_STYLE_REV);
   el.textContent = [
     `@keyframes pwCollapseFadeIn { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwPanelReveal { from { opacity: 0; transform: translate3d(0, -4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwCardEnter { from { opacity: 0; transform: translate3d(0, 5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwCardExit { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.985); } }`,
+    `@keyframes pwPanelReveal { from { opacity: 0; max-height: 0px; transform: translate3d(0, -4px, 0); } to { opacity: 1; max-height: 360px; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwCardEnter { from { opacity: 0; max-height: 0px; transform: translate3d(0, -6px, 0); } to { opacity: 1; max-height: 460px; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwCardExit { 0% { opacity: 1; max-height: 460px; transform: translate3d(0, 0, 0) scale(1); } 45% { opacity: 0; max-height: 460px; transform: translate3d(0, -4px, 0) scale(0.985); } 100% { opacity: 0; max-height: 0px; transform: translate3d(0, -6px, 0) scale(0.98); } }`,
+    `@keyframes pwQuoteBarEnter { from { opacity: 0; max-height: 0px; transform: translate3d(0, 4px, 0); } to { opacity: 1; max-height: 88px; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwQuoteBarExit { from { opacity: 1; max-height: 88px; transform: translate3d(0, 0, 0); } to { opacity: 0; max-height: 0px; transform: translate3d(0, 3px, 0); } }`,
     `@keyframes pwCheckPop { from { opacity: 0; transform: scale(0.72); } to { opacity: 1; transform: scale(1); } }`,
-    `@keyframes pwQueueMenuEnter { from { opacity: 0; transform: translate3d(0, -5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
-    `@keyframes pwQueueMenuExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -4px, 0); } }`,
+    `@keyframes pwQueueMenuEnter { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwQueueMenuExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -3px, 0); } }`,
     `@keyframes pwTooltipIn { from { opacity: 0; transform: translate3d(0, 2px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `[data-testid="pw-collapse-closed"] { display: none !important; }`,
     `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; animation: pwCollapseFadeIn 185ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
-    // Fail-open reveal panels: always visible full-height flex in real React Native Web without stripped data-* attributes.
-    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; animation: pwPanelReveal 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    // Fail-open smooth height+opacity reveal panels: always visible full-height flex in real React Native Web without stripped data-* attributes.
+    `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; animation: pwPanelReveal 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `[data-testid="pw-decision-reply-panel-inner"], [data-testid="pw-inline-reply-panel-inner"] { min-width: 0; width: 100%; }`,
+    `[data-testid="pw-decision-locked-reply"] { overflow: hidden; animation: pwPanelReveal 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-quote-bar"] { overflow: hidden; animation: pwQuoteBarEnter 185ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-quote-bar-closing"] { overflow: hidden; animation: pwQuoteBarExit 145ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    // Smooth horizontal layout glide for decision option checkmarks (zero abrupt text jump).
+    `[data-testid="pw-check-slot-off"] { width: 0px; margin-right: 0px; opacity: 0; transform: scale(0.7); transition: width 165ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 165ms cubic-bezier(0.22, 1, 0.36, 1), opacity 145ms ease, transform 165ms cubic-bezier(0.22, 1, 0.36, 1); }`,
+    `[data-testid="pw-check-slot-on"] { width: 13px; margin-right: 6px; opacity: 1; transform: scale(1); transition: width 165ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 165ms cubic-bezier(0.22, 1, 0.36, 1), opacity 145ms ease, transform 165ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     // Cards never attach an entrance animation to their permanent testID (prevents replay/flicker on polling or layout updates).
     `[data-testid="pw-decision-card"], [data-testid="pw-event-card"] { transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease; }`,
-    `[data-testid="pw-card-slot-entering"] { animation: pwCardEnter 195ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-card-slot-exiting"] { animation: pwCardExit 165ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-card-slot-entering"] { overflow: hidden; animation: pwCardEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `[data-testid="pw-card-slot-exiting"] { overflow: hidden; animation: pwCardExit 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
     `[data-testid="pw-check-pop"] { animation: pwCheckPop 155ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-queue-dropdown-menu"], [data-testid="pw-rn-pt-picker-menu"] { transform-origin: top left; animation: pwQueueMenuEnter 170ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
-    `[data-testid="pw-queue-dropdown-menu-closing"] { transform-origin: top left; animation: pwQueueMenuExit 125ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-queue-dropdown-menu"], [data-testid="pw-rn-pt-picker-menu"] { transform-origin: top center; animation: pwQueueMenuEnter 165ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
+    `[data-testid="pw-queue-dropdown-menu-closing"] { transform-origin: top center; animation: pwQueueMenuExit 125ms cubic-bezier(0.4, 0, 1, 1) forwards !important; pointer-events: none !important; }`,
+    // Queue dropdown 3-tier KFL separation: resting / hover+keyboard highlight / selected accent tint (zero outline/shadow).
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"] { cursor: pointer; transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), color 120ms ease; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-surface, #181C20)) !important; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-current="true"] { background-color: var(--pw-focus-bg, #252B33) !important; color: var(--pw-fg, inherit) !important; }`,
+    `[data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"]:hover, [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"][aria-selected="true"][aria-current="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)) !important; }`,
     `[data-testid="pw-tooltip-box"] { animation: pwTooltipIn 135ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `[data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"] { display: inline-flex !important; align-items: center; justify-content: center; transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); transform: rotate(0deg); }`,
     `[data-testid="pw-chevron-open"] { transform: rotate(180deg); }`,
@@ -478,7 +491,7 @@ export function ensureWatchCardStyles(): void {
     `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-actions"] { opacity: 1; pointer-events: auto; }`,
     `[data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 0; }`,
     `@media (pointer: coarse), (hover: none), (max-width: 639.98px) { [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-card-quote-actions"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"] { position: static; transform: none; opacity: 1; pointer-events: auto; } [data-testid="pw-card-quote-actions"] { padding-right: 8px; } [data-testid="pw-decision-card"]:hover [data-testid="pw-decision-time"], [data-testid="pw-decision-card"]:focus-within [data-testid="pw-decision-time"], [data-testid="paseo-watch-forward-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-forward-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-receipt-card"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:hover [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-dispatch-status-bar"]:focus-within [data-testid="pw-strip-time-slot"], [data-testid="pw-rn-pt-row"]:hover [data-testid="pw-rn-pt-row-time"], [data-testid="pw-rn-pt-row"]:focus-within [data-testid="pw-rn-pt-row-time"] { opacity: 1; } }`,
-    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-card-slot-entering"], [data-testid="pw-card-slot-exiting"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-tooltip-box"] { animation: none !important; } [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
+    `@media (prefers-reduced-motion: reduce) { [data-testid="pw-collapse-open"], [data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"], [data-testid="pw-decision-locked-reply"], [data-testid="pw-quote-bar"], [data-testid="pw-quote-bar-closing"], [data-testid="pw-card-slot-entering"], [data-testid="pw-card-slot-exiting"], [data-testid="pw-check-pop"], [data-testid="pw-queue-dropdown-menu"], [data-testid="pw-queue-dropdown-menu-closing"], [data-testid="pw-rn-pt-picker-menu"], [data-testid="pw-tooltip-box"] { animation: none !important; } [data-testid="pw-check-slot-off"], [data-testid="pw-check-slot-on"], [data-testid="pw-chevron-closed"], [data-testid="pw-chevron-open"], [data-testid="pw-decision-card"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"] button, [data-testid="pw-event-card"] button, [data-testid="paseo-watch-queue-dock"] button, [data-testid="paseo-watch-queue-root"] button, [data-testid="pw-project-thread-root"] button, [data-testid="pw-settings-root"] button, [data-testid="pw-mem-root"] button, [data-testid="pw-dispatch-pool"] button, [data-testid="pw-icon-btn"], [data-testid="pw-queue-dropdown-menu"] [data-testid^="pw-queue-dropdown-item-"], [data-testid="pw-mem-card"] [data-testid="pw-mem-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-actions"], [data-testid="pw-decision-card"] [data-testid="pw-decision-time"], [data-testid="pw-card-quote-actions"], [data-testid="pw-strip-time-slot"], [data-testid="paseo-watch-quoted-reply-card"] [data-testid="pw-quoted-reply-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-actions"], [data-testid="pw-rn-pt-row"] [data-testid="pw-rn-pt-row-time"] { transition: none !important; } }`,
     `[data-pw-msg-flash="1"] { background-color: var(--pw-focus-bg, #252B33) !important; border-color: var(--pw-accent, #916DB0) !important; outline: none !important; box-shadow: none !important; transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-settings-root"] input, [data-testid="pw-settings-root"] button, [data-testid="pw-settings-root"] [role="button"], [data-testid="pw-mem-root"] textarea, [data-testid="pw-mem-root"] input, [data-testid="pw-mem-root"] button, [data-testid="pw-mem-root"] [role="button"], [data-testid="pw-dispatch-pool"] button, [data-testid="pw-dispatch-pool"] [role="button"] { outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"], [data-testid="paseo-watch-dock-actions"] button, [data-testid="paseo-watch-dock-actions"] [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
@@ -2349,6 +2362,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `@keyframes pwWebViewEnter { from { opacity: 0; transform: translate3d(0, 4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwWebBodyReveal { from { opacity: 0; transform: translate3d(0, -3px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwWebRowEnter { from { opacity: 0; transform: translate3d(0, 4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
+    `@keyframes pwWebQuotePillEnter { from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
+    `html[${ATTR_MODE}="bot"] [data-attachment-source="paseo-watch:watch-quote"], html[${ATTR_MODE}="bot"] .paseo-att-pill, [data-testid="paseo-watch-quote-pill"] { animation: pwWebQuotePillEnter 185ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `#${BAR_ID} svg, #${PROJECT_MENU_ID} svg, #${SEL_QUOTE_ID} svg, #${HOVER_QUOTE_ID} svg, #${NOTICE_ID} svg, #${PROJECT_THREAD_ID} svg, [data-testid="paseo-watch-dock-header"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `#${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button { border: none; outline: none; cursor: pointer; transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `#${BAR_ID} button:active:not(:disabled), #${PROJECT_THREAD_ID} button:active:not(:disabled) { transform: scale(0.98); }`,
@@ -2362,7 +2377,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} button:disabled, #${PROJECT_THREAD_ID} button:disabled { cursor: default; opacity: 0.55; }`,
     `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus, #${PROJECT_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} input:focus, #${SEL_QUOTE_ID}:focus, #${SEL_QUOTE_ID}:focus-visible, #${HOVER_QUOTE_ID}:focus, #${HOVER_QUOTE_ID}:focus-visible, #${PROJECT_THREAD_ID} button:focus, #${PROJECT_THREAD_ID} button:focus-visible, #${PROJECT_THREAD_ID} a:focus, #${PROJECT_THREAD_ID} a:focus-visible { outline: none !important; box-shadow: none !important; }`,
     `#${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus-visible, #${PROJECT_THREAD_ID} button:focus-visible { color: var(--pw-fg, inherit) !important; background-color: var(--pw-focus-bg, transparent) !important; border-color: var(--pw-accent, currentColor) !important; }`,
-    `#${PROJECT_MENU_ID} button[role="option"]:hover, #${HOST_MENU_ID} button[role="menuitemradio"]:hover { background-color: var(--pw-focus-bg) !important; color: var(--pw-fg) !important; }`,
+    `#${PROJECT_MENU_ID} button[role="option"][aria-selected="true"], #${HOST_MENU_ID} button[role="menuitemradio"][aria-checked="true"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 13%, var(--pw-surface, #181C20)) !important; color: var(--pw-fg) !important; }`,
+    `#${PROJECT_MENU_ID} button[role="option"]:hover, #${PROJECT_MENU_ID} button[role="option"][data-pw-kbd-active="1"], #${HOST_MENU_ID} button[role="menuitemradio"]:hover, #${HOST_MENU_ID} button[role="menuitemradio"][data-pw-kbd-active="1"] { background-color: var(--pw-focus-bg) !important; color: var(--pw-fg) !important; }`,
+    `#${PROJECT_MENU_ID} button[role="option"][aria-selected="true"]:hover, #${PROJECT_MENU_ID} button[role="option"][aria-selected="true"][data-pw-kbd-active="1"], #${HOST_MENU_ID} button[role="menuitemradio"][aria-checked="true"]:hover, #${HOST_MENU_ID} button[role="menuitemradio"][aria-checked="true"][data-pw-kbd-active="1"] { background-color: color-mix(in srgb, var(--pw-accent, #916DB0) 20%, var(--pw-focus-bg, #252B33)) !important; color: var(--pw-fg) !important; }`,
     `#${PROJECT_MENU_ID} input:focus { border-color: var(--pw-accent) !important; }`,
     // Hide the internal Duty Bot workspace & paseo-watch-bot project rows from Paseo's left sidebar list.
     `[${ATTR_HIDDEN_WS}="1"] { display: none !important; }`,
@@ -2504,7 +2521,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${PROJECT_THREAD_ID} .pw-pt-card-body:not([hidden]) { animation: pwWebBodyReveal 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-card-body[hidden] { display: none !important; }`,
     `@media (pointer: coarse), (hover: none), (max-width: 639.98px) { #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions { position: static; transform: none; opacity: 1; pointer-events: auto; margin-left: 6px; } #${PROJECT_THREAD_ID} .pw-pt-card-actions { margin-right: 8px; } #${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-head-right .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-row:hover .pw-pt-card-time, #${PROJECT_THREAD_ID} .pw-pt-row:focus-within .pw-pt-card-time { opacity: 1; } }`,
-    `@media (prefers-reduced-motion: reduce) { #${HOST_MENU_ID}, #${PROJECT_MENU_ID}, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${NOTICE_ID}, [data-pw-view-enter="1"], #${PROJECT_THREAD_ID} .pw-pt-scroll, #${PROJECT_THREAD_ID} .pw-pt-partial, #${PROJECT_THREAD_ID} .pw-pt-card-body, #${PROJECT_THREAD_ID} .pw-pt-decision-body { animation: none !important; } #${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button, #${BAR_ID} [data-pw-project-chevron="1"], #${BAR_ID} [data-pw-host-chevron="1"], #${PROJECT_THREAD_ID} .pw-pt-card-chevron, #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-card-time { transition: none !important; } }`,
+    `@media (prefers-reduced-motion: reduce) { #${HOST_MENU_ID}, #${PROJECT_MENU_ID}, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${NOTICE_ID}, [data-pw-view-enter="1"], #${PROJECT_THREAD_ID} .pw-pt-scroll, #${PROJECT_THREAD_ID} .pw-pt-partial, #${PROJECT_THREAD_ID} .pw-pt-card-body, #${PROJECT_THREAD_ID} .pw-pt-decision-body, html[${ATTR_MODE}="bot"] [data-attachment-source="paseo-watch:watch-quote"], html[${ATTR_MODE}="bot"] .paseo-att-pill, [data-testid="paseo-watch-quote-pill"] { animation: none !important; } #${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button, #${BAR_ID} [data-pw-project-chevron="1"], #${BAR_ID} [data-pw-host-chevron="1"], #${PROJECT_THREAD_ID} .pw-pt-card-chevron, #${PROJECT_THREAD_ID} .pw-pt-row-actions, #${PROJECT_THREAD_ID} .pw-pt-card-actions, #${PROJECT_THREAD_ID} .pw-pt-time, #${PROJECT_THREAD_ID} .pw-pt-card-time { transition: none !important; } }`,
     // Safe Markdown styles inside Web Project Focused View
     `#${PROJECT_THREAD_ID} .pw-md-p { margin: 0 0 6px; }`,
     `#${PROJECT_THREAD_ID} .pw-md-p:last-child, #${PROJECT_THREAD_ID} .pw-md-list:last-child, #${PROJECT_THREAD_ID} .pw-md-pre:last-child, #${PROJECT_THREAD_ID} .pw-md-quote:last-child, #${PROJECT_THREAD_ID} .pw-md-h:last-child { margin-bottom: 0; }`,
@@ -5804,11 +5821,44 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       hideSelQuote();
     }
   };
-  const handleWindowKeyDown = (ev: { key?: string }) => {
-    if (ev.key === "Escape") {
+  const handleWindowKeyDown = (ev: { key?: string; preventDefault?: () => void }) => {
+    const key = ev.key;
+    if (key === "Escape") {
       if (hostMenuEl) closeHostMenu();
       if (projectMenuEl) closeProjectMenu();
       if (selQuoteBtn && selQuoteBtn.style.display !== "none") hideSelQuote();
+      return;
+    }
+    const activeMenu = projectMenuEl ?? hostMenuEl;
+    if (!activeMenu) return;
+    const selector = projectMenuEl ? 'button[role="option"]' : 'button[role="menuitemradio"]';
+    const items = activeMenu.querySelectorAll ? Array.from(activeMenu.querySelectorAll(selector)) : [];
+    if (items.length === 0) return;
+    if (key === "ArrowDown" || key === "ArrowUp" || key === "Home" || key === "End") {
+      ev.preventDefault?.();
+      const curIdx = items.findIndex((el) => el.getAttribute?.("data-pw-kbd-active") === "1");
+      const nextIdx =
+        key === "Home"
+          ? 0
+          : key === "End"
+            ? items.length - 1
+            : key === "ArrowDown"
+              ? (curIdx < 0 ? 0 : (curIdx + 1) % items.length)
+              : (curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length);
+      items.forEach((el, idx) => {
+        if (idx === nextIdx) {
+          el.setAttribute("data-pw-kbd-active", "1");
+          el.scrollIntoView?.({ block: "nearest" });
+        } else {
+          removeAttrIfPresent(el, "data-pw-kbd-active");
+        }
+      });
+    } else if (key === "Enter") {
+      const cur = items.find((el) => el.getAttribute?.("data-pw-kbd-active") === "1");
+      if (cur?.click) {
+        ev.preventDefault?.();
+        cur.click();
+      }
     }
   };
 
