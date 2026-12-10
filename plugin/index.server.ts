@@ -12,6 +12,7 @@ import {
   getProjectThreadRpc, sendBotReplyRpc, answerDecisionRpc, dismissDecisionRpc,
   upsertMemoryRpc,
   deleteMemoryRpc,
+  archiveGoalsRpc,
   readMediaRpc,
   replyAgentRpc,
   resetBotSessionRpc,
@@ -319,6 +320,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(deleteMemoryRpc, async (input) => {
     await ready();
     try { return { ok: true, deleted: store.deleteMemory(input).deleted }; }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(archiveGoalsRpc, async ({ targets }) => {
+    await ready();
+    try { return { ok: true, archived: store.archiveGoals(targets).map(m => m.key) }; }
     catch (err) { return { ok: false, error: errorText(err) }; }
   });
 

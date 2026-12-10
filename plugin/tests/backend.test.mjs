@@ -2993,6 +2993,28 @@ test("memory tools use bot source, validate access, and append non-waking v1 CRU
   assert.equal(capped.isError, true); assert.match(capped.text, /80 条上限/);
 });
 
+test("V2 Bot open uses workspace scope while archived goals require explicit tool recall", async t => {
+  const f = setup(t), api = f.api();
+  f.bot.register(f.server, () => {});
+  f.store.upsertMemory({ key: "focus", scope: "paseo-watch", category: "goal", summary: "关键改造", content: "当前项目原文" });
+  f.store.upsertMemory({ key: "unrelated", scope: "elsewhere", category: "goal", summary: "其他项目", content: "其他项目原文" });
+  const historical = f.store.upsertMemory({ key: "completed", scope: "paseo-watch", category: "goal",
+    summary: "退役项目", content: "已归档的历史正文" }).memory;
+  f.store.archiveGoals([historical]);
+  const open = f.hooks.get("agent.open.before")[0];
+  const result = await open({ request: { agentId: "bot", labels: {}, metadata: { [BOT_ROLE]: BOT_TAG }, tools: [],
+    workspaceId: "ws", cwd: "C:\\projects\\paseo-watch" } }, { paseo: api });
+  const prompt = result.appendSystemPrompt.join("\n");
+  assert.match(prompt, /\[ACTIVE 当前项目：paseo-watch\]\n\[goal\|paseo-watch\] focus —/);
+  assert.match(prompt, /当前项目原文/);
+  assert.doesNotMatch(prompt, /其他项目原文|退役项目|已归档的历史正文/);
+  const read = result.tools.find(tool => tool.name === "watch_memory_read");
+  assert.deepEqual((await execute(read, { key: "completed" }, f.ctx(api))).structuredContent.memories, []);
+  const reply = await execute(read, { key: "completed", includeArchived: true }, f.ctx(api));
+  assert.equal(JSON.parse(reply.text).tier, "archive");
+  assert.equal(JSON.parse(reply.text).content, historical.content);
+});
+
 test("media tools are bot-scoped, require an explicit fetch call and return the standard display block", async t => {
   const f = setup(t), api = f.api(), calls = [];
   const media = { list: async input => { calls.push(["list", input]); return { references: [{ path: "/work/image.png" }] }; },

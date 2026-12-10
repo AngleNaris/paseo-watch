@@ -237,17 +237,40 @@ export function memorySingleLine(text: string) {
   return text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
 }
 
-function memorySummary(content: string, supplied?: string) {
-  const body = memorySingleLine(content);
-  const summary = memorySingleLine(supplied ?? "");
-  if (summary && !summary.includes(body)) return summary;
-  const first = body.match(/^.+?[。！？!?](?=.|$)|^.+?\.(?= |$)/u)?.[0];
-  if (first && first.length <= 80 && first !== body) return first;
-  if (body.length <= 12) return "短记忆，按 key 查看正文";
-  const prefix = body.slice(0, Math.min(79, Math.ceil(body.length * 0.65))).replace(/[\uD800-\uDBFF]$/, "");
-  return prefix.trimEnd() + "…";
+const memoryLocator = /https?:\/\/[^\s，。！？；、）)】\]]+|(?:[a-z]:[\\/]|\/(?:home|Users|mnt)\/)[^\s，。！？；、）)】\]]+|(?:wks|srv)_[\w-]+/giu;
+const memoryDate = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?/gu;
+const metadataBlock = /[（(]([^（）()]*)(?:[）)]|$)/gu;
+const metadataWords = /(?:[a-z]:[\\/]|\/(?:home|Users|mnt)\/|(?:wks|srv)_|https?:\/\/|本机|对侧|远端|主机|工作区|^\d{4}-\d{2}-\d{2})/iu;
+
+export function cleanMemoryText(text: string) {
+  return memorySingleLine(memorySingleLine(text)
+    .replace(metadataBlock, (whole, inner: string) => metadataWords.test(inner) ? " " : whole)
+    .replace(/^(?:(?:本机|对侧|远端)?主机|hostname|host)\s*[:：]?\s*[a-z0-9][a-z0-9.-]*(?:\s*[:：,，|—-]\s*|\s+|$)/iu, "")
+    .replace(/^[A-Z][A-Z0-9-]{3,}\s*[:：]\s*/u, "")
+    .replace(memoryLocator, " ").replace(memoryDate, " ")
+    .replace(/(?:(?:本机|对侧|远端)\s*(?:主机)?|工作区(?:\s*id)?)\s*[:：]?\s*(?=[，,|）):：…]|$)/giu, "")
+    .replace(/^[\s:：,，|/\\\-—…]+/u, "")
+    .replace(/[\s:：,，|/\\\-—]+$/u, ""));
 }
 
+export function clipMemoryText(text: string, max: number) {
+  return text.length <= max ? text : text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() + "…";
+}
+
+function memorySummary(content: string, supplied?: string) {
+  const rawSummary = memorySingleLine(supplied ?? "");
+  const body = cleanMemoryText(content);
+  const summary = cleanMemoryText(rawSummary);
+  // Older automatic summaries often ended mid-metadata. Prefer the source sentence in that case.
+  if (summary && (summary === rawSummary || !rawSummary.endsWith("…"))) return summary;
+  const first = body.match(/^.+?[。！？!?](?=.|$)|^.+?\.(?= |$)/u)?.[0];
+  if (!body) return "请按 key 查看正文";
+  if (body !== memorySingleLine(content) || (first && first !== body)) return clipMemoryText(first ?? body, 60);
+  // A legacy memory without summary should not accidentally inject its entire body.
+  return body.length > 12 ? clipMemoryText(body, Math.min(60, Math.ceil(body.length * 0.65) + 1)) : "短记忆，按 key 查看正文";
+}
+
+export const WatchMemoryTopicSchema = z.string().trim().min(1).max(80);
 export const WatchMemoryItemSchema = z.object({
   id: z.string(),
   key: z.string().min(1).max(80),
@@ -262,9 +285,11 @@ export const WatchMemoryItemSchema = z.object({
   expiresAt: WatchMemoryExpirySchema.optional(),
   lastAccessedAt: WatchMemoryExpirySchema.optional(),
   pinned: z.boolean().optional(),
+  topic: WatchMemoryTopicSchema.optional(),
+  tier: z.enum(["active", "archive"]).optional(),
 }).transform(memory => ({
   ...memory,
-  summary: memorySummary(memory.content, memory.summary),
+  summary: memorySummary(memory.content, memory.summary === memory.key.trim() ? undefined : memory.summary),
 }));
 export type WatchMemoryItem = z.infer<typeof WatchMemoryItemSchema>;
 
@@ -490,6 +515,17 @@ export const deleteMemoryRpc = defineRpc({
     deleted: z.boolean().optional(),
     error: z.string().optional(),
   }),
+});
+
+export const archiveGoalsRpc = defineRpc({
+  name: "watch.archive-goals",
+  input: z.object({ targets: z.array(z.object({
+    id: z.string().min(1),
+    key: z.string().min(1).max(80),
+    updatedAt: z.string().min(1),
+    lastAccessedAt: WatchMemoryExpirySchema.optional(),
+  }).strict()).min(1).max(80) }).strict(),
+  output: z.object({ ok: z.boolean(), archived: z.array(z.string()).optional(), error: z.string().optional() }),
 });
 
 export const ActiveWatchAlertRefSchema = z.object({

@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
+import { goalVersion, isIdleGoal, memoryActivity, memoryIsProtected, newerGoalVersion, normalizeMemoryScope } from "./memory-context";
 import { attentionKey, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
@@ -115,6 +116,7 @@ const schema = z.object({
   botConfigBase: configSchema.optional(),
   botTargets: z.record(z.string(), botTargetSchema).default({}),
   memories: z.array(WatchMemoryItemSchema).default([]),
+  archivedMemories: z.array(WatchMemoryItemSchema).default([]),
   persistedRecentDispatches: z.array(botTargetSchema).default([]),
   botHandoff: botHandoffSchema.nullable().default(null),
   nextPatrol: botPatrolSchema.nullable().default(null),
@@ -176,6 +178,7 @@ function emptyState(): State {
     sessionConfig: null,
     botTargets: {},
     memories: [],
+    archivedMemories: [],
     persistedRecentDispatches: [],
     botHandoff: null,
     nextPatrol: null,
@@ -723,67 +726,120 @@ export class Store {
     this.commit((s, seq) => { s.botHandoff = parsed; return { type: "snapshot_stale", seq }; });
   }
   cleanMemories(now = Date.now()) {
-    const live = this.value.memories.filter(m => m.status !== "resolved" &&
-      (!m.expiresAt || Date.parse(m.expiresAt) > now));
+    const live: WatchMemoryItem[] = [], archived: WatchMemoryItem[] = [];
+    for (const m of this.value.memories) {
+      const expired = m.expiresAt && Date.parse(m.expiresAt) <= now;
+      if (m.tier === "archive" || (!memoryIsProtected(m) && m.category === "goal" &&
+          (m.status === "resolved" || expired || isIdleGoal(m, now)))) archived.push(m);
+      else if (!expired && m.status !== "resolved") live.push(m);
+    }
     if (live.length !== this.value.memories.length) this.commit((s, seq) => {
       s.memories = live;
+      if (archived.length) s.archivedMemories = [...s.archivedMemories, ...archived.map(m => ({ ...m, tier: "archive" as const }))];
       return { type: "snapshot_stale", seq };
     });
   }
-  listMemories({ query, category, key, scope, limit = 80, recall = true }: {
-    query?: string; category?: WatchMemoryItem["category"]; key?: string; scope?: string; limit?: number; recall?: boolean;
+  listMemories({ query, category, key, scope, limit = 80, recall = true, includeArchived = false }: {
+    query?: string; category?: WatchMemoryItem["category"]; key?: string; scope?: string; limit?: number;
+    recall?: boolean; includeArchived?: boolean;
   } = {}) {
     const now = Date.now();
     this.cleanMemories(now);
     const needle = query?.trim().toLowerCase();
-    const matches = this.value.memories.filter(m => (!category || m.category === category) &&
+    const entries = includeArchived ? [...this.value.memories, ...this.value.archivedMemories] : this.value.memories;
+    const matches = entries.filter(m => (!category || m.category === category) &&
       (key === undefined || m.key === key.trim()) &&
       (scope === undefined || (m.scope ?? "") === scope.trim()) &&
       (!needle || [m.key, m.content, m.scope, m.summary].some(s => s?.toLowerCase().includes(needle))))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, Math.max(0, Math.min(80, limit)));
+      .sort((a, b) => Number(a.tier === "archive") - Number(b.tier === "archive") || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, Math.max(0, Math.min(80, limit)));
     if (!recall || !matches.length) return matches;
     const at = new Date(now).toISOString();
-    const touched = matches.map(m => ({ ...m, lastAccessedAt: at }));
-    if (matches.some(m => m.lastAccessedAt !== at)) {
-      const byId = new Map(touched.map(m => [m.id, m]));
+    const byId = new Map(matches.filter(m => m.tier !== "archive" && m.lastAccessedAt !== at)
+      .map(m => [m.id, { ...m, lastAccessedAt: at }]));
+    if (byId.size) {
       this.commit((s, seq) => {
         s.memories = s.memories.map(m => byId.get(m.id) ?? m);
         return { type: "snapshot_stale", seq };
       });
     }
-    return touched;
+    return matches.map(m => byId.get(m.id) ?? m);
   }
   upsertMemory(input: Pick<WatchMemoryItem, "key" | "content"> &
-    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source" | "summary" | "status" | "expiresAt" | "pinned">>) {
+    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source" | "summary" | "status" | "expiresAt" | "pinned" | "topic">> &
+    { supersedes?: readonly string[] }) {
     const time = Date.now();
     this.cleanMemories(time);
     const key = input.key.trim();
     const previous = this.value.memories.find(m => m.key === key);
     const now = new Date(time).toISOString();
     const content = input.content.trim();
-    const memory = WatchMemoryItemSchema.parse({ ...previous, ...input, key, content,
+    const { supersedes, ...fields } = input;
+    const memory = WatchMemoryItemSchema.parse({ ...previous, ...fields, key, content,
       summary: input.summary ?? (previous?.content === content ? previous.summary : undefined),
       scope: input.scope === undefined ? previous?.scope : input.scope.trim(),
       id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now, lastAccessedAt: now });
     if (memory.status === "resolved" || (memory.expiresAt && Date.parse(memory.expiresAt) <= time)) {
-      if (previous) this.deleteMemory({ id: previous.id });
+      if (previous && previous.category === "goal" && !memoryIsProtected(previous)) this.resolveMemory({ key, scope: previous.scope });
+      else if (previous) this.deleteMemory({ id: previous.id });
       return { created: false, memory, removed: true as const };
     }
+    const scope = normalizeMemoryScope(memory.scope);
+    const eligible = (m: WatchMemoryItem) => m.key !== memory.key && m.category === "goal" && !m.pinned &&
+      normalizeMemoryScope(m.scope) === scope && !(m.source === "user" && memory.source === "bot");
+    const explicit = new Set(supersedes?.map(target => target.trim()));
+    if (explicit.size && (memory.category !== "goal" ||
+        [...explicit].some(target => !this.value.memories.some(m => m.key === target && eligible(m))))) {
+      throw new Error("只可取代同作用域、未固定且具有写入权限的现有目标");
+    }
+    const version = goalVersion(memory.key);
+    const superseded = new Set(memory.category === "goal" ? this.value.memories.filter(m => eligible(m) &&
+      (explicit.has(m.key) || (memory.topic && m.topic?.toLowerCase() === memory.topic.toLowerCase()) ||
+        (scope && !memory.topic && !m.topic && newerGoalVersion(version, goalVersion(m.key))))).map(m => m.id) : []);
     const evict = new Set<string>();
-    if (!previous && this.value.memories.length >= 80) {
-      const needed = this.value.memories.length - 79;
-      const candidates = this.value.memories.filter(m => !m.pinned && m.category !== "preference" && m.category !== "rule")
-        .sort((a, b) => Date.parse(a.lastAccessedAt ?? a.updatedAt) - Date.parse(b.lastAccessedAt ?? b.updatedAt) ||
+    const needed = this.value.memories.length - superseded.size + Number(!previous) - 80;
+    if (needed > 0) {
+      const candidates = this.value.memories.filter(m => m.id !== previous?.id && !superseded.has(m.id) && !memoryIsProtected(m))
+        .sort((a, b) => memoryActivity(a) - memoryActivity(b) ||
           a.updatedAt.localeCompare(b.updatedAt));
       if (candidates.length < needed) throw new Error("持久化记忆已达 80 条上限，全部剩余条目受保护，请手动清理");
       for (const item of candidates.slice(0, needed)) evict.add(item.id);
     }
     this.commit((s, seq) => {
-      s.memories = previous ? s.memories.map(m => m.id === previous.id ? memory : m) :
-        [...s.memories.filter(m => !evict.has(m.id)), memory];
+      const archived = s.memories.filter(m => superseded.has(m.id) || evict.has(m.id));
+      s.memories = s.memories.filter(m => !superseded.has(m.id) && !evict.has(m.id));
+      s.memories = previous ? s.memories.map(m => m.id === previous.id ? memory : m) : [...s.memories, memory];
+      if (archived.length) s.archivedMemories = [...s.archivedMemories, ...archived.map(m => ({
+        ...m, tier: "archive" as const, status: superseded.has(m.id) ? "resolved" as const : m.status,
+      }))];
       return { type: "snapshot_stale", seq };
     });
     return { created: !previous, memory };
+  }
+  resolveMemory({ key, scope }: { key: string; scope?: string }) {
+    this.cleanMemories();
+    const existing = this.value.memories.find(m => m.key === key.trim() && (scope === undefined || (m.scope ?? "") === scope.trim()));
+    if (!existing || existing.category !== "goal" || memoryIsProtected(existing)) return this.deleteMemory({ key, scope });
+    const [memory] = this.archiveGoals([existing]);
+    return { deleted: !!memory, memory };
+  }
+
+  archiveGoals(targets: readonly Pick<WatchMemoryItem, "id" | "key" | "updatedAt" | "lastAccessedAt">[]) {
+    if (this.disposed) throw new Error("记忆存储已关闭");
+    const requested = new Map(targets.map(target => [target.id, target]));
+    const candidates = this.value.memories.filter(m => {
+      const target = requested.get(m.id);
+      return target && target.key === m.key && target.updatedAt === m.updatedAt &&
+        target.lastAccessedAt === m.lastAccessedAt && m.category === "goal" && !memoryIsProtected(m);
+    });
+    if (!targets.length || candidates.length !== targets.length) throw new Error("目标已变动、已归档或受保护，本批未写入");
+    const archived = candidates.map(m => ({ ...m, status: "resolved" as const, tier: "archive" as const }));
+    this.commit((s, seq) => {
+      s.memories = s.memories.filter(m => !requested.has(m.id));
+      s.archivedMemories = [...s.archivedMemories, ...archived];
+      return { type: "snapshot_stale", seq };
+    }, true);
+    return archived;
   }
   deleteMemory({ id, key, scope }: { id?: string; key?: string; scope?: string }) {
     this.cleanMemories();
