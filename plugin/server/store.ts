@@ -62,6 +62,8 @@ const botTargetSchema = z.object({
   pendingDispatchAlert: z.boolean().default(false).optional(),
   alertIntent: dispatchAlertIntentSchema.optional(),
   hostDegraded: z.boolean().optional(),
+  dismissedAt: z.string().optional(),
+  dismissReason: z.string().optional(),
 });
 export type BotTrackedTarget = z.infer<typeof botTargetSchema>;
 export const isHostDegraded = (target: BotTrackedTarget) => target.hostDegraded === true ||
@@ -1139,7 +1141,8 @@ export class Store {
         awaitingFirstTurn: false, lastForwardedKey: null });
     }
     return [...entries.values()].map(t => {
-      const end = (t.phase === "completed" || t.phase === "failed") && t.phaseUpdatedAt ? Date.parse(t.phaseUpdatedAt) : Date.now();
+      const stoppedAt = t.dismissedAt ?? ((t.phase === "completed" || t.phase === "failed") ? t.phaseUpdatedAt : undefined);
+      const end = stoppedAt ? Date.parse(stoppedAt) : Date.now();
       return { ...t, phase: t.phase ?? "accepted", elapsedSec: Math.max(0, Math.floor((end - Date.parse(t.dispatchedAt)) / 1000)),
         pendingPermissionsCount: t.pendingPermissionsCount ?? 0 };
     });
@@ -1159,6 +1162,7 @@ export class Store {
     const existing = this.recentDispatches.findIndex(t => target.dispatchId ? t.dispatchId === target.dispatchId :
       this.targetKey(t.serverId, t.agentId) === this.targetKey(target.serverId, target.agentId));
     const previous = existing >= 0 ? this.recentDispatches[existing] : undefined;
+    if (previous?.dismissedAt) return;
     const alertCount = Math.max(target.alertCount ?? 0, previous?.alertCount ?? 0);
     const intent = target.alertIntent ?? previous?.alertIntent;
     const recent = trimDispatchHistory([...this.recentDispatches.filter((_, i) => i !== existing), {
@@ -1174,6 +1178,41 @@ export class Store {
       return { type: "snapshot_stale", seq };
     }, Boolean(target.pendingDispatchAlert || previous?.pendingDispatchAlert || intent));
     this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+  }
+
+  dismissDispatch(input: { dispatchId?: string; agentId?: string; reason?: string }) {
+    if (this.disposed) throw new Error("派发记录存储已关闭");
+    const matches = this.dispatches().filter(target => input.dispatchId !== undefined
+      ? target.dispatchId === input.dispatchId : target.agentId === input.agentId);
+    if (!matches.length) throw new Error("无匹配的派发记录");
+    if (matches.length > 1) throw new Error("此对话有多条派发记录，请指定 dispatchId");
+    const selected = matches[0]!;
+    const sameDispatch = (target: BotTrackedTarget) => selected.dispatchId
+      ? target.dispatchId === selected.dispatchId
+      : !target.dispatchId && this.targetKey(target.serverId, target.agentId) === this.targetKey(selected.serverId, selected.agentId);
+    const live = Object.values(this.value.botTargets).find(sameDispatch);
+    const record = live ?? this.recentDispatches.find(sameDispatch);
+    if (record?.dismissedAt) return record;
+    if (!record || (selected.phase !== "stalled" && selected.phase !== "failed")) {
+      throw new Error("只可销案已核实的异常派发，不能销案仍在处理的派发");
+    }
+    if (live && (live.queuedBehindRunning || (live.pendingPermissionsCount ?? 0) > 0 ||
+        this.observation(live.serverId, live.agentId)?.status === "running" ||
+        (live.phase === "stalled" && live.activeTurnId))) {
+      throw new Error("目标仍有运行中的回合，请先核实");
+    }
+    const dismissed = { ...record, dismissedAt: new Date().toISOString(), dismissReason: input.reason?.trim() || undefined,
+      alertIntent: undefined, pendingDispatchAlert: false, delegatedAction: undefined };
+    const recent = trimDispatchHistory([...this.recentDispatches.filter(target => !sameDispatch(target)), dismissed]);
+    this.commit((s, seq) => {
+      s.botTargets = Object.fromEntries(Object.entries(s.botTargets).filter(([, target]) => !sameDispatch(target)));
+      s.persistedRecentDispatches = recent;
+      this.pruneDispatchAlertBatches(s, recent);
+      return { type: "snapshot_stale", seq };
+    }, true);
+    this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+    this.milestones.delete(record.dispatchId ?? this.targetKey(record.serverId, record.agentId));
+    return dismissed;
   }
 
   updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi) {
@@ -1357,11 +1396,15 @@ export class Store {
       s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, patch(target)]));
       s.persistedRecentDispatches = recent;
       extra?.(s);
-      const liveIds = new Set([...Object.values(s.botTargets), ...recent].map(target => target.alertIntent?.messageId));
-      s.dispatchAlertBatches = Object.fromEntries(Object.entries(s.dispatchAlertBatches).filter(([id]) => liveIds.has(id)));
+      this.pruneDispatchAlertBatches(s, recent);
       return { type: "snapshot_stale", seq };
     }, true);
     this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+  }
+
+  private pruneDispatchAlertBatches(s: State, recent: readonly BotTrackedTarget[]) {
+    const liveIds = new Set([...Object.values(s.botTargets), ...recent].map(target => target.alertIntent?.messageId));
+    s.dispatchAlertBatches = Object.fromEntries(Object.entries(s.dispatchAlertBatches).filter(([id]) => liveIds.has(id)));
   }
 
   archiveTarget(serverId: string | null, agentId: string, paseo: PaseoApi) {
@@ -1397,7 +1440,8 @@ export class Store {
   }
   restoreBotTarget(serverId: string | null | undefined, agentId: string, previous: BotTrackedTarget | undefined) {
     const previousId = previous?.dispatchId;
-    if (previousId && this.recentDispatches.some(t => t.dispatchId === previousId && (t.phase === "failed" || t.phase === "completed"))) previous = undefined;
+    if (previousId && this.recentDispatches.some(t => t.dispatchId === previousId &&
+        (t.dismissedAt || t.phase === "failed" || t.phase === "completed"))) previous = undefined;
     const key = this.targetKey(serverId, agentId);
     if (previous) {
       this.commit((s, seq) => {

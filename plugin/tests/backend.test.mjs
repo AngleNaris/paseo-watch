@@ -102,6 +102,82 @@ test("ACK_UNCERTAIN wakes without retrying writes, even when the reason follows 
   assert.equal(sent.length, 1);
 });
 
+test("dismiss dispatch closes a checked ACK-uncertain shell and cancels its queued escalation", async t => {
+  const f = setup(t), api = f.api(), base = api.agents.ref, sent = [];
+  api.agents.ref = id => ({ ...base(id), send: async text => sent.push(text) });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const run = (name, input) => execute(tools.get("watch_" + name), input, f.ctx(api));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const shell = f.store.trackBotTarget({ agentId: "shell", agentTitle: "Old shell", phase: "stalled",
+    blockedReason: "创建确认不明，请按对话标识核对" });
+  const active = f.store.trackBotTarget({ agentId: "replacement", agentTitle: "Replacement", phase: "running" });
+  const attention = () => run("list_attention", {});
+  assert.ok((await attention()).structuredContent.stalledDispatches.some(d => d.dispatchId === shell.dispatchId));
+  f.bot.retryDispatchFailures(api);
+  t.mock.timers.tick(3000); await tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /ack-uncertain/);
+  t.mock.timers.setTime(1_600_001);
+  f.bot.retryDispatchFailures(api); // The escalation is already queued when the shell is dismissed.
+  assert.equal((await run("dismiss_dispatch", { agentId: "replacement" })).isError, true);
+  assert.equal(f.store.getBotTarget(null, "replacement").dispatchId, active.dispatchId);
+  const closed = await run("dismiss_dispatch", { dispatchId: shell.dispatchId, reason: " 已核实为空壳并补派 " });
+  assert.equal(closed.isError, undefined);
+  assert.equal(closed.structuredContent.dismissReason, "已核实为空壳并补派");
+  const list = await attention();
+  assert.ok(!list.structuredContent.dispatches.some(d => d.dispatchId === shell.dispatchId));
+  assert.deepEqual(list.structuredContent.stalledDispatches, []);
+  assert.doesNotMatch(list.text, /暂未启动派发|Old shell/);
+  const status = await run("dispatch_status", { dispatchId: shell.dispatchId });
+  assert.match(status.text, /已销案/);
+  assert.ok(status.structuredContent.dispatches[0].dismissedAt);
+  assert.equal((await run("dismiss_dispatch", { dispatchId: shell.dispatchId })).structuredContent.dismissedAt,
+    closed.structuredContent.dismissedAt, "a repeat keeps the original closure");
+  t.mock.timers.tick(3000); await tick();
+  f.bot.retryDispatchFailures(api);
+  t.mock.timers.tick(600_000); await tick();
+  assert.equal(sent.length, 1);
+  const reloaded = new Store(f.path); f.ownedStores.add(reloaded);
+  const reloadedBot = new DutyBot(reloaded, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => reloadedBot.dispose());
+  reloaded.restoreBotTarget(null, "shell", shell);
+  assert.equal(reloaded.getBotTarget(null, "shell"), undefined, "a previously captured tracker must not restore a closed dispatch");
+  assert.equal(reloaded.dispatches().find(d => d.dispatchId === shell.dispatchId).dismissReason, "已核实为空壳并补派");
+  reloadedBot.retryDispatchFailures(api);
+  t.mock.timers.tick(3000); await tick();
+  assert.equal(sent.length, 1);
+});
+
+test("dismiss dispatch rejects ambiguous and accepting targets and clears a failed alert reservation", async t => {
+  const f = setup(t), api = f.api();
+  f.bot.register(f.server, () => {});
+  const tool = (await f.tools(api)).get("watch_dismiss_dispatch");
+  const run = input => execute(tool, input, f.ctx(api));
+  assert.throws(() => tool.input.parse({}), /dispatchId 或 agentId/);
+  assert.throws(() => tool.input.parse({ dispatchId: "x", agentId: "x" }), /dispatchId 或 agentId/);
+  const failed = f.store.trackBotTarget({ agentId: "repeat", agentTitle: "Old task", phase: "failed", pendingDispatchAlert: true });
+  f.store.rememberFinished(failed, "failed");
+  f.store.untrackBotTarget(null, "repeat");
+  const active = f.store.trackBotTarget({ agentId: "repeat", agentTitle: "New task", phase: "running" });
+  const shell = f.store.trackBotTarget({ agentId: "pending", agentTitle: "Pending", phase: "stalled" });
+  f.store.pendingDispatches.set(shell.dispatchId, { ...shell, phase: "accepting" });
+  assert.match((await run({ agentId: "repeat" })).text, /dispatchId/);
+  assert.equal((await run({ dispatchId: shell.dispatchId })).isError, true);
+  f.store.updateTarget(null, "repeat", { phase: "stalled", activeTurnId: "live-turn", hostDegraded: true });
+  assert.equal((await run({ dispatchId: active.dispatchId })).isError, true, "a host degradation must not mask an active turn");
+  assert.equal((await execute(tool, { dispatchId: failed.dispatchId }, { ...f.ctx(api), agent: agent("intruder") })).isError, true);
+  f.store.reserveDispatchAlerts([{ dispatchId: failed.dispatchId, intent: { botId: "bot", messageId: "notice", kind: "failed", level: 1 } }]);
+  f.store.prepareDispatchAlert("notice", [failed.dispatchId], "test packet");
+  const dismissed = await run({ dispatchId: failed.dispatchId });
+  assert.equal(dismissed.structuredContent.phase, "failed");
+  assert.equal(f.store.state.dispatchAlertBatches.notice, undefined);
+  assert.equal(f.store.getBotTarget(null, "repeat").dispatchId, active.dispatchId);
+  const record = f.store.recentDispatches.find(d => d.dispatchId === failed.dispatchId);
+  assert.equal(record.pendingDispatchAlert, false);
+  assert.equal(record.alertIntent, undefined);
+});
+
 test("decision tool dedupes, binds to its assistant turn, preserves manual permissions, and closes only after steer ACK", async t => {
   const f = setup(t);
   const { decodeWatchQuote } = await import("../shared/quote.ts");
@@ -3034,11 +3110,11 @@ test("media tools are bot-scoped, require an explicit fetch call and return the 
   assert.equal(calls.length, 2);
 });
 
-test("monitor exact watch whitelist includes memory/patrol tools and retains ambiguous-name safeguards", async t => {
+test("monitor exact watch whitelist includes dismissal, memory and patrol tools and retains ambiguous-name safeguards", async t => {
   const f = setup(t), api = f.api(), decisions = [], base = api.agents.ref;
   api.agents.ref = id => ({ ...base(id), respondToPermission: async value => decisions.push(value) });
   f.monitor.register(f.server, () => Promise.resolve());
-  for (const tool of ["watch_list_media", "watch_fetch_media", "watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol", "watch_request_decision", "watch_resolve_decision"]) {
+  for (const tool of ["watch_dismiss_dispatch", "watch_list_media", "watch_fetch_media", "watch_memory_read", "watch_memory_save", "watch_memory_delete", "watch_schedule_patrol", "watch_request_decision", "watch_resolve_decision"]) {
     for (const prefix of ["", "mcp__paseo__", "mcp__paseo_watch__", "paseo-watch:"]) {
       const name = prefix + tool;
       await f.emit("agent.permission.before", { agent: f.ctx(api).agent, request: { id: name, kind: "tool", name, title: "Memory", detail: { type: "plain_text" } } }, api);
