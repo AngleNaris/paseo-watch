@@ -8,7 +8,7 @@ import { WatchSettingsSchema, type WatchSettings, type replyAgentRpc, type resol
 import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
 import type { RemoteHostWatcher } from "./remote-hosts";
 import { Store } from "./store";
-import { guardedRead } from "./network";
+import { DISPATCH_SEND_MS, guardedRead } from "./network";
 import { HostReadError } from "./discovery";
 import { deadline } from "../shared/network";
 import { extractQuestions, isQuestionRequest, mapQuestionAnswers } from "../shared/questions";
@@ -266,7 +266,7 @@ export class Actions {
           activeTurnBehavior: input.activeTurnBehavior,
           ...(sendImages ? { images: sendImages } : {}),
           ...(sendAttachments.length > 0 ? { attachments: sendAttachments } : {}),
-        }), 15_000);
+        }), DISPATCH_SEND_MS);
       } catch (sendErr) {
         const failed = this.store.getBotTarget(serverId, input.agentId);
         const uncertain = new HostReadError(sendErr).kind !== "other";

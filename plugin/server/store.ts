@@ -1318,6 +1318,8 @@ export class Store {
       this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用", hostDegraded: true }, paseo);
       return;
     }
+    // The handshake has its own deadline. Queue aging applies only after acknowledgement.
+    if (target.dispatchId && this.pendingDispatches.has(target.dispatchId)) return;
     if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age >= 45_000) {
       this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 45 秒，尚未开始回合" }, paseo);
       return;

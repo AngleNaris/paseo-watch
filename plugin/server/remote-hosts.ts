@@ -9,7 +9,7 @@ export type { BotForwardCallback } from "./attention";
 import { runningConversationIds } from "./activity";
 import { Store, errorText, isHostDegraded, type HostLiveSnapshot } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
-import { guardedRead, hasExpiredRead, NetworkBudget } from "./network";
+import { guardedRead, hasExpiredRead, LOCAL_BUSINESS_READ_MS, NetworkBudget, TARGET_RECOVERY_READ_MS } from "./network";
 import { backoff } from "../shared/network";
 import { listActiveAgents } from "./activity";
 
@@ -309,7 +309,7 @@ export class RemoteHostWatcher {
 
     let dir;
     try {
-      dir = await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list(), 4000, signal);
+      dir = await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list(), LOCAL_BUSINESS_READ_MS, signal);
       this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
       this.store.rememberSelf(dir.self.serverId);
     } catch (err) {
@@ -510,7 +510,7 @@ export class RemoteHostWatcher {
     else this.missingCursors.delete(serverId);
     for (const target of probes) {
       const ref = remoteApi.agents.ref(target.agentId);
-      void guardedRead(remoteApi, `recover-target:${target.agentId}`, () => ref.refresh(), 1500, signal).then(result => {
+      void guardedRead(remoteApi, `recover-target:${target.agentId}`, () => ref.refresh(), TARGET_RECOVERY_READ_MS, signal).then(result => {
         const live = this.store.getBotTarget(serverId, target.agentId);
         if (!isStale() && operationGeneration === this.operationGenerations.get(serverId) && live === target && result?.agent?.id === target.agentId)
           this.store.observeTarget(localPaseo, serverId, result.agent);

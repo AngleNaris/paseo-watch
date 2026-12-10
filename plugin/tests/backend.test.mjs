@@ -816,13 +816,15 @@ test("25 simultaneous accepting failures are protected from history trimming on 
 });
 
 test("remote missing tracker probes rotate past four permanently missing agents", async t => {
-  const f = setup(t), probes = [];
+  const f = setup(t), probes = [], recovery = deferred();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const api = f.api([], [], [], { self: directory.self, hosts: [{ serverId: "r", enabled: true, status: "online" }] });
   const remote = f.api(), base = remote.agents.ref;
   api.hosts.client = async () => remote;
   remote.agents.ref = id => ({ ...base(id), refresh: async () => {
     probes.push(id);
-    return { agent: id === "a5" ? agent(id, { activeTurn: { turnId: "recovered" }, status: "running" }) : undefined };
+    if (id !== "a5") return { agent: undefined };
+    return recovery.promise;
   } });
   for (let n = 1; n <= 6; n++) f.store.trackBotTarget({ serverId: "r", agentId: `a${n}`, agentTitle: `A${n}`,
     phase: "stalled", hostDegraded: true });
@@ -830,6 +832,9 @@ test("remote missing tracker probes rotate past four permanently missing agents"
   assert.deepEqual(probes, ["a1", "a2", "a3", "a4"]);
   await f.remote.syncAll(api); await tick();
   assert.deepEqual(probes.slice(4), ["a5", "a6", "a1", "a2"]);
+  t.mock.timers.tick(4_999); await tick();
+  recovery.resolve({ agent: agent("a5", { activeTurn: { turnId: "recovered" }, status: "running" }) });
+  await tick();
   assert.equal(f.store.getBotTarget("r", "a5").phase, "running");
   assert.equal(f.store.getBotTarget("r", "a1").phase, "stalled");
 });
@@ -3325,7 +3330,7 @@ test("Bot and workspace snapshot timeouts preserve IDs and do not create replace
     lifecycle.api.workspaces.open = async () => { assert.fail("workspace must not be created"); };
     const work = assert.rejects(f.bot.ensureNative(lifecycle.api), /暂不可验证/);
     await tick();
-    t.mock.timers.tick(4_000);
+    t.mock.timers.tick(12_000);
     await work;
     assert.equal(f.store.state.botAgentId, "bot");
     assert.equal(f.store.state.botWorkspaceId, "bot-ws");

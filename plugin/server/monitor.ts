@@ -8,7 +8,7 @@ import { attentionKey, offerAttention, recordAttention, type BotForwardCallback 
 import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 import { Store } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
-import { guardedRead } from "./network";
+import { guardedRead, ReadStillPendingError } from "./network";
 import { permissionAttention } from "./questions";
 import { extractQuestions, formatQuestions, isQuestionRequest, type QuestionRequest } from "../shared/questions";
 
@@ -121,6 +121,8 @@ export class Monitor {
   private resolutions = new Map<string, (decision: "allow" | "deny") => void>();
   private lastBotHistoryRead?: { botId: string; lastUserMessageAt: string };
   private reconciling = false;
+  private localRead?: ReturnType<typeof listActiveAgents>;
+  private localReadFailures = 0;
   constructor(
     private store: Store,
     private settings: () => WatchSettings,
@@ -511,18 +513,33 @@ export class Monitor {
         if (!this.store.state.events.find(e => e.id === ev.id)?.handled) await offerAttention(this.store, settings, this.onBotForward,
           paseo, { ...ev, workspaceId: live.workspaceId ?? ev.workspaceId }, ev.id, ev.forwardDispatchId, !!live.labels?.["paseo.parent-agent-id"]);
       }
-    } catch (error) {
-      if (new HostReadError(error).kind !== "other") {
-        this.store.setLocalLiveCounts(0, this.cachedActive.length, { stale: true });
-        this.store.degradeTargets(null, "本机业务读取超时，运行状态待核对", paseo);
-      }
+    } catch {
+      // The core read counts host failures. Per-agent work must not degrade the entire host.
     } finally {
       this.reconciling = false;
     }
   }
+  private readLocalAgents(paseo: PaseoApi) {
+    if (this.localRead) return this.localRead;
+    const read = guardedRead(this, "local-active", signal => listActiveAgents(paseo, signal)).then(records => {
+      this.localReadFailures = 0;
+      return records;
+    }, error => {
+      // Foreground queries and background polling share one physical attempt.
+      if (!(error instanceof ReadStillPendingError) && new HostReadError(error).kind !== "other" &&
+          this.localReadFailures < 2 && ++this.localReadFailures === 2) {
+        this.store.setLocalLiveCounts(0, this.cachedActive.length, { stale: true });
+        this.store.degradeTargets(null, "本机业务读取超时，运行状态待核对", paseo);
+      }
+      throw error;
+    }).finally(() => { if (this.localRead === read) this.localRead = undefined; });
+    this.localRead = read;
+    return read;
+  }
+
   private async localActivity(paseo: PaseoApi, resolveWorkspaceNames: boolean, forceDiscovery = false) {
     const localHostInfo = await this.getLocalHostInfo(paseo);
-    const records = await guardedRead(paseo, "active", signal => listActiveAgents(paseo, signal), 4000);
+    const records = await this.readLocalAgents(paseo);
     await this.discovery.refresh(paseo, null, localHostInfo.label, records, forceDiscovery);
     for (const ws of this.discovery.workspaces) this.setCachedName(ws.id, ws.name);
     const botId = this.store.state.botAgentId;

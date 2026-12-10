@@ -1,5 +1,16 @@
 import { deadline, timeoutError } from "../shared/network";
 
+export const LOCAL_BUSINESS_READ_MS = 12_000;
+export const TARGET_RECOVERY_READ_MS = 5_000;
+export const DISPATCH_CREATE_MS = 45_000;
+export const DISPATCH_SEND_MS = 45_000;
+export const DISPATCH_MODE_MS = 10_000;
+
+export class ReadStillPendingError extends Error {
+  readonly code = "DAEMON_REQUEST_TIMEOUT";
+  constructor() { super("上次读取仍未结束"); }
+}
+
 // SDK list/refetch methods have no AbortSignal. Hold expired slots briefly to prevent duplicate storms,
 // then evict past grace TTL so a permanently hung SDK promise can never wedge or leak slots forever.
 export const EXPIRED_READ_GRACE_MS = 60_000;
@@ -25,7 +36,7 @@ export function guardedRead<T>(
   owner: object,
   key: string,
   read: (signal: AbortSignal) => Promise<T>,
-  ms = 4000,
+  ms = LOCAL_BUSINESS_READ_MS,
   signal?: AbortSignal,
   graceMs = EXPIRED_READ_GRACE_MS,
 ): Promise<T> {
@@ -36,7 +47,7 @@ export function guardedRead<T>(
   if (existing) {
     if (!existing.expired) return deadline(existing.promise as Promise<T>, ms, signal);
     if (existing.expiredAt === undefined || now - existing.expiredAt < graceMs) {
-      return Promise.reject(timeoutError("上次读取仍未结束"));
+      return Promise.reject(new ReadStillPendingError());
     }
     slots.delete(key);
   }

@@ -13,7 +13,7 @@ import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrol
   WATCH_RECEIPT_KIND, WATCH_RECEIPT_VERSION, WatchReceiptTimelineDataSchema } from "../shared/timelineCards";
 import { forwardedCallbackCompletionNote, forwardedCompletionNote, notificationEnabled, type ForwardPayload } from "./attention";
 import { boundedSync, readWithTimeout, HostReadError, sendFailureKind } from "./discovery";
-import { guardedRead } from "./network";
+import { DISPATCH_CREATE_MS, DISPATCH_MODE_MS, DISPATCH_SEND_MS, guardedRead } from "./network";
 import { backoff, deadline } from "../shared/network";
 import { prepareDispatchMode, resolveDispatchMode } from "./dispatch-mode";
 import { describePool, selectDispatch } from "./dispatch-pool";
@@ -674,7 +674,7 @@ export class DutyBot {
         ref = await deadline(target.api.workspaces.ref(workspaceId).agents.create({
           agentId: workerId, requestId: provisional.dispatchId,
           config, title: input.title, ...(isBotSubagent ? { parent: paseo.agents.ref(botId).address } : {}),
-        }), 15_000);
+        }), DISPATCH_CREATE_MS);
       } catch (error) {
         if (new HostReadError(error).kind !== "other") {
           this.remoteHosts.reportFailure(sid, error, paseo);
@@ -683,7 +683,7 @@ export class DutyBot {
         }
         this.store.rememberFinished({ ...provisional, pendingDispatchAlert: true }, "failed", errorText(error)); this.store.untrackBotTarget(sid, workerId); throw error;
       }
-      const mode = await deadline(prepareDispatchMode(target.api, ref, resolved.modeId), 4000).catch(error => {
+      const mode = await deadline(prepareDispatchMode(target.api, ref, resolved.modeId), DISPATCH_MODE_MS).catch(error => {
         this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "权限模式确认不明，尚未发送消息" }, paseo); throw error;
       });
       if (ref.id !== workerId) this.store.untrackBotTarget(sid, workerId);
@@ -694,7 +694,7 @@ export class DutyBot {
       try {
         await deadline(ref.send(input.prompt + (grant ? "\n本次指定的星台操作已绑定，请调用 " + grant.tool + "（空参数）执行一次。" : ""),
           { messageId, ...(mode.modeApplication === "first-prompt" ? { sessionMode: mode.sessionMode } : {}),
-            ...(isBotSubagent ? { sourceAgentId: botId } : {}) }), 15_000);
+            ...(isBotSubagent ? { sourceAgentId: botId } : {}) }), DISPATCH_SEND_MS);
       } catch (err) {
         const current = this.store.getBotTarget(sid, ref.id);
         if (new HostReadError(err).kind !== "other") {
