@@ -583,11 +583,15 @@ export default function contribute(client: PluginClientContext) {
       },
       onRefreshProjects: () => refreshProjectCatalog(true),
       onLoadProjectThread: async (input) => {
-        const res = await client.rpc(getProjectThreadRpc, {
-          ...(input.projectKey ? { projectKey: input.projectKey } : {}),
-          ...(input.beforeMessageId ? { beforeMessageId: input.beforeMessageId } : { offset: input.offset ?? 0 }),
-          limit: input.limit ?? 100,
-        });
+        const res = await deadline(
+          client.rpc(getProjectThreadRpc, {
+            ...(input.projectKey ? { projectKey: input.projectKey } : {}),
+            ...(input.beforeMessageId ? { beforeMessageId: input.beforeMessageId } : { offset: input.offset ?? 0 }),
+            limit: input.limit ?? 100,
+          }),
+          15_000,
+          lifetime.signal,
+        );
         if (res.ok) {
           if (res.watchBotId) {
             activeBotAgentId = res.watchBotId;

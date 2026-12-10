@@ -308,7 +308,7 @@ const QUOTE_BAR_ID = "paseo-watch-quote-bar";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 26;
+const SHARED_MANAGER_REVISION = 27;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -1578,6 +1578,9 @@ const ATTR_COMPACT_ROOT = "data-paseo-watch-compact-root";
 const ATTR_COMPACT_SHELL = "data-paseo-watch-compact-shell";
 const ATTR_HIDDEN_WS = "data-paseo-watch-hidden-ws";
 const ATTR_PROJECT_ACTIVE = "data-paseo-watch-project-active";
+const ATTR_PROJECT_HOST = "data-paseo-watch-project-host";
+const ATTR_HEADER_BRANCH = "data-paseo-watch-header-branch";
+const ATTR_FLOATING_OVERLAY = "data-paseo-watch-floating-overlay";
 
 function trimQuoteSnippet(text: string): string {
   return [...text.trim()].slice(0, 320).join("");
@@ -1895,7 +1898,7 @@ function findHeaderRowFromAnchor(anchor: DomElement, vw: number): DomElement | n
         (cs.display === "flex" || cs.display === "inline-flex") &&
         cs.flexDirection === "row" &&
         rect.height >= 24 &&
-        rect.height <= 96 &&
+        rect.height <= 128 &&
         rect.width >= minRowWidth &&
         rect.width >= bestWidth - 1
       ) {
@@ -2229,14 +2232,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; --pw-project-width: 168px; }`,
     `@media (min-width: 640px) and (max-width: 899.98px) { #${BAR_ID} { --pw-project-width: 112px; --pw-host-width: 96px; } }`,
-    `@media (max-width: 639.98px) { #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 108px; --pw-project-width: 72px; } #${BAR_ID} [data-testid="paseo-watch-project-clear"] { display: none !important; } }`,
     `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); }`,
-    `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height) !important; line-height: var(--pw-tab-height) !important; background: transparent; color: var(--pw-muted); font-weight: 400; }`,
+    `#${BAR_ID} [role="tab"] { height: var(--pw-tab-height) !important; line-height: var(--pw-tab-height) !important; background: transparent; color: var(--pw-muted); font-weight: 400; font-variant-numeric: tabular-nums; }`,
     `#${BAR_ID} [aria-selected="true"] { background: var(--pw-focus-bg) !important; color: var(--pw-fg); font-weight: 600; }`,
     `#${BAR_ID} [aria-haspopup="menu"] { display: flex !important; max-width: var(--pw-host-width) !important; color: var(--pw-fg); }`,
+    `#${BAR_ID} [aria-haspopup="menu"] [data-pw-host-icon="1"] { display: none; flex: 0 0 auto; align-items: center; justify-content: center; width: 13px; height: 13px; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none !important; }`,
-    // Project filter control inside 36px top bar (bot mode only)
+    // Project filter control inside 36px top bar (bot mode only; wraps into a dedicated 30px slim strip on <640px mobile)
     `#${BAR_ID} [data-testid="paseo-watch-project-wrap"] { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-wrap"][hidden] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 0 1 auto; min-width: 0; max-width: var(--pw-project-width); height: var(--pw-control-height) !important; padding: 0 7px; margin: 0; display: flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; }`,
@@ -2245,7 +2248,24 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"] { flex: 0 0 auto; width: var(--pw-control-height); height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--pw-accent); border-left: none; background-color: var(--pw-focus-bg); color: var(--pw-muted); }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"]:hover { color: var(--pw-fg); }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-clear"][hidden] { display: none !important; }`,
-    `@media (max-width: 639.98px) { #${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="0"] { width: var(--pw-control-height); padding: 0; gap: 0; } #${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="0"] [data-pw-project-text="1"], #${BAR_ID} [data-testid="paseo-watch-project-filter"][data-active="0"] [data-pw-project-chevron="1"] { display: none; } }`,
+    // Mobile (<640px): keep Row 1 crisp with [≡] [星台对话 | 待关注 N] [ServerIcon ▾] (zero ellipsis on tabs/host) and place Project Filter on a slim full-width Row 2.
+    `@media (max-width: 639.98px) {`,
+    `  html[${ATTR_MODE}] [data-testid="floating-header"] { background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; }`,
+    `  html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { height: auto !important; min-height: 44px !important; padding-top: 6px !important; padding-bottom: 6px !important; align-items: center !important; }`,
+    `  html[${ATTR_MODE}] [data-testid="floating-header"] [${ATTR_HEADER}="1"] { padding-top: 2px !important; padding-bottom: 8px !important; }`,
+    `  #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 44px; --pw-project-width: 100%; flex-wrap: wrap !important; row-gap: 6px !important; column-gap: 6px !important; }`,
+    `  #${BAR_ID} > button:first-child { order: 1; }`,
+    `  #${BAR_ID} [role="tablist"] { order: 2; }`,
+    `  #${BAR_ID} [role="tab"] { padding: 0 6px !important; font-size: 12.5px !important; }`,
+    `  #${BAR_ID} [aria-haspopup="menu"] { order: 3; flex: 0 0 auto !important; max-width: none !important; padding: 0 7px !important; gap: 3px !important; }`,
+    `  #${BAR_ID} [aria-haspopup="menu"] [data-pw-host-icon="1"] { display: inline-flex !important; }`,
+    `  #${BAR_ID} [aria-haspopup="menu"] [data-pw-host-label="1"] { display: none !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-wrap"] { order: 10; flex: 1 0 100% !important; width: 100% !important; max-width: 100% !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 1 1 0% !important; width: auto !important; max-width: none !important; height: 30px !important; padding: 0 10px !important; justify-content: flex-start !important; gap: 6px !important; font-size: 12px !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"] { display: block !important; flex: 1 1 auto !important; text-align: left !important; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-filter"] [data-pw-project-chevron="1"] { display: inline-flex !important; margin-left: auto; }`,
+    `  #${BAR_ID} [data-testid="paseo-watch-project-clear"] { width: 30px !important; height: 30px !important; }`,
+    `}`,
     // Floating selection & hover quote buttons + single-line quote preview bar (P0-1, P0-3, P1-3, P1-7)
     `#${SEL_QUOTE_ID} { position: fixed; z-index: 99980; height: 26px; padding: 0 9px; display: none; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--pw-accent); background-color: var(--pw-focus-bg); color: var(--pw-fg); font-size: 11.5px; font-weight: 600; white-space: nowrap; }`,
     `#${SEL_QUOTE_ID}:hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); }`,
@@ -2272,12 +2292,18 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${QUOTE_BAR_ID} .pw-qb-send[data-ready="1"]:not(:disabled):hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); opacity: 0.9; }`,
     `#${QUOTE_BAR_ID} .pw-qb-err { font-size: 11.5px; color: var(--pw-danger); line-height: 1.4; }`,
     `#${QUOTE_BAR_ID} .pw-qb-err[hidden] { display: none !important; }`,
-    `@media (max-width: 639.98px) { #${QUOTE_BAR_ID} .pw-qb-row { flex-wrap: wrap; } #${QUOTE_BAR_ID} .pw-qb-preview { flex: 1 1 100%; max-width: 100%; } }`,
-    // Zero-intrusion project focused view overlay inside workspace-pane-main (P0-4, P1-4, P2-3, P2-4)
-    `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="workspace-pane-main"] > :not(:first-child):not(#${PROJECT_THREAD_ID}) { display: none !important; }`,
+    `@media (max-width: 639.98px) { #${QUOTE_BAR_ID}:not([data-mode="project"]) .pw-qb-row { flex-wrap: wrap; } #${QUOTE_BAR_ID}:not([data-mode="project"]) .pw-qb-preview { flex: 1 1 100%; max-width: 100%; } }`,
+    // Zero-intrusion project focused view inside workspace-pane-main (desktop) OR ComposerDock/FloatingHeaderLayout (mobile)
+    `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [${ATTR_PROJECT_HOST}="1"] { display: flex !important; flex-direction: column !important; min-height: 0 !important; min-width: 0 !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [${ATTR_PROJECT_HOST}="1"] > :not(#${PROJECT_THREAD_ID}):not([${ATTR_HEADER_BRANCH}="1"]) { display: none !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="workspace-pane-main"] > :not(:first-child):not(#${PROJECT_THREAD_ID}):not([${ATTR_HEADER_BRANCH}="1"]) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="agent-chat-scroll"], html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [data-testid="message-input-root"] { display: none !important; }`,
-    `#${PROJECT_THREAD_ID} { flex: 1 1 0%; min-height: 0; min-width: 0; display: flex; flex-direction: column; background-color: var(--pw-surface0); color: var(--pw-fg); overflow: hidden; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [${ATTR_FLOATING_OVERLAY}="1"] { padding-bottom: 0 !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [${ATTR_FLOATING_OVERLAY}="1"] > :not([data-testid="floating-header"]) { display: none !important; }`,
+    `#${PROJECT_THREAD_ID} { flex: 1 1 0%; width: 100%; min-height: 0; min-width: 0; padding-top: var(--pw-pt-top-inset, 0px); display: flex; flex-direction: column; background-color: var(--pw-surface0); color: var(--pw-fg); overflow: hidden; }`,
+    `#${PROJECT_THREAD_ID}[data-pw-pt-layout="fixed"] { position: fixed; top: var(--pw-pt-fixed-top, 56px); left: var(--pw-pt-fixed-left, 0px); width: var(--pw-pt-fixed-width, 100%); bottom: 0; padding-top: 0; z-index: 9000; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-bar { flex: 0 0 auto; height: 38px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; background-color: var(--pw-surface); border-bottom: 1px solid var(--pw-border); }`,
+    `@media (max-width: 639.98px) { #${PROJECT_THREAD_ID} .pw-pt-bar { height: 34px; padding: 0 12px; } #${PROJECT_THREAD_ID} .pw-pt-scroll { padding: 12px; } #${PROJECT_THREAD_ID} .pw-pt-composer { padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px)); } }`,
     `#${PROJECT_THREAD_ID} .pw-pt-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-meta { font-size: 12px; font-weight: 500; color: var(--pw-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }`,
     `#${PROJECT_THREAD_ID} .pw-pt-dec { font-size: 11px; font-weight: 600; color: var(--pw-accent); border: 1px solid var(--pw-accent); padding: 1px 6px; white-space: nowrap; background-color: var(--pw-surface0); }`,
@@ -2521,7 +2547,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     cursor: "pointer",
     whiteSpace: "nowrap",
   });
+  const hostSwitchIcon = document.createElement("span");
+  hostSwitchIcon.setAttribute("data-pw-host-icon", "1");
+  hostSwitchIcon.setAttribute("aria-hidden", "true");
+  hostSwitchIcon.innerHTML =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
   const hostSwitchLabel = document.createElement("span");
+  hostSwitchLabel.setAttribute("data-pw-host-label", "1");
   Object.assign(hostSwitchLabel.style, {
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -2529,6 +2561,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     minWidth: "0",
   });
   const hostSwitchChevron = document.createElement("span");
+  hostSwitchChevron.setAttribute("data-pw-host-chevron", "1");
   Object.assign(hostSwitchChevron.style, {
     flex: "0 0 auto",
     display: "inline-flex",
@@ -2536,6 +2569,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   });
   hostSwitchChevron.innerHTML =
     '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+  hostSwitchBtn.appendChild(hostSwitchIcon);
   hostSwitchBtn.appendChild(hostSwitchLabel);
   hostSwitchBtn.appendChild(hostSwitchChevron);
 
@@ -2806,6 +2840,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
 
   let projectThreadEl: DomElement | null = null;
+  let taggedProjectHost: DomElement | null = null;
+  let taggedHeaderBranch: DomElement | null = null;
+  let taggedFloatingOverlay: DomElement | null = null;
   let renderedThreadScopeKey: string | null = null;
   let savedNativeScrollTop: number | null = null;
   let pendingLocateMessageId: string | null = null;
@@ -2900,31 +2937,150 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (hoverQuoteBtn) hoverQuoteBtn.style.display = "none";
   };
 
-  const findActiveWorkspaceMain = (): DomElement | null => {
-    const panes = document.querySelectorAll('[data-testid="workspace-pane-main"]');
-    for (let i = panes.length - 1; i >= 0; i -= 1) {
-      const p = panes[i];
-      if (p && !isInsideInactiveRoute(p)) return p;
+  const isValidProjectHostRect = (el: DomElement | null): boolean => {
+    if (!el || isInsideInactiveRoute(el)) return false;
+    if (el === document.body || el === document.documentElement || el.id === "root") return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden") return false;
+    const vh = window.innerHeight || 0;
+    if (vh > 200) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height < 120) return false;
+    }
+    return true;
+  };
+
+  const findLowestCommonAncestor = (a: DomElement, b: DomElement): DomElement | null => {
+    const ancestors = new Set<DomElement>();
+    let cur: DomElement | null = a;
+    while (cur) {
+      ancestors.add(cur);
+      cur = cur.parentElement;
+    }
+    cur = b;
+    while (cur) {
+      if (ancestors.has(cur)) return cur;
+      cur = cur.parentElement;
     }
     return null;
+  };
+
+  const containsNonChatShell = (el: DomElement): boolean =>
+    Boolean(
+      el.querySelector?.(
+        '[data-testid="desktop-sidebar"], [data-testid="left-sidebar-resize-handle"], [data-testid="paseo-watch-queue-dock"], [data-testid="floating-header"]',
+      ),
+    );
+
+  const findActiveWorkspaceMain = (): DomElement | null => {
+    const panes = document.querySelectorAll('[data-testid="workspace-pane-main"]');
+    let fallback: DomElement | null = null;
+    for (let i = panes.length - 1; i >= 0; i -= 1) {
+      const p = panes[i];
+      if (!p || isInsideInactiveRoute(p)) continue;
+      if (isValidProjectHostRect(p)) return p;
+      const cs = window.getComputedStyle(p);
+      if (cs.display !== "none" && cs.visibility !== "hidden" && !fallback) fallback = p;
+    }
+    return fallback;
   };
 
   const findActiveNativeScroller = (): DomElement | null => {
     const list = document.querySelectorAll('[data-testid="agent-chat-scroll"]');
+    let fallback: DomElement | null = null;
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const s = list[i];
-      if (s && !isInsideInactiveRoute(s)) return s;
+      if (!s || isInsideInactiveRoute(s)) continue;
+      if (isVisibleOnScreen(s)) return s;
+      if (!fallback) fallback = s;
     }
-    return null;
+    return fallback;
   };
 
   const findActiveNativeComposerRoot = (): DomElement | null => {
     const list = document.querySelectorAll('[data-testid="message-input-root"]');
+    let fallback: DomElement | null = null;
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const c = list[i];
-      if (c && !isInsideInactiveRoute(c)) return c;
+      if (!c || isInsideInactiveRoute(c)) continue;
+      if (isVisibleOnScreen(c)) return c;
+      if (!fallback) fallback = c;
     }
-    return null;
+    return fallback;
+  };
+
+  const findActiveProjectHost = (): DomElement | null => {
+    // 1. Desktop SplitPaneView ([data-testid="workspace-pane-main"])
+    const mainPane = findActiveWorkspaceMain();
+    if (mainPane && isValidProjectHostRect(mainPane)) {
+      return mainPane;
+    }
+
+    // 2. Keep already-verified live host container across re-renders (while native children are hidden)
+    if (
+      taggedProjectHost &&
+      taggedProjectHost.isConnected &&
+      isValidProjectHostRect(taggedProjectHost) &&
+      !containsNonChatShell(taggedProjectHost)
+    ) {
+      return taggedProjectHost;
+    }
+
+    // 3. Mobile FloatingHeaderLayout / single-pane web (no workspace-pane-main in Paseo 0.20.2!):
+    //    LCA of agent-chat-scroll and message-input-root is ComposerDock (l.surface: flex:1, overflow:hidden),
+    //    which owns both the native stream + AgentTracks composer pills (Defer/IDs) AND the native composer.
+    const scroller = findActiveNativeScroller();
+    const composer = findActiveNativeComposerRoot();
+    if (scroller && composer) {
+      const lca = findLowestCommonAncestor(scroller, composer);
+      if (lca && isValidProjectHostRect(lca) && !containsNonChatShell(lca)) {
+        return lca;
+      }
+    }
+
+    // 4. Single-anchor fallback (archived/read-only/initializing agent with only scroller or composer)
+    const singleAnchor = scroller ?? composer;
+    if (singleAnchor) {
+      let best: DomElement | null = null;
+      let cur = singleAnchor.parentElement;
+      for (let depth = 0; depth < 8 && cur; depth += 1) {
+        if (
+          cur === document.body ||
+          cur === document.documentElement ||
+          cur.id === "root" ||
+          containsNonChatShell(cur)
+        ) {
+          break;
+        }
+        if (isValidProjectHostRect(cur)) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.display === "flex" || cs.display === "inline-flex") {
+            best = cur;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      if (best) return best;
+    }
+
+    // 5. Cold-start fallback inside FloatingHeaderLayout before AgentPanel mounts
+    const floatingHeader = mountedRow?.closest?.('[data-testid="floating-header"]') ?? null;
+    const overlayWrap = floatingHeader?.parentElement ?? null;
+    const fhlRoot = overlayWrap?.parentElement ?? null;
+    if (fhlRoot?.children) {
+      for (let i = 0; i < fhlRoot.children.length; i += 1) {
+        const child = fhlRoot.children[i];
+        if (!child || child === overlayWrap || child.id === PROJECT_THREAD_ID) continue;
+        if (child.querySelector?.('[data-testid="floating-header"]')) continue;
+        const cs = window.getComputedStyle(child);
+        if (cs.position === "absolute" || cs.position === "fixed") continue;
+        if (isValidProjectHostRect(child) && !containsNonChatShell(child)) {
+          return child;
+        }
+      }
+    }
+
+    return mainPane;
   };
 
   const extractRowQuoteMeta = (row: DomElement, explicitSnippet?: string): WebQuoteDraft | null => {
@@ -3678,10 +3834,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       refreshEl.disabled = threadState.loading;
     }
     if (inputEl) {
+      const isCompact = (window.innerWidth || 1024) < 640;
       setAttrIfChanged(
         inputEl,
         "placeholder",
-        `在「${projectName}」视图下向观星 Bot 发话…（Enter 发送，Shift+Enter 换行）`,
+        isCompact
+          ? `在「${projectName}」向观星 Bot 发话…`
+          : `在「${projectName}」视图下向观星 Bot 发话…（Enter 发送，Shift+Enter 换行）`,
       );
       inputEl.disabled = threadState.sending;
     }
@@ -4018,7 +4177,16 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   ) => {
     const reqEntry = activeEntry;
     const reqScopeKey = threadScopeKey(reqEntry, projectKey);
-    if (!reqEntry?.onLoadProjectThread || !reqScopeKey) return;
+    if (!reqScopeKey) return;
+    if (!reqEntry?.onLoadProjectThread) {
+      threadState.scopeKey = reqScopeKey;
+      threadState.projectKey = projectKey;
+      threadState.loading = false;
+      threadState.loadingMore = false;
+      threadState.error = "当前客户端暂不支持项目对话视图";
+      renderProjectThreadBody();
+      return;
+    }
     const gen = ++threadFetchGen;
     const isCurrentFetch = () =>
       !disposedManager &&
@@ -4251,6 +4419,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     return el;
   };
 
+  const clearProjectHostTags = () => {
+    removeAttrIfPresent(taggedProjectHost, ATTR_PROJECT_HOST);
+    removeAttrIfPresent(taggedHeaderBranch, ATTR_HEADER_BRANCH);
+    removeAttrIfPresent(taggedFloatingOverlay, ATTR_FLOATING_OVERLAY);
+    taggedProjectHost = null;
+    taggedHeaderBranch = null;
+    taggedFloatingOverlay = null;
+  };
+
   const unmountProjectThread = () => {
     if (renderedThreadScopeKey !== null) {
       threadFetchGen += 1;
@@ -4261,25 +4438,136 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       projectThreadEl.remove();
       projectThreadEl = null;
     }
+    clearProjectHostTags();
     removeAttrIfPresent(document.documentElement, ATTR_PROJECT_ACTIVE);
+  };
+
+  const applyProjectThreadFixedLayout = (el: DomElement, headerBoxEl: DomElement | null) => {
+    if (document.body && el.parentElement !== document.body) {
+      document.body.appendChild(el);
+    }
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const hdrRect = headerBoxEl && isVisibleOnScreen(headerBoxEl) ? headerBoxEl.getBoundingClientRect() : null;
+    const top = hdrRect ? Math.max(0, Math.ceil(hdrRect.bottom)) : 0;
+    const sb = findVisibleDesktopSidebar(vw, vh);
+    let left = sb && sb.width > 0 && sb.width < vw ? Math.ceil(sb.width) : 0;
+    let right = vw;
+    if (activeSplit) {
+      const dock = findVisibleDockHeader();
+      if (dock) {
+        const dRect = dock.getBoundingClientRect();
+        if (dRect.left > left + 120) right = Math.floor(dRect.left);
+      }
+    }
+    if (hdrRect && hdrRect.width >= 200 && hdrRect.left >= left && hdrRect.right <= right + 2) {
+      left = Math.max(0, Math.floor(hdrRect.left));
+      right = Math.min(vw, Math.ceil(hdrRect.right));
+    }
+    const width = Math.max(200, right - left);
+    setAttrIfChanged(el, "data-pw-pt-layout", "fixed");
+    setCssVariableIfChanged(el, "--pw-pt-fixed-top", `${top}px`);
+    setCssVariableIfChanged(el, "--pw-pt-fixed-left", `${left}px`);
+    setCssVariableIfChanged(el, "--pw-pt-fixed-width", `${width}px`);
+    setCssVariableIfChanged(el, "--pw-pt-top-inset", "0px");
   };
 
   const syncProjectThread = () => {
     const key = activeMode === "bot" ? activeEntry?.activeProjectKey ?? null : null;
     const scopeKey = threadScopeKey(activeEntry, key);
     if (!key || !scopeKey) {
-      if (projectThreadEl || document.documentElement?.getAttribute?.(ATTR_PROJECT_ACTIVE)) {
+      if (
+        projectThreadEl ||
+        taggedProjectHost ||
+        taggedHeaderBranch ||
+        taggedFloatingOverlay ||
+        document.documentElement?.getAttribute?.(ATTR_PROJECT_ACTIVE)
+      ) {
         unmountProjectThread();
         if (activeQuoteDraft) renderQuoteBar(false);
       }
       return;
     }
     if (document.documentElement) setAttrIfChanged(document.documentElement, ATTR_PROJECT_ACTIVE, "1");
-    const hostPane = findActiveWorkspaceMain() ?? document.body;
+    const resolvedHost = findActiveProjectHost();
+    const mountTarget = resolvedHost ?? document.body;
     const el = ensureProjectThreadEl();
-    if (hostPane && el.parentElement !== hostPane) {
-      hostPane.appendChild(el);
+
+    if (resolvedHost) {
+      if (taggedProjectHost && taggedProjectHost !== resolvedHost) {
+        removeAttrIfPresent(taggedProjectHost, ATTR_PROJECT_HOST);
+      }
+      setAttrIfChanged(resolvedHost, ATTR_PROJECT_HOST, "1");
+      taggedProjectHost = resolvedHost;
+
+      // Preserve the direct child branch containing #paseo-watch-web-top-tabs (e.g. desktop workspace-pane-main header)
+      let headerBranch: DomElement | null = null;
+      if (bar.isConnected && isDescendantOf(bar, resolvedHost)) {
+        let cur: DomElement | null = bar;
+        while (cur && cur.parentElement !== resolvedHost) {
+          cur = cur.parentElement;
+        }
+        if (cur && cur.parentElement === resolvedHost) headerBranch = cur;
+      }
+      if (taggedHeaderBranch && taggedHeaderBranch !== headerBranch) {
+        removeAttrIfPresent(taggedHeaderBranch, ATTR_HEADER_BRANCH);
+      }
+      if (headerBranch) setAttrIfChanged(headerBranch, ATTR_HEADER_BRANCH, "1");
+      taggedHeaderBranch = headerBranch;
+    } else {
+      removeAttrIfPresent(taggedProjectHost, ATTR_PROJECT_HOST);
+      removeAttrIfPresent(taggedHeaderBranch, ATTR_HEADER_BRANCH);
+      taggedProjectHost = null;
+      taggedHeaderBranch = null;
     }
+
+    if (mountTarget && el.parentElement !== mountTarget) {
+      mountTarget.appendChild(el);
+    }
+
+    // Mobile FloatingHeaderLayout overlays [data-testid="floating-header"] + EdgeFade on top of ComposerDock.
+    // Hide the translucent EdgeFade skirt while project view is active and reserve exact header clearance.
+    const floatingHeader = mountedRow?.closest?.('[data-testid="floating-header"]') ?? null;
+    const floatingOverlay = floatingHeader?.parentElement ?? null;
+    const headerBoxEl = floatingHeader ?? taggedCompactShell ?? taggedCompactRoot ?? mountedRow;
+    if (
+      floatingOverlay &&
+      floatingOverlay !== document.body &&
+      floatingOverlay !== document.documentElement &&
+      (!resolvedHost || !isDescendantOf(floatingOverlay, resolvedHost))
+    ) {
+      if (taggedFloatingOverlay && taggedFloatingOverlay !== floatingOverlay) {
+        removeAttrIfPresent(taggedFloatingOverlay, ATTR_FLOATING_OVERLAY);
+      }
+      setAttrIfChanged(floatingOverlay, ATTR_FLOATING_OVERLAY, "1");
+      taggedFloatingOverlay = floatingOverlay;
+    } else if (taggedFloatingOverlay) {
+      removeAttrIfPresent(taggedFloatingOverlay, ATTR_FLOATING_OVERLAY);
+      taggedFloatingOverlay = null;
+    }
+
+    if (resolvedHost) {
+      removeAttrIfPresent(el, "data-pw-pt-layout");
+      let topInset = 0;
+      if (!taggedHeaderBranch && headerBoxEl && isVisibleOnScreen(headerBoxEl)) {
+        const hostRect = resolvedHost.getBoundingClientRect();
+        const hdrRect = headerBoxEl.getBoundingClientRect();
+        if (hdrRect.bottom > hostRect.top && hdrRect.top < hostRect.bottom) {
+          topInset = Math.max(0, Math.ceil(hdrRect.bottom - hostRect.top));
+        }
+      }
+      setCssVariableIfChanged(el, "--pw-pt-top-inset", `${topInset}px`);
+      // Self-healing safety net: if an unknown ancestor collapses in-flow height to <120px on a real viewport,
+      // promote to fixed viewport layout below the header so project view can never render blank.
+      const vh = window.innerHeight || 0;
+      const hdrH = headerBoxEl ? headerBoxEl.getBoundingClientRect().height : 0;
+      if (vh > 200 && hdrH > 0 && el.getBoundingClientRect().height < 120) {
+        applyProjectThreadFixedLayout(el, headerBoxEl);
+      }
+    } else {
+      applyProjectThreadFixedLayout(el, headerBoxEl);
+    }
+
     if (renderedThreadScopeKey !== scopeKey) {
       renderedThreadScopeKey = scopeKey;
       threadFetchGen += 1;
@@ -4310,6 +4598,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
       renderProjectThreadBody();
       void loadProjectThreadPage(key, undefined, false);
+    } else {
+      updateProjectThreadChrome();
     }
     if (activeQuoteDraft) renderQuoteBar(false);
   };
@@ -4429,19 +4719,26 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const currentTheme = manager.theme;
     const rect = projectFilterWrap.getBoundingClientRect();
     const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const isCompact = vw < 640;
     const menu = document.createElement("div");
     menu.id = PROJECT_MENU_ID;
     menu.setAttribute("role", "listbox");
     menu.setAttribute("aria-label", "按项目筛选对话");
-    const menuWidth = Math.min(276, Math.max(200, vw - 16));
-    const rightOffset = Math.max(8, Math.min(vw - menuWidth - 8, Math.round(vw - rect.right)));
+    const menuWidth = isCompact
+      ? Math.max(200, Math.min(vw - 16, Math.round(rect.width)))
+      : Math.min(276, Math.max(200, vw - 16));
+    const rightOffset = isCompact
+      ? Math.max(8, Math.round(vw - rect.right))
+      : Math.max(8, Math.min(vw - menuWidth - 8, Math.round(vw - rect.right)));
     const topOffset = Math.max(40, Math.round(rect.bottom + 4));
+    const maxMenuHeight = Math.max(180, Math.min(360, vh - topOffset - 16));
     Object.assign(menu.style, {
       position: "fixed",
       top: `${topOffset}px`,
       right: `${rightOffset}px`,
       width: `${menuWidth}px`,
-      maxHeight: "360px",
+      maxHeight: `${maxMenuHeight}px`,
       display: "flex",
       flexDirection: "column",
       zIndex: "99990",
@@ -4705,7 +5002,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const handleDocumentPointerDown = (ev: { target?: DomElement | null }) => {
     const target = ev.target;
     if (hostMenuEl) {
-      if (!target?.closest?.(`#${HOST_MENU_ID}`) && target !== hostSwitchBtn && !target?.closest?.('[aria-label="切换 Bot 主机"]')) {
+      if (!target?.closest?.(`#${HOST_MENU_ID}`) && target !== hostSwitchBtn && !isDescendantOf(target, hostSwitchBtn)) {
         closeHostMenu();
       }
     }
@@ -5161,7 +5458,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
 
       const liveDockHeader = findVisibleDockHeader();
-      observeLayout(headerRow, obstructions, splitInfo.containerEl, liveDockHeader);
+      const observedHeaderTarget = headerRow?.closest?.('[data-testid="floating-header"]') ?? headerRow;
+      observeLayout(observedHeaderTarget, obstructions, splitInfo.containerEl, liveDockHeader);
       if (rootEl) {
         const dockPadRight = liveDockHeader
           ? calcPaddingRightForControls(liveDockHeader, obstructions, 12)
@@ -5193,7 +5491,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (entry.onOpenSettings) removeAttrIfPresent(settingsBtn, "hidden");
       else setAttrIfChanged(settingsBtn, "hidden", "");
 
-      const botLabel = !multiHost && hostName ? `星台对话 · ${hostName}` : "星台对话";
+      const isCompactViewport = (window.innerWidth || 1024) < 640;
+      const botLabel = !isCompactViewport && !multiHost && hostName ? `星台对话 · ${hostName}` : "星台对话";
       if (botBtn.textContent !== botLabel) botBtn.textContent = botLabel;
       setAttrIfChanged(botBtn, "title", hostName ? `星台对话（运行于主机 ${hostName}）` : "星台对话");
       setAttrIfChanged(botBtn, "aria-selected", onBot ? "true" : "false");
@@ -5222,6 +5521,19 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         setAttrIfChanged(projectFilterWrap, "hidden", "");
         setAttrIfChanged(projectClearBtn, "hidden", "");
         closeProjectMenu();
+      }
+
+      if (multiHost) {
+        removeAttrIfPresent(hostSwitchBtn, "hidden");
+        const switchText = hostName || entry.serverId || `${availableHosts.length}主机`;
+        if (hostSwitchLabel.textContent !== switchText) hostSwitchLabel.textContent = switchText;
+        setAttrIfChanged(hostSwitchBtn, "title", `切换观星 Bot 主机（当前：${switchText}）`);
+        if (hostMenuEl) {
+          populateHostMenu(hostMenuEl, availableHosts);
+        }
+      } else {
+        setAttrIfChanged(hostSwitchBtn, "hidden", "");
+        closeHostMenu();
       }
 
       if (onBot) {
@@ -5261,18 +5573,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         }
       } else {
         setAttrIfChanged(dockToggleBtn, "hidden", "");
-      }
-
-      if (multiHost) {
-        removeAttrIfPresent(hostSwitchBtn, "hidden");
-        const switchText = hostName || entry.serverId || `${availableHosts.length}主机`;
-        if (hostSwitchLabel.textContent !== switchText) hostSwitchLabel.textContent = switchText;
-        if (hostMenuEl) {
-          populateHostMenu(hostMenuEl, availableHosts);
-        }
-      } else {
-        setAttrIfChanged(hostSwitchBtn, "hidden", "");
-        closeHostMenu();
       }
 
       if (splitActive && onQueue && entry.botWorkspaceId) {
@@ -5478,11 +5778,19 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           return;
         }
         const path = window.location.pathname || "";
-        if (path !== lastWatchedPath || ((mountedRow || activeEntry) && !bar.isConnected)) {
+        if (
+          path !== lastWatchedPath ||
+          ((mountedRow || activeEntry) && !bar.isConnected) ||
+          (activeMode === "bot" && activeEntry?.activeProjectKey && (!projectThreadEl || !projectThreadEl.isConnected))
+        ) {
           headerNeedsLookup = true;
           renderNow();
           return;
         }
+        const needsProjectHostUpgrade =
+          activeMode === "bot" &&
+          Boolean(activeEntry?.activeProjectKey) &&
+          (!projectThreadEl?.parentElement || projectThreadEl.parentElement === document.body);
         let relevant = false;
         if (records) {
           for (let i = 0; i < records.length; i += 1) {
@@ -5534,7 +5842,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
             }
             for (let j = 0; j < addedNodes.length; j += 1) {
               const n = addedNodes[j]!;
-              if (containsAnchor(n)) {
+              if (
+                containsAnchor(n) ||
+                (needsProjectHostUpgrade &&
+                  n.nodeType === 1 &&
+                  (n.matches?.('[data-testid="agent-chat-scroll"],[data-testid="message-input-root"]') ||
+                    Boolean(n.querySelector?.('[data-testid="agent-chat-scroll"],[data-testid="message-input-root"]'))))
+              ) {
                 relevant = true;
                 break;
               }

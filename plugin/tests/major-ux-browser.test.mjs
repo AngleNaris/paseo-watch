@@ -1957,27 +1957,41 @@ test(
     await page.waitForTimeout(120);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, "overflow at 640px");
 
-    // 390px mobile check with active project filter -> projectClearBtn hidden & max-width 72px!
+    // 390px mobile check: Row 1 tabs never truncate (zero ellipsis), compact host switcher, full-width Row 2 project filter + visible [×] when active
     await page.evaluate(() => window.__setMacHeaderMode(false));
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(140);
+    await page.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await page.locator('#paseo-watch-project-dropdown [role="option"]').nth(1).click();
+    await page.waitForSelector('#paseo-watch-project-thread');
+    await page.waitForTimeout(120);
     const mobileCheck = await page.evaluate(() => {
       const bar = document.getElementById("paseo-watch-web-top-tabs");
       const botTab = bar.querySelector('[aria-label="切换到星台对话"]');
       const queueTab = bar.querySelector('[aria-label="切换到待关注队列"]');
+      const projLabel = bar.querySelector('[data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"]');
       const clearBtn = bar.querySelector('[data-testid="paseo-watch-project-clear"]');
+      const pt = document.getElementById("paseo-watch-project-thread");
       return {
         overflow: document.documentElement.scrollWidth > window.innerWidth,
-        botW: botTab.getBoundingClientRect().width,
-        queueW: queueTab.getBoundingClientRect().width,
-        projMaxW: getComputedStyle(bar).getPropertyValue("--pw-project-width").trim(),
-        clearHidden: getComputedStyle(clearBtn).display === "none",
+        botW: Math.round(botTab.getBoundingClientRect().width),
+        queueW: Math.round(queueTab.getBoundingClientRect().width),
+        botTruncated: botTab.scrollWidth > botTab.clientWidth + 1,
+        queueTruncated: queueTab.scrollWidth > queueTab.clientWidth + 1,
+        projTruncated: projLabel.scrollWidth > projLabel.clientWidth + 1,
+        clearVisible: getComputedStyle(clearBtn).display !== "none" && clearBtn.getBoundingClientRect().width >= 28,
+        threadH: Math.round(pt.getBoundingClientRect().height),
       };
     });
     assert.equal(mobileCheck.overflow, false, "horizontal overflow at 390px");
-    assert.ok(mobileCheck.botW >= 72 && mobileCheck.queueW >= 72);
-    assert.equal(mobileCheck.projMaxW, "72px", "P1-5: <640px project width must be 72px");
-    assert.equal(mobileCheck.clearHidden, true, "P1-5: <640px projectClearBtn must be hidden");
+    assert.ok(mobileCheck.botW >= 96 && mobileCheck.queueW >= 96, `mobile tabs squeezed: ${JSON.stringify(mobileCheck)}`);
+    assert.equal(mobileCheck.botTruncated, false, `mobile botTab truncated: ${JSON.stringify(mobileCheck)}`);
+    assert.equal(mobileCheck.queueTruncated, false, `mobile queueTab truncated: ${JSON.stringify(mobileCheck)}`);
+    assert.equal(mobileCheck.projTruncated, false, `mobile project label truncated: ${JSON.stringify(mobileCheck)}`);
+    assert.equal(mobileCheck.clearVisible, true, `mobile project clear button missing: ${JSON.stringify(mobileCheck)}`);
+    assert.ok(mobileCheck.threadH > 400, `mobile project thread collapsed: ${JSON.stringify(mobileCheck)}`);
+    await page.locator('[data-testid="paseo-watch-project-clear"]').click();
+    await page.waitForSelector('#paseo-watch-project-thread', { state: "detached" });
 
     // 6. Compose complete VER-1b 3x zoomed contact sheet (P0-5)
     if (REVIEW_DIR && microCrops.length > 0) {
@@ -2194,5 +2208,693 @@ test(
 
     assert.deepEqual(pageErrors, [], `unexpected console/page errors: ${pageErrors.join("; ")}`);
     await page.close();
+  },
+);
+
+async function bundleRealPaseoDomApp() {
+  const entry = `
+    import { mountWebTopTabs, updateWebTopTabsTheme, ensureWatchCardStyles } from "./client/web";
+
+    const DARK = {
+      surface0: "#19191F", surface1: "#202028", surface2: "#2A2A35", border: "#353545",
+      foreground: "#EDF0F5", foregroundMuted: "#9A9EB0", accent: "#916DB0", accentForeground: "#FFFFFF",
+      statusSuccess: "#4ADE80", statusWarning: "#F59E0B", statusDanger: "#F87171",
+    };
+
+    const PROJ_NEXT = JSON.stringify([null, "wks_nextgen"]);
+    const PROJ_WATCH = JSON.stringify([null, "wks_paseo_watch"]);
+    const PROJ_MAC = JSON.stringify(["srv_mac", "wks_starcode"]);
+
+    const projects = [
+      { projectKey: PROJ_NEXT, workspaceId: "wks_nextgen", workspaceName: "NextGen-Studio", lastActivityAt: "2026-12-10T08:20:00.000Z", pendingCount: 1, openDecisions: 1 },
+      { projectKey: PROJ_WATCH, workspaceId: "wks_paseo_watch", workspaceName: "paseo-watch", lastActivityAt: "2026-12-10T08:15:00.000Z", pendingCount: 2, openDecisions: 0 },
+      { projectKey: PROJ_MAC, serverId: "srv_mac", workspaceId: "wks_starcode", workspaceName: "starcode", lastActivityAt: "2026-12-10T08:10:00.000Z", pendingCount: 0, openDecisions: 0 },
+    ];
+
+    const itemsByKey = {
+      [PROJ_NEXT]: [
+        {
+          messageId: "nx-1", watchBotId: "bot-1", role: "assistant", projectKeys: [PROJ_NEXT],
+          snippetPreview: "NextGen-Studio Android 真机渲染管线已对齐 Paseo 0.20.2 容器树。",
+          text: "### NextGen-Studio 进展\\nAndroid 真机渲染管线已对齐 Paseo \`0.20.2\` 容器树，**不再依赖 workspace-pane-main**。\\n- 自动识别 \`ComposerDock\` 挂载项目聚焦视图\\n- 隐藏底部悬浮胶囊，切回全部原样恢复",
+          createdAt: "2026-12-10T08:18:00.000Z",
+        },
+        {
+          messageId: "nx-2", watchBotId: "bot-1", role: "card", projectKeys: [PROJ_NEXT],
+          snippetPreview: "移动端真机回归通过：高度占满且零黑屏",
+          text: "移动端真机回归通过：高度占满且零黑屏",
+          card: {
+            kind: "watch-forward", version: 1,
+            data: {
+              category: "completed", categoryLabel: "回合完成", agentTitle: "Mobile Renderer",
+              body: "**390×844 / 412×915** 视口下项目聚焦视图高度正常占满可视区，无黑屏、无底部残影。",
+            },
+          },
+          createdAt: "2026-12-10T08:22:00.000Z",
+        },
+        {
+          messageId: "nx-3", watchBotId: "bot-1", role: "user", projectKeys: [PROJ_NEXT],
+          quoteRef: { refId: "nx-1", role: "assistant", kind: "reply", projectKey: PROJ_NEXT, snippet: "Android 真机渲染管线已对齐 Paseo 0.20.2 容器树。" },
+          snippetPreview: "真机上切回全部也要保留原滚动位置。",
+          text: "真机上切回全部也要保留原滚动位置。",
+          createdAt: "2026-12-10T08:25:00.000Z",
+        },
+      ],
+      [PROJ_WATCH]: [
+        {
+          messageId: "pw-1", watchBotId: "bot-1", role: "assistant", projectKeys: [PROJ_WATCH],
+          snippetPreview: "paseo-watch 四件套桌面与移动端统一验收中。",
+          text: "paseo-watch 四件套桌面与移动端统一验收中。",
+          createdAt: "2026-12-10T08:15:00.000Z",
+        },
+      ],
+      [PROJ_MAC]: [],
+    };
+
+    ensureWatchCardStyles();
+    const sent = [];
+    let activeProjectKey = null;
+    window.__realDom = { PROJ_NEXT, PROJ_WATCH, PROJ_MAC, sent, menuClicks: 0 };
+
+    document.addEventListener("click", (e) => {
+      if (e.target?.closest?.('[data-testid="menu-button"]')) {
+        window.__realDom.menuClicks += 1;
+      }
+    });
+
+    const tabs = mountWebTopTabs({
+      serverId: "srv_yelXJAp7rGMk",
+      hostLabel: "THEBLUETREE",
+      supportsSplit: true,
+      onSelectBot() {},
+      onSelectQueue() {},
+      onOpenSettings() {},
+      onSelectProject(k) {
+        activeProjectKey = k;
+        tabs.update({ activeProjectKey });
+      },
+      onLoadProjectThread: async (input) => {
+        const key = input.projectKey;
+        const list = key ? (itemsByKey[key] || []) : [];
+        return {
+          ok: true,
+          watchBotId: "bot-1",
+          projects,
+          decisions: key === PROJ_NEXT ? [{
+            id: "dec-nx", title: "是否立即推送真机热重载", prompt: "确认修复生效后推送至 THEBLUETREE",
+            projectKey: PROJ_NEXT, status: "open", createdAt: "2026-12-10T08:24:00.000Z", options: [],
+          }] : [],
+          items: list,
+          totalCount: list.length,
+          hasMore: false,
+        };
+      },
+      onSendBotReply: async (input) => {
+        sent.push(input);
+        const msgId = "nx-sent-" + sent.length;
+        if (input.projectKey && itemsByKey[input.projectKey]) {
+          itemsByKey[input.projectKey].push({
+            messageId: msgId, watchBotId: "bot-1", role: "user", projectKeys: [input.projectKey],
+            quoteRef: input.quoteRef, snippetPreview: input.replyText, text: input.replyText,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        return { ok: true, messageId: msgId };
+      },
+    });
+    tabs.update({
+      botWorkspaceId: "bot",
+      unreadCount: 2,
+      openDecisions: 1,
+      knownHosts: [
+        { serverId: "srv_yelXJAp7rGMk", hostLabel: "THEBLUETREE", running: 1, pending: 2, authoritative: true, updatedAt: 2 },
+        { serverId: "srv_mac", hostLabel: "Mac-Studio", running: 0, pending: 1, authoritative: false, updatedAt: 1 },
+      ],
+      projects,
+      activeProjectKey: null,
+      theme: DARK,
+    });
+    updateWebTopTabsTheme(DARK);
+    window.__realDom.tabs = tabs;
+  `;
+  return bundleEntry(entry);
+}
+
+const REAL_PASEO_MOBILE_HTML = `<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>
+  * { box-sizing: border-box; }
+  /* Exact Paseo 0.20.2 index.html #expo-reset */
+  html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; overscroll-behavior: none; background: #19191F; color: #EDF0F5; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  #root { display: flex; width: 100%; height: 100%; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+  /* React Native Web <View> defaults */
+  .rnw-view { display: flex; flex-direction: column; position: relative; min-width: 0; min-height: 0; box-sizing: border-box; }
+  /* Exact Paseo 0.20.2 WorkspaceScreenContent mobile branch (D === true, NO workspace-pane-main!) */
+  .center-column { flex: 1; min-height: 0; width: 100%; }
+  .fhl-root { flex: 1; min-height: 0; }
+  .fhl-content { flex: 1; min-height: 0; }
+  .ws-content { flex: 1; min-height: 0; background: #19191F; position: relative; }
+  .agent-root { flex: 1; background: #19191F; }
+  .chat-rail { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+  .drop-zone { position: relative; flex: 1; background: #19191F; }
+  .composer-dock { flex: 1; overflow: hidden; }
+  .dock-content { flex: 1; justify-content: flex-end; }
+  .content-container { flex: 1; overflow: hidden; }
+  .re-content { flex: 1; position: relative; }
+  .scroll-host { position: relative; flex: 1; min-width: 0; min-height: 0; }
+  [data-testid="agent-chat-scroll"] { flex: 1; min-height: 0; overflow-y: auto; padding: 92px 14px 56px; display: flex; flex-direction: column; gap: 10px; }
+  .native-msg { border: 1px solid #353545; background: #202028; padding: 10px 12px; font-size: 13px; line-height: 1.55; }
+  /* Exact AgentTracks pills floating at bottom of l.content (Defer / 传文件 / IDs) */
+  .agent-tracks { position: absolute; left: 12px; right: 12px; bottom: 8px; flex-direction: row; align-items: center; gap: 8px; }
+  .track-pill { height: 32px; padding: 0 11px; border: 1px solid #353545; background: #202028; color: #9A9EB0; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+  .dock-composer { width: 100%; flex-shrink: 1; padding: 0 12px 14px; }
+  [data-testid="message-input-root"] { border: 1px solid #353545; background: #202028; padding: 8px 10px; }
+  [data-composer-input] { width: 100%; height: 34px; border: none; background: transparent; color: #EDF0F5; font: inherit; resize: none; outline: none; }
+  /* Exact FloatingHeaderLayout c.overlay + EdgeFade + [data-testid="floating-header"] + CompactHeader */
+  .fhl-overlay { position: absolute; top: 0; left: 0; right: 0; padding-bottom: 48px; pointer-events: none; }
+  .edge-fade { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(to bottom, #19191F 57%, transparent 100%); }
+  [data-testid="floating-header"] { pointer-events: auto; }
+  .compact-root { padding: 8px 12px 0 12px; }
+  .compact-row { height: 56px; flex-direction: row; align-items: center; gap: 8px; }
+</style>
+<body>
+  <div id="root">
+    <div class="rnw-view center-column">
+      <div class="rnw-view fhl-root">
+        <div class="rnw-view fhl-content">
+          <div class="rnw-view ws-content">
+            <div class="rnw-view agent-root">
+              <div class="chat-rail">
+                <div class="rnw-view drop-zone">
+                  <div class="rnw-view composer-dock" id="real-composer-dock">
+                    <div class="rnw-view dock-content">
+                      <div class="rnw-view content-container">
+                        <div class="rnw-view re-content">
+                          <div class="rnw-view scroll-host">
+                            <div data-testid="agent-chat-scroll">
+                              <div class="native-msg" data-message-id="m-native-1" data-testid="assistant-message">
+                                <div style="font-size:11.5px;font-weight:600;color:#916DB0;margin-bottom:4px;">观星 Bot</div>
+                                <div>已汇总 THEBLUETREE 与 Mac-Studio 全部项目动态，点上方项目条可聚焦单个项目。</div>
+                              </div>
+                              <div class="native-msg" data-message-id="m-native-2" data-testid="assistant-message">
+                                <div style="font-size:11.5px;font-weight:600;color:#916DB0;margin-bottom:4px;">NextGen-Studio · 回合完成</div>
+                                <div>已收到真机反馈并完成 Paseo 0.20.2 容器树核查，移动端不再黑屏。</div>
+                              </div>
+                              <div class="native-msg" data-message-id="m-native-3" data-testid="assistant-message">
+                                <div style="font-size:11.5px;font-weight:600;color:#916DB0;margin-bottom:4px;">paseo-watch · 进展</div>
+                                <div>手机端顶栏双行零截断：主行保留星台对话 / 待关注与紧凑主机按钮，项目筛选收至轻量第二行。</div>
+                              </div>
+                              <div class="native-msg" style="min-height: 900px; opacity: 0.72;">（更早历史记录占位区，用于校验项目切换往返时 scrollTop 精确保持）</div>
+                            </div>
+                          </div>
+                          <div class="rnw-view agent-tracks" data-testid="agent-tracks-pills">
+                            <span class="track-pill">Defer ⌃</span>
+                            <span class="track-pill">传文件 ⌃</span>
+                            <span class="track-pill">IDs ⌃</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="rnw-view dock-composer">
+                      <div class="rnw-view" data-testid="message-input-root">
+                        <textarea data-composer-input placeholder="给观星 Bot 发消息…"></textarea>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="rnw-view fhl-overlay" id="real-fhl-overlay">
+          <div class="rnw-view edge-fade" id="real-edge-fade"></div>
+          <div class="rnw-view" data-testid="floating-header">
+            <div class="rnw-view compact-root">
+              <div class="rnw-view compact-row">
+                <button type="button" data-testid="menu-button">☰</button>
+                <span data-testid="workspace-header-title">观星台</span>
+                <div><button type="button">⋮</button></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="/real-dom-bundle.js"></script>
+</body>`;
+
+const REAL_PASEO_DESKTOP_HTML = `<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #19191F; color: #EDF0F5; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  #root { display: flex; width: 100%; height: 100%; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+  .rnw-view { display: flex; flex-direction: column; position: relative; min-width: 0; min-height: 0; box-sizing: border-box; }
+  .shell { flex-direction: row; flex: 1; width: 100%; height: 100%; }
+  [data-testid="desktop-sidebar"] { flex: 0 0 220px; background: #202028; border-right: 1px solid #353545; padding: 12px; gap: 8px; }
+  .workspace-shell { flex-direction: row; flex: 1; min-width: 0; height: 100%; }
+  /* Exact SplitPaneView P.pane & P.paneContent */
+  [data-testid="workspace-pane-main"] { position: relative; flex: 1; min-width: 0; min-height: 0; background: #19191F; overflow: hidden; }
+  .header-row { height: 36px; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 12px; background: #202028; border-bottom: 1px solid #353545; }
+  .pane-content { position: relative; flex: 1; min-width: 0; min-height: 0; }
+  .composer-dock { flex: 1; overflow: hidden; }
+  .dock-content { flex: 1; justify-content: flex-end; }
+  [data-testid="agent-chat-scroll"] { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .native-msg { border: 1px solid #353545; background: #202028; padding: 10px 12px; font-size: 13px; line-height: 1.55; }
+  .dock-composer { width: 100%; flex-shrink: 1; padding: 10px 14px; border-top: 1px solid #353545; background: #202028; }
+  [data-testid="message-input-root"] { width: 100%; }
+  [data-composer-input] { width: 100%; height: 36px; border: 1px solid #353545; background: #19191F; color: #EDF0F5; padding: 8px 10px; font: inherit; resize: none; outline: none; }
+  #file-explorer-gesture-host-bot { width: 380px; flex-shrink: 0; border-left: 1px solid #353545; background: #19191F; }
+  [data-testid="workspace-explorer-sidebar"] { flex: 1; height: 100%; }
+  [data-testid="paseo-watch-queue-dock"] { flex: 1; height: 100%; }
+  [data-testid="paseo-watch-dock-header"] { height: 36px; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 12px; background: #202028; border-bottom: 1px solid #353545; }
+  .dock-body { padding: 12px; gap: 10px; flex: 1; overflow-y: auto; }
+  .dock-card { border: 1px solid #353545; background: #202028; padding: 10px 12px; font-size: 12.5px; line-height: 1.5; }
+  [data-testid="desktop-window-controls"] { position: fixed; top: 0; right: 0; width: 112px; height: 36px; flex-direction: row; align-items: center; justify-content: space-around; background: #2A2A35; border-left: 1px solid #353545; z-index: 900; font-size: 12px; }
+  @media (max-width: 1000px) { [data-testid="desktop-sidebar"] { display: none; } }
+</style>
+<body>
+  <div id="root">
+    <div class="rnw-view shell">
+      <div class="rnw-view" data-testid="desktop-sidebar">
+        <div style="font-weight:700;">Paseo</div>
+        <div style="padding:6px 8px;border:1px solid #916DB0;font-size:12px;font-weight:600;">观星台 · Stargaze</div>
+      </div>
+      <div class="rnw-view workspace-shell">
+        <div class="rnw-view" data-testid="workspace-pane-main">
+          <div class="rnw-view">
+            <header data-testid="composer-dock-header">
+              <div class="rnw-view header-row">
+                <button type="button" data-testid="menu-button">☰</button>
+                <span data-testid="workspace-header-title">观星台</span>
+              </div>
+            </header>
+            <div class="agent-tabs">原生 Agent Tabs</div>
+          </div>
+          <div class="rnw-view pane-content">
+            <div class="rnw-view composer-dock">
+              <div class="rnw-view dock-content">
+                <div data-testid="agent-chat-scroll">
+                  <div class="native-msg" data-message-id="d-native-1" data-testid="assistant-message">
+                    <div style="font-size:11.5px;font-weight:600;color:#916DB0;margin-bottom:4px;">观星 Bot · THEBLUETREE</div>
+                    <div>桌面端真实 SplitPaneView + ComposerDock 嵌套树回归夹具。</div>
+                  </div>
+                </div>
+              </div>
+              <div class="rnw-view dock-composer">
+                <div data-testid="message-input-root">
+                  <textarea data-composer-input placeholder="向观星 Bot 发话…"></textarea>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="rnw-view" id="file-explorer-gesture-host-bot">
+          <div class="rnw-view" data-testid="workspace-explorer-sidebar">
+            <div>Changes | Files</div>
+            <div class="rnw-view" data-testid="paseo-watch-queue-dock">
+              <div class="rnw-view" data-testid="paseo-watch-dock-header"><span>待关注 3</span><span>↻</span></div>
+              <div class="rnw-view dock-body">
+                <div class="dock-card"><strong style="color:#916DB0;">待拍板 · NextGen-Studio</strong><div>是否立即推送真机热重载至 THEBLUETREE？</div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="rnw-view" data-testid="desktop-window-controls"><span>−</span><span>□</span><span>×</span></div>
+  <script src="/real-dom-bundle.js"></script>
+</body>`;
+
+test(
+  "Paseo 0.20.2 real RNW DOM: mobile FloatingHeaderLayout+ComposerDock (360/390/412px) & desktop SplitPaneView (1440/760px) never blank-screen or truncate header",
+  { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
+  async (t) => {
+    let server, browserServer, browser, browserProfile;
+    const ownedPids = new Set();
+    const ports = [];
+    const captureTree = async () => {
+      if (!browserServer) return;
+      ownedPids.add(browserServer.process().pid);
+      const ps = await processTree();
+      for (let old = -1; old !== ownedPids.size; ) {
+        old = ownedPids.size;
+        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
+      }
+    };
+    t.after(async () => {
+      const cleanupErrors = [];
+      const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
+      await clean(captureTree);
+      await clean(() => browser?.close());
+      await clean(() => browserServer?.close());
+      await clean(async () => {
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        }
+      });
+      for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
+      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
+      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
+      await clean(async () =>
+        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
+      );
+      assert.deepEqual(cleanupErrors, []);
+    });
+
+    const jsBundle = await bundleRealPaseoDomApp();
+    server = createServer((req, res) => {
+      if (req.url === "/real-dom-bundle.js") {
+        res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" }).end(jsBundle);
+        return;
+      }
+      const isDesktop = req.url?.includes("mode=desktop");
+      res
+        .writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        .end(isDesktop ? REAL_PASEO_DESKTOP_HTML : REAL_PASEO_MOBILE_HTML);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    ports.push(server.address().port);
+
+    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
+    browserProfile = browserServer
+      .process()
+      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
+
+    browser = await chromium.connect(browserServer.wsEndpoint());
+    await captureTree();
+
+    const shotDir = process.env.CAPTURE_MOBILE_FIX_SHOT
+      ? process.env.REVIEW_SHOT_DIR || "C:\\_MY_WORK\\_review_mirror\\paseo-watch-major-ux"
+      : REVIEW_DIR;
+
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: shotDir ? 2 : 1,
+    });
+    const pageErrors = [];
+    const shots = [];
+
+    // 1. Mobile viewports: 360x800, 390x844, 412x915 (NO workspace-pane-main, real FloatingHeaderLayout + ComposerDock + AgentTracks!)
+    const mPage = await context.newPage();
+    mPage.on("pageerror", (e) => pageErrors.push(e.message));
+    mPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    await mPage.goto(`http://127.0.0.1:${ports[0]}/h/srv_yelXJAp7rGMk/workspace/bot`);
+    await mPage.waitForSelector('[data-testid="paseo-watch-project-filter"]');
+    await mPage.waitForTimeout(120);
+
+    for (const vp of [{ width: 360, height: 800 }, { width: 390, height: 844 }, { width: 412, height: 915 }]) {
+      await mPage.setViewportSize(vp);
+      await mPage.waitForTimeout(120);
+
+      // Verify All-Projects header: zero truncation on botTab, queueTab, and project label; compact host button
+      const allMetrics = await mPage.evaluate(() => {
+        const bar = document.getElementById("paseo-watch-web-top-tabs");
+        const botTab = bar.querySelector('[aria-label="切换到星台对话"]');
+        const queueTab = bar.querySelector('[aria-label="切换到待关注队列"]');
+        const hostBtn = bar.querySelector('[aria-haspopup="menu"]');
+        const hostLabel = hostBtn.querySelector('[data-pw-host-label="1"]');
+        const hostIcon = hostBtn.querySelector('[data-pw-host-icon="1"]');
+        const projBtn = bar.querySelector('[data-testid="paseo-watch-project-filter"]');
+        const projText = projBtn.querySelector('[data-pw-project-text="1"]');
+        const tracks = document.querySelector('[data-testid="agent-tracks-pills"]');
+        const scroller = document.querySelector('[data-testid="agent-chat-scroll"]');
+        scroller.scrollTop = 140;
+        return {
+          hasWorkspacePaneMain: Boolean(document.querySelector('[data-testid="workspace-pane-main"]')),
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+          botText: botTab.textContent,
+          queueText: queueTab.textContent,
+          botTruncated: botTab.scrollWidth > botTab.clientWidth + 1,
+          queueTruncated: queueTab.scrollWidth > queueTab.clientWidth + 1,
+          projTruncated: projText.scrollWidth > projText.clientWidth + 1,
+          hostLabelHidden: getComputedStyle(hostLabel).display === "none",
+          hostIconVisible: getComputedStyle(hostIcon).display !== "none",
+          hostW: Math.round(hostBtn.getBoundingClientRect().width),
+          tracksVisible: getComputedStyle(tracks).display !== "none" && tracks.getBoundingClientRect().height > 20,
+          scrollerTop: scroller.scrollTop,
+        };
+      });
+      assert.equal(allMetrics.hasWorkspacePaneMain, false, "mobile fixture must not rely on workspace-pane-main");
+      assert.equal(allMetrics.overflow, false, `mobile overflow at ${vp.width}px`);
+      assert.equal(allMetrics.botText, "星台对话");
+      assert.equal(allMetrics.botTruncated, false, `botTab truncated at ${vp.width}px: ${JSON.stringify(allMetrics)}`);
+      assert.equal(allMetrics.queueTruncated, false, `queueTab truncated at ${vp.width}px: ${JSON.stringify(allMetrics)}`);
+      assert.equal(allMetrics.projTruncated, false, `project bar truncated at ${vp.width}px: ${JSON.stringify(allMetrics)}`);
+      assert.equal(allMetrics.hostLabelHidden, true, `host long text should collapse on mobile ${vp.width}px`);
+      assert.equal(allMetrics.hostIconVisible, true, `compact server icon missing on mobile ${vp.width}px`);
+      assert.ok(allMetrics.hostW <= 56, `compact host button too wide at ${vp.width}px: ${allMetrics.hostW}`);
+      assert.equal(allMetrics.tracksVisible, true, "native Defer/IDs pills should be visible in all-projects state");
+      assert.ok(allMetrics.scrollerTop >= 136, `fixture scroller did not scroll at ${vp.width}px: ${allMetrics.scrollerTop}`);
+
+      if (shotDir && vp.width === 390) {
+        await mPage.evaluate(() => { document.querySelector('[data-testid="agent-chat-scroll"]').scrollTop = 0; });
+        await mPage.mouse.move(1, 1);
+        await mPage.waitForTimeout(40);
+        const buf = await mPage.screenshot();
+        shots.push({ title: "手机 390×844 · 全部项目（顶栏双行零截断）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
+        await mPage.evaluate(() => { document.querySelector('[data-testid="agent-chat-scroll"]').scrollTop = 140; });
+      }
+
+      // Open project dropdown -> verify flush alignment & capture 390px dropdown shot
+      await mPage.locator('[data-testid="paseo-watch-project-filter"]').click();
+      await mPage.waitForSelector('#paseo-watch-project-dropdown');
+      const menuGeom = await mPage.evaluate(() => {
+        const wrap = document.querySelector('[data-testid="paseo-watch-project-wrap"]').getBoundingClientRect();
+        const menu = document.getElementById("paseo-watch-project-dropdown").getBoundingClientRect();
+        return {
+          topGap: Math.round(menu.top - wrap.bottom),
+          leftDiff: Math.abs(Math.round(menu.left - wrap.left)),
+          rightDiff: Math.abs(Math.round(menu.right - wrap.right)),
+          insideViewport: menu.left >= 0 && menu.right <= window.innerWidth && menu.bottom <= window.innerHeight,
+        };
+      });
+      assert.ok(menuGeom.topGap >= 2 && menuGeom.topGap <= 8, `dropdown top gap off: ${JSON.stringify(menuGeom)}`);
+      assert.equal(menuGeom.insideViewport, true, `dropdown clipped at ${vp.width}px: ${JSON.stringify(menuGeom)}`);
+      if (shotDir && vp.width === 390) {
+        const buf = await mPage.screenshot();
+        shots.push({ title: "手机 390×844 · 项目下拉展开", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
+      }
+
+      // Select NextGen-Studio -> MUST mount inside real ComposerDock, height > 400px, zero blank screen, zero stray Defer/IDs!
+      await mPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "NextGen-Studio" }).click();
+      await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="nx-1"]');
+      await mPage.waitForTimeout(120);
+
+      const focusedMetrics = await mPage.evaluate(() => {
+        const pt = document.getElementById("paseo-watch-project-thread");
+        const dock = document.getElementById("real-composer-dock");
+        const fhlHdr = document.querySelector('[data-testid="floating-header"]');
+        const edgeFade = document.getElementById("real-edge-fade");
+        const ptBar = pt.querySelector(".pw-pt-bar");
+        const ptScroll = pt.querySelector(".pw-pt-scroll");
+        const ptInput = pt.querySelector('[data-testid="paseo-watch-project-composer-input"]');
+        const tracks = document.querySelector('[data-testid="agent-tracks-pills"]');
+        const projText = document.querySelector('[data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"]');
+        const clearBtn = document.querySelector('[data-testid="paseo-watch-project-clear"]');
+        const ptRect = pt.getBoundingClientRect();
+        const hdrRect = fhlHdr.getBoundingClientRect();
+        const barRect = ptBar.getBoundingClientRect();
+        const scrollRect = ptScroll.getBoundingClientRect();
+        const inputRect = ptInput.getBoundingClientRect();
+        const clearRect = clearBtn.getBoundingClientRect();
+        const clearSvg = clearBtn.querySelector("svg").getBoundingClientRect();
+        return {
+          mountedInComposerDock: pt.parentElement === dock,
+          ptHeight: Math.round(ptRect.height),
+          ptWidth: Math.round(ptRect.width),
+          visibleContentHeight: Math.round(ptRect.bottom - barRect.top),
+          barBelowHeader: barRect.top >= hdrRect.bottom - 1,
+          hdrBottom: Math.round(hdrRect.bottom),
+          barTop: Math.round(barRect.top),
+          scrollHeight: Math.round(scrollRect.height),
+          inputHeight: Math.round(inputRect.height),
+          inputInViewport: inputRect.bottom <= window.innerHeight && inputRect.top > hdrRect.bottom,
+          tracksHidden: getComputedStyle(tracks).display === "none" || tracks.getBoundingClientRect().height === 0,
+          edgeFadeHidden: getComputedStyle(edgeFade).display === "none",
+          projText: projText.textContent,
+          projTruncated: projText.scrollWidth > projText.clientWidth + 1,
+          clearDx: Number(Math.abs((clearSvg.left + clearSvg.width / 2) - (clearRect.left + clearRect.width / 2)).toFixed(2)),
+          clearDy: Number(Math.abs((clearSvg.top + clearSvg.height / 2) - (clearRect.top + clearRect.height / 2)).toFixed(2)),
+        };
+      });
+      assert.equal(focusedMetrics.mountedInComposerDock, true, `expected project thread in real ComposerDock at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.ok(focusedMetrics.visibleContentHeight > 400, `mobile project view collapsed at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.barBelowHeader, true, `.pw-pt-bar overlapped floating-header at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.ok(focusedMetrics.scrollHeight > 300, `mobile scroll pane too short at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.inputInViewport, true, `mobile project composer off-screen at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.tracksHidden, true, `stray Defer/IDs pills leaked into project view at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.edgeFadeHidden, true, `EdgeFade veiled project header at ${vp.width}px`);
+      assert.equal(focusedMetrics.projText, "NextGen-Studio");
+      assert.equal(focusedMetrics.projTruncated, false, `selected project name truncated at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.ok(focusedMetrics.clearDx <= 0.5 && focusedMetrics.clearDy <= 0.5, `clear icon off-center: ${JSON.stringify(focusedMetrics)}`);
+
+      if (shotDir && vp.width === 390) {
+        await mPage.mouse.move(1, 1);
+        await mPage.waitForTimeout(60);
+        const buf = await mPage.screenshot();
+        shots.push({ title: "手机 390×844 · 选中 NextGen-Studio（全屏可见零黑屏）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
+      }
+
+      // Send a real reply from mobile project composer at 390px
+      if (vp.width === 390) {
+        const inp = mPage.locator('[data-testid="paseo-watch-project-composer-input"]');
+        await inp.fill("手机真机实测发送成功");
+        await mPage.locator('[data-testid="paseo-watch-project-composer-send"]').click();
+        await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="nx-sent-1"]');
+
+        // Verify compact host switcher opens full host menu with THEBLUETREE & Mac-Studio
+        await mPage.locator('#paseo-watch-web-top-tabs [aria-haspopup="menu"]').click();
+        await mPage.waitForSelector('#paseo-watch-host-dropdown [role="menuitemradio"]');
+        const hostMenuText = await mPage.locator('#paseo-watch-host-dropdown').innerText();
+        assert.match(hostMenuText, /THEBLUETREE/);
+        assert.match(hostMenuText, /Mac-Studio/);
+        await mPage.keyboard.press("Escape");
+      }
+
+      // Clear project filter -> native chat stream + scrollTop + Defer/IDs + composer 100% restored!
+      await mPage.locator('[data-testid="paseo-watch-project-clear"]').click();
+      await mPage.waitForSelector('#paseo-watch-project-thread', { state: "detached" });
+      await mPage.waitForTimeout(100);
+      const restored = await mPage.evaluate(() => {
+        const scroller = document.querySelector('[data-testid="agent-chat-scroll"]');
+        const composer = document.querySelector('[data-testid="message-input-root"]');
+        const tracks = document.querySelector('[data-testid="agent-tracks-pills"]');
+        const edgeFade = document.getElementById("real-edge-fade");
+        return {
+          scrollerVisible: scroller.getBoundingClientRect().height > 300,
+          scrollerTop: Math.round(scroller.scrollTop),
+          composerVisible: composer.getBoundingClientRect().height > 30,
+          tracksVisible: tracks.getBoundingClientRect().height > 20,
+          edgeFadeVisible: getComputedStyle(edgeFade).display !== "none",
+          leftoverAttrs: document.querySelectorAll('[data-paseo-watch-project-host],[data-paseo-watch-header-branch],[data-paseo-watch-floating-overlay]').length,
+        };
+      });
+      assert.equal(restored.scrollerVisible, true, `native scroller failed to restore at ${vp.width}px`);
+      assert.ok(Math.abs(restored.scrollerTop - 140) <= 4, `native scrollTop lost at ${vp.width}px: ${restored.scrollerTop}`);
+      assert.equal(restored.composerVisible, true, `native composer failed to restore at ${vp.width}px`);
+      assert.equal(restored.tracksVisible, true, `native Defer/IDs failed to restore at ${vp.width}px`);
+      assert.equal(restored.edgeFadeVisible, true, `EdgeFade failed to restore at ${vp.width}px`);
+      assert.equal(restored.leftoverAttrs, 0, "leftover project host attributes after clearing filter");
+    }
+
+    // Cold-start fixed fallback proof: remove ComposerDock completely, select project -> still >500px visible!
+    await mPage.setViewportSize({ width: 390, height: 844 });
+    await mPage.evaluate(() => { document.getElementById("real-composer-dock")?.remove(); });
+    await mPage.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await mPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "NextGen-Studio" }).click();
+    await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="nx-1"]');
+    await mPage.waitForTimeout(80);
+    const fallbackRect = await mPage.evaluate(() => {
+      const pt = document.getElementById("paseo-watch-project-thread");
+      const r = pt.getBoundingClientRect();
+      const h = document.querySelector('[data-testid="floating-header"]').getBoundingClientRect();
+      return { layout: pt.getAttribute("data-pw-pt-layout"), h: Math.round(r.height), top: Math.round(r.top), hdrBottom: Math.round(h.bottom) };
+    });
+    assert.ok(fallbackRect.h > 500, `cold-start project thread collapsed: ${JSON.stringify(fallbackRect)}`);
+    assert.ok(fallbackRect.top >= fallbackRect.hdrBottom - 1 || fallbackRect.layout !== "fixed");
+    await mPage.close();
+
+    // 2. Desktop 1440x900 & 760x700 real SplitPaneView + ComposerDock regression check
+    const dPage = await context.newPage();
+    dPage.on("pageerror", (e) => pageErrors.push(e.message));
+    dPage.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    await dPage.setViewportSize({ width: 1440, height: 900 });
+    await dPage.goto(`http://127.0.0.1:${ports[0]}/h/srv_yelXJAp7rGMk/workspace/bot?mode=desktop`);
+    await dPage.waitForSelector('[data-testid="paseo-watch-project-filter"]');
+    await dPage.waitForTimeout(120);
+    await dPage.locator('[data-testid="paseo-watch-project-filter"]').click();
+    await dPage.locator('#paseo-watch-project-dropdown [role="option"]', { hasText: "NextGen-Studio" }).click();
+    await dPage.waitForSelector('#paseo-watch-project-thread [data-message-id="nx-1"]');
+    await dPage.waitForTimeout(100);
+    const desktopWide = await dPage.evaluate(() => {
+      const pt = document.getElementById("paseo-watch-project-thread");
+      const main = document.querySelector('[data-testid="workspace-pane-main"]');
+      const bar = document.getElementById("paseo-watch-web-top-tabs");
+      const hostLabel = bar.querySelector('[aria-haspopup="menu"] [data-pw-host-label="1"]');
+      return {
+        inMain: pt.parentElement === main,
+        ptH: Math.round(pt.getBoundingClientRect().height),
+        hostLabelVisible: getComputedStyle(hostLabel).display !== "none",
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    assert.equal(desktopWide.inMain, true);
+    assert.ok(desktopWide.ptH > 700, `desktop 1440 project thread too short: ${JSON.stringify(desktopWide)}`);
+    assert.equal(desktopWide.hostLabelVisible, true, "desktop must still show full host name");
+    assert.equal(desktopWide.overflow, false);
+    if (shotDir) {
+      await dPage.mouse.move(1, 1);
+      await dPage.waitForTimeout(60);
+      const buf = await dPage.screenshot();
+      shots.push({ title: "桌面 1440×900 · 选中 NextGen-Studio（左项目聚焦 + 右待关注分栏）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 720, h: 450 });
+    }
+
+    await dPage.setViewportSize({ width: 760, height: 700 });
+    await dPage.waitForTimeout(140);
+    const desktopNarrow = await dPage.evaluate(() => {
+      const pt = document.getElementById("paseo-watch-project-thread");
+      const bar = document.getElementById("paseo-watch-web-top-tabs");
+      const botTab = bar.querySelector('[aria-label="切换到星台对话"]');
+      const queueTab = bar.querySelector('[aria-label="切换到待关注队列"]');
+      return {
+        ptH: Math.round(pt.getBoundingClientRect().height),
+        botTruncated: botTab.scrollWidth > botTab.clientWidth + 1,
+        queueTruncated: queueTab.scrollWidth > queueTab.clientWidth + 1,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    assert.ok(desktopNarrow.ptH > 550, `desktop 760 project thread too short: ${JSON.stringify(desktopNarrow)}`);
+    assert.equal(desktopNarrow.botTruncated, false);
+    assert.equal(desktopNarrow.queueTruncated, false);
+    assert.equal(desktopNarrow.overflow, false);
+    if (shotDir) {
+      await dPage.mouse.move(1, 1);
+      await dPage.waitForTimeout(60);
+      const buf = await dPage.screenshot();
+      shots.push({ title: "窄桌面 760×700 · 选中 NextGen-Studio（零回归）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 540, h: 497 });
+    }
+    await dPage.close();
+
+    // 3. Compose high-DPI comparison board -> mobile-fix-check.png
+    if (shotDir && shots.length >= 5) {
+      await mkdir(shotDir, { recursive: true });
+      const board = await context.newPage();
+      await board.setViewportSize({ width: 1320, height: 1520 });
+      const mobileRow = shots.slice(0, 3).map((s) => `
+        <div class="card">
+          <div class="cap">${s.title}</div>
+          <img src="${s.dataUrl}" style="width:${s.w}px;height:${s.h}px;display:block;border:1px solid #353545;" />
+        </div>`).join("");
+      const desktopRow = shots.slice(3).map((s) => `
+        <div class="card">
+          <div class="cap">${s.title}</div>
+          <img src="${s.dataUrl}" style="width:${s.w}px;height:${s.h}px;display:block;border:1px solid #353545;" />
+        </div>`).join("");
+      await board.setContent(`<!doctype html><meta charset="utf-8"><style>
+        *{box-sizing:border-box}body{margin:0;padding:24px;background:#111116;color:#EDF0F5;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+        h1{margin:0 0 16px;font-size:16px;font-weight:700}
+        .row{display:flex;gap:18px;align-items:flex-start;margin-bottom:22px}
+        .card{background:#19191F;border:1px solid #353545;padding:12px;display:flex;flex-direction:column;gap:8px}
+        .cap{font-size:12px;font-weight:600;color:#C8CCE0}
+      </style><body>
+        <h1>Paseo 0.20.2 真机结构修复验收对比（Mobile 390×844 三态 + Desktop 1440×900 &amp; 760×700）</h1>
+        <div class="row">${mobileRow}</div>
+        <div class="row">${desktopRow}</div>
+      </body>`);
+      await board.waitForTimeout(100);
+      await board.screenshot({ path: join(shotDir, "mobile-fix-check.png"), fullPage: true });
+      await board.close();
+    }
+
+    assert.deepEqual(pageErrors, [], `unexpected console/page errors: ${pageErrors.join("; ")}`);
+    await context.close();
   },
 );
