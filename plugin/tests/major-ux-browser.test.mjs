@@ -166,7 +166,17 @@ const PASEO_SHIM = `
   export const useToast = () => ({ show(m) { window.__harness?.toasts.push(m); }, error(m) { window.__harness?.toasts.push("ERR:" + m); } });
   export const useRpc = (contract) => (input) => window.__harness.invokeRpc(contract.name, input);
   export const useSubscription = (_contract, _input, onEvent) => { window.__harness.streamCb = onEvent; return { status: "live" }; };
-  export const useComposers = () => [];
+  export const useComposer = () => {
+    if (window.__mountedComposer) return window.__mountedComposer;
+    throw new Error("no composer context");
+  };
+  const EMPTY_COMPOSERS = [];
+  export const useComposers = (selector) => {
+    if (selector && "agentId" in selector && window.__composersByAgent?.[selector.agentId]) {
+      return window.__composersByAgent[selector.agentId];
+    }
+    return EMPTY_COMPOSERS;
+  };
   export const defineRpc = (x) => x;
   export const defineSettings = (x) => x;
   export const defineSubscription = (x) => x;
@@ -211,12 +221,13 @@ async function bundleMajorUxApp() {
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import { WatchQueuePanel } from "./client/WatchQueuePanel";
     import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
-    import { encodeWatchQuote } from "./shared/quote";
+    import { BotHandoffDraft, deliverOrStageBotComposerDraft, BOT_COMPOSER_DRAFT_EVENT } from "./client/BotHandoffDraft";
+    import { formatMarkdownQuoteDraft } from "./shared/quote";
     import {
       mountWebTopTabs, updateWebTopTabsTheme, setWebQuoteDraft, locateWebWatchMessage, ensureWatchCardStyles,
     } from "./client/web";
     import {
-      getActiveProjectFilter, getActiveQuoteDraft, setActiveProjectFilter, setActiveQuoteDraft,
+      clearActiveQuoteDraft, getActiveProjectFilter, getActiveQuoteDraft, setActiveProjectFilter,
       setWatchBotAgentId, subscribeActiveQuoteDraft, subscribeLocateBotMessage, subscribeProjectFilter,
     } from "./client/watchCollabBus";
 
@@ -383,6 +394,9 @@ async function bundleMajorUxApp() {
       toasts: [],
       rpcCalls: [],
       filledDrafts: [],
+      setPromptCalls: 0,
+      focusCalls: 0,
+      lastFocusSelection: null,
       permissionCalls: 0,
       failNextAnswer: false,
       delayAnswerMs: 0,
@@ -499,6 +513,45 @@ async function bundleMajorUxApp() {
     let currentThemeName = "dark";
     let setReactTheme = () => {};
 
+    const nativeComposer = {
+      context: "agent",
+      get prompt() {
+        const inp = document.querySelector("[data-composer-input]");
+        return inp ? inp.value : "";
+      },
+      attachments: [],
+      agent: {
+        provider: "codex", model: "gpt-5", mode: "full-access", thinking: null, options: {},
+        metadata: { "paseoWatch.role": "duty-bot" },
+      },
+      setPrompt(text) {
+        harness.setPromptCalls += 1;
+        harness.filledDrafts.push(text);
+        const inp = document.querySelector("[data-composer-input]");
+        if (inp) inp.value = text;
+      },
+      insertText(text) {
+        this.setPrompt(this.prompt + text);
+      },
+      async focus(opts) {
+        harness.focusCalls += 1;
+        harness.lastFocusSelection = opts?.selection ?? null;
+        const inp = document.querySelector("[data-composer-input]");
+        if (inp) {
+          inp.focus();
+          if (opts?.selection && typeof inp.setSelectionRange === "function") {
+            inp.setSelectionRange(opts.selection.start, opts.selection.end);
+          }
+        }
+      },
+      addAttachment() {}, removeAttachment() {},
+      async setProvider() {}, async setModel() {}, async setMode() {}, async setThinking() {},
+      async setOptions() {}, async setMetadata() {},
+    };
+    window.__mountedComposer = nativeComposer;
+    window.__composersByAgent = { "bot-1": [nativeComposer] };
+    window.__BOT_COMPOSER_DRAFT_EVENT = BOT_COMPOSER_DRAFT_EVENT;
+
     const tabs = mountWebTopTabs({
       serverId: "local",
       hostLabel: "Windows-Main",
@@ -509,13 +562,15 @@ async function bundleMajorUxApp() {
       onSelectProject(k) { setActiveProjectFilter("local", k); },
       onLoadProjectThread: (input) => harness.invokeRpc("watch.get-project-thread", input),
       onSendBotReply: (input) => harness.invokeRpc("watch.send-bot-reply", input),
-      onFillQuoteDraft: (quoteRef, draftText) => {
-        const wire = encodeWatchQuote(quoteRef, draftText || "");
-        harness.filledDrafts.push(wire);
-        const inp = document.querySelector("[data-composer-input]");
-        if (inp) { inp.value = wire; inp.focus(); }
+      onFillQuoteDraft: (quoteRef, draftText, projectLabel) => {
+        const md = formatMarkdownQuoteDraft(quoteRef.snippet, { projectLabel });
+        if (!md) return;
+        const extra = (draftText || "").trim();
+        deliverOrStageBotComposerDraft("local", "bot-1", extra ? md + extra : md, {
+          placement: "prepend",
+          toastMessage: "已引用到输入框",
+        });
       },
-      onQuoteDraftChange: (d) => setActiveQuoteDraft(d),
     });
     tabs.update({
       botWorkspaceId: "bot",
@@ -527,7 +582,10 @@ async function bundleMajorUxApp() {
     subscribeProjectFilter(() => tabs.update({ activeProjectKey: getActiveProjectFilter("local") }));
     subscribeActiveQuoteDraft(() => {
       const d = getActiveQuoteDraft();
-      if (d && !document.getElementById("paseo-watch-quote-bar")) setWebQuoteDraft(d);
+      if (d) {
+        clearActiveQuoteDraft("local");
+        setWebQuoteDraft(d);
+      }
     });
     subscribeLocateBotMessage((req) => locateWebWatchMessage(req.messageId, req.projectKey ?? null));
 
@@ -667,6 +725,16 @@ async function bundleMajorUxApp() {
 
     createRoot(document.getElementById("native-timeline-react")).render(React.createElement(NativeTimelineMount));
     createRoot(document.getElementById("dock-react")).render(React.createElement(DockMount));
+    const handoffHost = document.getElementById("composer-handoff-react");
+    if (handoffHost) {
+      createRoot(handoffHost).render(
+        React.createElement(BotHandoffDraft, {
+          theme: { colors: THEMES.dark },
+          host: { id: "local", label: "Windows-Main" },
+          layout: { compact: false, platform: "web" },
+        }),
+      );
+    }
   `;
   return bundleEntry(entry);
 }
@@ -677,6 +745,8 @@ async function bundleRaceAndBoundaryApp() {
     import { createRoot } from "react-dom/client";
     import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
     import { WatchProjectThread } from "./client/WatchProjectThread";
+    import { BotHandoffDraft, deliverOrStageBotComposerDraft } from "./client/BotHandoffDraft";
+    import { formatMarkdownQuoteDraft } from "./shared/quote";
     import { mountWebTopTabs, ensureWatchCardStyles } from "./client/web";
     import { setWatchBotAgentId } from "./client/watchCollabBus";
 
@@ -758,6 +828,35 @@ async function bundleRaceAndBoundaryApp() {
       },
     };
 
+    const raceComposer = {
+      context: "agent",
+      get prompt() {
+        const inp = document.querySelector("[data-composer-input]");
+        return inp ? inp.value : "";
+      },
+      attachments: [],
+      agent: { provider: "codex", model: "gpt-5", mode: "auto", thinking: null, options: {}, metadata: { "paseoWatch.role": "duty-bot" } },
+      setPrompt(text) {
+        const inp = document.querySelector("[data-composer-input]");
+        if (inp) inp.value = text;
+      },
+      insertText(text) { this.setPrompt(this.prompt + text); },
+      async focus(opts) {
+        const inp = document.querySelector("[data-composer-input]");
+        if (inp) {
+          inp.focus();
+          if (opts?.selection && typeof inp.setSelectionRange === "function") {
+            inp.setSelectionRange(opts.selection.start, opts.selection.end);
+          }
+        }
+      },
+      addAttachment() {}, removeAttachment() {},
+      async setProvider() {}, async setModel() {}, async setMode() {}, async setThinking() {},
+      async setOptions() {}, async setMetadata() {},
+    };
+    window.__mountedComposer = raceComposer;
+    window.__composersByAgent = { "bot-1": [raceComposer] };
+
     // Mount two hosts on WebTopTabs to test cross-project + cross-host race & isolation
     const hostA = mountWebTopTabs({
       serverId: "local",
@@ -781,12 +880,9 @@ async function bundleRaceAndBoundaryApp() {
           totalCount: 1, hasMore: false,
         });
       },
-      onSendBotReply: (input) => {
-        webRpcCalls.push({ host: "local", name: "send", input });
-        if (input.projectKey === PROJ_A) {
-          return new Promise((resolve) => { deferredSends.set("web-send-A", { resolve }); });
-        }
-        return Promise.resolve({ ok: true, messageId: "sent-b" });
+      onFillQuoteDraft: (quoteRef, _draftText, projectLabel) => {
+        const md = formatMarkdownQuoteDraft(quoteRef.snippet, { projectLabel });
+        if (md) deliverOrStageBotComposerDraft("local", "bot-1", md, { placement: "prepend" });
       },
     });
     hostA.update({
@@ -886,6 +982,16 @@ async function bundleRaceAndBoundaryApp() {
     }
 
     createRoot(document.getElementById("probe-react")).render(React.createElement(ProbeMount));
+    const raceHandoff = document.getElementById("race-handoff-react");
+    if (raceHandoff) {
+      createRoot(raceHandoff).render(
+        React.createElement(BotHandoffDraft, {
+          theme: { colors: DARK },
+          host: { id: "local", label: "Host-A" },
+          layout: { compact: false, platform: "web" },
+        }),
+      );
+    }
   `;
   return bundleEntry(entry);
 }
@@ -902,8 +1008,11 @@ const HTML_SHELL = `<!doctype html>
   [data-testid="workspace-pane-main"] { flex: 1 1 0%; min-width: 0; height: 100%; display: flex; flex-direction: column; position: relative; }
   .header-row { display: flex; flex-direction: row; align-items: center; justify-content: space-between; height: 36px; padding: 0 12px; background: #181C20; border-bottom: 1px solid #2E353F; }
   [data-testid="agent-chat-scroll"] { flex: 1 1 0%; min-height: 0; overflow-y: auto; padding: 14px 16px; }
-  [data-testid="message-input-root"] { flex: 0 0 auto; padding: 10px 14px; border-top: 1px solid #2E353F; background: #181C20; display: flex; gap: 8px; }
-  [data-composer-input] { flex: 1; height: 36px; padding: 8px 10px; border: 1px solid #2E353F; background: #121518; color: inherit; font: inherit; resize: none; outline: none; }
+  [data-testid="message-input-root"] { flex: 0 0 auto; padding: 10px 14px; border-top: 1px solid #2E353F; background: #181C20; display: flex; flex-direction: column; gap: 6px; }
+  [data-composer-input] { width: 100%; min-height: 54px; padding: 8px 10px; border: 1px solid #2E353F; background: #121518; color: inherit; font: inherit; line-height: 1.45; resize: none; outline: none; }
+  .native-composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .native-tool-btn { height: 26px; padding: 0 9px; border: 1px solid #2E353F; background: #121518; color: #949EAE; font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+  .native-tool-btn-primary { background: #916DB0; border-color: #916DB0; color: #FFFFFF; font-weight: 600; }
   #file-explorer-gesture-host-bot { width: 420px; flex-shrink: 0; min-width: 0; border-left: 1px solid #2E353F; background: #121518; display: flex; flex-direction: column; }
   [data-testid="workspace-explorer-sidebar"] { display: flex; flex-direction: column; height: 100%; min-width: 0; }
   #dock-react { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
@@ -936,7 +1045,12 @@ const HTML_SHELL = `<!doctype html>
           <div id="native-timeline-react"></div>
         </div>
         <div data-testid="message-input-root" data-theme-surface1="1">
+          <div id="composer-handoff-react" style="display:none;"></div>
           <textarea data-composer-input placeholder="向观星 Bot 发话…" data-theme-surface0="1"></textarea>
+          <div class="native-composer-bar" data-testid="native-composer-toolbar">
+            <button type="button" class="native-tool-btn" data-testid="native-attach-btn" data-theme-surface0="1">📎 附件 / 贴图</button>
+            <button type="button" class="native-tool-btn native-tool-btn-primary" data-testid="native-send-btn">发送</button>
+          </div>
         </div>
       </div>
       <aside id="file-explorer-gesture-host-bot" data-theme-surface0="1">
@@ -972,7 +1086,7 @@ const RACE_HTML_SHELL = `<!doctype html>
       </header>
     </div>
     <div data-testid="agent-chat-scroll"><div data-message-id="native-1">原生消息</div></div>
-    <div data-testid="message-input-root"><textarea data-composer-input></textarea></div>
+    <div data-testid="message-input-root"><div id="race-handoff-react" style="display:none;"></div><textarea data-composer-input></textarea></div>
   </div>
   <div id="probe-react"></div>
   <script src="/race-bundle.js"></script>
@@ -1499,69 +1613,6 @@ test(
       "P1-7: scrolling must hide selection quote bubble",
     );
 
-    // Re-select phrase & click [ 引用 ] -> open Quote Preview Bar
-    await selectPhraseInMsg1();
-    await page.locator('#paseo-watch-selection-quote-btn').click();
-    await page.waitForSelector('[data-testid="paseo-watch-quote-bar"]');
-
-    // Check P1-3 native quote bar contract: initial disabled sendBtn, single border-top, 26px buttons, compact preview, "填入主框" label
-    const qbCheck = await page.evaluate(() => {
-      const bar = document.getElementById("paseo-watch-quote-bar");
-      const cs = getComputedStyle(bar);
-      const preview = bar.querySelector(".pw-qb-preview");
-      const input = bar.querySelector('[data-testid="paseo-watch-quote-quick-input"]');
-      const sendBtn = bar.querySelector('[data-testid="paseo-watch-quote-send-btn"]');
-      const fillBtn = bar.querySelector('[data-testid="paseo-watch-quote-fill-btn"]');
-      const closeBtn = bar.querySelector('[data-testid="paseo-watch-quote-close-btn"]');
-      return {
-        mode: bar.getAttribute("data-mode"),
-        borderTop: cs.borderTopWidth,
-        borderBottom: cs.borderBottomWidth,
-        padLeft: cs.paddingLeft,
-        sendDisabledInit: sendBtn.disabled,
-        fillText: fillBtn.textContent.trim(),
-        inputH: Math.round(input.getBoundingClientRect().height),
-        sendH: Math.round(sendBtn.getBoundingClientRect().height),
-        fillH: Math.round(fillBtn.getBoundingClientRect().height),
-        closeH: Math.round(closeBtn.getBoundingClientRect().height),
-        previewW: Math.round(preview.getBoundingClientRect().width),
-        rowW: Math.round(bar.querySelector(".pw-qb-row").getBoundingClientRect().width),
-      };
-    });
-    assert.equal(qbCheck.mode, "native");
-    assert.equal(qbCheck.borderTop, "1px");
-    assert.equal(qbCheck.borderBottom, "0px", "P1-3: native quote bar must not double bottom border");
-    assert.equal(qbCheck.padLeft, "14px");
-    assert.equal(qbCheck.sendDisabledInit, true, "P1-3: sendBtn must start disabled");
-    assert.equal(qbCheck.fillText, "填入主框", "P1-3: fill button must display icon + '填入主框' text");
-    assert.equal(qbCheck.sendH, 26);
-    assert.equal(qbCheck.fillH, 26);
-    assert.equal(qbCheck.closeH, 26);
-    assert.equal(qbCheck.inputH, 26);
-    assert.ok(qbCheck.previewW < qbCheck.rowW * 0.38, `P1-3: short quote preview should shrink cleanly, got ${qbCheck.previewW}/${qbCheck.rowW}`);
-
-    // Fill quick input -> Tab to send button (real :focus-visible!) -> verify P0-3 purple [data-ready="1"] focus keeps purple accent bg + brightened border!
-    const quoteInput = page.locator('[data-testid="paseo-watch-quote-quick-input"]');
-    await quoteInput.fill("这段按方案 A 执行");
-    await page.keyboard.press("Tab");
-    await page.waitForTimeout(180);
-    const qbSendFocus = await page.evaluate(() => {
-      const b = document.querySelector('[data-testid="paseo-watch-quote-send-btn"]');
-      const cs = getComputedStyle(b);
-      return {
-        isActive: document.activeElement === b,
-        ready: b.getAttribute("data-ready"),
-        bg: cs.backgroundColor,
-        border: cs.borderTopColor,
-        outline: cs.outlineStyle,
-      };
-    });
-    assert.equal(qbSendFocus.isActive, true);
-    assert.equal(qbSendFocus.ready, "1");
-    assert.equal(qbSendFocus.bg, "rgb(145, 109, 176)", "P0-3: quote bar purple send button must stay purple on :focus-visible");
-    assert.equal(qbSendFocus.border, "rgb(237, 240, 245)", "P0-3: quote bar purple send button must show brightened border on :focus-visible");
-    assert.equal(qbSendFocus.outline, "none");
-
     // Re-trigger REAL VISIBLE [ 引用 ] selection bubble + hover quote button for 04-selection-quote-and-bar.png (P0-5)!
     // Hover msg-bot-2 FIRST (in case Playwright scrolls), THEN trigger selection bubble so both stay simultaneously visible.
     await page.locator('[data-message-id="msg-bot-2"]').hover();
@@ -1574,21 +1625,13 @@ test(
     }));
     assert.equal(bothFloatingVisible.sel, "flex", "04 shot must capture real visible [ 引用 ] selection bubble");
     assert.equal(bothFloatingVisible.hover, "flex", "04 shot must capture real visible top-edge hover quote button");
-    if (REVIEW_DIR) {
-      await page.screenshot({ path: join(REVIEW_DIR, "04-selection-quote-and-bar.png") });
-    }
     await captureCrop("顶栏项目筛选按钮", '[data-testid="paseo-watch-project-filter"]');
     await captureCrop("悬停整条引用按钮", '#paseo-watch-hover-quote-btn');
-    await captureCrop("引用条直发按钮", '[data-testid="paseo-watch-quote-send-btn"]');
-    await captureCrop("引用条取消按钮", '[data-testid="paseo-watch-quote-close-btn"]');
 
     const audit1 = await auditIconCenteringAndZeroOutline(page, [
       '[data-testid="paseo-watch-project-filter"]',
       '#paseo-watch-hover-quote-btn',
       '#paseo-watch-selection-quote-btn',
-      '[data-testid="paseo-watch-quote-send-btn"]',
-      '[data-testid="paseo-watch-quote-fill-btn"]',
-      '[data-testid="paseo-watch-quote-close-btn"]',
       '[data-testid="paseo-watch-dock-toggle"]',
       '[data-testid="paseo-watch-split-settings"]',
     ]);
@@ -1597,30 +1640,93 @@ test(
       assert.ok(d.dx <= 0.5 && d.dy <= 0.5, `ALN-21 drift > 0.5px on ${d.sel}: dx=${d.dx}, dy=${d.dy}`);
     }
 
-    // Test Quote Bar error retention + switching quote clears stale error (P1-3)
-    await page.evaluate(() => { window.__harness.failNextSendReply = true; });
-    await quoteInput.focus();
-    await quoteInput.press("Enter");
-    await page.waitForSelector('[data-testid="paseo-watch-quote-error"]');
-    assert.equal(await quoteInput.inputValue(), "这段按方案 A 执行");
+    // Click [ 引用 ] selection bubble -> IMMEDIATELY wakes BotHandoffDraft -> composer.setPrompt + composer.focus into Paseo native composer (ZERO second input box!)
+    await selectPhraseInMsg1();
+    await page.locator('#paseo-watch-selection-quote-btn').click();
+    await page.waitForTimeout(60);
+    const selFilled = await page.evaluate(() => {
+      const inp = document.querySelector("[data-composer-input]");
+      return {
+        value: inp.value,
+        isFocused: document.activeElement === inp,
+        selStart: inp.selectionStart,
+        selEnd: inp.selectionEnd,
+        setPromptCalls: window.__harness.setPromptCalls,
+        focusCalls: window.__harness.focusCalls,
+        quoteBarCount: document.querySelectorAll('#paseo-watch-quote-bar, [data-testid="paseo-watch-quote-quick-input"], [data-testid="paseo-watch-quote-send-btn"]').length,
+      };
+    });
+    assert.equal(selFilled.value, "> 「第二阶段按方案 B 落地」\n\n");
+    assert.doesNotMatch(selFilled.value, /\[星台引用/, "native composer must receive clean Markdown quote, zero machine code");
+    assert.equal(selFilled.isFocused, true, "selection quote must focus Paseo native composer");
+    assert.equal(selFilled.selStart, selFilled.value.length);
+    assert.equal(selFilled.selEnd, selFilled.value.length);
+    assert.ok(selFilled.setPromptCalls >= 1);
+    assert.ok(selFilled.focusCalls >= 1);
+    assert.equal(selFilled.quoteBarCount, 0, "standalone quote bar / second input must be completely removed");
 
-    // Hover msg-bot-2 and switch quote -> old error clears cleanly!
+    // Capture 04 shot showing real visible selection bubble + hover quote + clean Markdown quote filled directly in Paseo native composer!
+    await page.locator('[data-message-id="msg-bot-2"]').hover();
+    await page.waitForSelector('#paseo-watch-hover-quote-btn', { state: "visible" });
+    await selectPhraseInMsg1();
+    await page.waitForTimeout(80);
+    if (REVIEW_DIR) {
+      await page.screenshot({ path: join(REVIEW_DIR, "04-selection-quote-and-bar.png") });
+    }
+
+    // Preserve existing user draft when clicking hover quote on msg-bot-2 -> prepends clean quote block at top!
+    await page.locator("[data-composer-input]").fill("这段按方案 A 执行");
     await page.locator('[data-message-id="msg-bot-2"]').hover();
     await page.waitForSelector('#paseo-watch-hover-quote-btn', { state: "visible" });
     await page.locator('#paseo-watch-hover-quote-btn').click();
-    await page.waitForTimeout(40);
+    await page.waitForTimeout(60);
+    const hoverFilled = await page.evaluate(() => {
+      const inp = document.querySelector("[data-composer-input]");
+      return {
+        value: inp.value,
+        isFocused: document.activeElement === inp,
+        selStart: inp.selectionStart,
+        quoteBarCount: document.querySelectorAll('#paseo-watch-quote-bar').length,
+      };
+    });
     assert.equal(
-      await page.evaluate(() => document.querySelector('[data-testid="paseo-watch-quote-error"]')?.hasAttribute("hidden")),
-      true,
-      "P1-3: switching quote must clear previous error",
+      hoverFilled.value,
+      "> 「观星 Bot · Mac-Studio 已收到 Mac Wave 2 停滞告警并挂出待拍板卡片，等待你的处置指示。」\n\n这段按方案 A 执行",
+    );
+    assert.equal(hoverFilled.isFocused, true);
+    assert.equal(hoverFilled.selStart, hoverFilled.value.length);
+    assert.equal(hoverFilled.quoteBarCount, 0);
+
+    // Inline quote on WatchForwardCard -> prepends project-tagged Markdown quote directly into native composer!
+    await page.locator("[data-composer-input]").fill("");
+    await page.locator('[data-testid="paseo-watch-forward-card"]').first().hover();
+    await page.waitForTimeout(160);
+    await page.locator('[data-testid="pw-card-quote-btn"]').first().click();
+    await page.waitForTimeout(60);
+    const cardFilled = await page.evaluate(() => document.querySelector("[data-composer-input]").value);
+    assert.match(cardFilled, /^> \[paseo-watch\] .+\n\n$/);
+
+    // CustomEvent direct wake-up check on current Bot page
+    await page.locator("[data-composer-input]").fill("");
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent(window.__BOT_COMPOSER_DRAFT_EVENT, {
+        detail: {
+          id: "evt-direct-wakeup-1",
+          hostId: "local",
+          agentId: "bot-1",
+          text: "> [paseo-watch] CustomEvent 立即唤醒校验\n\n",
+          placement: "prepend",
+          expiresAt: Date.now() + 30000,
+        },
+      }));
+    });
+    await page.waitForTimeout(50);
+    assert.equal(
+      await page.evaluate(() => document.querySelector("[data-composer-input]").value),
+      "> [paseo-watch] CustomEvent 立即唤醒校验\n\n",
     );
 
-    // Submit via Enter
-    await quoteInput.focus();
-    await quoteInput.press("Enter");
-    await page.waitForSelector('[data-testid="paseo-watch-quote-bar"]', { state: "detached" });
-
-    // Light theme shot with expanded decision card + native quote bar (P0-5)
+    // Light theme shot with expanded decision card + native composer filled with clean Markdown quote (P0-5)
     await page.evaluate(() => {
       window.__setTheme("light");
       window.__harness.resetDecisionsForLightShot();
@@ -1629,16 +1735,15 @@ test(
     await page.locator('[data-testid="pw-decision-expand-reply"]').first().click();
     await page.locator('[data-testid="pw-decision-option-opt-l1"]').click();
     await page.locator('[data-testid="pw-decision-reply-input"]').fill("浅色模式排版验收通过");
+    await page.locator("[data-composer-input]").fill("");
     await page.locator('[data-message-id="msg-bot-2"]').hover();
     await page.waitForSelector('#paseo-watch-hover-quote-btn', { state: "visible" });
     await page.locator('#paseo-watch-hover-quote-btn').click();
-    await page.waitForSelector('[data-testid="paseo-watch-quote-bar"]');
-    await page.locator('[data-testid="paseo-watch-quote-quick-input"]').fill("浅色下引用预览条校验");
     await page.waitForTimeout(100);
     if (REVIEW_DIR) {
       await page.screenshot({ path: join(REVIEW_DIR, "09-light-decision-and-quote.png") });
     }
-    await page.locator('[data-testid="paseo-watch-quote-close-btn"]').click();
+    await page.locator("[data-composer-input]").fill("");
     await page.evaluate(() => {
       window.__setTheme("dark");
       window.__harness.pushLiveDecision({
@@ -1790,7 +1895,7 @@ test(
     assert.equal(afterCardExpand.cardHasStatusIcon, true);
     assert.equal(afterCardExpand.cardHasChevron, true);
 
-    // P0-1 + P1-3: Hover .pw-pt-row -> inline quote button appears (no floating hover quote), click -> pure quote preview strip (no dual inputs!)
+    // Project Focused View reuses Paseo native composer & attachments (ZERO second input box!)
     await page.locator('#paseo-watch-project-thread [data-message-id="msg-bot-1"]').hover();
     await page.waitForTimeout(160);
     await captureCrop("项目视图行内引用按钮(pw-pt-row-quote-btn)", '#paseo-watch-project-thread [data-message-id="msg-bot-1"] [data-testid="pw-pt-row-quote-btn"]');
@@ -1799,62 +1904,37 @@ test(
       return Boolean(floating && getComputedStyle(floating).display !== "none");
     });
     assert.equal(ptHoverCheck, false, "P0-1: .pw-pt-row must use inline quote button, never floating hover quote");
+
+    // Click inline quote in project focused view -> fills Paseo native composer directly with > [paseo-watch] ...
+    await page.locator("[data-composer-input]").fill("");
     await page.locator('#paseo-watch-project-thread [data-message-id="msg-bot-1"] [data-testid="pw-pt-row-quote-btn"]').click();
-    await page.waitForSelector('[data-testid="paseo-watch-quote-bar"]');
-    const projectQuoteBar = await page.evaluate(() => {
-      const bar = document.getElementById("paseo-watch-quote-bar");
-      const qInp = bar.querySelector('[data-testid="paseo-watch-quote-quick-input"]');
-      const qSend = bar.querySelector('[data-testid="paseo-watch-quote-send-btn"]');
-      const qFill = bar.querySelector('[data-testid="paseo-watch-quote-fill-btn"]');
+    await page.waitForTimeout(60);
+    const ptNativeComposer = await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="message-input-root"]');
+      const inp = document.querySelector("[data-composer-input]");
+      const attach = document.querySelector('[data-testid="native-attach-btn"]');
+      const attachRect = attach.getBoundingClientRect();
+      const hitAttach = document.elementFromPoint(attachRect.left + attachRect.width / 2, attachRect.top + attachRect.height / 2);
       return {
-        mode: bar.getAttribute("data-mode"),
-        inputHidden: getComputedStyle(qInp).display === "none",
-        sendHidden: getComputedStyle(qSend).display === "none",
-        fillHidden: getComputedStyle(qFill).display === "none",
+        nativeRootVisible: getComputedStyle(root).display !== "none" && root.getBoundingClientRect().height > 40,
+        attachVisible: getComputedStyle(attach).display !== "none" && attachRect.width > 20 && attachRect.height > 18,
+        attachClickable: Boolean(hitAttach && (hitAttach === attach || attach.contains(hitAttach))),
+        inputVal: inp.value,
+        isFocused: document.activeElement === inp,
+        secondInputCount: document.querySelectorAll('[data-testid="paseo-watch-project-composer-input"], [data-testid="paseo-watch-project-composer-send"], #paseo-watch-quote-bar, [data-testid="paseo-watch-quote-quick-input"], [data-testid="paseo-watch-quote-send-btn"]').length,
       };
     });
-    assert.equal(projectQuoteBar.mode, "project");
-    assert.equal(projectQuoteBar.inputHidden, true, "P1-3: project view quote bar must hide quick input (no dual inputs)");
-    assert.equal(projectQuoteBar.sendHidden, true, "P1-3: project view quote bar must hide quick send (no dual send)");
-    assert.equal(projectQuoteBar.fillHidden, true);
-
-    // P0-4 Multiline auto-grow textarea + P0-3 purple send focus + P2-4 15px icon
-    const ptInput = page.locator('[data-testid="paseo-watch-project-composer-input"]');
-    await ptInput.focus();
-    await page.keyboard.type("第一行验收说明");
-    await page.keyboard.press("Shift+Enter");
-    await page.keyboard.type("第二行多行增高校验");
-    await page.keyboard.press("Shift+Enter");
-    await page.keyboard.type("第三行准备发送");
-    await page.keyboard.press("Tab");
-    await page.waitForTimeout(180);
-
-    const ptComposerCheck = await page.evaluate(() => {
-      const ta = document.querySelector('[data-testid="paseo-watch-project-composer-input"]');
-      const send = document.querySelector('[data-testid="paseo-watch-project-composer-send"]');
-      const svg = send.querySelector("svg");
-      const sendCs = getComputedStyle(send);
-      return {
-        isActive: document.activeElement === send,
-        taH: Math.round(ta.getBoundingClientRect().height),
-        sendBg: sendCs.backgroundColor,
-        sendBorder: sendCs.borderTopColor,
-        sendOutline: sendCs.outlineStyle,
-        iconW: Math.round(svg.getBoundingClientRect().width),
-      };
-    });
-    assert.equal(ptComposerCheck.isActive, true);
-    assert.ok(ptComposerCheck.taH >= 54 && ptComposerCheck.taH <= 120, `P0-4: multiline input must auto-grow, got ${ptComposerCheck.taH}px`);
-    assert.equal(ptComposerCheck.sendBg, "rgb(145, 109, 176)", "P0-3: project send button must keep purple bg on :focus-visible");
-    assert.equal(ptComposerCheck.sendBorder, "rgb(237, 240, 245)", "P0-3: project send button must show brightened border on :focus-visible");
-    assert.equal(ptComposerCheck.sendOutline, "none");
-    assert.equal(ptComposerCheck.iconW, 15, "P2-4: 36x36 send icon must be 15px");
+    assert.equal(ptNativeComposer.nativeRootVisible, true, "Paseo native composer must remain visible in project focused view");
+    assert.equal(ptNativeComposer.attachVisible, true, "Paseo native attachments button must remain visible in project focused view");
+    assert.equal(ptNativeComposer.attachClickable, true, "Paseo native attachments button must be unobstructed in project focused view");
+    assert.match(ptNativeComposer.inputVal, /^> \[paseo-watch\] .+\n\n$/);
+    assert.equal(ptNativeComposer.isFocused, true);
+    assert.equal(ptNativeComposer.secondInputCount, 0, "project view must have zero second input boxes or send buttons");
 
     await captureCrop("顶栏清除项目筛选按钮", '[data-testid="paseo-watch-project-clear"]');
     await captureCrop("项目视图刷新按钮", '[data-testid="paseo-watch-project-refresh"]');
-    await captureCrop("项目视图发送按钮", '[data-testid="paseo-watch-project-composer-send"]');
     // Scroll to bottom so expanded card strip (msg-card-1), Markdown (msg-bot-1), quote row (msg-quote-1),
-    // fixed partial banner, pure quote preview strip, and multiline composer are ALL visible together!
+    // fixed partial banner, and Paseo native composer with filled Markdown quote & attachments are ALL visible together!
     await page.evaluate(() => {
       const s = document.querySelector('#paseo-watch-project-thread .pw-pt-scroll');
       if (s) s.scrollTop = s.scrollHeight;
@@ -1873,24 +1953,12 @@ test(
     const audit2 = await auditIconCenteringAndZeroOutline(page, [
       '[data-testid="paseo-watch-project-clear"]',
       '[data-testid="paseo-watch-project-refresh"]',
-      '[data-testid="paseo-watch-project-composer-send"]',
     ]);
     assert.deepEqual(audit2.outlineViolations, []);
     for (const d of audit2.iconDrifts) {
       assert.ok(d.dx <= 0.5 && d.dy <= 0.5, `ALN-21 drift > 0.5px on ${d.sel}: dx=${d.dx}, dy=${d.dy}`);
     }
-
-    // Submit multiline message via Enter -> resets textarea back to 36px & clears pure quote strip
-    await ptInput.focus();
-    await ptInput.press("Enter");
-    await page.waitForFunction(() =>
-      window.__harness.rpcCalls.some((c) => c.name === "watch.send-bot-reply" && c.input.replyText.includes("第一行验收说明")),
-    );
-    await page.waitForTimeout(80);
-    const resetTaH = await page.evaluate(() =>
-      Math.round(document.querySelector('[data-testid="paseo-watch-project-composer-input"]').getBoundingClientRect().height),
-    );
-    assert.equal(resetTaH, 36, "P0-4: textarea height must reset to 36px after send");
+    await page.locator("[data-composer-input]").fill("");
 
     // B-P1-4 Anchor pagination: load older page using nextBeforeMessageId
     await page.evaluate(() => {
@@ -2164,45 +2232,41 @@ test(
     await page.locator('#rn-thread-box [data-testid="pw-project-load-more"]').click();
     await page.waitForFunction(() => document.getElementById("rn-thread-box").textContent.includes("Beta 较早消息"));
 
-    // 3. B-P1-3: Web Project Thread async load race & send race & cross-host isolation!
+    // 3. B-P1-3: Web Project Thread async load race & native composer quote preservation & cross-host isolation!
     await page.evaluate(() => {
       window.__paseoWatchSharedTabs.setProjectFilter(window.__race.PROJ_A);
     });
     await page.waitForSelector('#paseo-watch-project-thread [data-testid="paseo-watch-project-loading"]');
-    // Type & fire slow send in Project A, then switch immediately to Project B!
-    await page.locator('[data-testid="paseo-watch-project-composer-input"]').fill("发给 A 的慢消息");
-    await page.locator('[data-testid="paseo-watch-project-composer-input"]').press("Enter");
     await page.evaluate(() => {
       window.__paseoWatchSharedTabs.setProjectFilter(window.__race.PROJ_B);
     });
     await page.waitForSelector('#paseo-watch-project-thread [data-message-id="web-b-1"]');
 
-    // Type draft in Project B & attach a quote in Project B
-    await page.locator('[data-testid="paseo-watch-project-composer-input"]').fill("B 的珍贵草稿");
+    // Type draft in Paseo native composer & click inline quote in Project B -> prepends clean quote while preserving draft!
+    await page.locator("[data-composer-input]").fill("B 的珍贵草稿");
     await page.locator('#paseo-watch-project-thread [data-message-id="web-b-1"]').hover();
     await page.locator('#paseo-watch-project-thread [data-message-id="web-b-1"] [data-testid="pw-pt-row-quote-btn"]').click();
-    await page.waitForSelector('[data-testid="paseo-watch-quote-bar"]');
+    await page.waitForTimeout(60);
 
-    // Now resolve BOTH stale load A and stale send A!
+    // Resolve stale load A late -> must NOT overwrite Project B or clear native composer draft!
     await page.evaluate(() => {
       window.__race.resolveLoad("web-load-A", {
         ok: true, watchBotId: "bot-1", projects: [], decisions: [],
         items: [{ messageId: "stale-web-a", role: "assistant", projectKeys: [window.__race.PROJ_A], snippetPreview: "迟到 Web A", text: "迟到 Web A", createdAt: new Date().toISOString() }],
         totalCount: 1, hasMore: false,
       });
-      window.__race.resolveSend("web-send-A", { ok: true, messageId: "late-sent-a" });
     });
     await page.waitForTimeout(100);
     const webRaceAfter = await page.evaluate(() => ({
       hasWebB: Boolean(document.querySelector('#paseo-watch-project-thread [data-message-id="web-b-1"]')),
       hasStaleA: Boolean(document.querySelector('#paseo-watch-project-thread [data-message-id="stale-web-a"]')),
-      draftVal: document.querySelector('[data-testid="paseo-watch-project-composer-input"]').value,
-      quoteBarAlive: Boolean(document.getElementById("paseo-watch-quote-bar")),
+      draftVal: document.querySelector("[data-composer-input]").value,
+      secondInputs: document.querySelectorAll('[data-testid="paseo-watch-project-composer-input"], #paseo-watch-quote-bar').length,
     }));
     assert.equal(webRaceAfter.hasWebB, true);
     assert.equal(webRaceAfter.hasStaleA, false, "B-P1-3: stale Web Project A load overwrote Project B");
-    assert.equal(webRaceAfter.draftVal, "B 的珍贵草稿", "B-P1-3: stale Web Project A send cleared Project B draft");
-    assert.equal(webRaceAfter.quoteBarAlive, true, "B-P1-3: stale Web Project A send closed Project B quote bar");
+    assert.equal(webRaceAfter.draftVal, "> [beta] Web Host-A Beta\n\nB 的珍贵草稿");
+    assert.equal(webRaceAfter.secondInputs, 0);
 
     // Switch host route to remote-mac with IDENTICAL projectKey (PROJ_B) -> must isolate via (entry, projectKey) and load remote-b-1!
     await page.evaluate(() => {
@@ -2222,6 +2286,11 @@ test(
 
 async function bundleRealPaseoDomApp() {
   const entry = `
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { BotHandoffDraft, deliverOrStageBotComposerDraft, BOT_COMPOSER_DRAFT_EVENT } from "./client/BotHandoffDraft";
+    import { setWatchBotAgentId } from "./client/watchCollabBus";
+    import { formatMarkdownQuoteDraft } from "./shared/quote";
     import { mountWebTopTabs, updateWebTopTabsTheme, ensureWatchCardStyles } from "./client/web";
 
     const DARK = {
@@ -2281,9 +2350,59 @@ async function bundleRealPaseoDomApp() {
     };
 
     ensureWatchCardStyles();
+    setWatchBotAgentId("srv_yelXJAp7rGMk", "bot-1");
     const sent = [];
     let activeProjectKey = null;
-    window.__realDom = { PROJ_NEXT, PROJ_WATCH, PROJ_MAC, sent, menuClicks: 0 };
+    window.__realDom = {
+      PROJ_NEXT, PROJ_WATCH, PROJ_MAC, sent, menuClicks: 0,
+      setPromptCalls: 0, focusCalls: 0, BOT_COMPOSER_DRAFT_EVENT,
+    };
+
+    const realComposer = {
+      context: "agent",
+      get prompt() {
+        const inp = document.querySelector("[data-composer-input]");
+        return inp ? inp.value : "";
+      },
+      attachments: [],
+      agent: {
+        provider: "codex", model: "gpt-5", mode: "auto", thinking: null, options: {},
+        metadata: { "paseoWatch.role": "duty-bot" },
+      },
+      setPrompt(text) {
+        window.__realDom.setPromptCalls += 1;
+        const inp = document.querySelector("[data-composer-input]");
+        if (inp) inp.value = text;
+      },
+      insertText(text) { this.setPrompt(this.prompt + text); },
+      async focus(opts) {
+        window.__realDom.focusCalls += 1;
+        const inp = document.querySelector("[data-composer-input]");
+        if (inp) {
+          inp.focus();
+          if (opts?.selection && typeof inp.setSelectionRange === "function") {
+            inp.setSelectionRange(opts.selection.start, opts.selection.end);
+          }
+        }
+      },
+      addAttachment() {}, removeAttachment() {},
+      async setProvider() {}, async setModel() {}, async setMode() {}, async setThinking() {},
+      async setOptions() {}, async setMetadata() {},
+    };
+    window.__mountedComposer = realComposer;
+    window.__composersByAgent = { "bot-1": [realComposer] };
+    window.__harness = { toasts: [] };
+
+    const handoffMount = document.getElementById("real-handoff-mount");
+    if (handoffMount) {
+      createRoot(handoffMount).render(
+        React.createElement(BotHandoffDraft, {
+          theme: { colors: DARK },
+          host: { id: "srv_yelXJAp7rGMk", label: "THEBLUETREE" },
+          layout: { compact: false, platform: "web" },
+        }),
+      );
+    }
 
     document.addEventListener("click", (e) => {
       if (e.target?.closest?.('[data-testid="menu-button"]')) {
@@ -2318,17 +2437,14 @@ async function bundleRealPaseoDomApp() {
           hasMore: false,
         };
       },
-      onSendBotReply: async (input) => {
-        sent.push(input);
-        const msgId = "nx-sent-" + sent.length;
-        if (input.projectKey && itemsByKey[input.projectKey]) {
-          itemsByKey[input.projectKey].push({
-            messageId: msgId, watchBotId: "bot-1", role: "user", projectKeys: [input.projectKey],
-            quoteRef: input.quoteRef, snippetPreview: input.replyText, text: input.replyText,
-            createdAt: new Date().toISOString(),
-          });
-        }
-        return { ok: true, messageId: msgId };
+      onFillQuoteDraft: (quoteRef, draftText, projectLabel) => {
+        const md = formatMarkdownQuoteDraft(quoteRef.snippet, { projectLabel });
+        if (!md) return;
+        const extra = (draftText || "").trim();
+        deliverOrStageBotComposerDraft("srv_yelXJAp7rGMk", "bot-1", extra ? md + extra : md, {
+          placement: "prepend",
+          toastMessage: "已引用到输入框",
+        });
       },
     });
     tabs.update({
@@ -2378,8 +2494,11 @@ const REAL_PASEO_MOBILE_HTML = `<!doctype html>
   .agent-tracks { position: absolute; left: 12px; right: 12px; bottom: 8px; flex-direction: row; align-items: center; gap: 8px; }
   .track-pill { height: 32px; padding: 0 11px; border: 1px solid #353545; background: #202028; color: #9A9EB0; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
   .dock-composer { width: 100%; flex-shrink: 1; padding: 0 12px 14px; }
-  [data-testid="message-input-root"] { border: 1px solid #353545; background: #202028; padding: 8px 10px; }
-  [data-composer-input] { width: 100%; height: 34px; border: none; background: transparent; color: #EDF0F5; font: inherit; resize: none; outline: none; }
+  [data-testid="message-input-root"] { border: 1px solid #353545; background: #202028; padding: 8px 10px; gap: 6px; }
+  [data-composer-input] { width: 100%; height: 42px; border: none; background: transparent; color: #EDF0F5; font: inherit; line-height: 1.45; resize: none; outline: none; }
+  .native-toolbar { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+  .native-tool-btn { height: 26px; padding: 0 9px; border: 1px solid #353545; background: #19191F; color: #9A9EB0; font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  .native-tool-btn-send { background: #916DB0; border-color: #916DB0; color: #FFFFFF; font-weight: 600; }
   /* Exact FloatingHeaderLayout c.overlay + EdgeFade + [data-testid="floating-header"] + CompactHeader */
   .fhl-overlay { position: absolute; top: 0; left: 0; right: 0; padding-bottom: 48px; pointer-events: none; }
   .edge-fade { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(to bottom, #19191F 57%, transparent 100%); }
@@ -2425,9 +2544,14 @@ const REAL_PASEO_MOBILE_HTML = `<!doctype html>
                         </div>
                       </div>
                     </div>
-                    <div class="rnw-view dock-composer">
+                    <div class="rnw-view dock-composer" id="real-dock-composer">
                       <div class="rnw-view" data-testid="message-input-root">
+                        <div id="real-handoff-mount" style="display:none;"></div>
                         <textarea data-composer-input placeholder="给观星 Bot 发消息…"></textarea>
+                        <div class="rnw-view native-toolbar" data-testid="native-composer-toolbar">
+                          <button type="button" class="native-tool-btn" data-testid="native-attach-btn">📎 附件 / 贴图</button>
+                          <button type="button" class="native-tool-btn native-tool-btn-send" data-testid="native-send-btn">发送</button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -2474,8 +2598,11 @@ const REAL_PASEO_DESKTOP_HTML = `<!doctype html>
   [data-testid="agent-chat-scroll"] { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
   .native-msg { border: 1px solid #353545; background: #202028; padding: 10px 12px; font-size: 13px; line-height: 1.55; }
   .dock-composer { width: 100%; flex-shrink: 1; padding: 10px 14px; border-top: 1px solid #353545; background: #202028; }
-  [data-testid="message-input-root"] { width: 100%; }
-  [data-composer-input] { width: 100%; height: 36px; border: 1px solid #353545; background: #19191F; color: #EDF0F5; padding: 8px 10px; font: inherit; resize: none; outline: none; }
+  [data-testid="message-input-root"] { width: 100%; gap: 6px; }
+  [data-composer-input] { width: 100%; height: 48px; border: 1px solid #353545; background: #19191F; color: #EDF0F5; padding: 8px 10px; font: inherit; line-height: 1.45; resize: none; outline: none; }
+  .native-toolbar { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+  .native-tool-btn { height: 26px; padding: 0 9px; border: 1px solid #353545; background: #19191F; color: #9A9EB0; font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  .native-tool-btn-send { background: #916DB0; border-color: #916DB0; color: #FFFFFF; font-weight: 600; }
   #file-explorer-gesture-host-bot { width: 380px; flex-shrink: 0; border-left: 1px solid #353545; background: #19191F; }
   [data-testid="workspace-explorer-sidebar"] { flex: 1; height: 100%; }
   [data-testid="paseo-watch-queue-dock"] { flex: 1; height: 100%; }
@@ -2513,9 +2640,14 @@ const REAL_PASEO_DESKTOP_HTML = `<!doctype html>
                   </div>
                 </div>
               </div>
-              <div class="rnw-view dock-composer">
-                <div data-testid="message-input-root">
+              <div class="rnw-view dock-composer" id="desktop-dock-composer">
+                <div class="rnw-view" data-testid="message-input-root">
+                  <div id="real-handoff-mount" style="display:none;"></div>
                   <textarea data-composer-input placeholder="向观星 Bot 发话…"></textarea>
+                  <div class="rnw-view native-toolbar" data-testid="native-composer-toolbar">
+                    <button type="button" class="native-tool-btn" data-testid="native-attach-btn">📎 附件 / 贴图</button>
+                    <button type="button" class="native-tool-btn native-tool-btn-send" data-testid="native-send-btn">发送</button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2701,11 +2833,14 @@ test(
       const focusedMetrics = await mPage.evaluate(() => {
         const pt = document.getElementById("paseo-watch-project-thread");
         const dock = document.getElementById("real-composer-dock");
+        const dockComposer = document.getElementById("real-dock-composer");
         const fhlHdr = document.querySelector('[data-testid="floating-header"]');
         const edgeFade = document.getElementById("real-edge-fade");
         const ptBar = pt.querySelector(".pw-pt-bar");
         const ptScroll = pt.querySelector(".pw-pt-scroll");
-        const ptInput = pt.querySelector('[data-testid="paseo-watch-project-composer-input"]');
+        const nativeRoot = document.querySelector('[data-testid="message-input-root"]');
+        const nativeInp = document.querySelector("[data-composer-input]");
+        const attachBtn = document.querySelector('[data-testid="native-attach-btn"]');
         const tracks = document.querySelector('[data-testid="agent-tracks-pills"]');
         const projText = document.querySelector('[data-testid="paseo-watch-project-filter"] [data-pw-project-text="1"]');
         const clearBtn = document.querySelector('[data-testid="paseo-watch-project-clear"]');
@@ -2713,11 +2848,13 @@ test(
         const hdrRect = fhlHdr.getBoundingClientRect();
         const barRect = ptBar.getBoundingClientRect();
         const scrollRect = ptScroll.getBoundingClientRect();
-        const inputRect = ptInput.getBoundingClientRect();
+        const nativeRect = nativeRoot.getBoundingClientRect();
+        const attachRect = attachBtn.getBoundingClientRect();
+        const hitAttach = document.elementFromPoint(attachRect.left + attachRect.width / 2, attachRect.top + attachRect.height / 2);
         const clearRect = clearBtn.getBoundingClientRect();
         const clearSvg = clearBtn.querySelector("svg").getBoundingClientRect();
         return {
-          mountedInComposerDock: pt.parentElement === dock,
+          mountedInComposerDock: pt.parentElement === dock && pt.nextSibling === dockComposer,
           ptHeight: Math.round(ptRect.height),
           ptWidth: Math.round(ptRect.width),
           visibleContentHeight: Math.round(ptRect.bottom - barRect.top),
@@ -2725,8 +2862,12 @@ test(
           hdrBottom: Math.round(hdrRect.bottom),
           barTop: Math.round(barRect.top),
           scrollHeight: Math.round(scrollRect.height),
-          inputHeight: Math.round(inputRect.height),
-          inputInViewport: inputRect.bottom <= window.innerHeight && inputRect.top > hdrRect.bottom,
+          nativeRootVisible: getComputedStyle(nativeRoot).display !== "none" && nativeRect.height > 40,
+          nativeInViewport: nativeRect.bottom <= window.innerHeight + 1 && nativeRect.top >= ptRect.bottom - 2,
+          nativeInpVisible: getComputedStyle(nativeInp).display !== "none" && nativeInp.getBoundingClientRect().height > 20,
+          attachVisible: getComputedStyle(attachBtn).display !== "none" && attachRect.width > 20 && attachRect.height > 18,
+          attachClickable: Boolean(hitAttach && (hitAttach === attachBtn || attachBtn.contains(hitAttach))),
+          secondInputs: document.querySelectorAll('[data-testid="paseo-watch-project-composer-input"], [data-testid="paseo-watch-project-composer-send"], #paseo-watch-quote-bar, [data-testid="paseo-watch-quote-quick-input"], [data-testid="paseo-watch-quote-send-btn"]').length,
           tracksHidden: getComputedStyle(tracks).display === "none" || tracks.getBoundingClientRect().height === 0,
           edgeFadeHidden: getComputedStyle(edgeFade).display === "none",
           projText: projText.textContent,
@@ -2735,11 +2876,16 @@ test(
           clearDy: Number(Math.abs((clearSvg.top + clearSvg.height / 2) - (clearRect.top + clearRect.height / 2)).toFixed(2)),
         };
       });
-      assert.equal(focusedMetrics.mountedInComposerDock, true, `expected project thread in real ComposerDock at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
-      assert.ok(focusedMetrics.visibleContentHeight > 400, `mobile project view collapsed at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.mountedInComposerDock, true, `expected project thread in real ComposerDock before native dock-composer at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.ok(focusedMetrics.visibleContentHeight > 350, `mobile project view collapsed at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
       assert.equal(focusedMetrics.barBelowHeader, true, `.pw-pt-bar overlapped floating-header at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
-      assert.ok(focusedMetrics.scrollHeight > 300, `mobile scroll pane too short at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
-      assert.equal(focusedMetrics.inputInViewport, true, `mobile project composer off-screen at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.ok(focusedMetrics.scrollHeight > 250, `mobile scroll pane too short at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.nativeRootVisible, true, `Paseo native composer hidden at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.nativeInViewport, true, `Paseo native composer off-screen at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
+      assert.equal(focusedMetrics.nativeInpVisible, true, `Paseo native textarea hidden at ${vp.width}px`);
+      assert.equal(focusedMetrics.attachVisible, true, `Paseo native attachments button hidden at ${vp.width}px`);
+      assert.equal(focusedMetrics.attachClickable, true, `Paseo native attachments button obstructed at ${vp.width}px`);
+      assert.equal(focusedMetrics.secondInputs, 0, `unexpected second input in mobile project view at ${vp.width}px`);
       assert.equal(focusedMetrics.tracksHidden, true, `stray Defer/IDs pills leaked into project view at ${vp.width}px: ${JSON.stringify(focusedMetrics)}`);
       assert.equal(focusedMetrics.edgeFadeHidden, true, `EdgeFade veiled project header at ${vp.width}px`);
       assert.equal(focusedMetrics.projText, "NextGen-Studio");
@@ -2750,15 +2896,28 @@ test(
         await mPage.mouse.move(1, 1);
         await mPage.waitForTimeout(60);
         const buf = await mPage.screenshot();
-        shots.push({ title: "手机 390×844 · 选中 NextGen-Studio（全屏可见零黑屏）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
+        shots.push({ title: "手机 390×844 · 选中 NextGen-Studio（原生主框+附件真实可见，零黑屏）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 390, h: 844 });
       }
 
-      // Send a real reply from mobile project composer at 390px
+      // Quote from mobile project focused view at 390px -> writes clean Markdown quote straight into Paseo native composer via BotHandoffDraft!
       if (vp.width === 390) {
-        const inp = mPage.locator('[data-testid="paseo-watch-project-composer-input"]');
-        await inp.fill("手机真机实测发送成功");
-        await mPage.locator('[data-testid="paseo-watch-project-composer-send"]').click();
-        await mPage.waitForSelector('#paseo-watch-project-thread [data-message-id="nx-sent-1"]');
+        await mPage.locator("[data-composer-input]").fill("");
+        await mPage.locator('#paseo-watch-project-thread [data-message-id="nx-1"]').hover();
+        await mPage.locator('#paseo-watch-project-thread [data-message-id="nx-1"] [data-testid="pw-pt-row-quote-btn"]').click();
+        await mPage.waitForTimeout(60);
+        const mQuote = await mPage.evaluate(() => {
+          const inp = document.querySelector("[data-composer-input]");
+          return {
+            val: inp.value,
+            focused: document.activeElement === inp,
+            setCalls: window.__realDom.setPromptCalls,
+            focusCalls: window.__realDom.focusCalls,
+          };
+        });
+        assert.match(mQuote.val, /^> \[NextGen-Studio\] .+\n\n$/);
+        assert.equal(mQuote.focused, true);
+        assert.ok(mQuote.setCalls >= 1 && mQuote.focusCalls >= 1);
+        await mPage.locator("[data-composer-input]").fill("");
 
         // Verify compact host switcher opens full host menu with THEBLUETREE & Mac-Studio
         await mPage.locator('#paseo-watch-web-top-tabs [aria-haspopup="menu"]').click();
@@ -2784,7 +2943,7 @@ test(
           composerVisible: composer.getBoundingClientRect().height > 30,
           tracksVisible: tracks.getBoundingClientRect().height > 20,
           edgeFadeVisible: getComputedStyle(edgeFade).display !== "none",
-          leftoverAttrs: document.querySelectorAll('[data-paseo-watch-project-host],[data-paseo-watch-header-branch],[data-paseo-watch-floating-overlay]').length,
+          leftoverAttrs: document.querySelectorAll('[data-paseo-watch-project-host],[data-paseo-watch-stream-branch],[data-paseo-watch-floating-overlay]').length,
         };
       });
       assert.equal(restored.scrollerVisible, true, `native scroller failed to restore at ${vp.width}px`);
@@ -2827,24 +2986,52 @@ test(
     const desktopWide = await dPage.evaluate(() => {
       const pt = document.getElementById("paseo-watch-project-thread");
       const main = document.querySelector('[data-testid="workspace-pane-main"]');
+      const dockComposer = document.getElementById("desktop-dock-composer");
+      const nativeRoot = document.querySelector('[data-testid="message-input-root"]');
+      const attachBtn = document.querySelector('[data-testid="native-attach-btn"]');
+      const attachRect = attachBtn.getBoundingClientRect();
+      const hitAttach = document.elementFromPoint(attachRect.left + attachRect.width / 2, attachRect.top + attachRect.height / 2);
       const bar = document.getElementById("paseo-watch-web-top-tabs");
       const hostLabel = bar.querySelector('[aria-haspopup="menu"] [data-pw-host-label="1"]');
       return {
-        inMain: pt.parentElement === main,
+        inMain: main.contains(pt),
+        beforeNativeComposer: pt.nextSibling === dockComposer,
         ptH: Math.round(pt.getBoundingClientRect().height),
+        nativeVisible: getComputedStyle(nativeRoot).display !== "none" && nativeRoot.getBoundingClientRect().height > 40,
+        attachVisible: getComputedStyle(attachBtn).display !== "none" && attachRect.width > 20,
+        attachClickable: Boolean(hitAttach && (hitAttach === attachBtn || attachBtn.contains(hitAttach))),
+        secondInputs: document.querySelectorAll('[data-testid="paseo-watch-project-composer-input"], [data-testid="paseo-watch-project-composer-send"], #paseo-watch-quote-bar').length,
         hostLabelVisible: getComputedStyle(hostLabel).display !== "none",
         overflow: document.documentElement.scrollWidth > window.innerWidth,
       };
     });
     assert.equal(desktopWide.inMain, true);
-    assert.ok(desktopWide.ptH > 700, `desktop 1440 project thread too short: ${JSON.stringify(desktopWide)}`);
+    assert.equal(desktopWide.beforeNativeComposer, true, "desktop project thread must sit cleanly before native dock-composer");
+    assert.ok(desktopWide.ptH > 600, `desktop 1440 project thread too short: ${JSON.stringify(desktopWide)}`);
+    assert.equal(desktopWide.nativeVisible, true, "desktop 1440 native composer must stay visible");
+    assert.equal(desktopWide.attachVisible, true, "desktop 1440 native attachments must stay visible");
+    assert.equal(desktopWide.attachClickable, true, "desktop 1440 native attachments must be unobstructed");
+    assert.equal(desktopWide.secondInputs, 0, "desktop 1440 must have zero second input boxes");
     assert.equal(desktopWide.hostLabelVisible, true, "desktop must still show full host name");
     assert.equal(desktopWide.overflow, false);
+
+    // Quote from desktop 1440 project view -> immediately fills Paseo native composer via BotHandoffDraft!
+    await dPage.locator('#paseo-watch-project-thread [data-message-id="nx-1"]').hover();
+    await dPage.locator('#paseo-watch-project-thread [data-message-id="nx-1"] [data-testid="pw-pt-row-quote-btn"]').click();
+    await dPage.waitForTimeout(60);
+    const dQuote = await dPage.evaluate(() => {
+      const inp = document.querySelector("[data-composer-input]");
+      return { val: inp.value, focused: document.activeElement === inp, setCalls: window.__realDom.setPromptCalls };
+    });
+    assert.match(dQuote.val, /^> \[NextGen-Studio\] .+\n\n$/);
+    assert.equal(dQuote.focused, true);
+    assert.ok(dQuote.setCalls >= 1);
+
     if (shotDir) {
       await dPage.mouse.move(1, 1);
       await dPage.waitForTimeout(60);
       const buf = await dPage.screenshot();
-      shots.push({ title: "桌面 1440×900 · 选中 NextGen-Studio（左项目聚焦 + 右待关注分栏）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 720, h: 450 });
+      shots.push({ title: "桌面 1440×900 · 选中 NextGen-Studio（左项目聚焦+原生主框+附件，右待关注分栏）", dataUrl: `data:image/png;base64,${buf.toString("base64")}`, w: 720, h: 450 });
     }
 
     await dPage.setViewportSize({ width: 760, height: 700 });
@@ -2854,14 +3041,20 @@ test(
       const bar = document.getElementById("paseo-watch-web-top-tabs");
       const botTab = bar.querySelector('[aria-label="切换到星台对话"]');
       const queueTab = bar.querySelector('[aria-label="切换到待关注队列"]');
+      const nativeRoot = document.querySelector('[data-testid="message-input-root"]');
+      const attachBtn = document.querySelector('[data-testid="native-attach-btn"]');
       return {
         ptH: Math.round(pt.getBoundingClientRect().height),
+        nativeVisible: getComputedStyle(nativeRoot).display !== "none" && nativeRoot.getBoundingClientRect().height > 40,
+        attachVisible: getComputedStyle(attachBtn).display !== "none" && attachBtn.getBoundingClientRect().width > 20,
         botTruncated: botTab.scrollWidth > botTab.clientWidth + 1,
         queueTruncated: queueTab.scrollWidth > queueTab.clientWidth + 1,
         overflow: document.documentElement.scrollWidth > window.innerWidth,
       };
     });
-    assert.ok(desktopNarrow.ptH > 550, `desktop 760 project thread too short: ${JSON.stringify(desktopNarrow)}`);
+    assert.ok(desktopNarrow.ptH > 450, `desktop 760 project thread too short: ${JSON.stringify(desktopNarrow)}`);
+    assert.equal(desktopNarrow.nativeVisible, true, "desktop 760 native composer must stay visible");
+    assert.equal(desktopNarrow.attachVisible, true, "desktop 760 native attachments must stay visible");
     assert.equal(desktopNarrow.botTruncated, false);
     assert.equal(desktopNarrow.queueTruncated, false);
     assert.equal(desktopNarrow.overflow, false);

@@ -3270,6 +3270,26 @@ test("open hook preserves a host quotation containing both bare marker lines", a
   assert.deepEqual((await open(first)).appendSystemPrompt, first.appendSystemPrompt);
 });
 
+test("Duty Bot built-in system prompt enforces mandatory decision cards and concise direct replies", async t => {
+  const f = setup(t);
+  const { api } = botLifecycle(t, f);
+  f.bot.register(f.server, () => {});
+  const open = request => f.hooks.get("agent.open.before")[0]({ request }, { paseo: api });
+  const opened = await open({ agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] });
+  const owned = opened.appendSystemPrompt.at(-1);
+  assert.ok(owned, "expected Duty Bot built-in prompt");
+  assert.match(owned, /凡在回复中向用户列出方案、范围或取舍选项等待拍板时，必须同步调用 watch_request_decision 将决策卡置顶到右侧待关注/);
+  assert.match(owned, /严禁只在聊天文字里空口问完就结束/);
+  assert.match(owned, /watch_resolve_decision/);
+  assert.match(owned, /普通闲聊、常规推进与进度汇报仍不挂卡/);
+  assert.match(owned, /回复必须简短直给：默认 2–4 句话说清结论、动作与阻塞点/);
+  assert.match(owned, /严禁长篇大论、堆砌多级标题\/长列表\/底层技术细节或大段复述回传正文/);
+  const reqTool = opened.tools.find(tool => tool.name === "watch_request_decision");
+  assert.ok(reqTool);
+  assert.match(reqTool.description, /必须同步挂卡置顶/);
+  assert.match(reqTool.description, /不得请求权限审批/);
+});
+
 for (const outcome of ["present", "absent", "unknown"]) {
   test(`SDK receipt append timeout checks the stable card ID before charging a retry (${outcome})`, async t => {
     const f = setup(t);

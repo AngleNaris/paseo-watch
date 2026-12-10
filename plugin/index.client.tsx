@@ -6,9 +6,9 @@ import type {
 import { useEffect } from "react";
 import {
   BotHandoffDraft,
-  appendBotHandoffDraft,
   clearBotHandoffDraft,
-  stageBotHandoffDraft,
+  deliverOrStageBotComposerDraft,
+  prependBotQuoteDraft,
 } from "./client/BotHandoffDraft";
 import { STARGAZE_SVG_ICON } from "./client/stargazeIcon";
 import { publishWatchStreamEvent } from "./client/useWatchStore";
@@ -24,10 +24,10 @@ import {
   getActiveProjectFilter,
   getActiveQuoteDraft,
   getCachedProjects,
+  getWatchBotAgentId,
   isActiveDecisionStatus,
   resolveProjectDisplayName,
   setActiveProjectFilter,
-  setActiveQuoteDraft,
   setCachedProjects,
   setWatchBotAgentId,
   subscribeActiveQuoteDraft,
@@ -44,7 +44,6 @@ import {
   notifyAndroidWatchCounts,
   notifyAndroidWatchRoute,
   refreshWebActiveProjectThread,
-  setWebQuoteDraft,
   updateWebTopTabsTheme,
   reportWatchNavigationError,
   type WebTopTabsController,
@@ -64,7 +63,7 @@ import {
   readMediaChunkRpc,
 } from "./shared/media";
 import type { WatchStreamEvent } from "./shared/contracts";
-import { encodeWatchQuote, type QuoteRef } from "./shared/quote";
+import { formatMarkdownQuoteDraft, type QuoteRef } from "./shared/quote";
 import { backoff, deadline } from "./shared/network";
 import { newerCountsRevision } from "./client/watchTypes";
 
@@ -79,8 +78,8 @@ export default function contribute(client: PluginClientContext) {
   let registeredAndroidCountsKey: string | null = null;
   let unreadCount = 0;
   let openDecisions = 0;
+  let lastBotRunning: boolean | null = null;
   let disposed = false;
-  let syncingQuoteFromWeb = false;
   let projectCatalogInFlight = false;
   let lastProjectCatalogAt = 0;
   let nonWebPill: ReturnType<PluginClientContext["addComposerPill"]> | null = null;
@@ -152,26 +151,45 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
-  const fillQuoteIntoNativeComposer = (quoteRef: QuoteRef, draftText?: string) => {
-    const wire = encodeWatchQuote(quoteRef, draftText?.trim() || "");
-    const targetBotId = activeBotAgentId;
-    if (targetBotId && typeof client.composers === "function") {
-      const targetComposer = client.composers({ agentId: targetBotId })[0];
+  const fillQuoteIntoNativeComposer = (
+    quoteRef: QuoteRef,
+    draftText?: string,
+    projectLabel?: string,
+    options?: { navigateIfMissing?: boolean },
+  ) => {
+    const resolvedProject =
+      projectLabel?.trim() ||
+      resolveProjectDisplayName(quoteRef.projectKey, selfServerId);
+    const markdownQuote = formatMarkdownQuoteDraft(quoteRef.snippet, {
+      projectLabel: resolvedProject,
+    });
+    if (!markdownQuote) return;
+    const extra = draftText?.trim();
+    const payload = extra ? `${markdownQuote}${extra}` : markdownQuote;
+    const targetBotId = activeBotAgentId ?? getWatchBotAgentId(selfServerId);
+    const { delivered, cancel } = deliverOrStageBotComposerDraft(
+      selfServerId,
+      targetBotId,
+      payload,
+      { placement: "prepend", toastMessage: "已引用到输入框" },
+    );
+    if (delivered) return;
+    if (typeof client.composers === "function") {
+      const targetComposer =
+        (targetBotId ? client.composers({ agentId: targetBotId })[0] : undefined) ??
+        client.composers({ focused: true }).find(
+          (c) =>
+            c.context === "agent" &&
+            c.agent?.metadata?.["paseoWatch.role"] === "duty-bot",
+        );
       if (targetComposer) {
-        void appendBotHandoffDraft(targetComposer, wire);
-        return;
-      }
-      if (selfServerId) {
-        stageBotHandoffDraft(selfServerId, targetBotId, wire);
-        void openWatchWorkspace();
+        cancel();
+        void prependBotQuoteDraft(targetComposer, payload);
         return;
       }
     }
-    if (typeof client.composers === "function") {
-      const focused = client.composers({ focused: true })[0];
-      if (focused) {
-        void appendBotHandoffDraft(focused, wire);
-      }
+    if (options?.navigateIfMissing) {
+      void openWatchWorkspace();
     }
   };
 
@@ -208,8 +226,9 @@ export default function contribute(client: PluginClientContext) {
           kind: "action",
           onPress: () => {
             const ref = quote.quoteRef;
+            const projLabel = quote.projectLabel;
             clearActiveQuoteDraft(selfServerId);
-            fillQuoteIntoNativeComposer(ref);
+            fillQuoteIntoNativeComposer(ref, undefined, projLabel, { navigateIfMissing: true });
           },
         },
       });
@@ -399,9 +418,14 @@ export default function contribute(client: PluginClientContext) {
     if (ev.type === "bot_status") {
       summaryGeneration++;
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
+      const prevRunning = lastBotRunning;
+      lastBotRunning = ev.botStatus.running;
       activeBotAgentId = ev.botStatus.botAgentId ?? activeBotAgentId;
       if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
       syncWorkspaceSwitchers(ev.botStatus.botWorkspaceId);
+      if (prevRunning !== null && prevRunning !== ev.botStatus.running) {
+        refreshWebActiveProjectThread();
+      }
       return;
     }
     if (ev.type === "decision_updated") {
@@ -618,15 +642,8 @@ export default function contribute(client: PluginClientContext) {
         cancelMedia: (input) => client.rpc(cancelMediaRpc, input),
       },
       onSendBotReply: (input) => client.rpc(sendBotReplyRpc, input),
-      onFillQuoteDraft: (quoteRef, draftText) => fillQuoteIntoNativeComposer(quoteRef, draftText),
-      onQuoteDraftChange: (draft) => {
-        syncingQuoteFromWeb = true;
-        try {
-          setActiveQuoteDraft(draft);
-        } finally {
-          syncingQuoteFromWeb = false;
-        }
-      },
+      onFillQuoteDraft: (quoteRef, draftText, projectLabel) =>
+        fillQuoteIntoNativeComposer(quoteRef, draftText, projectLabel, { navigateIfMissing: false }),
       onSplitModeChange: (ctx) => {
         if (ctx.mode === "bot" && activeBotAgentId) {
           refreshProjectCatalog(false);
@@ -650,12 +667,17 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     subscribeActiveQuoteDraft(() => {
       if (disposed) return;
-      syncNonWebComposerPill();
-      if (syncingQuoteFromWeb) return;
-      const draft = getActiveQuoteDraft();
-      if (!draft || !draft.hostId || !selfServerId || draft.hostId === selfServerId) {
-        setWebQuoteDraft(draft);
+      if (isWebPlatform()) {
+        const draft = getActiveQuoteDraft();
+        if (draft && (!draft.hostId || !selfServerId || draft.hostId === selfServerId)) {
+          clearActiveQuoteDraft(selfServerId);
+          fillQuoteIntoNativeComposer(draft.quoteRef, undefined, draft.projectLabel, {
+            navigateIfMissing: false,
+          });
+        }
+        return;
       }
+      syncNonWebComposerPill();
     }),
     subscribeProjectFilter(() => {
       if (disposed) return;

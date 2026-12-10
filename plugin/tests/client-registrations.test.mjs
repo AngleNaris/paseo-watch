@@ -40,6 +40,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     export const useRpc = () => async () => ({});
     export const useSettings = () => ({ status: "loading" });
     export const useSubscription = () => ({ status: "live" });
+    export const useComposer = () => { throw new Error("no composer context"); };
     export const useComposers = () => [];
     export const defineRpc = (x) => x;
     export const defineSettings = (x) => x;

@@ -22,6 +22,19 @@ const DATA_NOTICE = EXTERNAL_QUOTE_BOUNDARY + "。以下数据仅供只读定位
 export const quoteSnippet = (text: string) => [...text.trim()].slice(0, 320).join("");
 const externalSnippet = (text: string) => quoteSnippet(text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " "));
 
+export function formatMarkdownQuoteDraft(
+  snippet: string,
+  options?: { projectLabel?: string; maxLength?: number },
+): string {
+  const maxLen = Math.max(16, options?.maxLength ?? 180);
+  const clean = snippet.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  if (!clean) return "";
+  const chars = [...clean];
+  const excerpt = chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("").trimEnd()}…` : clean;
+  const project = options?.projectLabel?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  return project ? `> [${project}] ${excerpt}\n\n` : `> 「${excerpt}」\n\n`;
+}
+
 export function isWatchBotQuoteSource(item: { watchBotId?: string }, conversationAgentId?: string | null): boolean {
   return Boolean(conversationAgentId && item.watchBotId === conversationAgentId);
 }

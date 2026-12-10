@@ -17,7 +17,8 @@ export function refreshWebActiveProjectThread(){}
 
 export const registerWatchMediaFence=()=>()=>{};
 
-export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{}, appendBotHandoffDraft=async()=>{}, stageBotHandoffDraft=()=>()=>{};
+export const BOT_COMPOSER_DRAFT_EVENT="paseo-watch:bot-composer-draft";
+export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{}, appendBotHandoffDraft=async()=>{}, prependBotQuoteDraft=async()=>{}, applyBotComposerDraft=async()=>{}, stageBotHandoffDraft=()=>()=>{}, deliverOrStageBotComposerDraft=()=>({delivered:false,cancel:()=>{}});
 export function getActiveQuoteDraft(){return null;}
 export function setActiveQuoteDraft(){}
 export function clearActiveQuoteDraft(){}
@@ -31,4 +32,6 @@ export function subscribeCachedProjects(){return ()=>{};}
 export function resolveProjectDisplayName(key){return key;}
 export function subscribeLocateBotMessage(){return ()=>{};}
 export function isActiveDecisionStatus(status){return status==="open"||status==="resolving";}
+export function getWatchBotAgentId(){return null;}
 export function setWatchBotAgentId(){}
+export function subscribeWatchBotAgentId(){return ()=>{};}

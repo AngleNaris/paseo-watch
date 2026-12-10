@@ -40,7 +40,7 @@ const rpc=async()=>({providers:[]});export const useRpc=()=>window.ensureFixture
 export const useQueryClient=()=>({setQueryData(){}});
 export const watchStateQueryKey=(...args)=>args;
 export const ensureNativeBotRpc={name:'watch.ensure-native-bot'};
-const composers=[];export const useComposers=selector=>window.queueFixtureComposers?.[selector.agentId]??composers;
+const composers=[];export const useComposer=()=>{throw new Error('no composer context');};export const useComposers=selector=>window.queueFixtureComposers?.[selector.agentId]??composers;
 export const getWatchStateRpc={name:'watch.get-state'};
 export const EventCard=({event,onFocusBot})=>React.createElement('button',{onClick:()=>onFocusBot(event)},'转交观星 Bot'),WatchMemoryPanel=()=>null;
 const listeners=new Set(),subscribe=fn=>(listeners.add(fn),()=>listeners.delete(fn));

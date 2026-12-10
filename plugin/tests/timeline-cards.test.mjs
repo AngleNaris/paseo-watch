@@ -1,8 +1,20 @@
 import "./backend-loader.mjs";
-const { encodeWatchQuote, decodeWatchQuote } = await import("../shared/quote.ts");
+const { encodeWatchQuote, decodeWatchQuote, formatMarkdownQuoteDraft } = await import("../shared/quote.ts");
 const { parseWatchQuotedReplyMessage } = await import("../shared/timelineCards.ts");
 import assert from "node:assert/strict";
 import test from "node:test";
+
+test("formatMarkdownQuoteDraft produces clean native blockquote with optional project label and trailing blank line", () => {
+  assert.equal(formatMarkdownQuoteDraft("  第二阶段按方案 B 落地\n请拍板  "), "> 「第二阶段按方案 B 落地 请拍板」\n\n");
+  assert.equal(
+    formatMarkdownQuoteDraft("第一行\r\n第二行\u202e控制符", { projectLabel: "paseo-watch" }),
+    "> [paseo-watch] 第一行 第二行 控制符\n\n",
+  );
+  const long = formatMarkdownQuoteDraft("星".repeat(220), { projectLabel: "starcode", maxLength: 40 });
+  assert.ok(long.startsWith("> [starcode] "));
+  assert.ok(long.endsWith("…\n\n"));
+  assert.equal(formatMarkdownQuoteDraft("   \n\t  "), "");
+});
 
 test("quote framing round trips delimiters and rejects unrelated messages and charts", () => {
   const quote = { refId: "消息 ] | %", role: "card", kind: "reply", projectKey: "a|b", snippet: "外部 [摘录] | 换行\n两行 %" };
