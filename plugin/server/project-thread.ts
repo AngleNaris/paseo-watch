@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { win32 } from "node:path";
 import { type BotMessageIndexEntry, type WatchProjectSummarySchema, type WatchProjectThreadItemSchema } from "../shared/contracts";
 import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID } from "../shared/quote";
 import {
@@ -16,6 +17,7 @@ const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const optionalString = (value: unknown, max = 256) =>
   typeof value === "string" && value.trim() && value.length <= max ? value : undefined;
+const timestamp = (at: string) => Date.parse(at) || 0;
 const WATCH_DECISION_KIND = "watch-decision";
 const systemCards = new Set([WATCH_DISPATCH_STATUS_KIND, WATCH_RECEIPT_KIND]);
 const actionTools = new Map([
@@ -108,6 +110,7 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
   const verified = Boolean(botId && store.state.botAgentId === botId);
   if (!verified) rows = [];
   const projects = new Map<string, Project>();
+  const nameTimes = new Map<string, number>();
   const noteProject = (value: unknown, at: string) => {
     const data = record(value);
     const serverId = optionalString(data.serverId);
@@ -117,10 +120,21 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       [...dispatches.values()].findLast(target => target.agentId === data.agentId && store.hostId(target.serverId) === store.hostId(serverId)) : undefined;
     const resolvedServerId = serverId ?? event?.serverId ?? dispatch?.serverId ?? agent?.serverId ?? undefined;
     const workspaceId = optionalString(data.workspaceId) ?? event?.workspaceId ?? dispatch?.workspaceId ?? agent?.workspaceId ?? undefined;
-    const workspaceName = optionalString(data.workspaceName) ?? event?.workspaceName ?? dispatch?.workspaceName ?? agent?.workspaceName ?? undefined;
     const key = optionalString(data.projectKey, 512) ?? store.projectKey(resolvedServerId, workspaceId) ?? dispatch?.projectKey;
     if (!key) return;
     const old = projects.get(key);
+    let workspaceName = old?.workspaceName;
+    const noteName = (name: unknown, observedAt: string) => {
+      if (typeof name !== "string" || !name.trim()) return;
+      const time = timestamp(observedAt);
+      if (time <= (nameTimes.get(key) ?? -Infinity)) return;
+      nameTimes.set(key, time);
+      workspaceName = name;
+    };
+    noteName(data.workspaceName, optionalString(data.dispatchedAt) ?? optionalString(data.createdAt) ?? at);
+    if (event) noteName(event.workspaceName, event.createdAt);
+    if (dispatch) noteName(dispatch.workspaceName, dispatch.dispatchedAt);
+    if (agent) noteName(agent.workspaceName, agent.dispatchedAt);
     projects.set(key, {
       projectKey: key, serverId: resolvedServerId ?? old?.serverId, workspaceId: workspaceId ?? old?.workspaceId,
       workspaceName: workspaceName ?? old?.workspaceName, lastActivityAt: !old || at > old.lastActivityAt ? at : old.lastActivityAt,
@@ -299,6 +313,65 @@ export function bindDecisionSources(store: Store, botId: string, rows: TimelineR
   }
 }
 
+function projectWorkspace(project: Project) {
+  // Some index entries contain only the project key, not workspace metadata.
+  try {
+    const key: unknown = JSON.parse(project.projectKey);
+    if (Array.isArray(key) && key.length === 2 && (key[0] === null || typeof key[0] === "string") &&
+        typeof key[1] === "string" && key[1]) return { serverId: key[0] as string | null, workspaceId: key[1] };
+  } catch { /* Legacy opaque project keys. */ }
+  return { serverId: project.serverId, workspaceId: project.workspaceId };
+}
+
+async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Project[]) {
+  const identities = projects.map(project => ({ project, ...projectWorkspace(project) })).filter(p => p.workspaceId);
+  const directory = identities.some(p => store.hostId(p.serverId))
+    ? await guardedRead(paseo, "hosts", () => paseo.hosts.list(), 2000).catch(() => undefined) : undefined;
+  store.rememberSelf(directory?.self.serverId);
+  const byHost = new Map<string | null, typeof identities>();
+  for (const identity of identities) {
+    const sid = store.hostId(identity.serverId);
+    const entries = byHost.get(sid);
+    if (entries) entries.push(identity);
+    else byHost.set(sid, [identity]);
+  }
+  await Promise.all([...byHost].map(async ([sid, entries]) => {
+    const ids = new Set(entries.map(p => p.workspaceId!));
+    // Deduplicate simultaneous directory reads for the same caller/host.
+    const live = await guardedRead(paseo, JSON.stringify(["project-workspaces", sid, [...ids].sort()]), async signal => {
+      const found = new Map<string, { name: string; directoryBase: string }>();
+      if (sid && !directory?.hosts.some(host => host.serverId === sid && host.enabled && host.status === "online")) return found;
+      const api = sid ? await paseo.hosts.client(sid) : paseo;
+      try {
+        let cursor: string | undefined;
+        const seen = new Set<string>();
+        do {
+          signal.throwIfAborted();
+          const page = await guardedRead(api, `project-workspace-page:${cursor ?? ""}`,
+            () => api.workspaces.list({ page: { limit: 100, cursor } }), 3500, signal);
+          for (const ws of page.entries) {
+            if (!ids.has(ws.id) || !ws.name?.trim()) continue;
+            found.set(ws.id, { name: ws.name, directoryBase: win32.basename(ws.workspaceDirectory ?? "") });
+          }
+          cursor = page.pageInfo?.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
+          if (!cursor || seen.has(cursor)) break;
+          seen.add(cursor);
+        } while (found.size < ids.size);
+        return found;
+      } finally {
+        if (sid) await guardedRead(api, "project-workspace-release", () => api.dispose(), 1000).catch(() => {});
+      }
+    }, 5000).catch(() => undefined);
+    for (const { project, workspaceId } of entries) {
+      const current = live?.get(workspaceId!);
+      store.setLiveWorkspaceName(sid, workspaceId!, current);
+      if (!current) continue;
+      project.workspaceId = workspaceId;
+      project.workspaceName = current.name;
+    }
+  }));
+}
+
 export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean }) {
   const botId = store.state.botAgentId;
   const listOnly = !input.projectKey && !input.beforeMessageId && !input.offset && input.limit <= 1;
@@ -307,6 +380,8 @@ export async function getProjectThread(store: Store, paseo: PaseoApi, input: { p
   if (botId) bindDecisionSources(store, botId, result.rows);
   const { timeline, index, projects } = projectTimeline(store, botId ?? "", result.rows);
   store.indexBotMessages(index, false, false);
+  await refreshProjectNames(store, paseo, projects);
+  if (store.state.botAgentId !== botId) throw new Error("观星 Bot 已变更，请刷新");
   const scoped = input.projectKey ? timeline.filter(item => item.projectKeys.includes(input.projectKey!)) : timeline;
   const visible = scoped.filter(item => !item.card || !systemCards.has(item.card.kind));
   const hiddenSystemCardCount = input.includeSystemCards ? 0 : scoped.length - visible.length;

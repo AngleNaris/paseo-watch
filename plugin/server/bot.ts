@@ -844,7 +844,8 @@ export class DutyBot {
     const hostMatches = (sid: string | null | undefined, label: string | null | undefined) => this.matchesHost(sid, label, input.serverId);
     const workspaceMatches = (sid: string | null | undefined, id?: string | null) => {
       const ws = allWorkspaces.find(ws => this.store.hostId(ws.serverId) === this.store.hostId(sid) && ws.id === id);
-      return ws && matches(ws.name, ws.directory);
+      const current = this.store.getLiveWorkspaceName(sid, id);
+      return (current && matches(current.name, current.directoryBase)) || (ws && matches(ws.name, ws.directory));
     };
     const events = this.store.state.events.filter(e => !e.handled && hostMatches(e.serverId, e.hostLabel) &&
       (matches(e.hostLabel, e.workspaceName, e.agentTitle, e.agentId, e.summary) || workspaceMatches(e.serverId, e.workspaceId)))

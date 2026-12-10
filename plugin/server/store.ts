@@ -207,6 +207,7 @@ export class Store {
   storageError: string | null = null;
   readonly recentDispatches: BotTrackedTarget[] = [];
   readonly pendingDispatches = new Map<string, BotTrackedTarget>();
+  private liveWorkspaceNames = new Map<string, { name: string; directoryBase: string }>();
   private milestones = new Map<string, Set<string>>();
   private targetStalledHandler?: (paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>;
 
@@ -383,6 +384,19 @@ export class Store {
   hostId(id?: string | null): string | null {
     const value = id?.trim();
     return !value || value === this.liveLocalServerId ? null : value;
+  }
+
+  setLiveWorkspaceName(serverId: string | null, workspaceId: string, current?: { name: string; directoryBase: string }) {
+    const key = watchProjectKey(this.hostId(serverId), workspaceId);
+    this.liveWorkspaceNames.delete(key);
+    if (!current) return;
+    this.liveWorkspaceNames.set(key, current);
+    if (this.liveWorkspaceNames.size > 512) this.liveWorkspaceNames.delete(this.liveWorkspaceNames.keys().next().value!);
+  }
+
+  getLiveWorkspaceName(serverId?: string | null, workspaceId?: string | null) {
+    const key = this.projectKey(serverId, workspaceId);
+    return key ? this.liveWorkspaceNames.get(key) : undefined;
   }
 
   private defaults(settings: WatchSettings): BotConfig {

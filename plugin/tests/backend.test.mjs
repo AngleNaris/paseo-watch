@@ -800,6 +800,63 @@ test("project anchor survives tail growth; list-only and quote hit are read-free
   assert.doesNotMatch(decodeWatchQuote(boxed).quoteRef.snippet, /[\n\u202e]/);
 });
 
+test("project directory and scoped view use current names on the right host without rewriting cards", async t => {
+  const { getProjectThread } = await import("../server/project-thread.ts");
+  const f = setup(t);
+  const key = f.store.projectKey(null, "ws");
+  const remoteKey = f.store.projectKey("r1", "ws");
+  const oldName = "一段历史工作区名字";
+  f.store.add({ agentId: "local-agent", agentTitle: "Local", workspaceId: "ws", workspaceName: oldName, category: "completed", summary: "local" });
+  f.store.add({ serverId: "r1", agentId: "remote-agent", agentTitle: "Remote", workspaceId: "ws", workspaceName: oldName, category: "completed", summary: "remote" });
+  const card = { type: "plugin", pluginId: "paseo-watch", id: "forward", kind: "watch-forward", version: 1,
+    data: { serverId: "self", workspaceId: "ws", workspaceName: oldName, body: "历史原文" } };
+  const { api } = botLifecycle(t, f, { refetch: id => ({ agentId: id, epoch: "e", hasOlder: false,
+    entries: [{ seqStart: 1, timestamp: "2026-12-02T00:00:00Z", item: card }] }) });
+  let localName = "ShadowSpark", releases = 0;
+  api.workspaces.list = async () => ({ entries: [workspace("ws", { name: localName, workspaceDirectory: "C:\\work\\spark-repo" })] });
+  api.hosts.list = async () => ({ ...directory, hosts: [{ serverId: "r1", status: "online", enabled: true }] });
+  api.hosts.client = async sid => {
+    assert.equal(sid, "r1");
+    return { ...f.api([], [], [workspace("ws", { name: "ShadowStage" })]), dispose: async () => { releases++; } };
+  };
+  const names = result => Object.fromEntries(result.projects.map(p => [p.projectKey, p.workspaceName]));
+  assert.deepEqual(names(await getProjectThread(f.store, api, { limit: 1 })), { [key]: "ShadowSpark", [remoteKey]: "ShadowStage" });
+  const scoped = await getProjectThread(f.store, api, { projectKey: key, limit: 30 });
+  assert.equal(names(scoped)[key], "ShadowSpark");
+  assert.equal(scoped.items[0].card.data.workspaceName, oldName);
+  assert.deepEqual(f.store.getLiveWorkspaceName("self", "ws"), { name: "ShadowSpark", directoryBase: "spark-repo" });
+  localName = "ShadowSparkNext";
+  assert.equal(names(await getProjectThread(f.store, api, { limit: 1 }))[key], "ShadowSparkNext");
+  assert.equal(releases, 3);
+});
+
+test("offline or deleted workspaces fall back by name observation time, not traversal or dispatch phase time", async t => {
+  const { getProjectThread } = await import("../server/project-thread.ts");
+  const f = setup(t);
+  const key = sid => f.store.projectKey(sid, "ws");
+  for (const sid of [null, "r1"]) {
+    f.store.trackBotTarget({ serverId: sid, agentId: "target", workspaceId: "ws", agentTitle: "Old target",
+      workspaceName: "old dispatch", dispatchedAt: "2026-12-01T00:00:00Z", phaseUpdatedAt: "2026-12-06T00:00:00Z" });
+    f.store.setLiveWorkspaceName(sid, "ws", { name: "stale live value", directoryBase: "ws" });
+  }
+  const row = (seq, serverId, timestamp, workspaceName) => ({ timestamp, seqStart: seq,
+    item: { type: "plugin", pluginId: "paseo-watch", id: `card-${seq}`, kind: "watch-forward", version: 1,
+      data: { serverId, workspaceId: "ws", workspaceName } } });
+  const rows = [row(1, null, "2026-12-04T00:00:00Z", "latest local"), row(2, "r1", "2026-12-04T00:00:00Z", "latest remote"),
+    row(3, null, "2026-12-03T00:00:00Z", "old local"), row(4, "r1", "2026-12-03T00:00:00Z", "old remote")];
+  const { api } = botLifecycle(t, f, { refetch: id => ({ agentId: id, epoch: "e", hasOlder: false, entries: rows }) });
+  api.workspaces.list = async () => ({ entries: [] });
+  api.hosts.list = async () => ({ ...directory, hosts: [{ serverId: "r1", enabled: true, status: "offline" }] });
+  const client = t.mock.method(api.hosts, "list", api.hosts.list);
+  api.hosts.client = async () => assert.fail("must not connect to an offline host");
+  const result = await getProjectThread(f.store, api, { limit: 30 });
+  assert.equal(client.mock.callCount(), 1);
+  assert.deepEqual(Object.fromEntries(result.projects.map(p => [p.projectKey, p.workspaceName])),
+    { [key(null)]: "latest local", [key("r1")]: "latest remote" });
+  assert.equal(f.store.getLiveWorkspaceName(null, "ws"), undefined);
+  assert.equal(f.store.getLiveWorkspaceName("r1", "ws"), undefined);
+});
+
 function setup(t, overrides = {}) {
   const tmp = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), ".backend-"));
   t.after(() => { for (const owned of ownedStores) owned.dispose(); rmSync(tmp, { recursive: true, force: true }); });
