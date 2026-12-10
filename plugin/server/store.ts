@@ -126,7 +126,14 @@ const schema = z.object({
 });
 type State = z.infer<typeof schema>;
 type Change = (draft: State, seq: number) => WatchStreamEvent;
+type DecisionScope = Pick<WatchDecisionRecord, "projectKey" | "serverId" | "workspaceId" | "dedupeKey">;
 export function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
+
+export class PendingNativeQuestionError extends Error {
+  constructor(readonly question: WatchEventItem) {
+    super("目标项目当前已有未回答的原生提问卡。请引导用户在右侧原卡作答，或在用户明确给出答案后代为回复。勿重复挂决策卡。");
+  }
+}
 
 export interface HostLiveSnapshot {
   status?: string;
@@ -258,7 +265,32 @@ export class Store {
     return workspaceId ? watchProjectKey(this.hostId(serverId), workspaceId) : undefined;
   }
 
+  assertNoPendingNativeQuestion(input: DecisionScope) {
+    const old = input.dedupeKey ? this.value.decisions.find(item => item.dedupeKey === input.dedupeKey) : undefined;
+    if (old && old.status !== "open") return; // A history update does not open a card.
+    const scope = { ...old, ...input };
+    let key = this.projectKey(scope.serverId, scope.workspaceId);
+    let parts: unknown;
+    if (scope.projectKey) {
+      try { parts = JSON.parse(scope.projectKey); } catch { /* Legacy opaque keys can still use workspace metadata. */ }
+    }
+    if (Array.isArray(parts) && parts.length === 2 && (parts[0] === null || typeof parts[0] === "string") &&
+        typeof parts[1] === "string" && parts[1]) {
+      if ((scope.workspaceId !== undefined && scope.workspaceId !== parts[1]) ||
+          (scope.serverId !== undefined && this.hostId(scope.serverId) !== this.hostId(parts[0]))) {
+        throw new Error("决策的项目标识与目标主机或工作区不一致，请核对后重试");
+      }
+      key = this.projectKey(parts[0], parts[1]);
+    }
+    if (!key) return;
+    const question = this.value.events.find(e => e.category === "question" && !e.handled &&
+      e.permission?.requestId && !e.permission.resolved && this.projectKey(e.serverId, e.workspaceId) === key);
+    if (question) throw new PendingNativeQuestionError(question);
+  }
+
   requestDecision(input: Omit<WatchDecisionRecord, "id" | "status" | "createdAt" | "resolvedAt" | "resolutionNote" | "options"> & { options?: WatchDecisionRecord["options"] }) {
+    // Recheck synchronously at the write boundary after any async source binding.
+    this.assertNoPendingNativeQuestion(input);
     const old = input.dedupeKey ? this.value.decisions.find(item => item.dedupeKey === input.dedupeKey) : undefined;
     if (!old && this.value.decisions.filter(activeDecision).length >= 20) {
       throw new Error("待决策已满（20 项），请先销项");

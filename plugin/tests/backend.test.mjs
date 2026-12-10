@@ -234,6 +234,69 @@ test("decision tool dedupes, binds to its assistant turn, preserves manual permi
   assert.equal(f.settings.botCanResolvePermissions, false);
 });
 
+test("native Question is the only pending card until answered, without blocking other project decisions", async t => {
+  const f = setup(t), source = agent("native-source", { workspaceId: "ws" }), api = f.api([source]);
+  const request = { id: "native-question", kind: "question", name: "request_user_input", title: "发布渠道",
+    input: { questions: [{ id: "channel", question: "先选哪个发布渠道？", options: [] }] } };
+  source.pendingPermissions = [request];
+  f.monitor.register(f.server, async () => {});
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api), tool = tools.get("watch_request_decision");
+  await f.emit("agent.permission.before", { agent: source, request }, api);
+  const native = f.store.state.events[0];
+  assert.equal(native.category, "question");
+  const seq = f.store.state.seq;
+  const ask = scope => execute(tool, { title: "发布渠道", prompt: "请拍板", sourceMessageId: "source", ...scope }, f.ctx(api));
+  for (const scope of [{ projectKey: f.store.projectKey(null, "ws") }, { serverId: "self", workspaceId: "ws" },
+    { projectKey: JSON.stringify(["self", "ws"]) }]) {
+    const result = await ask(scope);
+    assert.equal(result.isError, true);
+    assert.match(result.text, /原生提问卡/);
+    assert.equal(result.structuredContent.reason, "native_question_pending");
+    assert.equal(result.structuredContent.question.eventId, native.id);
+    assert.equal(result.structuredContent.question.requestId, request.id);
+    assert.equal(result.structuredContent.question.agentId, source.id);
+    assert.match(result.structuredContent.question.title, /发布渠道/);
+  }
+  assert.equal(f.store.state.seq, seq, "a blocked request performs no write and emits no decision update");
+  const pending = (await execute(tools.get("watch_list_attention"), {}, f.ctx(api))).structuredContent.events;
+  assert.deepEqual(pending.map(e => [e.id, e.category]), [[native.id, "question"]]);
+  assert.deepEqual(f.store.activeAlertRefs().map(e => e.id), [native.id]);
+  assert.equal(f.store.state.decisions.length, 0);
+  for (const scope of [{ serverId: "other-host", workspaceId: "ws" }, { workspaceId: "other-workspace" }, {}]) {
+    assert.equal((await ask(scope)).structuredContent?.status, "open");
+  }
+  source.pendingPermissions = [];
+  await f.emit("agent.permission.after", { agent: source, requestId: request.id, resolution: { behavior: "allow" } }, api);
+  assert.equal(f.store.state.events.find(e => e.id === native.id).permission.resolved, true);
+  f.store.add({ agentId: source.id, agentTitle: source.title, category: "question", provider: source.provider, workspaceId: "ws",
+    workspaceName: null, summary: "普通回复里的疑问句，没有原生请求" }, 20);
+  f.store.add({ agentId: "completed-worker", agentTitle: "Worker", category: "completed", provider: source.provider, workspaceId: "ws",
+    workspaceName: null, summary: "正常回合完成" }, 20);
+  assert.equal((await ask({ workspaceId: "ws" })).structuredContent?.status, "open");
+  assert.ok(!f.store.activeAlertRefs().some(e => e.id === native.id));
+});
+
+test("native Question arriving during decision source binding still blocks the final write", async t => {
+  const f = setup(t), api = f.api(), binding = deferred(), release = deferred();
+  f.bot.register(f.server, () => {});
+  const tool = (await f.tools(api)).get("watch_request_decision"), ref = api.agents.ref;
+  api.agents.ref = id => ({ ...ref(id), refresh: async () => {
+    binding.resolve();
+    await release.promise;
+    return { agent: { ...f.ctx(api).agent, activeTurn: { turnId: "source-turn" } } };
+  } });
+  const decision = execute(tool, { title: "选择", prompt: "选哪个？", workspaceId: "ws", sourceMessageId: "source" }, f.ctx(api));
+  await binding.promise;
+  const eventId = f.store.add({ agentId: "worker", agentTitle: "Worker", category: "question", provider: "codex", workspaceId: "ws",
+    workspaceName: null, summary: "已有问题", permission: { requestId: "q", kind: "question", resolved: false } }, 20);
+  release.resolve();
+  const result = await decision;
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.question.eventId, eventId);
+  assert.equal(f.store.state.decisions.length, 0);
+});
+
 test("cold project scan pages native history, attributes entire turns, and clean reply keeps authoritative quote", async t => {
   const f = setup(t), seen = [], sends = [];
   const { getProjectThread, encodeProjectReply } = await import("../server/project-thread.ts");
