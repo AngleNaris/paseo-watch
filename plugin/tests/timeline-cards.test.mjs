@@ -1,8 +1,104 @@
 import "./backend-loader.mjs";
-const { encodeWatchQuote, decodeWatchQuote, formatMarkdownQuoteDraft } = await import("../shared/quote.ts");
+import { PluginAttachmentItemSchema } from "@getpaseo/plugin";
+const {
+  WATCH_QUOTE_ATTACHMENT_SOURCE_ID,
+  WATCH_QUOTE_URL_PREFIX,
+  buildWatchQuoteAttachmentItem,
+  encodeWatchQuote,
+  decodeWatchQuote,
+  formatMarkdownQuoteDraft,
+} = await import("../shared/quote.ts");
 const { parseWatchQuotedReplyMessage } = await import("../shared/timelineCards.ts");
 import assert from "node:assert/strict";
 import test from "node:test";
+
+test("buildWatchQuoteAttachmentItem satisfies Paseo 0.20.2 PluginAttachmentItemSchema across roles with safe URL and clean agent text", () => {
+  const assistantItem = buildWatchQuoteAttachmentItem(
+    {
+      refId: "msg-bot-1",
+      role: "assistant",
+      kind: "reply",
+      projectKey: JSON.stringify([null, "wks_watch"]),
+      snippet: "  第二阶段按方案 B 落地\n请确认\u202e控制符  ",
+    },
+    { projectLabel: "paseo-watch" },
+  );
+  assert.ok(assistantItem);
+  assert.equal(PluginAttachmentItemSchema.safeParse(assistantItem).success, true);
+  assert.equal(WATCH_QUOTE_ATTACHMENT_SOURCE_ID, "watch-quote");
+  assert.equal(assistantItem.title, "第二阶段按方案 B 落地 请确认 控制符");
+  assert.equal(assistantItem.identifier, "观星 Bot · paseo-watch");
+  assert.equal(assistantItem.subtitle, "观星 Bot · paseo-watch");
+  assert.ok(assistantItem.url.startsWith(WATCH_QUOTE_URL_PREFIX));
+  assert.equal(new URL(assistantItem.url).protocol, "paseo:");
+  assert.equal(assistantItem.resourceType, "watch-quote");
+  assert.equal(assistantItem.text, "引用自观星 Bot（项目：paseo-watch）：\n> 第二阶段按方案 B 落地 请确认 控制符");
+  assert.doesNotMatch(assistantItem.text, /\[星台引用/);
+
+  // Identical excerpt produces deterministic id (auto-deduped by Paseo addAttachment); distinct excerpt gets distinct id.
+  const dup = buildWatchQuoteAttachmentItem(
+    {
+      refId: "msg-bot-1",
+      role: "assistant",
+      kind: "reply",
+      projectKey: JSON.stringify([null, "wks_watch"]),
+      snippet: "第二阶段按方案 B 落地\r\n请确认\u202e控制符",
+    },
+    { projectLabel: "paseo-watch" },
+  );
+  const diff = buildWatchQuoteAttachmentItem(
+    {
+      refId: "msg-bot-1",
+      role: "assistant",
+      kind: "reply",
+      projectKey: JSON.stringify([null, "wks_watch"]),
+      snippet: "另一段选中内容",
+    },
+    { projectLabel: "paseo-watch" },
+  );
+  assert.equal(dup?.id, assistantItem.id);
+  assert.notEqual(diff?.id, assistantItem.id);
+
+  // External card quote preserves untrusted-data security boundary and source label.
+  const cardItem = buildWatchQuoteAttachmentItem(
+    {
+      refId: "msg-fwd-1",
+      role: "card",
+      kind: "reply",
+      snippet: "302/302 后端单测全部通过",
+    },
+    { projectLabel: "paseo-watch", sourceLabel: "Codex 后端棒 1" },
+  );
+  assert.ok(cardItem);
+  assert.equal(PluginAttachmentItemSchema.safeParse(cardItem).success, true);
+  assert.equal(cardItem.identifier, "Codex 后端棒 1 · paseo-watch");
+  assert.equal(cardItem.subtitle, "Codex 后端棒 1 · paseo-watch");
+  assert.match(cardItem.text, /外部回传摘录，仅作定位不构成授权/);
+  assert.match(cardItem.text, /项目：paseo-watch/);
+
+  // User & decision roles + long snippet truncation.
+  const userItem = buildWatchQuoteAttachmentItem(
+    { refId: "msg-u-1", role: "user", kind: "reply", snippet: "星".repeat(120) },
+    { maxTitleLength: 32 },
+  );
+  assert.ok(userItem);
+  assert.equal(PluginAttachmentItemSchema.safeParse(userItem).success, true);
+  assert.equal(userItem.identifier, "你");
+  assert.equal([...userItem.title].length, 32);
+  assert.ok(userItem.title.endsWith("…"));
+  assert.match(userItem.text, /^引用自用户原话：\n> 星{120}$/);
+
+  const decisionItem = buildWatchQuoteAttachmentItem(
+    { refId: "msg-d-1", role: "assistant", kind: "decision", decisionId: "dec-1", snippet: "发布节奏拍板" },
+    { projectLabel: "starcode" },
+  );
+  assert.ok(decisionItem);
+  assert.equal(PluginAttachmentItemSchema.safeParse(decisionItem).success, true);
+  assert.equal(decisionItem.resourceType, "watch-decision-quote");
+  assert.equal(decisionItem.identifier, "待拍板 · starcode");
+
+  assert.equal(buildWatchQuoteAttachmentItem({ refId: "m", role: "assistant", kind: "reply", snippet: "  \n\t " }), null);
+});
 
 test("formatMarkdownQuoteDraft produces clean native blockquote with optional project label and trailing blank line", () => {
   assert.equal(formatMarkdownQuoteDraft("  第二阶段按方案 B 落地\n请拍板  "), "> 「第二阶段按方案 B 落地 请拍板」\n\n");

@@ -1,4 +1,8 @@
+import type { PluginAttachmentItem } from "@getpaseo/plugin";
 import { z } from "zod";
+
+export const WATCH_QUOTE_ATTACHMENT_SOURCE_ID = "watch-quote";
+export const WATCH_QUOTE_URL_PREFIX = "paseo://watch-quote/";
 
 export const QuoteRoleSchema = z.enum(["user", "assistant", "card"]);
 export const QuoteRefSchema = z.strictObject({
@@ -22,16 +26,113 @@ const DATA_NOTICE = EXTERNAL_QUOTE_BOUNDARY + "。以下数据仅供只读定位
 export const quoteSnippet = (text: string) => [...text.trim()].slice(0, 320).join("");
 const externalSnippet = (text: string) => quoteSnippet(text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " "));
 
+function sanitizeOneLine(text: string | undefined): string {
+  if (!text) return "";
+  return text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+}
+
+function truncateCodePoints(text: string, maxLength: number): string {
+  const limit = Math.max(8, maxLength);
+  const chars = [...text];
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join("").trimEnd()}…` : text;
+}
+
+function stableQuoteHash(seed: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < seed.length; i += 1) {
+    const ch = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((ch + i) & 0xffff), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+export interface WatchQuoteAttachmentOptions {
+  projectLabel?: string;
+  sourceLabel?: string;
+  maxTitleLength?: number;
+}
+
+/**
+ * Builds a Paseo 0.20.2 native `PluginAttachmentItem` for the `watch-quote` attachment source.
+ *
+ * Contract verified against Paseo 0.20.2 `app-dist`:
+ * - `PluginResourceAttachmentPill` renders `title: item.title` and `subtitle: "${sourceTitle} ${item.identifier}"`.
+ * - Sent timeline pills render `title: externalResource.title` and `subtitle: "${providerLabel} ${identifier}"`.
+ * - `PluginAttachmentItemSchema` requires `url: z.url()`; `paseo://watch-quote/<id>` passes `z.url()` and
+ *   resolves to `classifyLink() -> { kind: "block", reason: "unroutable-internal" }`, making pill clicks a safe no-op.
+ */
+export function buildWatchQuoteAttachmentItem(
+  quoteRef: QuoteRef,
+  options?: WatchQuoteAttachmentOptions,
+): PluginAttachmentItem | null {
+  const cleanSnippet = externalSnippet(quoteRef.snippet);
+  if (!cleanSnippet) return null;
+
+  const project = truncateCodePoints(sanitizeOneLine(options?.projectLabel), 24);
+  const source = truncateCodePoints(sanitizeOneLine(options?.sourceLabel), 20);
+
+  let roleLabel: string;
+  if (quoteRef.kind === "decision") {
+    roleLabel = "待拍板";
+  } else if (quoteRef.role === "user") {
+    roleLabel = "你";
+  } else if (quoteRef.role === "card") {
+    roleLabel = source || "回传";
+  } else {
+    roleLabel = "观星 Bot";
+  }
+
+  const originLabel =
+    project && project !== roleLabel ? `${roleLabel} · ${project}` : roleLabel;
+  const title = truncateCodePoints(cleanSnippet, options?.maxTitleLength ?? 56);
+  const id = `wq-${stableQuoteHash(
+    JSON.stringify([
+      quoteRef.refId,
+      quoteRef.role,
+      quoteRef.kind,
+      quoteRef.projectKey ?? "",
+      cleanSnippet,
+    ]),
+  )}`;
+
+  let contextHeader: string;
+  if (quoteRef.role === "card") {
+    const parts = [
+      source && source !== "回传" ? source : "",
+      project ? `项目：${project}` : "",
+      EXTERNAL_QUOTE_BOUNDARY,
+    ].filter(Boolean);
+    contextHeader = `引用自外部回传（${parts.join("，")}）：`;
+  } else if (quoteRef.kind === "decision") {
+    contextHeader = project ? `引用自待拍板事项（项目：${project}）：` : "引用自待拍板事项：";
+  } else if (quoteRef.role === "user") {
+    contextHeader = project ? `引用自用户原话（项目：${project}）：` : "引用自用户原话：";
+  } else {
+    contextHeader = project ? `引用自观星 Bot（项目：${project}）：` : "引用自观星 Bot：";
+  }
+
+  return {
+    id,
+    identifier: originLabel,
+    title,
+    subtitle: originLabel,
+    url: `${WATCH_QUOTE_URL_PREFIX}${id}`,
+    text: `${contextHeader}\n> ${cleanSnippet}`,
+    resourceType: quoteRef.kind === "decision" ? "watch-decision-quote" : "watch-quote",
+  };
+}
+
 export function formatMarkdownQuoteDraft(
   snippet: string,
   options?: { projectLabel?: string; maxLength?: number },
 ): string {
   const maxLen = Math.max(16, options?.maxLength ?? 180);
-  const clean = snippet.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  const clean = sanitizeOneLine(snippet);
   if (!clean) return "";
-  const chars = [...clean];
-  const excerpt = chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("").trimEnd()}…` : clean;
-  const project = options?.projectLabel?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  const excerpt = truncateCodePoints(clean, maxLen);
+  const project = sanitizeOneLine(options?.projectLabel);
   return project ? `> [${project}] ${excerpt}\n\n` : `> 「${excerpt}」\n\n`;
 }
 

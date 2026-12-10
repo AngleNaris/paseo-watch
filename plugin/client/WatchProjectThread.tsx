@@ -309,6 +309,7 @@ export function WatchProjectThread({
         hostId: host.id,
         quoteRef,
         projectLabel: resolveProjectDisplayName(quoteRef.projectKey, host.id),
+        target: "project-screen",
       });
     },
     [host.id, selectedProjectKey],

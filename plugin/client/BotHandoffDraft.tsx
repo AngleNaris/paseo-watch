@@ -1,3 +1,4 @@
+import type { PluginAttachmentItem } from "@getpaseo/plugin";
 import {
   useComposer,
   useComposers,
@@ -38,6 +39,10 @@ type Draft = {
   agentId: string | null;
   text: string;
   placement: BotComposerDraftPlacement;
+  attachment?: {
+    sourceId: string;
+    item: PluginAttachmentItem;
+  };
   toastMessage?: string;
   expiresAt: number;
 };
@@ -57,6 +62,13 @@ let draftSeq = 0;
 const listeners = new Set<() => void>();
 const directHandlers = new Set<(draft: Draft) => boolean>();
 const fallbackClaimedIds = new Set<string>();
+type MountedComposerReader = () => {
+  hostId: string;
+  mounted: PluginComposer | null;
+  live: PluginComposer | null;
+  liveAgentId: string | null;
+};
+const mountedComposerReaders = new Set<MountedComposerReader>();
 
 function getGlobalEventTarget(): EventTargetLike | null {
   const g = globalThis as unknown as { window?: EventTargetLike } & EventTargetLike;
@@ -118,12 +130,33 @@ function isValidDraftPayload(value: unknown): value is Draft {
   );
 }
 
-function isDutyBotComposer(composer: PluginComposer | null | undefined): composer is PluginComposer {
+export function isDutyBotComposer(composer: PluginComposer | null | undefined): composer is PluginComposer {
   return Boolean(
     composer &&
       composer.context === "agent" &&
       composer.agent?.metadata?.[DUTY_BOT_ROLE_KEY] === DUTY_BOT_ROLE_VALUE,
   );
+}
+
+export function getMountedDutyBotComposer(
+  hostId: string | null,
+  preferredAgentId?: string | null,
+): PluginComposer | null {
+  const normalizedHost = hostId?.trim() || null;
+  const normalizedAgent = preferredAgentId?.trim() || null;
+  for (const read of mountedComposerReaders) {
+    try {
+      const snap = read();
+      if (normalizedHost && snap.hostId !== normalizedHost) continue;
+      if (snap.live && (!normalizedAgent || snap.liveAgentId === normalizedAgent)) {
+        if (isDutyBotComposer(snap.live) || normalizedAgent) return snap.live;
+      }
+      if (isDutyBotComposer(snap.mounted)) return snap.mounted;
+    } catch {
+      // Ignore isolated reader errors.
+    }
+  }
+  return null;
 }
 
 function notifyDirectHandlers(draft: Draft): boolean {
@@ -186,6 +219,33 @@ export function stageBotHandoffDraft(
   return deliverOrStageBotComposerDraft(hostId, agentId, text, options).cancel;
 }
 
+export function stageBotQuoteAttachment(
+  hostId: string | null,
+  agentId: string | null,
+  sourceId: string,
+  item: PluginAttachmentItem,
+  options?: { toastMessage?: string },
+): { delivered: boolean; cancel: () => void } {
+  const draft: Draft = {
+    id: `pw-attach-${Date.now()}-${++draftSeq}`,
+    hostId: hostId?.trim() || null,
+    agentId: agentId?.trim() || null,
+    text: "",
+    placement: "append",
+    attachment: { sourceId, item },
+    ...(options?.toastMessage ? { toastMessage: options.toastMessage } : {}),
+    expiresAt: Date.now() + TTL_MS,
+  };
+  const cancel = () => {
+    if (pending?.id === draft.id) publish(null);
+  };
+  if (notifyDirectHandlers(draft) || isDraftClaimed(draft.id)) {
+    return { delivered: true, cancel };
+  }
+  publish(draft);
+  return { delivered: false, cancel };
+}
+
 export function clearBotHandoffDraft() { publish(null); }
 
 export function appendBotHandoffDraft(composer: PluginComposer, text: string) {
@@ -218,6 +278,17 @@ export function applyBotComposerDraft(
   return placement === "prepend"
     ? prependBotQuoteDraft(composer, text)
     : appendBotHandoffDraft(composer, text);
+}
+
+function applyDraftRecord(composer: PluginComposer, draft: Draft): Promise<void> {
+  if (draft.attachment) {
+    composer.addAttachment({
+      sourceId: draft.attachment.sourceId,
+      item: draft.attachment.item,
+    });
+    return composer.focus().catch(() => {});
+  }
+  return applyBotComposerDraft(composer, draft.text, draft.placement);
 }
 
 class SilentComposerBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -293,13 +364,25 @@ export function BotHandoffDraft({ host }: PluginComposerItemProps) {
       if (!composer) return false;
       if (!claimDraft(incoming)) return true;
       try {
-        void applyBotComposerDraft(composer, incoming.text, incoming.placement);
-        toastRef.current.show(incoming.toastMessage || "已填入观星 Bot 输入框", { variant: "info" });
+        void applyDraftRecord(composer, incoming);
+        toastRef.current.show(
+          incoming.toastMessage || (incoming.attachment ? "已附加引用到观星 Bot" : "已填入观星 Bot 输入框"),
+          { variant: "info" },
+        );
       } catch (error) {
-        toastRef.current.error("无法填入观星 Bot 输入框：" + String(error));
+        toastRef.current.error(
+          (incoming.attachment ? "无法附加引用到观星 Bot：" : "无法填入观星 Bot 输入框：") + String(error),
+        );
       }
       return true;
     };
+
+    const readMounted: MountedComposerReader = () => ({
+      hostId: host.id,
+      mounted: mountedComposerRef.current,
+      live: liveAgentComposerRef.current,
+      liveAgentId: knownBotAgentIdRef.current,
+    });
 
     const onWindowDraftEvent = (ev: { detail?: unknown }) => {
       const incoming = ev?.detail;
@@ -310,10 +393,12 @@ export function BotHandoffDraft({ host }: PluginComposerItemProps) {
       if (pending?.id !== incoming.id) publish(incoming);
     };
 
+    mountedComposerReaders.add(readMounted);
     directHandlers.add(tryDeliverNow);
     const target = getGlobalEventTarget();
     target?.addEventListener?.(BOT_COMPOSER_DRAFT_EVENT, onWindowDraftEvent);
     return () => {
+      mountedComposerReaders.delete(readMounted);
       directHandlers.delete(tryDeliverNow);
       target?.removeEventListener?.(BOT_COMPOSER_DRAFT_EVENT, onWindowDraftEvent);
     };
@@ -367,10 +452,15 @@ function DeliverDraft({
     // Claim before inserting so multiple mounted composer contributions can't duplicate it.
     if (!claimDraft(draft)) return;
     try {
-      void applyBotComposerDraft(composer, draft.text, draft.placement);
-      toast.show(draft.toastMessage || "已填入观星 Bot 输入框", { variant: "info" });
+      void applyDraftRecord(composer, draft);
+      toast.show(
+        draft.toastMessage || (draft.attachment ? "已附加引用到观星 Bot" : "已填入观星 Bot 输入框"),
+        { variant: "info" },
+      );
     } catch (error) {
-      toast.error("无法填入观星 Bot 输入框：" + String(error));
+      toast.error(
+        (draft.attachment ? "无法附加引用到观星 Bot：" : "无法填入观星 Bot 输入框：") + String(error),
+      );
     }
   }, [draft, mountedComposerRef, resolvedComposer, toast]);
   return null;

@@ -4016,3 +4016,72 @@ for (const succeeds of [true, false]) test(`slow receipt counts only its final $
   if (!succeeds) assert.equal(f.store.state.receiptOutbox[0].attempts, 1);
   assert.equal(writes, 1);
 });
+
+test("searchQuoteAttachmentsRpc returns valid Paseo PluginAttachmentItem entries with live workspace names and query filtering", async t => {
+  const f = setup(t);
+  const { api } = botLifecycle(t, f);
+  const previousPluginId = process.env.PASEO_PLUGIN_ID;
+  process.env.PASEO_PLUGIN_ID = "quote-attachment-search-test";
+  t.after(() => previousPluginId === undefined ? delete process.env.PASEO_PLUGIN_ID : process.env.PASEO_PLUGIN_ID = previousPluginId);
+  const { PluginAttachmentSearchPayloadSchema } = await import("@getpaseo/plugin");
+  const { searchQuoteAttachmentsRpc, watchProjectKey } = await import("../shared/contracts.ts");
+
+  const pk = watchProjectKey(null, "wks_watch");
+  const seeded = new Store();
+  f.ownedStores.add(seeded);
+  seeded.botStatus(f.settings, { botAgentId: "bot", botWorkspaceId: "bot-ws" });
+  seeded.indexBotMessages([
+    {
+      watchBotId: "bot",
+      messageId: "m-idx-1",
+      role: "assistant",
+      projectKeys: [pk],
+      snippetPreview: "方案 2A 原生附件胶囊已完成契约核验",
+      createdAt: "2026-12-10T10:00:00.000Z",
+    },
+  ]);
+  seeded.add({
+    serverId: null,
+    agentId: "ag-1",
+    agentTitle: "后端测试",
+    workspaceId: "wks_watch",
+    workspaceName: "old-name",
+    provider: "codex",
+    category: "completed",
+    summary: "全量单测已通过",
+  }, 20);
+
+  const liveApi = {
+    ...api,
+    workspaces: {
+      ...api.workspaces,
+      list: async () => ({ entries: [workspace("wks_watch", { name: "paseo-watch-live" })] }),
+    },
+  };
+
+  const handles = new Map();
+  t.after(contribute({
+    ...f.server,
+    handle(def, handler) { handles.set(def.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }),
+  }));
+  const search = handles.get(searchQuoteAttachmentsRpc.name);
+  assert.equal(typeof search, "function", "server must register watch.search-quote-attachments RPC");
+
+  const emptyRes = await search({ query: "不存在关键词xyz" }, { paseo: liveApi });
+  assert.equal(PluginAttachmentSearchPayloadSchema.safeParse(emptyRes).success, true);
+  assert.deepEqual(emptyRes.items, []);
+
+  const allRes = await search({ query: "" }, { paseo: liveApi });
+  assert.equal(PluginAttachmentSearchPayloadSchema.safeParse(allRes).success, true);
+  assert.equal(allRes.items.length, 2);
+  assert.equal(allRes.items[0].identifier, "观星 Bot · paseo-watch-live");
+  assert.equal(allRes.items[1].identifier, "后端测试 · paseo-watch-live");
+
+  const filtered = await search({ query: "方案 2A" }, { paseo: liveApi });
+  assert.equal(PluginAttachmentSearchPayloadSchema.safeParse(filtered).success, true);
+  assert.equal(filtered.items.length, 1);
+  assert.equal(filtered.items[0].title, "方案 2A 原生附件胶囊已完成契约核验");
+  assert.equal(filtered.items[0].subtitle, "观星 Bot · paseo-watch-live");
+  assert.match(filtered.items[0].url, /^paseo:\/\/watch-quote\/wq-/);
+});

@@ -7,9 +7,10 @@ import { useEffect } from "react";
 import {
   BotHandoffDraft,
   clearBotHandoffDraft,
-  deliverOrStageBotComposerDraft,
-  prependBotQuoteDraft,
+  getMountedDutyBotComposer,
+  stageBotQuoteAttachment,
 } from "./client/BotHandoffDraft";
+import { attachQuoteToNativeComposer } from "./client/quoteComposer";
 import { STARGAZE_SVG_ICON } from "./client/stargazeIcon";
 import { publishWatchStreamEvent } from "./client/useWatchStore";
 import { registerWatchMediaFence } from "./client/WatchMediaBlock";
@@ -38,12 +39,14 @@ import {
 import {
   clearAndroidWatchCounts,
   disposeWatchImageLightbox,
+  getWebTimelineConversation,
   isWebPlatform,
   locateWebWatchMessage,
   mountWebTopTabs,
   notifyAndroidWatchCounts,
   notifyAndroidWatchRoute,
   refreshWebActiveProjectThread,
+  showWebWatchNotice,
   updateWebTopTabsTheme,
   reportWatchNavigationError,
   type WebTopTabsController,
@@ -53,6 +56,7 @@ import {
 import {
   getProjectThreadRpc,
   getWatchStateRpc,
+  searchQuoteAttachmentsRpc,
   sendBotReplyRpc,
   watchEventsSubscription,
 } from "./shared/contracts";
@@ -63,7 +67,7 @@ import {
   readMediaChunkRpc,
 } from "./shared/media";
 import type { WatchStreamEvent } from "./shared/contracts";
-import { formatMarkdownQuoteDraft, type QuoteRef } from "./shared/quote";
+import { WATCH_QUOTE_ATTACHMENT_SOURCE_ID, type QuoteRef } from "./shared/quote";
 import { backoff, deadline } from "./shared/network";
 import { newerCountsRevision } from "./client/watchTypes";
 
@@ -151,47 +155,123 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
-  const fillQuoteIntoNativeComposer = (
-    quoteRef: QuoteRef,
-    draftText?: string,
-    projectLabel?: string,
-    options?: { navigateIfMissing?: boolean },
-  ) => {
-    const resolvedProject =
-      projectLabel?.trim() ||
-      resolveProjectDisplayName(quoteRef.projectKey, selfServerId);
-    const markdownQuote = formatMarkdownQuoteDraft(quoteRef.snippet, {
-      projectLabel: resolvedProject,
-    });
-    if (!markdownQuote) return;
-    const extra = draftText?.trim();
-    const payload = extra ? `${markdownQuote}${extra}` : markdownQuote;
-    const targetBotId = activeBotAgentId ?? getWatchBotAgentId(selfServerId);
-    const { delivered, cancel } = deliverOrStageBotComposerDraft(
-      selfServerId,
-      targetBotId,
-      payload,
-      { placement: "prepend", toastMessage: "已引用到输入框" },
-    );
-    if (delivered) return;
-    if (typeof client.composers === "function") {
-      const targetComposer =
-        (targetBotId ? client.composers({ agentId: targetBotId })[0] : undefined) ??
-        client.composers({ focused: true }).find(
-          (c) =>
-            c.context === "agent" &&
-            c.agent?.metadata?.["paseoWatch.role"] === "duty-bot",
+  let hasQuoteAttachmentSource = false;
+  let botHydrateInFlight: Promise<string | null> | null = null;
+
+  const hydrateLiveBotAgentId = (): Promise<string | null> => {
+    if (disposed) return Promise.resolve(null);
+    if (botHydrateInFlight) return botHydrateInFlight;
+    const run = (async (): Promise<string | null> => {
+      let discoveredId: string | null = null;
+      try {
+        const state = await deadline(
+          client.rpc(getWatchStateRpc, { includeProviders: false }),
+          5_000,
+          lifetime.signal,
         );
-      if (targetComposer) {
-        cancel();
-        void prependBotQuoteDraft(targetComposer, payload);
-        return;
+        if (disposed) return null;
+        if (state.botStatus.botWorkspaceId) {
+          activeWorkspaceId = state.botStatus.botWorkspaceId;
+        }
+        const stateBotId = state.botStatus.botAgentId?.trim() || null;
+        if (stateBotId) {
+          discoveredId = stateBotId;
+          activeBotAgentId = stateBotId;
+          setWatchBotAgentId(selfServerId, stateBotId);
+          if (typeof client.composers !== "function" || client.composers({ agentId: stateBotId }).length > 0) {
+            return stateBotId;
+          }
+        }
+      } catch {
+        // Fall through to Paseo live agents directory check.
       }
-    }
-    if (options?.navigateIfMissing) {
-      void openWatchWorkspace();
-    }
+      try {
+        const listAgents = client.paseo?.agents?.list;
+        if (typeof listAgents === "function") {
+          const page = await deadline(listAgents({ page: { limit: 50 } }), 5_000, lifetime.signal);
+          if (disposed) return null;
+          const entries = Array.isArray(page?.entries) ? page.entries : [];
+          const candidates = entries
+            .map((entry) => ("agent" in entry && entry.agent ? entry.agent : entry) as {
+              id?: string;
+              status?: string;
+              archivedAt?: string | null;
+              updatedAt?: string;
+              metadata?: Record<string, unknown>;
+            })
+            .filter(
+              (a) =>
+                typeof a?.id === "string" &&
+                a.id.trim().length > 0 &&
+                !a.archivedAt &&
+                a.metadata?.["paseoWatch.role"] === "duty-bot",
+            )
+            .sort((a, b) => {
+              const aClosed = a.status === "closed" ? 1 : 0;
+              const bClosed = b.status === "closed" ? 1 : 0;
+              if (aClosed !== bClosed) return aClosed - bClosed;
+              return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+            });
+          const liveDuty = candidates[0]?.id?.trim() || null;
+          if (liveDuty) {
+            activeBotAgentId = liveDuty;
+            setWatchBotAgentId(selfServerId, liveDuty);
+            return liveDuty;
+          }
+        }
+      } catch {
+        // Keep previously discovered ID if any.
+      }
+      return discoveredId ?? activeBotAgentId ?? getWatchBotAgentId(selfServerId);
+    })().finally(() => {
+      if (botHydrateInFlight === run) botHydrateInFlight = null;
+    });
+    botHydrateInFlight = run;
+    return run;
   };
+
+  const attachQuoteIntoNativeComposer = (
+    quoteRef: QuoteRef,
+    projectLabel?: string,
+    sourceLabel?: string,
+    options?: { navigateIfMissing?: boolean },
+  ) =>
+    attachQuoteToNativeComposer(
+      {
+        getHostId: () => selfServerId,
+        getBotAgentId: () => activeBotAgentId ?? getWatchBotAgentId(selfServerId),
+        setBotAgentId: (id) => {
+          activeBotAgentId = id;
+          setWatchBotAgentId(selfServerId, id);
+        },
+        resolveProjectLabel: (projectKey) => resolveProjectDisplayName(projectKey, selfServerId),
+        getUrlAgentId: () => (isWebPlatform() ? getWebTimelineConversation()?.agentId ?? null : null),
+        composers: typeof client.composers === "function" ? (sel) => client.composers(sel) : undefined,
+        getMountedComposer: getMountedDutyBotComposer,
+        hydrateBotAgentId: hydrateLiveBotAgentId,
+        hasAttachmentSource: hasQuoteAttachmentSource,
+        stageFallbackAttachment: (agentId, sourceId, item) =>
+          stageBotQuoteAttachment(selfServerId, agentId, sourceId, item, {
+            toastMessage: "已附加引用到观星 Bot",
+          }),
+        openWatchWorkspace: () => {
+          void openWatchWorkspace();
+        },
+        notify: (message, variant) => {
+          if (isWebPlatform()) {
+            showWebWatchNotice(message, variant);
+          } else if (variant === "error") {
+            reportWatchNavigationError("引用失败", message);
+          }
+        },
+      },
+      {
+        quoteRef,
+        projectLabel,
+        sourceLabel,
+        navigateIfMissing: options?.navigateIfMissing,
+      },
+    );
 
   const syncNonWebComposerPill = () => {
     if (disposed || isWebPlatform() || typeof client.addComposerPill !== "function") return;
@@ -220,15 +300,16 @@ export default function contribute(client: PluginClientContext) {
       items.push({
         kind: "item",
         id: "fill-quote",
-        title: "将引用填入输入框",
+        title: "将引用附加到输入框",
         icon: "CornerDownLeft",
         behavior: {
           kind: "action",
           onPress: () => {
             const ref = quote.quoteRef;
             const projLabel = quote.projectLabel;
+            const srcLabel = quote.sourceLabel;
             clearActiveQuoteDraft(selfServerId);
-            fillQuoteIntoNativeComposer(ref, undefined, projLabel, { navigateIfMissing: true });
+            void attachQuoteIntoNativeComposer(ref, projLabel, srcLabel, { navigateIfMissing: true });
           },
         },
       });
@@ -542,7 +623,21 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  const cleanups = [
+  const cleanups: Array<() => void> = [];
+  if (typeof client.addAttachmentSource === "function") {
+    cleanups.push(
+      client.addAttachmentSource({
+        id: WATCH_QUOTE_ATTACHMENT_SOURCE_ID,
+        title: "引用",
+        icon: "Quote",
+        pickerTitle: "引用观星台记录",
+        searchPlaceholder: "搜索近期汇报或消息摘录…",
+        search: searchQuoteAttachmentsRpc,
+      }),
+    );
+    hasQuoteAttachmentSource = true;
+  }
+  cleanups.push(
     client.addComposerItem({ id: "watch-bot-handoff-draft", Component: BotHandoffDraft }),
     clearBotHandoffDraft,
     registerWatchMediaFence(client, () => selfServerId),
@@ -600,7 +695,7 @@ export default function contribute(client: PluginClientContext) {
       icon: STARGAZE_SVG_ICON,
       Component: WatchSettingsScreen,
     }),
-  ];
+  );
 
   try {
     webTopTabs = mountWebTopTabs({
@@ -642,8 +737,10 @@ export default function contribute(client: PluginClientContext) {
         cancelMedia: (input) => client.rpc(cancelMediaRpc, input),
       },
       onSendBotReply: (input) => client.rpc(sendBotReplyRpc, input),
-      onFillQuoteDraft: (quoteRef, draftText, projectLabel) =>
-        fillQuoteIntoNativeComposer(quoteRef, draftText, projectLabel, { navigateIfMissing: false }),
+      onFillQuoteDraft: (quoteRef, _draftText, projectLabel, sourceLabel) =>
+        attachQuoteIntoNativeComposer(quoteRef, projectLabel, sourceLabel, {
+          navigateIfMissing: false,
+        }),
       onSplitModeChange: (ctx) => {
         if (ctx.mode === "bot" && activeBotAgentId) {
           refreshProjectCatalog(false);
@@ -667,14 +764,21 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     subscribeActiveQuoteDraft(() => {
       if (disposed) return;
-      if (isWebPlatform()) {
-        const draft = getActiveQuoteDraft();
-        if (draft && (!draft.hostId || !selfServerId || draft.hostId === selfServerId)) {
-          clearActiveQuoteDraft(selfServerId);
-          fillQuoteIntoNativeComposer(draft.quoteRef, undefined, draft.projectLabel, {
-            navigateIfMissing: false,
-          });
-        }
+      const draft = getActiveQuoteDraft();
+      if (!draft) {
+        syncNonWebComposerPill();
+        return;
+      }
+      if (draft.target === "project-screen") return;
+      if (draft.hostId && selfServerId && draft.hostId !== selfServerId) return;
+      if (isWebPlatform() || hasQuoteAttachmentSource) {
+        clearActiveQuoteDraft(selfServerId);
+        void attachQuoteIntoNativeComposer(
+          draft.quoteRef,
+          draft.projectLabel,
+          draft.sourceLabel,
+          { navigateIfMissing: !isWebPlatform() },
+        );
         return;
       }
       syncNonWebComposerPill();

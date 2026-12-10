@@ -13,6 +13,7 @@ export interface ActiveQuoteDraft {
   sourceLabel?: string;
   projectLabel?: string;
   restoreFocusTarget?: unknown;
+  target?: "native-composer" | "project-screen";
 }
 
 export interface WatchLocateRequest {

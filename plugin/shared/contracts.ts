@@ -1,5 +1,10 @@
 import { QuoteRefSchema, QuoteRoleSchema } from "./quote";
-import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import {
+  defineRpc,
+  defineSettings,
+  defineSubscription,
+  PluginAttachmentSearchPayloadSchema,
+} from "@getpaseo/plugin";
 import { z } from "zod";
 import { QuestionAnswersSchema, WatchQuestionSchema } from "./questions";
 
@@ -549,6 +554,12 @@ export const dismissDecisionRpc = defineRpc({
   name: "watch.dismiss-decision",
   input: ResolveDecisionSchema.omit({ status: true }),
   output: decisionOutput,
+});
+
+export const searchQuoteAttachmentsRpc = defineRpc({
+  name: "watch.search-quote-attachments",
+  input: z.object({ query: z.string().default("") }),
+  output: PluginAttachmentSearchPayloadSchema,
 });
 
 export const WatchStreamEventSchema = z.discriminatedUnion("type", [

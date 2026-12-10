@@ -11,14 +11,17 @@ export function disposeWatchImageLightbox(){}
 export function updateWebTopTabsTheme(){}
 export function reportWatchNavigationError(title, err){surface.reported=[title,err];}
 export function isWebPlatform(){return true;}
+export function getWebTimelineConversation(){return null;}
 export function setWebQuoteDraft(){}
+export function showWebWatchNotice(){}
 export function locateWebWatchMessage(){return false;}
 export function refreshWebActiveProjectThread(){}
 
 export const registerWatchMediaFence=()=>()=>{};
 
 export const BOT_COMPOSER_DRAFT_EVENT="paseo-watch:bot-composer-draft";
-export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{}, appendBotHandoffDraft=async()=>{}, prependBotQuoteDraft=async()=>{}, applyBotComposerDraft=async()=>{}, stageBotHandoffDraft=()=>()=>{}, deliverOrStageBotComposerDraft=()=>({delivered:false,cancel:()=>{}});
+export const BotHandoffDraft=()=>null, clearBotHandoffDraft=()=>{}, appendBotHandoffDraft=async()=>{}, prependBotQuoteDraft=async()=>{}, applyBotComposerDraft=async()=>{}, stageBotHandoffDraft=()=>()=>{}, deliverOrStageBotComposerDraft=()=>({delivered:false,cancel:()=>{}}), isDutyBotComposer=()=>false, getMountedDutyBotComposer=()=>null, stageBotQuoteAttachment=()=>({delivered:false,cancel:()=>{}});
+export const attachQuoteToNativeComposer=async()=>({ok:true,method:"attachment",focused:true});
 export function getActiveQuoteDraft(){return null;}
 export function setActiveQuoteDraft(){}
 export function clearActiveQuoteDraft(){}

@@ -311,7 +311,12 @@ interface HostTabRegistration {
     quoteRef?: QuoteRef;
     projectKey?: string;
   }) => Promise<{ ok: boolean; error?: string; messageId?: string }>;
-  onFillQuoteDraft?: (quoteRef: QuoteRef, draftText?: string, projectLabel?: string) => void | Promise<void>;
+  onFillQuoteDraft?: (
+    quoteRef: QuoteRef,
+    draftText?: string,
+    projectLabel?: string,
+    sourceLabel?: string,
+  ) => void | { ok: boolean; error?: string } | Promise<void | { ok: boolean; error?: string }>;
   onQuoteDraftChange?: (draft: WebQuoteDraft | null) => void;
 }
 
@@ -325,6 +330,7 @@ interface SharedWebTopTabsManager {
   isDockCollapsed?(): boolean;
   setDockCollapsed?(collapsed: boolean): void;
   setQuoteDraft?(draft: WebQuoteDraft | null): void;
+  showNotice?(message: string, variant?: "info" | "error"): void;
   setProjectFilter?(projectKey: string | null): void;
   locateMessage?(messageId: string, projectKey?: string | null): boolean;
   refreshActiveProjectThread?(): void;
@@ -342,10 +348,11 @@ const PROJECT_MENU_ID = "paseo-watch-project-dropdown";
 const SEL_QUOTE_ID = "paseo-watch-selection-quote-btn";
 const HOVER_QUOTE_ID = "paseo-watch-hover-quote-btn";
 const QUOTE_BAR_ID = "paseo-watch-quote-bar";
+const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 30;
+const SHARED_MANAGER_REVISION = 31;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 function readDockCollapsedPref(): boolean {
@@ -494,6 +501,13 @@ export function scrollToWatchMessageInDom(
 export function setWebQuoteDraft(draft: WebQuoteDraft | null): void {
   if (Platform.OS !== "web") return;
   window.__paseoWatchSharedTabs?.setQuoteDraft?.(draft);
+}
+
+export function showWebWatchNotice(message: string, variant: "info" | "error" = "info"): void {
+  if (Platform.OS !== "web") return;
+  const clean = message.trim();
+  if (!clean) return;
+  window.__paseoWatchSharedTabs?.showNotice?.(clean, variant);
 }
 
 export function setWebProjectFilter(projectKey: string | null): void {
@@ -2247,6 +2261,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       document.getElementById(SEL_QUOTE_ID)?.remove();
       document.getElementById(HOVER_QUOTE_ID)?.remove();
       document.getElementById(QUOTE_BAR_ID)?.remove();
+      document.getElementById(NOTICE_ID)?.remove();
       document.getElementById(PROJECT_THREAD_ID)?.remove();
     }
   }
@@ -2258,13 +2273,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   document.getElementById(SEL_QUOTE_ID)?.remove();
   document.getElementById(HOVER_QUOTE_ID)?.remove();
   document.getElementById(QUOTE_BAR_ID)?.remove();
+  document.getElementById(NOTICE_ID)?.remove();
   document.getElementById(PROJECT_THREAD_ID)?.remove();
 
   const styleEl = document.createElement("style");
   styleEl.id = STYLE_ID;
   styleEl.textContent = [
-    `#${BAR_ID}, #${BAR_ID} *, #${HOST_MENU_ID}, #${HOST_MENU_ID} *, #${PROJECT_MENU_ID}, #${PROJECT_MENU_ID} *, #${SEL_QUOTE_ID}, #${SEL_QUOTE_ID} *, #${HOVER_QUOTE_ID}, #${HOVER_QUOTE_ID} *, #${PROJECT_THREAD_ID}, #${PROJECT_THREAD_ID} * { box-sizing: border-box; font-family: inherit; }`,
-    `#${BAR_ID} svg, #${PROJECT_MENU_ID} svg, #${SEL_QUOTE_ID} svg, #${HOVER_QUOTE_ID} svg, #${PROJECT_THREAD_ID} svg, [data-testid="paseo-watch-dock-header"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
+    `#${BAR_ID}, #${BAR_ID} *, #${HOST_MENU_ID}, #${HOST_MENU_ID} *, #${PROJECT_MENU_ID}, #${PROJECT_MENU_ID} *, #${SEL_QUOTE_ID}, #${SEL_QUOTE_ID} *, #${HOVER_QUOTE_ID}, #${HOVER_QUOTE_ID} *, #${NOTICE_ID}, #${NOTICE_ID} *, #${PROJECT_THREAD_ID}, #${PROJECT_THREAD_ID} * { box-sizing: border-box; font-family: inherit; }`,
+    `#${BAR_ID} svg, #${PROJECT_MENU_ID} svg, #${SEL_QUOTE_ID} svg, #${HOVER_QUOTE_ID} svg, #${NOTICE_ID} svg, #${PROJECT_THREAD_ID} svg, [data-testid="paseo-watch-dock-header"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `#${BAR_ID} button, #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button, #${SEL_QUOTE_ID}, #${HOVER_QUOTE_ID}, #${PROJECT_THREAD_ID} button { border: none; outline: none; cursor: pointer; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease; }`,
     `#${BAR_ID} button:disabled, #${PROJECT_THREAD_ID} button:disabled { cursor: default; opacity: 0.55; }`,
     `#${BAR_ID} button:focus, #${BAR_ID} button:focus-visible, #${HOST_MENU_ID} button:focus, #${HOST_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} button:focus, #${PROJECT_MENU_ID} button:focus-visible, #${PROJECT_MENU_ID} input:focus, #${SEL_QUOTE_ID}:focus, #${SEL_QUOTE_ID}:focus-visible, #${HOVER_QUOTE_ID}:focus, #${HOVER_QUOTE_ID}:focus-visible, #${PROJECT_THREAD_ID} button:focus, #${PROJECT_THREAD_ID} button:focus-visible, #${PROJECT_THREAD_ID} a:focus, #${PROJECT_THREAD_ID} a:focus-visible { outline: none !important; box-shadow: none !important; }`,
@@ -2325,6 +2341,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${HOVER_QUOTE_ID} { position: fixed; z-index: 99970; width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); }`,
     `#${HOVER_QUOTE_ID}:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
     `#${HOVER_QUOTE_ID}:focus-visible { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
+    // Restrained non-blocking status notice (zero outline, zero box-shadow, theme-inheriting)
+    `#${NOTICE_ID} { position: fixed; z-index: 99985; max-width: min(360px, calc(100vw - 24px)); padding: 6px 10px; display: none; align-items: center; gap: 6px; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 12px; line-height: 1.4; pointer-events: none; outline: 0 none !important; box-shadow: none !important; }`,
+    `#${NOTICE_ID}[data-variant="error"] { border-color: var(--pw-danger); }`,
+    `#${NOTICE_ID}[data-variant="error"] .pw-notice-icon { color: var(--pw-danger); }`,
+    `#${NOTICE_ID}[data-variant="info"] { border-color: var(--pw-accent); }`,
+    `#${NOTICE_ID}[data-variant="info"] .pw-notice-icon { color: var(--pw-accent); }`,
+    `#${NOTICE_ID} .pw-notice-text { min-width: 0; overflow-wrap: anywhere; }`,
     // Zero-intrusion project focused view: replace ONLY the native chat scroll branch so Paseo's native composer & attachments stay 100% visible across desktop & mobile
     `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [${ATTR_PROJECT_HOST}="1"] { display: flex !important; flex-direction: column !important; min-height: 0 !important; min-width: 0 !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_PROJECT_ACTIVE}="1"] [${ATTR_STREAM_BRANCH}="1"] { display: none !important; }`,
@@ -3234,6 +3257,64 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     };
   };
 
+  let noticeEl: DomElement | null = null;
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const hideNotice = () => {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    if (noticeEl) noticeEl.style.display = "none";
+  };
+
+  const showNotice = (message: string, variant: "info" | "error" = "info") => {
+    if (disposedManager || !document.body) return;
+    const text = message.trim();
+    if (!text) return;
+    if (!noticeEl || !noticeEl.isConnected) {
+      const el = document.createElement("div");
+      el.id = NOTICE_ID;
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
+      el.setAttribute("data-testid", "paseo-watch-notice");
+      const iconWrap = document.createElement("span");
+      iconWrap.setAttribute("class", "pw-notice-icon");
+      const textWrap = document.createElement("span");
+      textWrap.setAttribute("class", "pw-notice-text");
+      el.appendChild(iconWrap);
+      el.appendChild(textWrap);
+      document.body.appendChild(el);
+      noticeEl = el;
+    }
+    noticeEl.setAttribute("data-variant", variant);
+    const iconSpan = noticeEl.querySelector?.(".pw-notice-icon");
+    if (iconSpan) {
+      iconSpan.innerHTML = variant === "error" ? SVG_ALERT_CIRCLE : SVG_QUOTE;
+    }
+    const textSpan = noticeEl.querySelector?.(".pw-notice-text");
+    if (textSpan) textSpan.textContent = text;
+    const composer = findActiveNativeComposerRoot();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    if (composer && isVisibleOnScreen(composer)) {
+      const rect = composer.getBoundingClientRect();
+      const rightOffset = Math.max(12, Math.round(vw - rect.right));
+      const bottomOffset = Math.max(16, Math.round(vh - rect.top + 8));
+      noticeEl.style.right = `${rightOffset}px`;
+      noticeEl.style.bottom = `${bottomOffset}px`;
+    } else {
+      noticeEl.style.right = "16px";
+      noticeEl.style.bottom = "16px";
+    }
+    noticeEl.style.display = "flex";
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null;
+      if (noticeEl) noticeEl.style.display = "none";
+    }, variant === "error" ? 4000 : 2800);
+  };
+
   const applyQuoteDraft = (draft: WebQuoteDraft | null) => {
     hideSelQuote();
     hideHoverQuote();
@@ -3243,9 +3324,23 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       (draft.quoteRef.projectKey
         ? resolveProjectLabelFromList(draft.quoteRef.projectKey, activeEntry.projects)
         : undefined);
-    if (activeEntry.onFillQuoteDraft) {
-      void Promise.resolve(activeEntry.onFillQuoteDraft(draft.quoteRef, undefined, projectLabel)).catch(() => {});
+    if (!activeEntry.onFillQuoteDraft) {
+      showNotice("当前页面暂不支持引用到主输入框", "error");
+      return;
     }
+    void Promise.resolve(
+      activeEntry.onFillQuoteDraft(draft.quoteRef, undefined, projectLabel, draft.sourceLabel),
+    ).then(
+      (res) => {
+        if (res && typeof res === "object" && "ok" in res && res.ok === false) {
+          showNotice(res.error || "未找到可用的观星 Bot 输入框，请先打开观星台对话", "error");
+        }
+      },
+      (err) => {
+        const msg = err instanceof Error && err.message ? err.message : String(err);
+        showNotice(`附加引用失败：${msg}`, "error");
+      },
+    );
   };
 
   const ensureSelQuoteBtn = (): DomElement => {
@@ -4177,7 +4272,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       scrollEl.appendChild(moreBtn);
     }
 
-    const triggerInlineQuote = (item: WebProjectThreadItem, restoreTarget: DomElement) => {
+    const triggerInlineQuote = (
+      item: WebProjectThreadItem,
+      restoreTarget: DomElement,
+      sourceLabel?: string,
+    ) => {
       const snippet = trimQuoteSnippet(item.snippetPreview || item.text);
       if (!snippet || !activeEntry) return;
       applyQuoteDraft({
@@ -4189,6 +4288,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           snippet,
           projectKey: key,
         },
+        ...(sourceLabel ? { sourceLabel } : {}),
         projectLabel: projectName,
         restoreFocusTarget: restoreTarget,
       });
@@ -4282,7 +4382,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         qCardBtn.innerHTML = SVG_QUOTE;
         qCardBtn.addEventListener("click", (ev: { stopPropagation?: () => void }) => {
           ev.stopPropagation?.();
-          triggerInlineQuote(item, qCardBtn);
+          triggerInlineQuote(item, qCardBtn, summary.title);
         });
         actionsWrap.appendChild(qCardBtn);
 
@@ -5598,12 +5698,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     closeProjectMenu();
     hideSelQuote();
     hideHoverQuote();
+    hideNotice();
     unmountProjectThread();
     if (selTimer) { clearTimeout(selTimer); selTimer = null; }
     selQuoteBtn?.remove();
     selQuoteBtn = null;
     hoverQuoteBtn?.remove();
     hoverQuoteBtn = null;
+    noticeEl?.remove();
+    noticeEl = null;
     observer?.disconnect();
     resizeObserver?.disconnect();
     observedResizeHeader = null;
@@ -5979,6 +6082,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     setQuoteDraft(draft: WebQuoteDraft | null) {
       applyQuoteDraft(draft);
     },
+    showNotice(message: string, variant?: "info" | "error") {
+      showNotice(message, variant);
+    },
     setProjectFilter(projectKey: string | null) {
       selectProjectFilter(projectKey);
     },
@@ -6119,7 +6225,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (records) {
           for (let i = 0; i < records.length; i += 1) {
             const { target, type, attributeName, addedNodes, removedNodes } = records[i]!;
-            if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID},#${PROJECT_MENU_ID},#${SEL_QUOTE_ID},#${HOVER_QUOTE_ID},#${QUOTE_BAR_ID},#${PROJECT_THREAD_ID}`)) continue;
+            if (!target || target.closest?.(`#${BAR_ID},#${HOST_MENU_ID},#${PROJECT_MENU_ID},#${SEL_QUOTE_ID},#${HOVER_QUOTE_ID},#${QUOTE_BAR_ID},#${NOTICE_ID},#${PROJECT_THREAD_ID}`)) continue;
             if (type === "attributes") {
               if (
                 (attributeName === "data-testid" || attributeName === "aria-label") &&
@@ -6252,7 +6358,12 @@ export function mountWebTopTabs(options: {
     quoteRef?: QuoteRef;
     projectKey?: string;
   }) => Promise<{ ok: boolean; error?: string; messageId?: string }>;
-  onFillQuoteDraft?: (quoteRef: QuoteRef, draftText?: string, projectLabel?: string) => void | Promise<void>;
+  onFillQuoteDraft?: (
+    quoteRef: QuoteRef,
+    draftText?: string,
+    projectLabel?: string,
+    sourceLabel?: string,
+  ) => void | { ok: boolean; error?: string } | Promise<void | { ok: boolean; error?: string }>;
   onQuoteDraftChange?: (draft: WebQuoteDraft | null) => void;
 }): WebTopTabsController {
   if (Platform.OS !== "web" || typeof document === "undefined" || !document.body) {

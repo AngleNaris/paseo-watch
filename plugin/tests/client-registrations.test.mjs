@@ -45,6 +45,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     export const defineRpc = (x) => x;
     export const defineSettings = (x) => x;
     export const defineSubscription = (x) => x;
+    export const PluginAttachmentSearchPayloadSchema = {};
   `;
   const entry = `
     import contribute from "./index.client";
@@ -85,6 +86,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const { contribute } = await import(modUrl);
 
   const registrations = [];
+  const attachmentSources = [];
   const transforms = new Map();
   const record = (slot, def) => {
     registrations.push({
@@ -121,6 +123,10 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       return () => {};
     },
     addTimelineRenderer: (def) => record("timelineRenderer", def),
+    addAttachmentSource: (def) => {
+      attachmentSources.push(def);
+      return () => {};
+    },
     addComposerItem: (def) => record("composerItem", def),
     addScreen: (def) => record("screen", def),
     addWorkspacePanel: (def) => record("workspacePanel", def),
@@ -221,6 +227,14 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     assert.ok(registrations.some((r) => r.slot === "workspacePanel" && r.id === "watch-queue-dock"));
     assert.ok(registrations.some((r) => r.slot === "sidebarHeaderItem" && r.id === "watchtower-nav"));
     assert.ok(registrations.some((r) => r.slot === "settingsScreen" && r.id === "watch-settings"));
+    const quoteSource = attachmentSources.find((s) => s.id === "watch-quote");
+    assert.ok(quoteSource, "watch-quote native attachment source must be registered");
+    assert.match(quoteSource.id, /^[a-z][a-z0-9-]*$/);
+    assert.equal(quoteSource.title, "引用");
+    assert.equal(quoteSource.icon, "Quote");
+    assert.ok(typeof quoteSource.pickerTitle === "string" && quoteSource.pickerTitle.trim().length > 0);
+    assert.ok(typeof quoteSource.searchPlaceholder === "string" && quoteSource.searchPlaceholder.trim().length > 0);
+    assert.equal(quoteSource.search?.name, "watch.search-quote-attachments");
 
     for (const reg of registrations) {
       assert.equal(

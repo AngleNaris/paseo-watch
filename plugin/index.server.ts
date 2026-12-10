@@ -2,6 +2,7 @@
 import type { PaseoApi } from "./server/paseo-types";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { verifyTimelineRepliesRpc } from "./shared/timeline-reply-origin";
+import { buildWatchQuoteAttachmentItem, quoteSnippet } from "./shared/quote";
 import {
   clearHandledRpc,
   dismissEventRpc,
@@ -17,6 +18,7 @@ import {
   resolvePermissionRpc,
   saveBotPersonaRpc,
   saveDispatchPoolRpc,
+  searchQuoteAttachmentsRpc,
   sendBotMessageRpc,
   updateBotConfigRpc,
   watchEventsSubscription,
@@ -363,6 +365,91 @@ export default function contribute(server: PluginServerContext) {
   server.handle(dismissDecisionRpc, async input => {
     try { await ready(); return await bot.dismissDecision(input); }
     catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(searchQuoteAttachmentsRpc, async ({ query }, { paseo }) => {
+    await ready();
+    const needle = query.trim().toLowerCase();
+    const items: ReturnType<typeof buildWatchQuoteAttachmentItem>[] = [];
+    const seenIds = new Set<string>();
+    const liveLocalNames = new Map<string, string>();
+    try {
+      const wsPage = await paseo?.workspaces?.list?.({ page: { limit: 100 } });
+      for (const ws of wsPage?.entries ?? []) {
+        if (ws?.id && ws?.name?.trim()) liveLocalNames.set(ws.id, ws.name.trim());
+      }
+    } catch { /* best-effort live workspace name lookup */ }
+    const projectLabelForKey = (key?: string): string | undefined => {
+      if (!key) return undefined;
+      try {
+        const parsed: unknown = JSON.parse(key);
+        if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[1] === "string") {
+          const sid = typeof parsed[0] === "string" ? parsed[0] : null;
+          if (sid === null && liveLocalNames.has(parsed[1])) return liveLocalNames.get(parsed[1]);
+          const live = store.getLiveWorkspaceName(sid, parsed[1]);
+          if (live?.name?.trim()) return live.name.trim();
+        }
+      } catch { /* non-JSON project key */ }
+      const eventMatch = store.state.events.find(e => store.projectKey(e.serverId, e.workspaceId) === key && e.workspaceName?.trim());
+      if (eventMatch?.workspaceName?.trim()) return eventMatch.workspaceName.trim();
+      const targetMatch = Object.values(store.state.botTargets).find(t => (t.projectKey === key || store.projectKey(t.serverId, t.workspaceId) === key) && t.workspaceName?.trim());
+      if (targetMatch?.workspaceName?.trim()) return targetMatch.workspaceName.trim();
+      return undefined;
+    };
+    const pushItem = (item: ReturnType<typeof buildWatchQuoteAttachmentItem>, searchable: string) => {
+      if (!item || seenIds.has(item.id)) return;
+      if (needle && !searchable.toLowerCase().includes(needle)) return;
+      seenIds.add(item.id);
+      items.push(item);
+    };
+
+    const botId = store.state.botAgentId;
+    const recentIndex = store.state.botMessageIndex
+      .filter(entry => !entry.watchPending && (!botId || entry.watchBotId === botId) && entry.snippetPreview.trim())
+      .slice(-80)
+      .reverse();
+    for (const entry of recentIndex) {
+      if (items.length >= 20) break;
+      const pk = entry.projectKeys.length === 1 ? entry.projectKeys[0] : undefined;
+      const projLabel = projectLabelForKey(pk);
+      const item = buildWatchQuoteAttachmentItem(
+        {
+          refId: entry.messageId,
+          role: entry.role,
+          kind: "reply",
+          snippet: quoteSnippet(entry.snippetPreview),
+          ...(pk ? { projectKey: pk } : {}),
+        },
+        { projectLabel: projLabel },
+      );
+      pushItem(item, `${entry.snippetPreview} ${projLabel ?? ""} ${item?.identifier ?? ""}`);
+    }
+
+    if (items.length < 20) {
+      for (const ev of store.state.events.slice(-40).reverse()) {
+        if (items.length >= 20) break;
+        const snippet = quoteSnippet(ev.summary || ev.detail || ev.agentTitle);
+        if (!snippet) continue;
+        const pk = store.projectKey(ev.serverId, ev.workspaceId) ?? undefined;
+        const liveName =
+          (ev.serverId === null && ev.workspaceId ? liveLocalNames.get(ev.workspaceId) : undefined) ||
+          (ev.workspaceId ? store.getLiveWorkspaceName(ev.serverId, ev.workspaceId)?.name : undefined);
+        const projLabel = liveName?.trim() || ev.workspaceName?.trim() || undefined;
+        const item = buildWatchQuoteAttachmentItem(
+          {
+            refId: `event:${ev.id}`,
+            role: "card",
+            kind: "reply",
+            snippet,
+            ...(pk ? { projectKey: pk } : {}),
+          },
+          { projectLabel: projLabel, sourceLabel: ev.agentTitle },
+        );
+        pushItem(item, `${ev.agentTitle} ${snippet} ${projLabel ?? ""} ${ev.hostLabel ?? ""}`);
+      }
+    }
+
+    return { items: items.filter((x): x is NonNullable<typeof x> => x !== null) };
   });
 
   server.handle(sendBotMessageRpc, async (input, { paseo }) => {
