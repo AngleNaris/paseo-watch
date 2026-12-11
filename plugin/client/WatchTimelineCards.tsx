@@ -1102,6 +1102,7 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
       const token = ++fallbackCollapseTokenRef.current;
       const exit = animateWebCollapseHeight(fallbackRef.current, { duration: 180, translateY: 0 });
       if (!exit) {
+        stopWebHeightAnimation(fallbackRef.current);
         setClosingFallback(false);
       } else {
         void exit.then((finished) => {
@@ -1110,6 +1111,8 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
           }
         });
       }
+    } else if (!expandedFallback && !closingFallback) {
+      stopWebHeightAnimation(fallbackRef.current);
     }
   }, [closingFallback, expandedFallback]);
 
@@ -1255,61 +1258,70 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
           </Text>
         </Pressable>
 
-        {expandedFallback || closingFallback ? (
-          <View
-            ref={fallbackRef as never}
-            testID={
-              expandedFallback
-                ? "pw-quote-virtualized-fallback"
-                : "pw-quote-virtualized-fallback-closing"
-            }
-            pointerEvents={expandedFallback ? undefined : "none"}
-            style={[
-              styles.quoteFallbackBar,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderTopColor: theme.colors.border,
-              },
-            ]}
-          >
-            <Text style={[styles.quoteFallbackHint, { color: theme.colors.foregroundMuted }]}>
-              未找到原消息，已显示引用摘录。
-            </Text>
-            {quoteRef.projectKey ? (
-              <Pressable
-                testID="pw-quote-open-project-btn"
-                accessibilityRole="button"
-                accessibilityLabel="查看所属项目视图"
-                onHoverIn={() => setFallbackHovered(true)}
-                onHoverOut={() => setFallbackHovered(false)}
-                onFocus={() => setFallbackFocused(true)}
-                onBlur={() => setFallbackFocused(false)}
-                onPress={handleOpenProjectView}
-                style={({ pressed }) => [
-                  styles.quoteFallbackBtn,
-                  NO_OUTLINE_WEB,
+        <View
+          ref={fallbackRef as never}
+          testID={
+            expandedFallback
+              ? "pw-quote-virtualized-fallback"
+              : closingFallback
+                ? "pw-quote-virtualized-fallback-closing"
+                : "pw-collapse-closed"
+          }
+          aria-hidden={!expandedFallback || undefined}
+          pointerEvents={expandedFallback ? undefined : "none"}
+          style={
+            expandedFallback || closingFallback
+              ? [
+                  styles.quoteFallbackBar,
                   {
-                    backgroundColor:
-                      fallbackHovered || fallbackFocused
-                        ? theme.colors.surface2
-                        : theme.colors.surface1,
-                    borderColor: fallbackFocused
-                      ? theme.colors.accent
-                      : fallbackHovered
-                        ? theme.colors.foregroundMuted
-                        : theme.colors.border,
-                    opacity: pressed ? 0.78 : 1,
+                    backgroundColor: theme.colors.surface0,
+                    borderTopColor: theme.colors.border,
                   },
-                ]}
-              >
-                <Icon name="Folder" size={11} color={theme.colors.accent} />
-                <Text style={[styles.quoteFallbackBtnText, { color: theme.colors.foreground }]}>
-                  查看所属项目视图
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
+                ]
+              : styles.closedShell
+          }
+        >
+          {expandedFallback || closingFallback ? (
+            <>
+              <Text style={[styles.quoteFallbackHint, { color: theme.colors.foregroundMuted }]}>
+                未找到原消息，已显示引用摘录。
+              </Text>
+              {quoteRef.projectKey ? (
+                <Pressable
+                  testID="pw-quote-open-project-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="查看所属项目视图"
+                  onHoverIn={() => setFallbackHovered(true)}
+                  onHoverOut={() => setFallbackHovered(false)}
+                  onFocus={() => setFallbackFocused(true)}
+                  onBlur={() => setFallbackFocused(false)}
+                  onPress={handleOpenProjectView}
+                  style={({ pressed }) => [
+                    styles.quoteFallbackBtn,
+                    NO_OUTLINE_WEB,
+                    {
+                      backgroundColor:
+                        fallbackHovered || fallbackFocused
+                          ? theme.colors.surface2
+                          : theme.colors.surface1,
+                      borderColor: fallbackFocused
+                        ? theme.colors.accent
+                        : fallbackHovered
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                      opacity: pressed ? 0.78 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="Folder" size={11} color={theme.colors.accent} />
+                  <Text style={[styles.quoteFallbackBtnText, { color: theme.colors.foreground }]}>
+                    查看所属项目视图
+                  </Text>
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
+        </View>
       </View>
 
       <View style={styles.quotedReplyBodyRow}>
@@ -1804,6 +1816,11 @@ export function contributeWatchTimelineCards(
 const styles = StyleSheet.create({
   cardShell: {
     borderWidth: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  closedShell: {
+    display: "none",
     minWidth: 0,
     maxWidth: "100%",
   },

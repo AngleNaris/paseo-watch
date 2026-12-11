@@ -429,7 +429,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "14";
+const CARD_STYLE_REV = "15";
 const WATCH_SURFACES = `:is([data-testid="pw-settings-root"], [data-testid="pw-settings-error"], [data-testid="pw-dispatch-pool"], [data-testid="pw-mem-root"], [data-testid="pw-queue-persona"], [data-testid="pw-watchtower-error"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"], [data-testid="paseo-watch-queue-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="pw-project-thread-root"], [data-testid^="paseo-watch-"][data-testid$="-card"], [data-testid^="paseo-watch-"][data-testid$="-bar"])`;
 const WATCH_CONTROLS = `:is(button, input:not([type="hidden"]), textarea, select, [role="button"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [role="menuitem"])`;
 
@@ -447,7 +447,8 @@ export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
     for (const [name, value] of Object.entries(tokens)) setCssVariableIfChanged(root, `--pw-ui-${name}`, value);
   }
   const existing = document.getElementById(CARD_STYLE_ID);
-  if (existing && existing.getAttribute?.("data-rev") === CARD_STYLE_REV) return;
+  const existingRev = Number(existing?.getAttribute?.("data-rev") ?? "0");
+  if (existing && Number.isFinite(existingRev) && existingRev >= Number(CARD_STYLE_REV)) return;
   const host = document.head ?? document.body;
   if (!host) return;
   const el = existing ?? document.createElement("style");
@@ -485,7 +486,7 @@ export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
     `@keyframes pwQueueMenuExit { from { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } to { opacity: 0; transform: scaleY(0.93); clip-path: inset(0 0 22% 0); } }`,
     `@keyframes pwTooltipIn { from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
     `@keyframes pwMsgLocateGlow { 0% { background-color: transparent; } 14% { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 20%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))); border-color: var(--pw-ui-accent, var(--pw-accent, #916DB0)); } 50% { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 13%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))); border-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 70%, var(--pw-border, transparent)); } 100% { background-color: transparent; } }`,
-    `[data-testid="pw-collapse-closed"] { display: none !important; }`,
+    `[data-testid="pw-collapse-closed"], [data-testid="pw-decision-reply-panel-closed"], [data-testid="pw-inline-reply-panel-closed"] { display: none !important; }`,
     `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; }`,
     `[data-testid="pw-collapse-closing"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; overflow: hidden; pointer-events: none !important; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,

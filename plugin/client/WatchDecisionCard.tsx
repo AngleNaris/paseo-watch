@@ -138,6 +138,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         targetHeight: hasOptions ? 30 : 0,
       });
       if (!exit) {
+        stopWebHeightAnimation(replyPanelRef.current);
         didCollapsePanelRef.current = false;
         setClosingReplyPanel(false);
       } else {
@@ -148,6 +149,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
           }
         });
       }
+    } else if (!replyExpanded && !closingReplyPanel) {
+      stopWebHeightAnimation(replyPanelRef.current);
     }
   }, [closingReplyPanel, hasOptions, isResolving, replyExpanded]);
 
@@ -762,13 +765,21 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
         </View>
       ) : null}
 
-      {!isResolving && (replyExpanded || closingReplyPanel) ? (
+      {!isResolving ? (
         <View
           ref={replyPanelRef as never}
-          testID={replyExpanded ? "pw-decision-reply-panel" : "pw-decision-reply-panel-closing"}
+          testID={
+            replyExpanded
+              ? "pw-decision-reply-panel"
+              : closingReplyPanel
+                ? "pw-decision-reply-panel-closing"
+                : "pw-decision-reply-panel-closed"
+          }
+          aria-hidden={!replyExpanded || undefined}
           pointerEvents={replyExpanded ? undefined : "none"}
-          style={styles.replyPanelOuter}
+          style={replyExpanded || closingReplyPanel ? styles.replyPanelOuter : styles.replyPanelClosed}
         >
+          {replyExpanded || closingReplyPanel ? (
           <View testID="pw-decision-reply-panel-inner" style={styles.replyPanelInner}>
             <View style={styles.replyComposer}>
               <TextInput
@@ -918,6 +929,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
               </View>
             </View>
           </View>
+          ) : null}
         </View>
       ) : null}
 
@@ -1109,6 +1121,11 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   replyPanelOuter: {
+    width: "100%",
+    minWidth: 0,
+  },
+  replyPanelClosed: {
+    display: "none",
     width: "100%",
     minWidth: 0,
   },

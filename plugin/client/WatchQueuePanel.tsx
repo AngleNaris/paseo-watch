@@ -159,59 +159,80 @@ function AnimatedQueueCardSlot({
 }
 
 function AnimatedInlineReplySlot({
+  open,
   closing,
   onExited,
   style,
   children,
 }: {
+  open: boolean;
   closing: boolean;
   onExited: () => void;
   style: ViewStyle;
   children: ReactNode;
 }) {
   const panelRef = useRef<unknown>(null);
-  const didRevealRef = useRef(false);
-  const didCollapseRef = useRef(false);
+  const prevOpenRef = useRef(open);
+  const collapseTokenRef = useRef(0);
   const onExitedRef = useRef(onExited);
   onExitedRef.current = onExited;
 
   useEffect(() => {
     return () => {
+      collapseTokenRef.current += 1;
       stopWebHeightAnimation(panelRef.current);
     };
   }, []);
 
   useLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
     if (Platform.OS !== "web") return;
-    if (closing) {
-      if (!didCollapseRef.current) {
-        didCollapseRef.current = true;
-        const exit = animateWebCollapseHeight(panelRef.current, {
-          duration: 185,
-          translateY: -4,
-          fadeStop: 0.45,
-        });
-        if (exit) void exit.then((finished) => { if (finished) onExitedRef.current(); });
-        else onExitedRef.current();
+    if (open) {
+      collapseTokenRef.current += 1;
+      if (!wasOpen) {
+        animateWebRevealHeight(panelRef.current, { duration: 220, translateY: -6 });
       }
       return;
     }
-    const wasClosing = didCollapseRef.current;
-    didCollapseRef.current = false;
-    if (wasClosing || !didRevealRef.current) {
-      didRevealRef.current = true;
-      animateWebRevealHeight(panelRef.current, { duration: 220, translateY: -6 });
+    if (closing && wasOpen) {
+      const token = ++collapseTokenRef.current;
+      const exit = animateWebCollapseHeight(panelRef.current, {
+        duration: 185,
+        translateY: -4,
+        fadeStop: 0.45,
+      });
+      if (!exit) {
+        stopWebHeightAnimation(panelRef.current);
+        onExitedRef.current();
+      } else {
+        void exit.then((finished) => {
+          if (finished && collapseTokenRef.current === token && !prevOpenRef.current) {
+            onExitedRef.current();
+          }
+        });
+      }
+    } else if (!open && !closing) {
+      stopWebHeightAnimation(panelRef.current);
     }
-  }, [closing]);
+  }, [closing, open]);
 
+  const visible = open || closing;
   return (
     <View
       ref={panelRef as never}
-      testID={closing ? "pw-inline-reply-panel-closing" : "pw-inline-reply-panel"}
-      pointerEvents={closing ? "none" : undefined}
-      style={style}
+      testID={
+        open
+          ? "pw-inline-reply-panel"
+          : closing
+            ? "pw-inline-reply-panel-closing"
+            : "pw-inline-reply-panel-closed"
+      }
+      aria-hidden={!open || undefined}
+      pointerEvents={open ? undefined : "none"}
+      style={visible ? style : styles.inlinePanelClosed}
     >
-      {children}
+      {visible ? children : null}
     </View>
   );
 }
@@ -2103,12 +2124,13 @@ export function WatchQueuePanel({
                     onOpenAgent={canOpenAgent ? handleOpenAgent : undefined}
                   />
 
-                {replyOpen || replyClosing ? (
-                  <AnimatedInlineReplySlot
-                    closing={replyClosing}
-                    onExited={() => setClosingInlineReplyEventId((id) => id === event.id ? null : id)}
-                    style={styles.inlinePanelOuter}
-                  >
+                <AnimatedInlineReplySlot
+                  open={replyOpen}
+                  closing={replyClosing}
+                  onExited={() => setClosingInlineReplyEventId((id) => id === event.id ? null : id)}
+                  style={styles.inlinePanelOuter}
+                >
+                  {replyOpen || replyClosing ? (
                   <View testID="pw-inline-reply-panel-inner" style={styles.inlinePanelInner}>
                   <View
                     ref={inlineBoxRef as never}
@@ -2323,8 +2345,8 @@ export function WatchQueuePanel({
                     </View>
                   </View>
                   </View>
-                  </AnimatedInlineReplySlot>
-                ) : null}
+                  ) : null}
+                </AnimatedInlineReplySlot>
               </AnimatedQueueCardSlot>
             );
           })}
@@ -2748,6 +2770,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
   },
   inlinePanelOuter: {
+    width: "100%",
+    minWidth: 0,
+  },
+  inlinePanelClosed: {
+    display: "none",
     width: "100%",
     minWidth: 0,
   },

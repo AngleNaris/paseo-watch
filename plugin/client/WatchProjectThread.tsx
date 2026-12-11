@@ -282,6 +282,7 @@ export function WatchProjectThread({
         translateY: 4,
       });
       if (!exit) {
+        stopWebHeightAnimation(quoteBarRef.current);
         didCollapseQuoteRef.current = false;
         setClosingQuote(null);
       } else {
@@ -292,6 +293,8 @@ export function WatchProjectThread({
           }
         });
       }
+    } else if (!isVisible && !closingQuote) {
+      stopWebHeightAnimation(quoteBarRef.current);
     }
   }, [closingQuote, effectiveQuote]);
 
@@ -1451,55 +1454,68 @@ export function WatchProjectThread({
           },
         ]}
       >
-        {effectiveQuote || closingQuote ? (
-          <View
-            ref={quoteBarRef as never}
-            testID={effectiveQuote ? "pw-quote-bar" : "pw-quote-bar-closing"}
-            pointerEvents={effectiveQuote ? undefined : "none"}
-            style={[
-              styles.quotePreviewRow,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <View
-              key={effectiveQuote?.quoteRef.refId ?? closingQuote?.key ?? "closing"}
-              testID="pw-quote-bar-content"
-              style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}
-            >
-              <Icon name="Quote" size={11} color={theme.colors.accent} />
-              <Text
-                style={[styles.quotePreviewText, { color: theme.colors.foregroundMuted }]}
-                numberOfLines={1}
+        <View
+          ref={quoteBarRef as never}
+          testID={
+            effectiveQuote
+              ? "pw-quote-bar"
+              : closingQuote
+                ? "pw-quote-bar-closing"
+                : "pw-collapse-closed"
+          }
+          aria-hidden={!effectiveQuote || undefined}
+          pointerEvents={effectiveQuote ? undefined : "none"}
+          style={
+            effectiveQuote || closingQuote
+              ? [
+                  styles.quotePreviewRow,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]
+              : styles.closedShell
+          }
+        >
+          {effectiveQuote || closingQuote ? (
+            <View style={styles.quotePreviewInner}>
+              <View
+                key={effectiveQuote?.quoteRef.refId ?? closingQuote?.key ?? "closing"}
+                testID="pw-quote-bar-content"
+                style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}
               >
-                {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuote?.snippet}
-              </Text>
+                <Icon name="Quote" size={11} color={theme.colors.accent} />
+                <Text
+                  style={[styles.quotePreviewText, { color: theme.colors.foregroundMuted }]}
+                  numberOfLines={1}
+                >
+                  {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuote?.snippet}
+                </Text>
+              </View>
+              <IconTooltipButton
+                theme={theme}
+                icon="X"
+                tooltip="取消引用"
+                placement="top"
+                size={26}
+                iconSize={11}
+                backgroundColor={theme.colors.surface1}
+                onPress={() => {
+                  if (!effectiveQuote) return;
+                  const snippet = effectiveQuote.quoteRef.snippet;
+                  const key = effectiveQuote.quoteRef.refId;
+                  clearActiveQuoteDraft(host.id);
+                  if (Platform.OS === "web" && !prefersReducedMotion()) {
+                    didCollapseQuoteRef.current = false;
+                    setClosingQuote({ key, snippet });
+                  } else {
+                    setClosingQuote(null);
+                  }
+                }}
+              />
             </View>
-            <IconTooltipButton
-              theme={theme}
-              icon="X"
-              tooltip="取消引用"
-              placement="top"
-              size={26}
-              iconSize={11}
-              backgroundColor={theme.colors.surface1}
-              onPress={() => {
-                if (!effectiveQuote) return;
-                const snippet = effectiveQuote.quoteRef.snippet;
-                const key = effectiveQuote.quoteRef.refId;
-                clearActiveQuoteDraft(host.id);
-                if (Platform.OS === "web" && !prefersReducedMotion()) {
-                  didCollapseQuoteRef.current = false;
-                  setClosingQuote({ key, snippet });
-                } else {
-                  setClosingQuote(null);
-                }
-              }}
-            />
-          </View>
-        ) : null}
+          ) : null}
+        </View>
 
         <View style={styles.composerRow}>
           <TextInput
@@ -1931,14 +1947,25 @@ const styles = StyleSheet.create({
     padding: 10,
     gap: 6,
   },
+  closedShell: {
+    display: "none",
+    minWidth: 0,
+    maxWidth: "100%",
+  },
   quotePreviewRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
     borderWidth: 1,
     paddingLeft: 8,
     paddingRight: 4,
     height: 30,
+  },
+  quotePreviewInner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
   },
   quotePreviewText: {
     fontSize: 12,

@@ -49,9 +49,19 @@ export function WatchCollapsible({
     }
   }, [open, keepMounted]);
 
-  const visible = open || rendered;
-  if (!visible && !keepMounted) return null;
+  useLayoutEffect(() => {
+    if (!open && !rendered) {
+      stopWebHeightAnimation(outerRef.current);
+    }
+  }, [open, rendered]);
 
+  const visible = open || rendered;
+  const mountInner = visible || keepMounted;
+
+  // Keep the outer shell mounted as a zero-layout closed node so completing a
+  // collapse never removes the measured direct child from its parent container
+  // (preventing external DOM-removal collapse observers from cloning & replaying
+  // a second collapse animation), while still unmounting inner children.
   return (
     <View
       ref={outerRef as never}
@@ -60,9 +70,11 @@ export function WatchCollapsible({
       pointerEvents={open ? undefined : "none"}
       style={visible ? styles.outer : styles.closed}
     >
-      <View testID="pw-collapse-inner" style={styles.inner}>
-        {children}
-      </View>
+      {mountInner ? (
+        <View testID="pw-collapse-inner" style={styles.inner}>
+          {children}
+        </View>
+      ) : null}
     </View>
   );
 }

@@ -590,6 +590,170 @@ test("collapsible cards play exactly 1 monotonic collapse animation with zero re
   assert.equal(reducedAnims.length, 0, "reduced-motion collapse must skip WAAPI animation");
   assert.equal(await fwdCard.locator('[data-testid="pw-collapse-closing"], [data-testid="pw-collapse-open"]').count(), 0);
 
+  // 7b. Regression: external DOM-removal ghost-drawer collapse observer (e.g. FanFrame mountFanframeMotion
+  //     watching [data-testid="agent-chat-scroll"] / document.body for child removals within 420ms of click)
+  //     must NEVER clone & replay a second collapse animation when WatchCollapsible / fallback / decision /
+  //     quote-bar finish their own WAAPI collapse and unmount inner content.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.evaluate(() => {
+    // Wrap timeline cards inside a realistic [data-testid="agent-chat-scroll"] + [data-history-row-id]
+    // host structure and attach a faithful DOM-removal ghost-drawer observer (420ms click window).
+    const fwdEl = document.querySelector('[data-testid="paseo-watch-forward-card"]');
+    if (fwdEl && !fwdEl.closest('[data-testid="agent-chat-scroll"]')) {
+      const scroller = document.createElement("div");
+      scroller.setAttribute("data-testid", "agent-chat-scroll");
+      const row = document.createElement("div");
+      row.setAttribute("data-history-row-id", "row-forward");
+      fwdEl.parentElement.insertBefore(scroller, fwdEl);
+      row.appendChild(fwdEl);
+      scroller.appendChild(row);
+    }
+
+    const TRIGGER = 'button,[role="button"],[tabindex="0"],summary';
+    const recentScopes = new Map();
+    const preRects = new WeakMap();
+    window.__ghostDrawersCreated = 0;
+
+    const recordScope = (target) => {
+      if (!target || target.nodeType !== 1) return;
+      const trigger = target.closest(TRIGGER);
+      if (!trigger) return;
+      const now = performance.now();
+      const triggerRect = trigger.getBoundingClientRect();
+      let scope = trigger.parentElement;
+      for (let depth = 0; scope && scope !== document.body && depth < 5; depth++) {
+        recentScopes.set(scope, { ts: now, triggerTop: triggerRect.top });
+        for (const child of scope.children) {
+          if (child === trigger || child.contains(trigger)) continue;
+          if (child.getAttribute("data-external-collapse-drawer") === "true") continue;
+          const r = child.getBoundingClientRect();
+          if (r.height >= 12 && r.height <= 1600) {
+            preRects.set(child, { top: r.top, height: Math.round(r.height) });
+          }
+        }
+        scope = scope.parentElement;
+      }
+    };
+    window.addEventListener("pointerdown", (e) => recordScope(e.target), true);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") recordScope(e.target);
+    }, true);
+
+    const findScope = (el) => {
+      const now = performance.now();
+      for (const [s, m] of recentScopes) {
+        if (now - m.ts > 420 || !s.isConnected) recentScopes.delete(s);
+      }
+      let cur = el;
+      for (let depth = 0; cur && cur !== document.body && depth < 5; depth++) {
+        const m = recentScopes.get(cur);
+        if (m) return m;
+        cur = cur.parentElement;
+      }
+      return null;
+    };
+
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        if (rec.type !== "childList" || rec.removedNodes.length === 0) continue;
+        const parentEl = rec.target.nodeType === 1 ? rec.target : null;
+        const meta = parentEl ? findScope(parentEl) : null;
+        if (!parentEl || !meta) continue;
+        for (const removed of rec.removedNodes) {
+          if (removed.nodeType !== 1) continue;
+          if (removed.getAttribute("data-external-collapse-drawer") === "true") continue;
+          const rect = preRects.get(removed);
+          if (!rect || rect.height < 12) continue;
+          preRects.delete(removed);
+          window.__ghostDrawersCreated += 1;
+          const drawer = document.createElement("div");
+          drawer.setAttribute("data-external-collapse-drawer", "true");
+          drawer.appendChild(removed.cloneNode(true));
+          parentEl.insertBefore(drawer, rec.nextSibling);
+          const anim = drawer.animate(
+            [{ opacity: 1, height: `${rect.height}px`, overflow: "hidden" }, { opacity: 0, height: "0px", overflow: "hidden" }],
+            { duration: 170, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "forwards" },
+          );
+          anim.onfinish = () => drawer.remove();
+          anim.oncancel = () => drawer.remove();
+        }
+      }
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+    window.__disconnectGhostObserver = () => obs.disconnect();
+  });
+
+  // Verify WatchForwardCard, WatchQuotedReplyCard, WatchDecisionCard, and WatchProjectThread quote bar
+  // collapse ONCE with 0 ghost drawers and strictly monotonic height across the full 500ms window.
+  await fwdToggle.click();
+  await page.waitForTimeout(300);
+  const fwdWithGhost = await measureCollapse(
+    '[data-testid="paseo-watch-forward-card"]',
+    '[data-testid="pw-collapse-closing"]',
+    () => fwdToggle.click(),
+    520,
+  );
+  const fwdGhostCount = await page.evaluate(() => window.__ghostDrawersCreated);
+  assert.equal(fwdGhostCount, 0, `WatchForwardCard: external observer must NOT spawn a 2nd collapse drawer (got ${fwdGhostCount})`);
+  assert.equal(
+    fwdWithGhost.events.filter((e) => e.type === "waapi" && e.testid === "pw-collapse-closing").length,
+    1,
+    "WatchForwardCard (with external observer): expected exactly 1 collapse WAAPI animation",
+  );
+  assertMonotonicCollapse("WatchForwardCard (with external observer)", fwdWithGhost.samples.map((s) => s.cardH));
+  // Re-expand after persistent-shell collapse works cleanly
+  await fwdToggle.click();
+  await page.waitForTimeout(280);
+  assert.ok((await fwdCard.getByTestId("pw-collapse-open").boundingBox()).height > 100);
+  await fwdToggle.click();
+  await page.waitForTimeout(260);
+  assert.equal(await page.evaluate(() => window.__ghostDrawersCreated), 0);
+
+  // WatchQuotedReplyCard fallback with external observer
+  await quoteCard.getByTestId("pw-quote-jump-box").click();
+  await page.waitForTimeout(280);
+  const quoteWithGhost = await measureCollapse(
+    '[data-testid="paseo-watch-quoted-reply-card"]',
+    '[data-testid="pw-quote-virtualized-fallback-closing"]',
+    () => quoteCard.getByTestId("pw-quote-jump-box").click(),
+    480,
+  );
+  assert.equal(await page.evaluate(() => window.__ghostDrawersCreated), 0, "WatchQuotedReplyCard: 0 ghost drawers");
+  assertMonotonicCollapse("WatchQuotedReplyCard (with external observer)", quoteWithGhost.samples.map((s) => s.cardH));
+
+  // WatchDecisionCard reply panel with external observer
+  await decCard.getByTestId("pw-decision-expand-reply").click();
+  await page.waitForTimeout(280);
+  const decWithGhost = await measureCollapse(
+    '[data-testid="pw-decision-card"]',
+    '[data-testid="pw-decision-reply-panel-closing"]',
+    () => decCard.getByTestId("pw-decision-collapse-reply").click(),
+    480,
+  );
+  assert.equal(await page.evaluate(() => window.__ghostDrawersCreated), 0, "WatchDecisionCard: 0 ghost drawers");
+  assertMonotonicCollapse("WatchDecisionCard (with external observer)", decWithGhost.samples.map((s) => s.cardH));
+
+  // WatchProjectThread quote bar with external observer
+  await page.evaluate(() => window.__stageQuote());
+  await page.getByTestId("pw-quote-bar").waitFor();
+  await page.waitForTimeout(280);
+  await measureCollapse(
+    '[data-testid="pw-project-thread-root"]',
+    '[data-testid="pw-quote-bar-closing"]',
+    () => page.getByRole("button", { name: "取消引用" }).click(),
+    480,
+  );
+  assert.equal(await page.evaluate(() => window.__ghostDrawersCreated), 0, "WatchProjectThread quote bar: 0 ghost drawers");
+
+  // Multi-host CSS rev guard: newer rev 15 must not be overwritten by older style rev
+  const styleRev = await page.evaluate(() => {
+    const el = document.getElementById("paseo-watch-card-motion-style");
+    return Number(el?.getAttribute("data-rev") ?? "0");
+  });
+  assert.ok(styleRev >= 15, `expected CARD_STYLE_REV >= 15, got ${styleRev}`);
+
+  await page.evaluate(() => window.__disconnectGhostObserver?.());
+
   // 8. Optional visual keyframe sequence capture for frame-by-frame inspection
   if (SHOTS_DIR) {
     await mkdir(SHOTS_DIR, { recursive: true });
