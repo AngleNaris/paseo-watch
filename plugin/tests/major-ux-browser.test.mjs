@@ -4985,11 +4985,13 @@ test(
       const inlineMetrics = await page.evaluate(() => {
         const panel = document.querySelector('[data-testid="pw-inline-reply-panel"]');
         const box = document.querySelector('[data-testid="pw-inline-reply-box"]');
+        const footer = box.querySelector('[data-testid="pw-inline-reply-footer"]');
         const behaviors = box.querySelector('[data-testid="pw-inline-reply-behaviors"]');
         const actions = box.querySelector('[data-testid="pw-inline-reply-actions"]');
         const attachBtn = behaviors.querySelector('[data-testid="pw-icon-btn"]');
         const toggleBtn = behaviors.querySelector('[data-testid="pw-inline-reply-mode-toggle"]');
         const actionBtns = [...actions.querySelectorAll("button")];
+        const fRect = footer.getBoundingClientRect();
         const bRect = behaviors.getBoundingClientRect();
         const aRect = actions.getBoundingClientRect();
         const boxRect = box.getBoundingClientRect();
@@ -5004,6 +5006,9 @@ test(
           actionsTop: aRect.top,
           behaviorsRight: bRect.right,
           actionsLeft: aRect.left,
+          actionsGap: aRect.left - bRect.right,
+          actionsRightDiff: Math.abs(actionBtns[1].getBoundingClientRect().right - fRect.right),
+          actionWidths: actionBtns.map((b) => b.getBoundingClientRect().width),
           boxWidth: boxRect.width,
           actionCount: actionBtns.length,
           overflow: document.documentElement.scrollWidth > window.innerWidth,
@@ -5017,10 +5022,11 @@ test(
       }
       assert.equal(inlineMetrics.toggleRole, "switch", `${label}: mode toggle must expose switch role`);
       assert.equal(inlineMetrics.toggleChecked, "false", `${label}: mode toggle must default to queue (unchecked)`);
-      assert.equal(inlineMetrics.actionCount, 2, `${label}: inline reply must keep Cancel and Send buttons`);
+      assertEqualWidthRow(`${label} inline reply actions`, inlineMetrics.actionWidths, 2);
+      assert.ok(inlineMetrics.actionsRightDiff <= 1.5, `${label}: inline reply actions must reach right edge (diff=${inlineMetrics.actionsRightDiff})`);
       if (inlineMetrics.boxWidth >= 320) {
         assert.ok(Math.abs(inlineMetrics.behaviorsTop - inlineMetrics.actionsTop) <= 2, `${label}: inline reply footer must sit on a single row (behaviorsTop=${inlineMetrics.behaviorsTop}, actionsTop=${inlineMetrics.actionsTop})`);
-        assert.ok(inlineMetrics.behaviorsRight <= inlineMetrics.actionsLeft + 1, `${label}: inline reply groups overlapped`);
+        assert.ok(inlineMetrics.actionsGap >= 4 && inlineMetrics.actionsGap <= 10, `${label}: inline reply actions must fill remaining row width without dead gap (gap=${inlineMetrics.actionsGap})`);
       }
       await page.locator('[data-testid="pw-inline-reply-mode-toggle"]').click();
       await page.waitForTimeout(80);

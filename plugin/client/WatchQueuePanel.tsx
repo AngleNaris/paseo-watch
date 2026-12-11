@@ -2360,7 +2360,6 @@ export function WatchQueuePanel({
                           }}
                           style={({ pressed }: { pressed: boolean }) => [
                             styles.inlineBtn,
-                            styles.inlineSendBtn,
                             NO_OUTLINE_WEB,
                             WEB_CURSOR_POINTER,
                             {
@@ -2904,8 +2903,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
+    gap: 6,
     width: "100%",
     minWidth: 0,
   },
@@ -2939,14 +2937,17 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
   },
   inlineBtns: {
+    flex: 1,
+    flexBasis: 148,
+    minWidth: 148,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "flex-end",
-    marginLeft: "auto",
-    flexShrink: 0,
     gap: 6,
   },
   inlineBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -2954,9 +2955,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     height: 28,
     paddingHorizontal: 10,
-  },
-  inlineSendBtn: {
-    paddingHorizontal: 12,
   },
   inlineBtnText: {
     fontSize: 12,
