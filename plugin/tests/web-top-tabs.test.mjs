@@ -572,8 +572,8 @@ async function exerciseWideSplit(api) {
   const otherHost = document.querySelector("#file-explorer-gesture-host-other");
   const mainPane = document.querySelector('[data-testid="workspace-pane-main"]');
   const explorerTabs = botHost.querySelector(".native-explorer-tabs");
-  check(botHost.getBoundingClientRect().width >= 380, `split queue dock too narrow: ${botHost.getBoundingClientRect().width}`);
-  check(mainPane.getBoundingClientRect().width >= 420, `split bot pane too narrow: ${mainPane.getBoundingClientRect().width}`);
+  check(Math.abs(botHost.getBoundingClientRect().width - 320) <= 1, `split queue dock must respect host-owned 320px width: ${botHost.getBoundingClientRect().width}`);
+  check(mainPane.getBoundingClientRect().width >= 360, `split bot pane too narrow: ${mainPane.getBoundingClientRect().width}`);
   check(otherHost.getBoundingClientRect().width === 0, "stale explorer frame leaked into split view");
   check(getComputedStyle(explorerTabs).display === "none", "native Changes/Files explorer tabs were not hidden");
 
@@ -657,7 +657,7 @@ async function exerciseWideSplit(api) {
   dockToggleBtn.click();
   await frame();
   check(!api.isWebDockCollapsed() && api.isWebSplitMode(), "dock did not reopen on second toggle click");
-  check(botHost.getBoundingClientRect().width >= 380, "reopened dock did not restore width");
+  check(Math.abs(botHost.getBoundingClientRect().width - 320) <= 1, "reopened dock did not restore host width");
   check(getComputedStyle(dockToggleBadge).display === "none", "unread badge lingered after reopening dock");
 
   // Change the outer usable area via the app sidebar, never the self-shrinking conversation column.
@@ -819,7 +819,7 @@ async function exerciseNonMaximizedWindowsControls(api) {
       '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
         '<div id="center-header-slot"></div>' +
       '</div>' +
-      '<div id="file-explorer-gesture-host-bot" style="flex-shrink:0;min-width:0;height:100%;display:flex">' +
+      '<div id="file-explorer-gesture-host-bot" style="flex-shrink:0;width:360px;min-width:0;height:100%;display:flex">' +
         '<div data-testid="workspace-explorer-sidebar" style="flex:1;min-width:0;display:flex;flex-direction:column">' +
           '<div class="native-explorer-tabs" style="height:36px">Changes | Files</div>' +
           '<div data-testid="paseo-watch-queue-dock" style="display:flex;flex-direction:column;flex:1;min-width:0">' +
@@ -1078,18 +1078,31 @@ test("macOS native layout fills inner explorer sidebar, hides duplicate explorer
     const bar = document.getElementById("paseo-watch-web-top-tabs");
     const menuBtn = bar.querySelector("button");
 
-    const hostRect = hostEl.getBoundingClientRect();
-    const dockFrameRect = dockFrameEl.getBoundingClientRect();
-    const innerRect = sidebarEl.getBoundingClientRect();
-    const queueDockRect = queueDockEl.getBoundingClientRect();
-    const dockHeaderRect = dockHeader.getBoundingClientRect();
-    const handleRect = resizeHandleEl.getBoundingClientRect();
-    check(hostRect.width >= 400 && hostRect.width <= 520, `expected right dock width in [400, 520]px, got ${hostRect.width}`);
-    check(Math.abs(hostRect.width - dockFrameRect.width) <= 0.5, `ResizableDockFrame stayed clamped: host=${hostRect.width}, frame=${dockFrameRect.width}`);
-    check(Math.abs(hostRect.width - innerRect.width) <= 0.5, `inner sidebar left black gap: host=${hostRect.width}, inner=${innerRect.width}`);
-    check(Math.abs(hostRect.right - queueDockRect.right) <= 0.5 && Math.abs(hostRect.width - queueDockRect.width) <= 0.5, `paseo-watch-queue-dock did not reach right edge: host=${hostRect.left}..${hostRect.right}, dock=${queueDockRect.left}..${queueDockRect.right}`);
-    check(Math.abs(hostRect.right - dockHeaderRect.right) <= 0.5, `dock header did not reach right edge: hostRight=${hostRect.right}, dockRight=${dockHeaderRect.right}`);
-    check(Math.abs(handleRect.width - 1) <= 0.2, `ResizeHandle width was altered: ${handleRect.width}`);
+    const assertDockWidth = (expectedWidth, stageLabel) => {
+      const hostRect = hostEl.getBoundingClientRect();
+      const dockFrameRect = dockFrameEl.getBoundingClientRect();
+      const innerRect = sidebarEl.getBoundingClientRect();
+      const queueDockRect = queueDockEl.getBoundingClientRect();
+      const dockHeaderRect = dockHeader.getBoundingClientRect();
+      const handleRect = resizeHandleEl.getBoundingClientRect();
+      check(Math.abs(hostRect.width - expectedWidth) <= 0.5, `${stageLabel}: gestureHost width locked or mismatched (expected=${expectedWidth}, got=${hostRect.width})`);
+      check(Math.abs(dockFrameRect.width - expectedWidth) <= 0.5, `${stageLabel}: ResizableDockFrame width locked or mismatched (expected=${expectedWidth}, got=${dockFrameRect.width})`);
+      check(Math.abs(innerRect.width - expectedWidth) <= 0.5, `${stageLabel}: workspace-explorer-sidebar width mismatched (expected=${expectedWidth}, got=${innerRect.width})`);
+      check(Math.abs(queueDockRect.width - expectedWidth) <= 0.5 && Math.abs(hostRect.right - queueDockRect.right) <= 0.5, `${stageLabel}: paseo-watch-queue-dock right gap detected (host=${hostRect.left}..${hostRect.right}, dock=${queueDockRect.left}..${queueDockRect.right})`);
+      check(Math.abs(hostRect.right - dockHeaderRect.right) <= 0.5, `${stageLabel}: dock header did not reach right edge (hostRight=${hostRect.right}, dockRight=${dockHeaderRect.right})`);
+      check(Math.abs(handleRect.width - 1) <= 0.2, `${stageLabel}: ResizeHandle width altered (${handleRect.width})`);
+    };
+
+    // 1. Default 320px -> 2. Drag wider to 500px -> 3. Drag narrower to 280px (never locked, always 0px right gap)
+    assertDockWidth(320, "default-320px");
+    dockFrameEl.style.width = "500px";
+    await frame();
+    assertDockWidth(500, "dragged-500px");
+    dockFrameEl.style.width = "280px";
+    await frame();
+    assertDockWidth(280, "dragged-280px");
+    dockFrameEl.style.width = "320px";
+    await frame();
     check(getComputedStyle(nativeTabRail).display === "none", "native explorer tab rail must stay hidden");
     check(getComputedStyle(macToggle).display === "none", "duplicate macOS workspace-explorer-toggle must hide in wide mode");
     check(getComputedStyle(headerTabStrip).display === "none", "native agent tab strip inside composer-dock-header must hide");
