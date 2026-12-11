@@ -1024,11 +1024,32 @@ test("macOS native layout fills inner explorer sidebar, hides duplicate explorer
             '<div data-testid="agent-chat-scroll" style="flex:1;min-height:200px"><div data-message-id="m1">聊天内容</div></div>' +
             '<div data-testid="message-input-root" style="height:80px"><textarea>draft</textarea></div>' +
           '</div>' +
-          '<aside id="file-explorer-gesture-host-mac" style="flex-shrink:0;height:860px;background:#121518">' +
-            '<div class="mac-fixed-inner" style="width:320px;height:860px;display:flex">' +
-              '<div data-testid="workspace-explorer-sidebar" style="width:320px;height:860px;display:flex;flex-direction:column">' +
-                '<div data-testid="paseo-watch-queue-dock" style="flex:1;display:flex;flex-direction:column">' +
-                  '<div data-testid="paseo-watch-dock-header" style="height:36px;display:flex;align-items:center;justify-content:space-between"><span>待关注</span></div>' +
+          // Exact 10-layer Paseo 0.21.0 macOS right dock DOM tree with inline ResizableDockFrame width: 320px and 1px ResizeHandle
+          '<aside id="file-explorer-gesture-host-mac" style="flex-shrink:0;min-height:0;height:860px;background:#121518">' +
+            '<div class="mobile-panel-overlay-1" style="flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column">' +
+              '<div class="mobile-panel-overlay-2" style="flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column">' +
+                '<div class="resizable-dock-frame" data-testid="resizable-dock-frame" style="position:relative;flex:1;min-height:0;width:320px;display:flex;flex-direction:column">' +
+                  '<div class="frame-content" style="flex:1;min-height:0;display:flex;flex-direction:column">' +
+                    '<div class="explorer-frame-content" style="flex:1;min-height:0;display:flex;flex-direction:row;position:relative">' +
+                      '<div class="resize-handle-wrap" style="position:absolute;left:0;top:0;bottom:0;width:1px">' +
+                        '<div data-testid="workspace-explorer-sidebar-resize-handle" style="width:1px;height:100%"></div>' +
+                      '</div>' +
+                      '<div class="retained-panel-outer" style="flex:1;min-height:0;display:flex;flex-direction:column">' +
+                        '<div data-testid="workspace-explorer-sidebar" style="flex:1;min-height:0;display:flex;flex-direction:column">' +
+                          '<div class="native-explorer-tab-rail" style="height:32px">Files | Changes</div>' +
+                          '<div class="explorer-content" style="flex:1;min-height:0;display:flex;flex-direction:column">' +
+                            '<div class="retained-panel-inner" style="flex:1;min-height:0;display:flex;flex-direction:column">' +
+                              '<div data-testid="plugin-panel-safe-area" style="flex:1;min-height:0;display:flex;flex-direction:column">' +
+                                '<div data-testid="paseo-watch-queue-dock" style="position:relative;flex:1;min-width:0;display:flex;flex-direction:column">' +
+                                  '<div data-testid="paseo-watch-dock-header" style="height:36px;display:flex;align-items:center;justify-content:space-between"><span>待关注</span></div>' +
+                                '</div>' +
+                              '</div>' +
+                            '</div>' +
+                          '</div>' +
+                        '</div>' +
+                      '</div>' +
+                    '</div>' +
+                  '</div>' +
                 '</div>' +
               '</div>' +
             '</div>' +
@@ -1043,8 +1064,12 @@ test("macOS native layout fills inner explorer sidebar, hides duplicate explorer
     await frame();
 
     const hostEl = document.querySelector("#file-explorer-gesture-host-mac");
+    const dockFrameEl = document.querySelector('[data-testid="resizable-dock-frame"]');
+    const resizeHandleEl = document.querySelector('[data-testid="workspace-explorer-sidebar-resize-handle"]');
     const sidebarEl = document.querySelector('[data-testid="workspace-explorer-sidebar"]');
+    const queueDockEl = document.querySelector('[data-testid="paseo-watch-queue-dock"]');
     const dockHeader = document.querySelector('[data-testid="paseo-watch-dock-header"]');
+    const nativeTabRail = document.querySelector(".native-explorer-tab-rail");
     const macToggle = document.querySelector('[data-testid="workspace-explorer-toggle"]');
     const headerTabStrip = document.querySelector(".native-header-tab-strip");
     const standaloneTabStrip = document.querySelector(".native-standalone-tab-strip");
@@ -1054,10 +1079,18 @@ test("macOS native layout fills inner explorer sidebar, hides duplicate explorer
     const menuBtn = bar.querySelector("button");
 
     const hostRect = hostEl.getBoundingClientRect();
+    const dockFrameRect = dockFrameEl.getBoundingClientRect();
     const innerRect = sidebarEl.getBoundingClientRect();
+    const queueDockRect = queueDockEl.getBoundingClientRect();
     const dockHeaderRect = dockHeader.getBoundingClientRect();
-    check(Math.abs(hostRect.width - innerRect.width) <= 1.5, `inner sidebar left black gap: host=${hostRect.width}, inner=${innerRect.width}`);
-    check(Math.abs(hostRect.right - dockHeaderRect.right) <= 1.5, `dock header did not reach right edge: hostRight=${hostRect.right}, dockRight=${dockHeaderRect.right}`);
+    const handleRect = resizeHandleEl.getBoundingClientRect();
+    check(hostRect.width >= 400 && hostRect.width <= 520, `expected right dock width in [400, 520]px, got ${hostRect.width}`);
+    check(Math.abs(hostRect.width - dockFrameRect.width) <= 0.5, `ResizableDockFrame stayed clamped: host=${hostRect.width}, frame=${dockFrameRect.width}`);
+    check(Math.abs(hostRect.width - innerRect.width) <= 0.5, `inner sidebar left black gap: host=${hostRect.width}, inner=${innerRect.width}`);
+    check(Math.abs(hostRect.right - queueDockRect.right) <= 0.5 && Math.abs(hostRect.width - queueDockRect.width) <= 0.5, `paseo-watch-queue-dock did not reach right edge: host=${hostRect.left}..${hostRect.right}, dock=${queueDockRect.left}..${queueDockRect.right}`);
+    check(Math.abs(hostRect.right - dockHeaderRect.right) <= 0.5, `dock header did not reach right edge: hostRight=${hostRect.right}, dockRight=${dockHeaderRect.right}`);
+    check(Math.abs(handleRect.width - 1) <= 0.2, `ResizeHandle width was altered: ${handleRect.width}`);
+    check(getComputedStyle(nativeTabRail).display === "none", "native explorer tab rail must stay hidden");
     check(getComputedStyle(macToggle).display === "none", "duplicate macOS workspace-explorer-toggle must hide in wide mode");
     check(getComputedStyle(headerTabStrip).display === "none", "native agent tab strip inside composer-dock-header must hide");
     check(getComputedStyle(standaloneTabStrip).display === "none", "standalone native agent tab strip below header must hide");

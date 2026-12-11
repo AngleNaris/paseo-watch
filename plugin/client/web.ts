@@ -367,7 +367,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 36;
+const SHARED_MANAGER_REVISION = 37;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -3043,10 +3043,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="file-explorer-backdrop"] { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) > div:first-child:not([data-testid="paseo-watch-queue-dock"]):not(:has([data-testid="paseo-watch-queue-dock"])) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-pane-main"] { min-width: 420px !important; }`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) { display: flex !important; min-width: clamp(400px, 38%, 520px) !important; max-width: 52% !important; }`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) :has(> [data-testid="workspace-explorer-sidebar"]),`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) { width: 100% !important; min-width: 0 !important; max-width: 100% !important; flex: 1 1 auto !important; }`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) :has([data-testid="paseo-watch-queue-dock"]) { min-width: 0 !important; max-width: 100% !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) { display: flex !important; width: clamp(400px, 38%, 520px) !important; min-width: clamp(400px, 38%, 520px) !important; max-width: 52% !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) :has([data-testid="workspace-explorer-sidebar"]),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) :has([data-testid="paseo-watch-queue-dock"]),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"] [data-testid="paseo-watch-queue-dock"] { width: 100% !important; min-width: 0 !important; max-width: 100% !important; flex: 1 1 auto !important; }`,
   ].join("\n");
 
   const bar = document.createElement("div");
