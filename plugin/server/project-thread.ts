@@ -392,11 +392,12 @@ export async function getProjectThread(store: Store, paseo: PaseoApi, input: { p
   const items = matches.slice(Math.max(0, end - input.limit), end);
   const hasMore = end > items.length;
   const partialReason = result.partialReason ?? (anchor === -1 ? "历史分页锚点不再可用，请刷新" : undefined);
-  return { ok: true, items, projects, totalCount: matches.length, hiddenSystemCardCount, hasMore, watchBotId: botId ?? undefined,
+  const { seq: snapshotSeq, decisions } = store.state;
+  return { ok: true, snapshotSeq, items, projects, totalCount: matches.length, hiddenSystemCardCount, hasMore, watchBotId: botId ?? undefined,
     partial: partialReason ? true : undefined, partialReason,
     nextOffset: hasMore && !input.beforeMessageId ? offset + items.length : undefined,
     nextBeforeMessageId: hasMore ? items[0]?.messageId : undefined,
-    decisions: store.state.decisions.filter(item =>
+    decisions: decisions.filter(item =>
       (!input.projectKey || item.projectKey === input.projectKey) &&
       (item.status === "open" || item.status === "resolving" || (Boolean(input.projectKey) && item.status === "resolved"))) };
 }

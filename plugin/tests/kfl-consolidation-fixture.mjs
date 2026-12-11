@@ -73,7 +73,7 @@ const entry = String.raw`
       if(window.__harness.personaFails) return {ok:false,botStatus:status(),error:"internal fixture failure"};
       persona=input.persona; return {ok:true,botStatus:status()};
     }
-    if(name==="watch.get-project-thread") return {ok:true,items:[],decisions:[],projects:[],totalCount:0,hasMore:false};
+    if(name==="watch.get-project-thread") return {ok:true,snapshotSeq:3,items:[],decisions:[],projects:[],totalCount:0,hasMore:false};
     if(name==="watch.save-dispatch-pool") return {pool:input.pool};
     if(name==="watch.delete-memory") memories=memories.filter(x=>x.id!==input.id);
     if(name==="watch.dismiss-event") {

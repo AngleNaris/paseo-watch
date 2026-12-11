@@ -351,7 +351,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getProjectThreadRpc, async (input, { paseo }) => {
     try { await ready(); return await getProjectThread(store, paseo, input); }
-    catch (err) { return { ok: false, error: errorText(err), projects: [], decisions: [], items: [], totalCount: 0, hiddenSystemCardCount: 0, hasMore: false }; }
+    catch (err) { return { ok: false, error: errorText(err), snapshotSeq: store.state.seq, projects: [], decisions: [], items: [], totalCount: 0, hiddenSystemCardCount: 0, hasMore: false }; }
   });
 
   server.handle(verifyTimelineRepliesRpc, async ({ candidates }) => {
@@ -368,12 +368,12 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(answerDecisionRpc, async (input, { paseo }) => {
-    try { await ready(); return await bot.answerDecision(paseo, input); }
+    try { await ready(); const result = await bot.answerDecision(paseo, input); return { ...result, seq: store.state.seq }; }
     catch (err) { return { ok: false, error: errorText(err) }; }
   });
 
   server.handle(dismissDecisionRpc, async input => {
-    try { await ready(); return await bot.dismissDecision(input); }
+    try { await ready(); const result = await bot.dismissDecision(input); return { ...result, seq: store.state.seq }; }
     catch (err) { return { ok: false, error: errorText(err) }; }
   });
 

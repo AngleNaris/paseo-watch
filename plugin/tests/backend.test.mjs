@@ -231,6 +231,11 @@ test("decision tool dedupes, binds to its assistant turn, preserves manual permi
   const oral = f.store.requestDecision({ title: "口头拍板", prompt: "稍后" });
   assert.equal((await execute(tools.get("watch_resolve_decision"), { decisionId: oral.id, status: "superseded" }, f.ctx(api))).structuredContent.status, "superseded");
   assert.equal(f.store.counts().openDecisions, 0);
+  const { getProjectThread } = await import("../server/project-thread.ts");
+  const meta = await getProjectThread(f.store, api, { limit: 1 });
+  assert.equal(frames[0].subscriptionStart, true);
+  assert.equal(meta.snapshotSeq, f.store.state.seq);
+  assert.deepEqual(meta.decisions, []);
   assert.equal(f.settings.botCanResolvePermissions, false);
 });
 

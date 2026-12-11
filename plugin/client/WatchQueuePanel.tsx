@@ -714,7 +714,7 @@ export function WatchQueuePanel({
     seeded: false,
   });
   const [exitingDecisions, setExitingDecisions] = useState<
-    Array<{ item: WatchDecisionRecord; index: number }>
+    Array<{ scope: string; item: WatchDecisionRecord; index: number }>
   >([]);
   const [enteringDecisionIds, setEnteringDecisionIds] = useState<Set<string>>(() => new Set());
   const decisionExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -806,10 +806,10 @@ export function WatchQueuePanel({
           }
         }
       }
-      const added: Array<{ item: WatchDecisionRecord; index: number }> = [];
+      const added: typeof cur = [];
       prev.items.forEach((item, index) => {
         if (!currentIds.has(item.id) && !kept.some((k) => k.item.id === item.id)) {
-          added.push({ item, index });
+          added.push({ scope: queueScopeSig, item, index });
           const timer = setTimeout(() => {
             decisionExitTimersRef.current.delete(item.id);
             setExitingDecisions((list) => list.filter((x) => x.item.id !== item.id));
@@ -902,11 +902,12 @@ export function WatchQueuePanel({
     const list = visibleDecisions.map((item) => ({ item, exiting: false }));
     const sortedExiting = [...exitingDecisions].sort((a, b) => a.index - b.index);
     for (const entry of sortedExiting) {
+      if (entry.scope !== queueScopeSig) continue;
       const pos = Math.max(0, Math.min(list.length, entry.index));
       list.splice(pos, 0, { item: entry.item, exiting: true });
     }
     return list;
-  }, [exitingDecisions, visibleDecisions]);
+  }, [exitingDecisions, queueScopeSig, visibleDecisions]);
 
   const renderedEvents = useMemo(() => {
     if (exitingEvents.length === 0) {

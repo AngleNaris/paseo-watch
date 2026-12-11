@@ -714,7 +714,7 @@ export class Store {
     this.listeners.add(send);
     this.subscriberClosers.add(stop);
     signal.addEventListener("abort", stop, { once: true });
-    send({ type: "counts", seq: this.value.seq, countsRevision: this.counts().countsRevision, counts: this.counts(), activeEvents: this.activeAlertRefs() });
+    send({ type: "counts", subscriptionStart: true, seq: this.value.seq, countsRevision: this.counts().countsRevision, counts: this.counts(), activeEvents: this.activeAlertRefs() });
     if (since === undefined) return;
     const { journal, botMessages, seq } = this.value;
     const first = journal[0]?.seq ?? seq + 1;

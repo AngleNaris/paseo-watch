@@ -566,6 +566,7 @@ async function bundleMajorUxApp() {
     const QuotedReplyComp = renderers.get("watch-quoted-reply");
     const ForwardCardComp = renderers.get("watch-forward");
 
+    let decisionSeq = 99;
     const harness = {
       toasts: [],
       rpcCalls: [],
@@ -576,7 +577,7 @@ async function bundleMajorUxApp() {
       lastFocusSelection: null,
       permissionCalls: 0,
       failNextAnswer: false,
-      delayAnswerMs: 0,
+      nextAnswerGate: null,
       failNextSendReply: false,
       failNextProjectLoad: false,
       partialNextProjectLoad: false,
@@ -587,7 +588,7 @@ async function bundleMajorUxApp() {
         const idx = decisions.findIndex(d => d.id === dec.id);
         if (idx >= 0) decisions[idx] = dec;
         else decisions.push(dec);
-        harness.streamCb?.({ type: "decision_updated", seq: 99 + harness.rpcCalls.length, decision: dec });
+        harness.streamCb?.({ type: "decision_updated", seq: ++decisionSeq, decision: dec });
       },
       resetDecisionsForLightShot() {
         const d1 = {
@@ -625,7 +626,7 @@ async function bundleMajorUxApp() {
           const allProjects = [...projects, ...harness.extraProjects];
           const openDecs = decisions.filter(d => (d.status === "open" || d.status === "resolving") && (!key || d.projectKey === key));
           if (!key) {
-            return { ok: true, watchBotId: "bot-1", projects: allProjects, decisions: openDecs, items: [], totalCount: 0, hasMore: false };
+            return { ok: true, snapshotSeq: decisionSeq, watchBotId: "bot-1", projects: allProjects, decisions: openDecs, items: [], totalCount: 0, hasMore: false };
           }
           const bucket = projectItemsByKey[key] || { recent: [], older: [] };
           const partial = harness.partialNextProjectLoad;
@@ -645,10 +646,10 @@ async function bundleMajorUxApp() {
           };
         }
         if (name === "watch.answer-decision") {
-          if (harness.delayAnswerMs > 0) {
-            const ms = harness.delayAnswerMs;
-            harness.delayAnswerMs = 0;
-            await new Promise(r => setTimeout(r, ms));
+          if (harness.nextAnswerGate) {
+            const gate = harness.nextAnswerGate;
+            harness.nextAnswerGate = null;
+            await gate;
           }
           if (harness.failNextAnswer) {
             harness.failNextAnswer = false;
@@ -658,13 +659,13 @@ async function bundleMajorUxApp() {
           if (!target) return { ok: false, error: "决策不存在" };
           if (target.status === "resolving") return { ok: false, error: "用户回复正在送达" };
           target.status = "resolved";
-          return { ok: true, decision: { ...target } };
+          return { ok: true, decision: { ...target }, seq: ++decisionSeq };
         }
         if (name === "watch.dismiss-decision") {
           const target = decisions.find(d => d.id === input.decisionId);
           if (!target) return { ok: false, error: "决策不存在" };
           target.status = "dismissed";
-          return { ok: true, decision: { ...target } };
+          return { ok: true, decision: { ...target }, seq: ++decisionSeq };
         }
         if (name === "watch.send-bot-reply") {
           if (harness.failNextSendReply) {
@@ -1646,12 +1647,13 @@ test(
 
     // Double-click lock + failure retention + success auto-resolve on decision card 1 & 2
     await page.evaluate(() => {
-      window.__harness.delayAnswerMs = 120;
+      window.__harness.nextAnswerGate = new Promise(resolve => { window.__harness.releaseAnswer = resolve; });
       window.__harness.failNextAnswer = true;
     });
     const optA = page.locator('[data-testid="pw-decision-option-opt-a"]');
     await optA.click();
     await optA.click({ force: true });
+    await page.evaluate(() => window.__harness.releaseAnswer());
     await page.waitForSelector('[data-testid="pw-decision-error"]');
     assert.equal(
       await page.evaluate(() => window.__harness.rpcCalls.filter((c) => c.name === "watch.answer-decision").length),
@@ -4725,7 +4727,7 @@ async function bundleResponsiveQueuePolishApp() {
         window.__harness.rpcCalls.push({ name, input });
         if (name === "watch.get-state") return stateData;
         if (name === "watch.get-project-thread") {
-          return { ok: true, watchBotId: "bot-1", projects: [], decisions, items: [], totalCount: 0, hasMore: false };
+          return { ok: true, snapshotSeq: stateData.latestSeq, watchBotId: "bot-1", projects: [], decisions, items: [], totalCount: 0, hasMore: false };
         }
         return { ok: true };
       },
@@ -4977,8 +4979,16 @@ test(
         .filter({ has: page.getByTestId("pw-event-permission-row") }).first();
       await firstEvent.hover();
       const eventMenu = firstEvent.getByRole("button", { name: "事件更多操作" });
-      await eventMenu.click();
-      await firstEvent.getByRole("button", { name: "回复", exact: true }).click();
+      const toggleEventReply = async () => {
+        await firstEvent.hover();
+        await eventMenu.click();
+        await firstEvent.getByRole("button", { name: "回复", exact: true }).click();
+      };
+      await toggleEventReply();
+      await page.getByTestId("pw-inline-reply-panel-inner").waitFor();
+      await toggleEventReply();
+      await page.getByTestId("pw-inline-reply-panel-inner").waitFor({ state: "detached" });
+      await toggleEventReply();
       await page.waitForSelector('[data-testid="pw-inline-reply-panel"]');
       await page.waitForTimeout(240);
 
@@ -5328,11 +5338,12 @@ async function bundleRealDeviceThreeBugsApp() {
         if (name === "watch.get-project-thread") {
           const override = harness.staleProjectOverride;
           harness.staleProjectOverride = null;
-          if (harness.holdProjectGate) await harness.holdProjectGate.promise;
+          const snapshotSeq = seqCounter;
           const decs = override
             ? override
             : decisions.filter((d) => d.status === "open" || d.status === "resolving");
-          return {
+          const snapshot = {
+            snapshotSeq,
             ok: true,
             watchBotId: "bot-1",
             projects,
@@ -5341,12 +5352,14 @@ async function bundleRealDeviceThreeBugsApp() {
             totalCount: input?.projectKey ? projectItems.length : 0,
             hasMore: false,
           };
+          if (harness.holdProjectGate) await harness.holdProjectGate.promise;
+          return snapshot;
         }
         if (name === "watch.answer-decision") {
           harness.answeredPayloads.push(input);
           const target = decisions.find((d) => d.id === input.decisionId);
           if (target) target.status = "resolved";
-          return { ok: true, decision: target ? { ...target } : undefined };
+          return { ok: true, decision: target ? { ...target } : undefined, seq: ++seqCounter };
         }
         return { ok: true };
       },

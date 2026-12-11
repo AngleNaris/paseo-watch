@@ -595,7 +595,7 @@ export const WatchProjectSummarySchema = z.object({
 export const getProjectThreadRpc = defineRpc({
   name: "watch.get-project-thread",
   input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0), includeSystemCards: z.boolean().optional() }),
-  output: z.object({ ok: z.boolean(), error: z.string().optional(),
+  output: z.object({ ok: z.boolean(), error: z.string().optional(), snapshotSeq: z.number().int().nonnegative(),
     projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
     items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(), hiddenSystemCardCount: z.number().int().nonnegative(),
     hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional(), nextBeforeMessageId: identifier.optional(),
@@ -606,7 +606,8 @@ export const sendBotReplyRpc = defineRpc({
   input: z.strictObject({ replyText: z.string().trim().min(1).max(48000), quoteRef: QuoteRefSchema.optional(), projectKey: projectKey.optional() }),
   output: z.object({ ok: z.boolean(), error: z.string().optional(), messageId: identifier.optional() }),
 });
-const decisionOutput = z.object({ ok: z.boolean(), error: z.string().optional(), decision: WatchDecisionRecordSchema.optional() });
+const decisionOutput = z.object({ ok: z.boolean(), error: z.string().optional(), decision: WatchDecisionRecordSchema.optional(),
+  seq: z.number().int().nonnegative().optional() });
 export const answerDecisionRpc = defineRpc({
   name: "watch.answer-decision",
   input: z.strictObject({ decisionId: identifier, optionId: identifier.optional(), replyText: z.string().trim().min(1).max(1000).optional() })
@@ -649,6 +650,7 @@ export const WatchStreamEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("counts"),
+    subscriptionStart: z.literal(true).optional(),
     countsRevision: z.number().int().nonnegative().optional(),
     seq: z.number().int().nonnegative(),
     counts: WatchCountsSchema,
