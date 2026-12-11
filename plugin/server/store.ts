@@ -8,7 +8,7 @@ import { z } from "zod";
 import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
 import { goalVersion, isIdleGoal, memoryActivity, memoryIsProtected, newerGoalVersion, normalizeMemoryScope } from "./memory-context";
-import { attentionKey, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
+import { attentionKey, isBotDelegatableTurnEvent, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
@@ -1123,7 +1123,7 @@ export class Store {
     const marker = /\[处理事件：[^\r\n]*?\s\|\seventId=([\w-]+)\]/u.exec(prompt);
     const old = marker && this.value.events.find(e => e.id === marker[1]);
     if (!old || old.forwardDelivered) return;
-    const archive = old.category === "completed" && !old.handled && !old.manuallyReopened;
+    const archive = isBotDelegatableTurnEvent(old) && !old.handled && !old.manuallyReopened;
     this.commit((s, seq) => {
       const event = { ...old, seq, forwardDelivered: true,
         ...(archive && { handled: true, handledAt: new Date().toISOString(), handledNote: manualForwardNote }) };
@@ -1570,7 +1570,7 @@ export class Store {
     const delivered = this.value.events.filter(e =>
       !e.handled &&
       !e.manuallyReopened &&
-      e.category === "completed" &&
+      isBotDelegatableTurnEvent(e) &&
       (e.forwardDelivered || this.wasForwarded(this.hostId(e.serverId), e.agentId, attentionKey(e))),
     );
     if (!delivered.length) return;

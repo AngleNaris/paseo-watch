@@ -1293,7 +1293,7 @@ for (const remote of [false, true]) for (const tracked of [false, true]) {
   });
 }
 
-test("permission proposals, questions and failures stream delivery receipts and remain actionable", async t => {
+test("permission proposals, native questions and failures stream delivery receipts and remain actionable while plain-text forwarded questions archive", async t => {
   const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api();
   const frames = [], abort = new AbortController();
   t.after(() => abort.abort());
@@ -1304,19 +1304,49 @@ test("permission proposals, questions and failures stream delivery receipts and 
     category: "permission", summary: "Review", permission: { requestId: "approve", resolved: false } }, 20);
   f.store.proposePermission(eventId, "deny", "check first");
   f.store.trackBotTarget({ agentId: p.id, agentTitle: p.title });
+  const nativeQReq = { id: "native-q-1", kind: "question", title: "Pick option",
+    questions: [{ id: "q1", header: "Choice", question: "Pick one?", options: [{ label: "A" }, { label: "B" }] }] };
   await h.emit("agent.permission.before", { agent: p, request: permission("approve") }, api);
-  await h.emit("agent.turn.after", { agent: agent("q"), turnId: "t", outcome: { kind: "completed" } }, api);
+  await h.emit("agent.permission.before", { agent: agent("native-q"), request: nativeQReq }, api);
+  await h.emit("agent.turn.after", { agent: agent("q-plain"), turnId: "t", outcome: { kind: "completed" } }, api);
   await h.emit("agent.turn.after", { agent: agent("f"), turnId: "t", outcome: { kind: "failed", error: Error("failed") } }, api);
   await tick();
   const persisted = new Store(f.path);
-  assert.deepEqual(persisted.state.events.map(e => e.category).sort(), ["failed", "permission", "question"]);
-  for (const card of persisted.state.events) {
-    assert.equal(card.handled, false); assert.equal(card.forwardDelivered, true);
+  const byAgent = Object.fromEntries(persisted.state.events.map(e => [e.agentId, e]));
+  assert.deepEqual(Object.keys(byAgent).sort(), ["f", "native-q", "perm", "q-plain"]);
+  for (const id of ["perm", "native-q", "f"]) {
+    const card = byAgent[id];
+    assert.equal(card.handled, false, `${id} must stay pending`);
+    assert.equal(card.forwardDelivered, true, `${id} must record delivery`);
     const receipt = frames.find(frame => frame.type === "attention_updated" && frame.event.id === card.id && frame.event.forwardDelivered);
     assert.ok(receipt); assert.equal(WatchStreamEventSchema.parse(receipt).event.forwardDelivered, true);
   }
+  assert.equal(byAgent["q-plain"].category, "question");
+  assert.equal(byAgent["q-plain"].permission, undefined);
+  assert.equal(byAgent["q-plain"].forwardDelivered, true);
+  assert.equal(byAgent["q-plain"].handled, true);
+  assert.equal(byAgent["q-plain"].handledNote, "已自动转交 Bot");
+  assert.deepEqual(persisted.activeAlertRefs().map(r => r.agentId).sort(), ["f", "native-q", "perm"]);
   const request = persisted.state.events.find(e => e.id === eventId).permission;
   assert.equal(request.resolved, false); assert.equal(request.botProposal.decision, "deny");
+});
+
+test("automatic plain-text question stays private while forwarding and falls back to pending if delivery fails", async t => {
+  const f = setup(t, { autoForwardToBot: true }), h = forwardingFixture(t, f), api = f.api();
+  const sending = deferred(), ack = deferred(), frames = [], abort = new AbortController();
+  t.after(() => { ack.resolve(); abort.abort(); });
+  f.store.subscribe(undefined, async ev => { frames.push(ev); }, abort.signal);
+  captureForwards(api, async () => { sending.resolve(); await ack.promise; throw Error("offline"); },
+    () => [{ turnId: "t-q", item: { type: "assistant_message", text: "请确认是否继续？" } }]);
+  const done = h.emit("agent.turn.after", { agent: agent("worker-q"), turnId: "t-q", outcome: { kind: "completed" } }, api);
+  await sending.promise; await tick();
+  assert.equal(f.store.activeAlertRefs().length, 0);
+  assert.equal(f.store.counts().question, 0);
+  assert.ok(!frames.some(ev => ev.event?.agentId === "worker-q"));
+  ack.resolve(); await done; await tick();
+  assert.deepEqual(f.store.activeAlertRefs().map(e => e.agentId), ["worker-q"]);
+  assert.equal(f.store.counts().question, 1);
+  assert.equal(frames.filter(ev => ev.type === "attention" && ev.event.agentId === "worker-q").length, 1);
 });
 
 test("failed completion delivery stays pending while acknowledged callback archives even with auto forwarding disabled", async t => {
@@ -1352,28 +1382,33 @@ test("failed completion delivery stays pending while acknowledged callback archi
   assert.equal(reopened.forwardDelivered, true);
 });
 
-test("tracked blocking events (permission, question, failed) stay pending even after callback delivery with auto forwarding off", async t => {
+test("tracked blocking events (permission, native question, failed) stay pending while plain-text question and completion callbacks archive", async t => {
   const f = setup(t, { autoForwardToBot: false }), h = forwardingFixture(t, f), api = f.api();
   captureForwards(api, () => {}, () => [{ turnId: "t", item: { type: "assistant_message", text: "Need confirmation?" } }]);
-  for (const id of ["perm-t", "q-t", "fail-t", "done-t"]) {
+  for (const id of ["perm-t", "native-q-t", "plain-q-t", "fail-t", "done-t"]) {
     f.store.trackBotTarget({ agentId: id, agentTitle: id });
   }
+  const nativeQ = { id: "q-tracked", kind: "question", title: "Need decision",
+    questions: [{ id: "q1", header: "Pick", question: "Which branch?", options: [{ label: "main" }, { label: "feat" }] }] };
   await h.emit("agent.permission.before", { agent: agent("perm-t"), request: permission("p-tracked") }, api);
-  await h.emit("agent.turn.after", { agent: agent("q-t"), turnId: "t", outcome: { kind: "completed" } }, api);
+  await h.emit("agent.permission.before", { agent: agent("native-q-t"), request: nativeQ }, api);
+  await h.emit("agent.turn.after", { agent: agent("plain-q-t"), turnId: "t", outcome: { kind: "completed" } }, api);
   await h.emit("agent.turn.after", { agent: agent("fail-t"), turnId: "t", outcome: { kind: "failed", error: Error("boom") } }, api);
   captureForwards(api, () => {}, () => [{ turnId: "t2", item: { type: "assistant_message", text: "All checks passed." } }]);
   await h.emit("agent.turn.after", { agent: agent("done-t"), turnId: "t2", outcome: { kind: "completed" } }, api);
   await tick();
   const persisted = new Store(f.path);
   const byAgent = Object.fromEntries(persisted.state.events.map(e => [e.agentId, e]));
-  assert.equal(byAgent["done-t"].handled, true);
-  assert.equal(byAgent["done-t"].forwardDelivered, true);
-  assert.equal(byAgent["done-t"].handledNote, "已转交 Bot 回传");
-  for (const id of ["perm-t", "q-t", "fail-t"]) {
+  for (const id of ["done-t", "plain-q-t"]) {
+    assert.equal(byAgent[id].handled, true, `${id} should archive after Bot callback`);
+    assert.equal(byAgent[id].forwardDelivered, true);
+    assert.equal(byAgent[id].handledNote, "已转交 Bot 回传");
+  }
+  for (const id of ["perm-t", "native-q-t", "fail-t"]) {
     assert.equal(byAgent[id].handled, false, `${id} must remain pending`);
     assert.equal(byAgent[id].forwardDelivered, true, `${id} should record delivery`);
   }
-  assert.deepEqual(persisted.activeAlertRefs().map(r => r.agentId).sort(), ["fail-t", "perm-t", "q-t"]);
+  assert.deepEqual(persisted.activeAlertRefs().map(r => r.agentId).sort(), ["fail-t", "native-q-t", "perm-t"]);
 });
 
 test("settings load archives historical delivered completions regardless of autoForwardToBot without resending", async t => {
@@ -1393,7 +1428,12 @@ test("settings load archives historical delivered completions regardless of auto
   const indexed = add("offline", "remote");
   store.rememberForward("offline", "agent", "turn:remote:completed");
   const otherHost = add(null, "remote");
-  const question = add(null, "q", { category: "question", forwardDelivered: true });
+  const plainQuestion = add(null, "q-plain", { category: "question", forwardDelivered: true });
+  const nativeQuestion = add(null, "q-native", {
+    category: "question",
+    forwardDelivered: true,
+    permission: { requestId: "req-q-native", resolved: false, questions: [{ id: "q1", header: "H", question: "Q?", options: [{ label: "A" }] }] },
+  });
   const manual = add(null, "manual", { forwardDelivered: true }); store.mark(manual, true, "手动归档");
   const settings = { ...f.settings, autoForwardToBot: false, completedAutoArchiveMinutes: 0 };
   const start = () => contribute({ addHook() {}, handle() {}, registerSettings: () => ({
@@ -1408,7 +1448,9 @@ test("settings load archives historical delivered completions regardless of auto
   assert.equal(state.events.find(e => e.id === indexed).handled, true);
   assert.equal(state.events.find(e => e.id === indexed).forwardDelivered, true);
   assert.equal(state.events.find(e => e.id === indexed).handledNote, "已自动转交 Bot");
-  for (const id of [otherHost, question]) assert.equal(state.events.find(e => e.id === id).handled, false);
+  assert.equal(state.events.find(e => e.id === plainQuestion).handled, true);
+  assert.equal(state.events.find(e => e.id === plainQuestion).handledNote, "已自动转交 Bot");
+  for (const id of [otherHost, nativeQuestion]) assert.equal(state.events.find(e => e.id === id).handled, false);
   assert.equal(state.events.find(e => e.id === manual).handledNote, "手动归档");
   dispose();
   const migrated = new Store(path);
@@ -3988,9 +4030,16 @@ test("native duty Bot records only sent handoffs and preserves blockers and manu
   api.agents.ref = id => ({ ...base(id), timeline: { refetch: async () => ({ entries }) } });
   f.monitor.register(f.server, () => Promise.resolve());
   const observe = () => f.emit("agent.turn.before", { agent: bot, turnId: "t" }, api);
-  for (const category of ["completed", "permission", "question", "failed"]) {
-    const id = f.store.add({ category, agentId: "project", agentTitle: "Project", provider: "codex",
-      workspaceId: "ws", workspaceName: null, summary: category }, 20);
+  const cases = [
+    { category: "completed", shouldArchive: true },
+    { category: "question", shouldArchive: true },
+    { category: "question", shouldArchive: false, permission: { requestId: "req-q", resolved: false, questions: [{ id: "q1", header: "H", question: "Q?", options: [{ label: "A" }] }] } },
+    { category: "permission", shouldArchive: false, permission: { requestId: "req-p", resolved: false } },
+    { category: "failed", shouldArchive: false },
+  ];
+  for (const item of cases) {
+    const id = f.store.add({ category: item.category, permission: item.permission, agentId: "project", agentTitle: "Project", provider: "codex",
+      workspaceId: "ws", workspaceName: null, summary: item.category }, 20);
     const card = () => f.store.state.events.find(e => e.id === id);
     const draft = `请看这个 [处理事件：Project | agentId=project | eventId=${id}]\n请处理`;
     entries.push({ item: { type: "assistant_message", text: draft } }, { item: { type: "user_message", sourceAgentId: "bot", text: draft } });
@@ -4000,8 +4049,8 @@ test("native duty Bot records only sent handoffs and preserves blockers and manu
     entries.push({ item: { type: "user_message", text: draft } });
     await observe();
     assert.equal(card().forwardDelivered, true);
-    assert.equal(card().handled, category === "completed");
-    if (category === "completed") {
+    assert.equal(card().handled, item.shouldArchive);
+    if (item.shouldArchive) {
       f.store.mark(id, false, "");
       await observe();
       f.store.archiveForwardedCompletions();

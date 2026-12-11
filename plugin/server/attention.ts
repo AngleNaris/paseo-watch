@@ -9,6 +9,11 @@ export const manualForwardNote = "已手动转交 Bot";
 export function isForwardedCompletionNote(note: string | null | undefined): boolean {
   return note === manualForwardNote || note === forwardedCompletionNote || note === forwardedCallbackCompletionNote;
 }
+// Non-blocking completed turns and plain-text "question" turns (without a native Paseo permission/question request)
+// can be delegated to the Duty Bot and kept out of the human pending queue once delivered.
+export function isBotDelegatableTurnEvent(e: Pick<WatchEventItem, "category" | "permission">): boolean {
+  return e.category === "completed" || (e.category === "question" && !e.permission);
+}
 
 type EventInput = Omit<WatchEventItem, "id" | "createdAt" | "seq" | "handled">;
 export interface ForwardPayload {
@@ -82,14 +87,14 @@ export async function recordAttention(store: Store, settings: WatchSettings, for
   if (previous && input.category === "question" && input.permission) store.updateQuestion(previous.id, input);
   // Event retention and the bounded delivery index may both have been pruned.
   if (!previous && store.observation(sid, input.agentId)?.lastHandledEventKey === key) return;
-  if (!previous && input.category === "completed" && store.wasForwarded(sid, input.agentId, key)) return;
+  if (!previous && isBotDelegatableTurnEvent(input) && store.wasForwarded(sid, input.agentId, key)) return;
   let eventId = previous?.id;
   let deferred = false;
   if (!eventId) {
     if (!input.permission && input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);
     if (notificationEnabled(settings, input.category) || (dispatchId && input.permission)) {
-      // Only a normal completion can be delegated away from the human queue.
-      deferred = input.category === "completed" && !!forward && !!forwardRoute(store, settings, input, true, dispatchId, subagent);
+      // Non-blocking completions and plain-text questions (no native permission/question request) can be delegated away from the human queue.
+      deferred = isBotDelegatableTurnEvent(input) && !!forward && !!forwardRoute(store, settings, input, true, dispatchId, subagent);
       eventId = store.add(input, settings.maxEvents, dispatchId, deferred);
     }
   }

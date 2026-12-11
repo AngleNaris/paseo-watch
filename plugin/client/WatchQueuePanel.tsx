@@ -2204,7 +2204,7 @@ export function WatchQueuePanel({
                       </View>
                     ) : null}
 
-                    <View style={styles.inlineFooter}>
+                    <View testID="pw-inline-reply-footer" style={styles.inlineFooter}>
                       <View testID="pw-inline-reply-behaviors" style={styles.inlineBehaviors}>
                         {Platform.OS === "web" ? (
                           <IconTooltipButton
@@ -2220,23 +2220,40 @@ export function WatchQueuePanel({
                             }}
                           />
                         ) : null}
-                        {(["steer", "interrupt"] as const).map((b) => {
-                          const active = inlineBehavior === b;
+                        {(() => {
+                          const isInterrupt = inlineBehavior === "interrupt";
                           return (
                             <Pressable
-                              key={b}
-                              accessibilityRole="button"
-                              onPress={() => setInlineBehavior(b)}
-                              style={[
-                                styles.behaviorChip,
+                              testID="pw-inline-reply-mode-toggle"
+                              accessibilityRole="switch"
+                              accessibilityState={{ checked: isInterrupt }}
+                              aria-checked={isInterrupt}
+                              accessibilityLabel={
+                                isInterrupt
+                                  ? "发送模式：打断当前回合，点击切换为排队"
+                                  : "发送模式：排队补充消息，点击切换为打断"
+                              }
+                              onPress={() =>
+                                setInlineBehavior((prev) => (prev === "interrupt" ? "steer" : "interrupt"))
+                              }
+                              style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
+                                styles.modeToggleBtn,
                                 NO_OUTLINE_WEB,
+                                WEB_CURSOR_POINTER,
                                 {
-                                  backgroundColor: active
-                                    ? theme.colors.surface2
-                                    : theme.colors.surface0,
-                                  borderColor: active
-                                    ? theme.colors.accent
-                                    : theme.colors.border,
+                                  backgroundColor:
+                                    hovered || focused
+                                      ? theme.colors.surface2
+                                      : isInterrupt
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface0,
+                                  borderColor:
+                                    focused || isInterrupt
+                                      ? theme.colors.accent
+                                      : hovered
+                                        ? theme.colors.foregroundMuted
+                                        : theme.colors.border,
+                                  opacity: pressed ? 0.8 : 1,
                                 },
                               ]}
                             >
@@ -2244,19 +2261,61 @@ export function WatchQueuePanel({
                                 style={[
                                   styles.behaviorText,
                                   {
-                                    color: active
+                                    color: !isInterrupt
                                       ? theme.colors.foreground
                                       : theme.colors.foregroundMuted,
-                                    fontWeight: active ? "600" : "500",
+                                    fontWeight: !isInterrupt ? "600" : "500",
                                   },
                                 ]}
                                 numberOfLines={1}
                               >
-                                {b === "steer" ? "补充消息" : "打断"}
+                                排队
+                              </Text>
+                              <View
+                                style={[
+                                  styles.modeToggleTrack,
+                                  {
+                                    backgroundColor: isInterrupt
+                                      ? theme.colors.accent
+                                      : theme.colors.surface1,
+                                    borderColor: isInterrupt
+                                      ? theme.colors.accent
+                                      : theme.colors.border,
+                                  },
+                                ]}
+                              >
+                                <View
+                                  testID="pw-inline-reply-mode-thumb"
+                                  style={[
+                                    styles.modeToggleThumb,
+                                    {
+                                      backgroundColor: isInterrupt
+                                        ? theme.colors.accentForeground
+                                        : theme.colors.foregroundMuted,
+                                    },
+                                    Platform.OS === "web"
+                                      ? ({ transform: isInterrupt ? "translateX(10px)" : "translateX(0px)" } as unknown as ViewStyle)
+                                      : { transform: [{ translateX: isInterrupt ? 10 : 0 }] },
+                                  ]}
+                                />
+                              </View>
+                              <Text
+                                style={[
+                                  styles.behaviorText,
+                                  {
+                                    color: isInterrupt
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                    fontWeight: isInterrupt ? "600" : "500",
+                                  },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                打断
                               </Text>
                             </Pressable>
                           );
-                        })}
+                        })()}
                       </View>
 
                       <View testID="pw-inline-reply-actions" style={styles.inlineBtns}>
@@ -2271,12 +2330,18 @@ export function WatchQueuePanel({
                             closeInlineReplySmooth(event.id);
                             setInlineAttachments([]);
                           }}
-                          style={[
+                          style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
                             styles.inlineBtn,
                             NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
-                              backgroundColor: theme.colors.surface0,
-                              borderColor: theme.colors.border,
+                              backgroundColor: hovered || focused ? theme.colors.surface2 : theme.colors.surface0,
+                              borderColor: focused
+                                ? theme.colors.accent
+                                : hovered
+                                  ? theme.colors.foregroundMuted
+                                  : theme.colors.border,
+                              opacity: pressed ? 0.8 : 1,
                             },
                           ]}
                         >
@@ -2293,9 +2358,11 @@ export function WatchQueuePanel({
                           onPress={() => {
                             void handleInlineReplySubmit(event);
                           }}
-                          style={[
+                          style={({ pressed }: { pressed: boolean }) => [
                             styles.inlineBtn,
+                            styles.inlineSendBtn,
                             NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
                               backgroundColor:
                                 inlineDraft.trim() || inlineAttachments.length > 0
@@ -2309,7 +2376,9 @@ export function WatchQueuePanel({
                                 (!inlineDraft.trim() && inlineAttachments.length === 0) ||
                                 replyMutation.isPending
                                   ? 0.55
-                                  : 1,
+                                  : pressed
+                                    ? 0.84
+                                    : 1,
                             },
                           ]}
                         >
@@ -2832,48 +2901,61 @@ const styles = StyleSheet.create({
     padding: 2,
   },
   inlineFooter: {
-    flexDirection: "column",
-    gap: 7,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
     width: "100%",
     minWidth: 0,
   },
   inlineBehaviors: {
     flexDirection: "row",
     alignItems: "center",
-    width: "100%",
-    minWidth: 0,
+    flexShrink: 0,
     gap: 6,
   },
-  behaviorChip: {
-    flex: 1,
-    flexBasis: 0,
-    minWidth: 0,
+  modeToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
     height: 28,
     borderWidth: 1,
     paddingHorizontal: 8,
-    alignItems: "center",
+    gap: 6,
+  },
+  modeToggleTrack: {
+    width: 24,
+    height: 12,
+    borderWidth: 1,
+    padding: 1,
     justifyContent: "center",
+  },
+  modeToggleThumb: {
+    width: 10,
+    height: 8,
   },
   behaviorText: {
     fontSize: 11.5,
   },
   inlineBtns: {
-    width: "100%",
-    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "flex-end",
+    marginLeft: "auto",
+    flexShrink: 0,
     gap: 6,
   },
   inlineBtn: {
-    flex: 1,
-    flexBasis: 0,
-    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 5,
     borderWidth: 1,
-    height: 30,
+    height: 28,
+    paddingHorizontal: 10,
+  },
+  inlineSendBtn: {
     paddingHorizontal: 12,
   },
   inlineBtnText: {

@@ -425,32 +425,26 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
       };
     });
     const toggle = document.getElementById("macos-floating-explorer-toggle");
-    const toggleRect = toggle.getBoundingClientRect();
+    const toggleDisplay = getComputedStyle(toggle).display;
     const bar = document.getElementById("paseo-watch-web-top-tabs");
+    const menuBtn = bar.querySelector("button:first-child");
+    const menuHidden = Boolean(menuBtn && getComputedStyle(menuBtn).display === "none");
     const actions = document.querySelector('[data-testid="paseo-watch-dock-actions"]');
     const buttons = [...actions.querySelectorAll("button")];
     const topIconButtons = [
-      bar.querySelector("button:first-child"),
       bar.querySelector('[data-testid="paseo-watch-dock-toggle"]'),
       bar.querySelector('[data-testid="paseo-watch-split-settings"]'),
     ].filter(Boolean);
     const iconMetrics = measureIconButtons([...topIconButtons, ...buttons]);
     const refreshBtn = actions.querySelector('[aria-label="刷新待关注队列"]');
-    const refreshRect = refreshBtn.getBoundingClientRect();
-    const overlapsAny = buttons.some(btn => {
-      const r = btn.getBoundingClientRect();
-      return r.right > toggleRect.left && r.left < toggleRect.right && r.bottom > toggleRect.top && r.top < toggleRect.bottom;
-    });
-    const minGap = Math.min(...buttons.map(btn => toggleRect.left - btn.getBoundingClientRect().right));
     refreshBtn.focus();
     const refreshStyle = getComputedStyle(refreshBtn);
     return {
       split: watchApi.isWebSplitMode(),
       dockButtonCount: buttons.length,
       iconMetrics,
-      overlapsAny,
-      minGap: Math.round(minGap),
-      refreshGap: Math.round(toggleRect.left - refreshRect.right),
+      toggleDisplay,
+      menuHidden,
       barMarginRight: bar.style.marginRight,
       dockPadRight: getComputedStyle(document.documentElement).getPropertyValue("--pw-dock-padding-right").trim(),
       refreshOutline: refreshStyle.outlineStyle,
@@ -460,6 +454,8 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
   });
   assert.equal(macSplit.split, true, JSON.stringify(macSplit));
   assert.equal(macSplit.dockButtonCount, 2, `expected the overflow and refresh dock controls: ${JSON.stringify(macSplit)}`);
+  assert.equal(macSplit.toggleDisplay, "none", `duplicate macOS floating toggle must hide in wide mode: ${JSON.stringify(macSplit)}`);
+  assert.equal(macSplit.menuHidden, true, `redundant hamburger must hide when desktop sidebar is expanded: ${JSON.stringify(macSplit)}`);
   for (const m of macSplit.iconMetrics) {
     assert.equal(m.hasSvg, true, `icon button missing SVG: ${JSON.stringify(m)}`);
     assert.ok(Math.abs(m.dx) <= 0.5, `icon horizontal drift > 0.5px: ${JSON.stringify(m)}`);
@@ -468,35 +464,31 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
     assert.equal(m.outline, "none", `unexpected button outline: ${JSON.stringify(m)}`);
     assert.equal(m.shadow, "none", `unexpected button box-shadow: ${JSON.stringify(m)}`);
   }
-  assert.equal(macSplit.overlapsAny, false, JSON.stringify(macSplit));
-  assert.ok(macSplit.minGap >= 8 && macSplit.refreshGap >= 8, `macOS split dock actions overlapped PanelRight: ${JSON.stringify(macSplit)}`);
+  assert.equal(macSplit.dockPadRight, "12px", JSON.stringify(macSplit));
   assert.equal(macSplit.barMarginRight, "0px", JSON.stringify(macSplit));
   assert.equal(macSplit.refreshOutline, "none", JSON.stringify(macSplit));
   assert.equal(macSplit.refreshShadow, "none", JSON.stringify(macSplit));
   assert.equal(macSplit.overflow, false, JSON.stringify(macSplit));
 
-  // 2. macOS non-fullscreen right dock collapsed: #paseo-watch-web-top-tabs rightmost button must stay strictly clear of floating PanelRight toggle.
+  // 2. macOS non-fullscreen right dock collapsed: host floating toggle stays hidden while self-drawn dock toggle stays visible to restore split.
   await page.locator('[data-testid="paseo-watch-dock-toggle"]').click();
   await settle();
   const macCollapsed = await page.evaluate(() => {
     const toggle = document.getElementById("macos-floating-explorer-toggle");
-    const toggleRect = toggle.getBoundingClientRect();
     const bar = document.getElementById("paseo-watch-web-top-tabs");
+    const dockToggle = bar.querySelector('[data-testid="paseo-watch-dock-toggle"]');
     const visibleButtons = [...bar.querySelectorAll("button")].filter(b => {
       const r = b.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && getComputedStyle(b).display !== "none";
     });
     const rightmostBtn = visibleButtons.reduce((a, b) => a.getBoundingClientRect().right >= b.getBoundingClientRect().right ? a : b);
-    const rightRect = rightmostBtn.getBoundingClientRect();
-    const overlaps = rightRect.right > toggleRect.left && rightRect.left < toggleRect.right && rightRect.bottom > toggleRect.top && rightRect.top < toggleRect.bottom;
     rightmostBtn.focus();
     const style = getComputedStyle(rightmostBtn);
     return {
       split: watchApi.isWebSplitMode(),
       collapsed: watchApi.isWebDockCollapsed(),
-      overlaps,
-      gap: Math.round(toggleRect.left - rightRect.right),
-      barGap: Math.round(toggleRect.left - bar.getBoundingClientRect().right),
+      toggleDisplay: getComputedStyle(toggle).display,
+      dockToggleVisible: Boolean(dockToggle && getComputedStyle(dockToggle).display !== "none"),
       outline: style.outlineStyle,
       shadow: style.boxShadow,
       overflow: document.documentElement.scrollWidth > innerWidth,
@@ -504,8 +496,8 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
   });
   assert.equal(macCollapsed.split, false, JSON.stringify(macCollapsed));
   assert.equal(macCollapsed.collapsed, true, JSON.stringify(macCollapsed));
-  assert.equal(macCollapsed.overlaps, false, JSON.stringify(macCollapsed));
-  assert.ok(macCollapsed.gap >= 8 && macCollapsed.barGap >= 8, `macOS collapsed top tabs overlapped PanelRight: ${JSON.stringify(macCollapsed)}`);
+  assert.equal(macCollapsed.toggleDisplay, "none", JSON.stringify(macCollapsed));
+  assert.equal(macCollapsed.dockToggleVisible, true, JSON.stringify(macCollapsed));
   assert.equal(macCollapsed.outline, "none", JSON.stringify(macCollapsed));
   assert.equal(macCollapsed.shadow, "none", JSON.stringify(macCollapsed));
   assert.equal(macCollapsed.overflow, false, JSON.stringify(macCollapsed));

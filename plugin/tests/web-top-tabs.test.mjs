@@ -53,16 +53,32 @@ async function exerciseTabs(api) {
     '<button data-testid="sidebar-workspace-row-local:bot"></button>' +
     '<button data-testid="sidebar-workspace-row-other:bot"></button>' +
     // Real Paseo 0.19+ ProjectBlock with leading initial "P" + shortcut badge "1" (textContent === "Ppaseo-watch-bot1")
+    // Collapsed empty shell (Mac Workspaces list) and expanded bot-only group must BOTH hide.
     '<div role="group" aria-label="paseo-watch-bot" data-testid="real-bot-group">' +
       '<div><div role="button" data-testid="sidebar-project-row-proj_bot">' +
         '<div><div data-testid="project-icon-only"><div><div>P</div></div></div><div><span>paseo-watch-bot</span></div></div>' +
         '<div><span>1</span></div>' +
       '</div></div>' +
       '<div data-testid="sidebar-workspace-list-proj_bot">' +
-        '<div role="button" data-testid="sidebar-workspace-row-local:wks_bot"><span data-testid="sidebar-workspace-title-local:wks_bot">观星台</span></div>' +
-        '<div role="button" data-testid="sidebar-workspace-row-bf-20251105:wks_remote_bot"><span data-testid="sidebar-workspace-title-bf-20251105:wks_remote_bot">观星台</span></div>' +
+        '<div role="button" data-testid="sidebar-workspace-row-local:bot"><span data-testid="sidebar-workspace-title-local:bot">观星台</span></div>' +
       '</div>' +
       '<div data-testid="sidebar-project-show-more-proj_bot">Show more</div>' +
+    '</div>' +
+    // Collapsed Mac Workspaces project header (no child workspace rows in DOM yet)
+    '<div role="group" aria-label="paseo-watch-bot" data-testid="collapsed-bot-group">' +
+      '<div><div role="button" data-testid="sidebar-project-row-proj_bot_collapsed">' +
+        '<div><div data-testid="project-icon-only"><div><div>P</div></div></div><div><span>paseo-watch-bot</span></div></div>' +
+      '</div></div>' +
+    '</div>' +
+    // Guardrail: a mixed group containing ANY ordinary (non-bot) workspace row MUST NEVER hide the group or ordinary row!
+    '<div role="group" aria-label="paseo-watch-bot" data-testid="mixed-guard-group">' +
+      '<div><div role="button" data-testid="sidebar-project-row-proj_mixed">' +
+        '<div><div><span>P</span></div><span>paseo-watch-bot</span></div>' +
+      '</div></div>' +
+      '<div data-testid="sidebar-workspace-list-proj_mixed">' +
+        '<div role="button" data-testid="sidebar-workspace-row-local:bot"><span>观星台</span></div>' +
+        '<div role="button" data-testid="sidebar-workspace-row-local:ordinary_user_ws"><span>用户项目</span></div>' +
+      '</div>' +
     '</div>' +
     // Adjacent normal projects (including prefix-similar "paseo-watch" and "Starcode") must stay visible
     '<div role="group" aria-label="paseo-watch" data-testid="real-pw-group">' +
@@ -84,15 +100,20 @@ async function exerciseTabs(api) {
     // Status-grouped standalone workspace rows (remote bot row with project metadata vs normal row)
     '<div role="button" data-testid="sidebar-workspace-row-remote:wks_status_bot"><span>观星台</span><div><span>paseo-watch-bot</span></div></div>' +
     '<div role="button" data-testid="sidebar-workspace-row-remote:wks_status_pw"><span>Paseo Watch</span><div><span>paseo-watch</span></div></div>' +
-    // FanFrame Status-By-Project sidebar: plain outer wrapper (no role="group", no sidebar-workspace-list-*),
-    // project row with leading "P" + "paseo-watch-bot" + "· bf-20251105", and JSON-array workspace keys without project text inside rows
+    // FanFrame Status-By-Project / "近 1 小时活跃" sidebar: plain outer wrapper (no role="group", no sidebar-workspace-list-*),
+    // project row with leading "P" + "paseo-watch-bot" + "· THEBLUETREE" (both split spans and single combined span)
     '<div data-testid="ff-status-bucket">' +
       '<div data-testid="ff-bot-block">' +
-        '<div data-testid="sidebar-project-row-done::paseo-watch-bot">' +
-          '<div role="button"><div><div><span>P</span></div></div><span>paseo-watch-bot</span><span>· bf-20251105</span></div>' +
+        '<div data-testid="sidebar-project-row-recent::paseo-watch-bot">' +
+          '<div role="button"><div><div><span>P</span></div></div><span>paseo-watch-bot</span><span>· THEBLUETREE</span></div>' +
         '</div>' +
         '<div>' +
-          '<div data-testid=\'sidebar-workspace-row-["bf-20251105","wks_remote_bot"]\'><span>观星台</span></div>' +
+          '<div data-testid=\'sidebar-workspace-row-["local","bot"]\'><span>观星台</span></div>' +
+        '</div>' +
+      '</div>' +
+      '<div data-testid="ff-remote-bot-empty-block">' +
+        '<div data-testid="sidebar-project-row-recent-remote-1">' +
+          '<div role="button"><div><div><span>P</span></div></div><span>paseo-watch-bot · THEBLUETREE</span></div>' +
         '</div>' +
       '</div>' +
       '<div data-testid="ff-pw-block">' +
@@ -116,6 +137,10 @@ async function exerciseTabs(api) {
   const realBotProjectRow = sidebar.querySelector('[data-testid="sidebar-project-row-proj_bot"]');
   const realBotWsList = sidebar.querySelector('[data-testid="sidebar-workspace-list-proj_bot"]');
   const realBotShowMore = sidebar.querySelector('[data-testid="sidebar-project-show-more-proj_bot"]');
+  const collapsedBotGroup = sidebar.querySelector('[data-testid="collapsed-bot-group"]');
+  const mixedGuardGroup = sidebar.querySelector('[data-testid="mixed-guard-group"]');
+  const mixedOrdinaryRow = sidebar.querySelector('[data-testid="sidebar-workspace-row-local:ordinary_user_ws"]');
+  const mixedBotRow = mixedGuardGroup.querySelector('[data-testid="sidebar-workspace-row-local:bot"]');
   const realPwGroup = sidebar.querySelector('[data-testid="real-pw-group"]');
   const realPwRow = sidebar.querySelector('[data-testid="sidebar-workspace-row-local:wks_pw"]');
   const realScGroup = sidebar.querySelector('[data-testid="real-sc-group"]');
@@ -123,34 +148,42 @@ async function exerciseTabs(api) {
   const statusRemotePw = sidebar.querySelector('[data-testid="sidebar-workspace-row-remote:wks_status_pw"]');
   const ffStatusBucket = sidebar.querySelector('[data-testid="ff-status-bucket"]');
   const ffBotBlock = sidebar.querySelector('[data-testid="ff-bot-block"]');
-  const ffBotProjectRow = sidebar.querySelector('[data-testid="sidebar-project-row-done::paseo-watch-bot"]');
+  const ffBotProjectRow = sidebar.querySelector('[data-testid="sidebar-project-row-recent::paseo-watch-bot"]');
+  const ffRemoteBotEmpty = sidebar.querySelector('[data-testid="ff-remote-bot-empty-block"]');
   const ffPwBlock = sidebar.querySelector('[data-testid="ff-pw-block"]');
   const ffPwRow = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","wks_pw"]\']');
   const ffPinnedBot = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","bot"]\']');
   const ffPinnedOrdinary = sidebar.querySelector('[data-testid=\'sidebar-workspace-row-["local","ordinary"]\']');
   const hidden = el => getComputedStyle(el).display === "none";
-  check(!hidden(project) && !hidden(list) && hidden(botRow) && !hidden(peerRow), "only the verified host/workspace pair should hide");
+  check(hidden(project) && hidden(list) && hidden(botRow) && !hidden(peerRow), "bot project header/list and verified bot row must hide while peer row stays visible");
   check(
-    !hidden(realBotGroup) && !hidden(realBotProjectRow) && !hidden(realBotWsList) && !hidden(realBotShowMore),
-    "a matching project label is not ownership",
+    hidden(realBotGroup) && hidden(realBotProjectRow) && hidden(realBotWsList) && hidden(realBotShowMore) && hidden(collapsedBotGroup),
+    "bot-only and collapsed Paseo project blocks must hide cleanly",
+  );
+  check(
+    !hidden(mixedGuardGroup) && !hidden(mixedOrdinaryRow) && hidden(mixedBotRow),
+    "guardrail failed: a mixed container holding an ordinary workspace must stay visible while hiding only the bot row",
   );
   check(
     !hidden(realPwGroup) && !hidden(realPwRow) && !hidden(realScGroup) &&
-    !hidden(statusRemoteBot) && !hidden(statusRemotePw),
-    "unknown identities must stay visible even if their titles match",
+    hidden(statusRemoteBot) && !hidden(statusRemotePw),
+    "adjacent ordinary projects must stay visible while status-grouped bot rows hide",
   );
   check(
-    !hidden(ffBotBlock) && !hidden(ffBotProjectRow) && hidden(ffPinnedBot) &&
+    hidden(ffBotBlock) && hidden(ffBotProjectRow) && hidden(ffRemoteBotEmpty) && hidden(ffPinnedBot) &&
     !hidden(ffStatusBucket) && !hidden(ffPwBlock) && !hidden(ffPwRow) && !hidden(ffPinnedOrdinary),
-    "FanFrame should hide the verified JSON-keyed row without touching project or drag wrappers",
+    "FanFrame recent-active bot project blocks (including cross-host empty shell) must hide without affecting sibling projects",
   );
   // Recycled DOM nodes must automatically unhide when host rebinds them to normal projects/workspaces
   botRow.dataset.testid = "sidebar-workspace-row-local:ordinary";
   project.textContent = "ordinary";
   realBotGroup.setAttribute("aria-label", "KasidiaSkills");
   realBotProjectRow.querySelector("span").textContent = "KasidiaSkills";
+  realBotWsList.querySelector('[data-testid="sidebar-workspace-row-local:bot"]').dataset.testid = "sidebar-workspace-row-local:kasidia_ws";
   statusRemoteBot.querySelector(":scope > div > span").textContent = "KasidiaSkills";
+  ffBotProjectRow.dataset.testid = "sidebar-project-row-recent::KasidiaSkills";
   ffBotProjectRow.querySelectorAll("span")[1].textContent = "KasidiaSkills";
+  ffBotBlock.querySelector('[data-testid^="sidebar-workspace-row-"]').dataset.testid = 'sidebar-workspace-row-["local","kasidia_ff"]';
   ffPinnedBot.dataset.testid = 'sidebar-workspace-row-["local","ordinary2"]';
   await Promise.resolve();
   await frame();
@@ -951,6 +984,114 @@ test("non-maximized and maximized Windows desktop windows keep dock actions clea
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
     `--user-data-dir=${profile}`, "--window-size=1920,800", "--dump-dom", url,
+  ], { timeout: 15000, windowsHide: true, maxBuffer: 2 ** 20 });
+  const { stdout } = await browser;
+  assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
+});
+
+test("macOS native layout fills inner explorer sidebar, hides duplicate explorer toggle, hides native agent tab strip and hides redundant hamburger when desktop sidebar is expanded", {
+  skip: !chrome && "Set CHROME_BIN to a Chromium executable",
+}, async t => {
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  async function exerciseMacLayout(api) {
+    const check = (ok, msg) => { if (!ok) throw new Error(msg); };
+    let frames = [];
+    window.requestAnimationFrame = fn => frames.push(fn);
+    const frame = async () => {
+      const pending = frames; frames = [];
+      pending.forEach(fn => fn());
+      await Promise.resolve();
+    };
+    document.querySelector("main").innerHTML =
+      '<div class="shell" style="display:flex;width:1440px;height:860px">' +
+        '<aside data-testid="desktop-sidebar" style="flex:0 0 260px;height:860px;background:#181c20">Sidebar</aside>' +
+        '<div style="flex:1 1 0%;min-width:0;display:flex;height:860px">' +
+          '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column;height:860px">' +
+            '<header data-testid="composer-dock-header" style="display:flex;flex-direction:column">' +
+              '<div class="row" style="display:flex;flex-direction:row;align-items:center;height:36px;padding:0 12px">' +
+                '<span data-testid="workspace-header-title">观星台</span>' +
+              '</div>' +
+              '<div class="native-header-tab-strip" style="display:flex;flex-direction:row;align-items:center;height:32px">' +
+                '<button role="tab">观星 Bot</button><button role="tab">MacBook Pro</button><button aria-label="New agent">+</button>' +
+              '</div>' +
+            '</header>' +
+            '<div class="native-standalone-tab-strip" role="tablist" style="display:flex;flex-direction:row;align-items:center;height:34px">' +
+              '<button role="tab">观星 Bot</button><button role="tab">子对话</button><button>+</button>' +
+            '</div>' +
+            '<div data-testid="agent-chat-scroll" style="flex:1;min-height:200px"><div data-message-id="m1">聊天内容</div></div>' +
+            '<div data-testid="message-input-root" style="height:80px"><textarea>draft</textarea></div>' +
+          '</div>' +
+          '<aside id="file-explorer-gesture-host-mac" style="flex-shrink:0;height:860px;background:#121518">' +
+            '<div class="mac-fixed-inner" style="width:320px;height:860px;display:flex">' +
+              '<div data-testid="workspace-explorer-sidebar" style="width:320px;height:860px;display:flex;flex-direction:column">' +
+                '<div data-testid="paseo-watch-queue-dock" style="flex:1;display:flex;flex-direction:column">' +
+                  '<div data-testid="paseo-watch-dock-header" style="height:36px;display:flex;align-items:center;justify-content:space-between"><span>待关注</span></div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</aside>' +
+        '</div>' +
+      '</div>' +
+      '<button type="button" data-testid="workspace-explorer-toggle" aria-expanded="true" style="position:fixed;top:5px;right:10px;width:26px;height:26px">◨</button>';
+
+    const tabs = api.mountWebTopTabs({ serverId: "local", hostLabel: "MacBook Pro", supportsSplit: true, onSelectBot() {}, onSelectQueue() {} });
+    tabs.update({ botWorkspaceId: "bot", unreadCount: 1 });
+    await frame();
+    await frame();
+
+    const hostEl = document.querySelector("#file-explorer-gesture-host-mac");
+    const sidebarEl = document.querySelector('[data-testid="workspace-explorer-sidebar"]');
+    const dockHeader = document.querySelector('[data-testid="paseo-watch-dock-header"]');
+    const macToggle = document.querySelector('[data-testid="workspace-explorer-toggle"]');
+    const headerTabStrip = document.querySelector(".native-header-tab-strip");
+    const standaloneTabStrip = document.querySelector(".native-standalone-tab-strip");
+    const chatScroll = document.querySelector('[data-testid="agent-chat-scroll"]');
+    const composerRoot = document.querySelector('[data-testid="message-input-root"]');
+    const bar = document.getElementById("paseo-watch-web-top-tabs");
+    const menuBtn = bar.querySelector("button");
+
+    const hostRect = hostEl.getBoundingClientRect();
+    const innerRect = sidebarEl.getBoundingClientRect();
+    const dockHeaderRect = dockHeader.getBoundingClientRect();
+    check(Math.abs(hostRect.width - innerRect.width) <= 1.5, `inner sidebar left black gap: host=${hostRect.width}, inner=${innerRect.width}`);
+    check(Math.abs(hostRect.right - dockHeaderRect.right) <= 1.5, `dock header did not reach right edge: hostRight=${hostRect.right}, dockRight=${dockHeaderRect.right}`);
+    check(getComputedStyle(macToggle).display === "none", "duplicate macOS workspace-explorer-toggle must hide in wide mode");
+    check(getComputedStyle(headerTabStrip).display === "none", "native agent tab strip inside composer-dock-header must hide");
+    check(getComputedStyle(standaloneTabStrip).display === "none", "standalone native agent tab strip below header must hide");
+    check(getComputedStyle(chatScroll).display !== "none" && getComputedStyle(composerRoot).display !== "none", "chat stream or composer was mistakenly hidden");
+    check(getComputedStyle(menuBtn).display === "none", "hamburger menu button must hide when desktop sidebar is expanded");
+
+    // Re-render pass must keep standalone tab strip hidden (no flicker/unhide oscillation)
+    window.__paseoWatchSharedTabs.render();
+    await frame();
+    check(getComputedStyle(standaloneTabStrip).display === "none", "standalone tab strip unhid on subsequent render");
+
+    // Collapse left desktop sidebar -> hamburger menu button must immediately reappear
+    document.querySelector('[data-testid="desktop-sidebar"]').style.display = "none";
+    window.dispatchEvent(new Event("resize"));
+    await frame();
+    check(getComputedStyle(menuBtn).display !== "none", "hamburger menu button must reappear when desktop sidebar collapses");
+
+    tabs.destroy();
+  }
+  const html = `<!doctype html><meta charset=utf-8><style>*{box-sizing:border-box}html,body{margin:0;height:860px;background:#121518;color:#edf0f5}</style><body><main></main><output></output><script>
+    const exports = {}, require = () => ({Platform:{OS:"web"}});
+    ${outputText}
+    (${exerciseMacLayout})(exports).then(() => document.querySelector("output").textContent = "passed",
+      error => document.querySelector("output").textContent = error.stack);
+  </script></body>`;
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const profile = await mkdtemp(join(tmpdir(), "paseo-mac-layout-test-"));
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
+  const browser = promisify(execFile)(chrome, [
+    "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
+    `--user-data-dir=${profile}`, "--window-size=1440,860", "--dump-dom", url,
   ], { timeout: 15000, windowsHide: true, maxBuffer: 2 ** 20 });
   const { stdout } = await browser;
   assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");

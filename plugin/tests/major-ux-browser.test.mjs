@@ -4972,7 +4972,7 @@ test(
       assert.equal(afterExpand.collapseHeight, 30);
       assert.equal(afterExpand.sendHeight, 30);
 
-      // 3. Click event card "回复" -> verify visible inline reply panel (height > 0) + equal-width behavior chips & [取消]/[发送] row
+      // 3. Click event card "回复" -> verify visible inline reply panel + single-row compact footer with switch toggle & [取消]/[发送]
       const firstEvent = page.getByTestId("pw-event-card")
         .filter({ has: page.getByTestId("pw-event-permission-row") }).first();
       await firstEvent.hover();
@@ -4988,17 +4988,24 @@ test(
         const behaviors = box.querySelector('[data-testid="pw-inline-reply-behaviors"]');
         const actions = box.querySelector('[data-testid="pw-inline-reply-actions"]');
         const attachBtn = behaviors.querySelector('[data-testid="pw-icon-btn"]');
-        const chipBtns = [...behaviors.querySelectorAll("button")].filter((b) => b !== attachBtn);
+        const toggleBtn = behaviors.querySelector('[data-testid="pw-inline-reply-mode-toggle"]');
         const actionBtns = [...actions.querySelectorAll("button")];
+        const bRect = behaviors.getBoundingClientRect();
         const aRect = actions.getBoundingClientRect();
+        const boxRect = box.getBoundingClientRect();
         return {
           panelHeight: panel.getBoundingClientRect().height,
           panelOpacity: getComputedStyle(panel).opacity,
           attachRect: attachBtn ? attachBtn.getBoundingClientRect() : null,
-          chipWidths: chipBtns.map((b) => b.getBoundingClientRect().width),
-          actionWidths: actionBtns.map((b) => b.getBoundingClientRect().width),
-          actionLeftDiff: Math.abs(actionBtns[0].getBoundingClientRect().left - aRect.left),
-          actionRightDiff: Math.abs(actionBtns[1].getBoundingClientRect().right - aRect.right),
+          toggleRole: toggleBtn?.getAttribute("role") ?? null,
+          toggleChecked: toggleBtn?.getAttribute("aria-checked") ?? null,
+          toggleRect: toggleBtn ? toggleBtn.getBoundingClientRect() : null,
+          behaviorsTop: bRect.top,
+          actionsTop: aRect.top,
+          behaviorsRight: bRect.right,
+          actionsLeft: aRect.left,
+          boxWidth: boxRect.width,
+          actionCount: actionBtns.length,
           overflow: document.documentElement.scrollWidth > window.innerWidth,
         };
       });
@@ -5008,15 +5015,34 @@ test(
       if (inlineMetrics.attachRect) {
         assert.ok(Math.abs(inlineMetrics.attachRect.width - inlineMetrics.attachRect.height) <= 1, `${label}: attach icon lost square shape`);
       }
-      assertEqualWidthRow(`${label} inline reply behavior chips`, inlineMetrics.chipWidths, 2);
-      assertEqualWidthRow(`${label} inline reply actions`, inlineMetrics.actionWidths, 2);
-      assert.ok(inlineMetrics.actionLeftDiff <= 1.5 && inlineMetrics.actionRightDiff <= 1.5, `${label}: inline reply actions did not span full width`);
+      assert.equal(inlineMetrics.toggleRole, "switch", `${label}: mode toggle must expose switch role`);
+      assert.equal(inlineMetrics.toggleChecked, "false", `${label}: mode toggle must default to queue (unchecked)`);
+      assert.equal(inlineMetrics.actionCount, 2, `${label}: inline reply must keep Cancel and Send buttons`);
+      if (inlineMetrics.boxWidth >= 320) {
+        assert.ok(Math.abs(inlineMetrics.behaviorsTop - inlineMetrics.actionsTop) <= 2, `${label}: inline reply footer must sit on a single row (behaviorsTop=${inlineMetrics.behaviorsTop}, actionsTop=${inlineMetrics.actionsTop})`);
+        assert.ok(inlineMetrics.behaviorsRight <= inlineMetrics.actionsLeft + 1, `${label}: inline reply groups overlapped`);
+      }
+      await page.locator('[data-testid="pw-inline-reply-mode-toggle"]').click();
+      await page.waitForTimeout(80);
+      assert.equal(
+        await page.locator('[data-testid="pw-inline-reply-mode-toggle"]').getAttribute("aria-checked"),
+        "true",
+        `${label}: clicking mode toggle must switch to interrupt`,
+      );
+      await page.locator('[data-testid="pw-inline-reply-mode-toggle"]').click();
+      await page.waitForTimeout(80);
+      assert.equal(
+        await page.locator('[data-testid="pw-inline-reply-mode-toggle"]').getAttribute("aria-checked"),
+        "false",
+        `${label}: clicking mode toggle again must switch back to queue`,
+      );
 
       // 4. Audit zero outline & zero box-shadow across all buttons
       const focusAudit = await auditIconCenteringAndZeroOutline(page, [
         '[data-testid="pw-decision-collapse-reply"]',
         '[data-testid="pw-decision-send-btn"]',
         '[data-testid="pw-event-permission-row"] button',
+        '[data-testid="pw-inline-reply-mode-toggle"]',
         '[data-testid="pw-inline-reply-actions"] button',
         '[data-testid="pw-queue-status-filter"]',
         '[data-testid="pw-queue-host-filter"]',

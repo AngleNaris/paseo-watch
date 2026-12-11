@@ -11,7 +11,7 @@ import { buildMemoryContext, proposeMemoryConsolidation, type MemoryContext } fr
 import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, parseWatchForwardMessage, parseWatchReceiptMessage,
   WATCH_CONTEXT_RESTORED_KIND, WATCH_CONTEXT_RESTORED_VERSION, WATCH_MEMORY_NOTICE_KIND, WATCH_MEMORY_NOTICE_VERSION,
   WATCH_RECEIPT_KIND, WATCH_RECEIPT_VERSION, WatchReceiptTimelineDataSchema } from "../shared/timelineCards";
-import { forwardedCallbackCompletionNote, forwardedCompletionNote, notificationEnabled, type ForwardPayload } from "./attention";
+import { forwardedCallbackCompletionNote, forwardedCompletionNote, isBotDelegatableTurnEvent, notificationEnabled, type ForwardPayload } from "./attention";
 import { boundedSync, readWithTimeout, HostReadError, sendFailureKind } from "./discovery";
 import { DISPATCH_CREATE_MS, DISPATCH_MODE_MS, DISPATCH_SEND_MS, guardedRead } from "./network";
 import { backoff, deadline } from "../shared/network";
@@ -318,7 +318,7 @@ export class DutyBot {
       } else {
         this.store.rememberForward(sid, agentId, forwardKey, eventId);
       }
-      if (eventId && payload.category === "completed" && !this.store.state.events.find(e => e.id === eventId)?.manuallyReopened) {
+      if (eventId && isBotDelegatableTurnEvent(payload) && !this.store.state.events.find(e => e.id === eventId)?.manuallyReopened) {
         this.store.mark(eventId, true, automatic ? forwardedCompletionNote : forwardedCallbackCompletionNote);
       }
     } catch (err) {
