@@ -429,7 +429,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "13";
+const CARD_STYLE_REV = "14";
 const WATCH_SURFACES = `:is([data-testid="pw-settings-root"], [data-testid="pw-settings-error"], [data-testid="pw-dispatch-pool"], [data-testid="pw-mem-root"], [data-testid="pw-queue-persona"], [data-testid="pw-watchtower-error"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"], [data-testid="paseo-watch-queue-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="pw-project-thread-root"], [data-testid^="paseo-watch-"][data-testid$="-card"], [data-testid^="paseo-watch-"][data-testid$="-bar"])`;
 const WATCH_CONTROLS = `:is(button, input:not([type="hidden"]), textarea, select, [role="button"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [role="menuitem"])`;
 
@@ -487,19 +487,19 @@ export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
     `@keyframes pwMsgLocateGlow { 0% { background-color: transparent; } 14% { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 20%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))); border-color: var(--pw-ui-accent, var(--pw-accent, #916DB0)); } 50% { background-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 13%, var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33))); border-color: color-mix(in srgb, var(--pw-ui-accent, var(--pw-accent, #916DB0)) 70%, var(--pw-border, transparent)); } 100% { background-color: transparent; } }`,
     `[data-testid="pw-collapse-closed"] { display: none !important; }`,
     `[data-testid="pw-collapse-open"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; }`,
+    `[data-testid="pw-collapse-closing"] { display: flex !important; flex-direction: column; min-width: 0; max-width: 100%; overflow: hidden; pointer-events: none !important; }`,
     `[data-testid="pw-collapse-inner"] { overflow: hidden; min-height: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }`,
-    // Fail-open smooth reveal/collapse panels (WAAPI drives exact height while CSS ensures opacity/reduced-motion baseline).
+    // Fail-open smooth reveal/collapse panels (WAAPI is the sole driver for height/opacity/transform so CSS never doubles the animation).
     `[data-testid="pw-decision-reply-panel"], [data-testid="pw-inline-reply-panel"] { display: flex; flex-direction: column; min-width: 0; width: 100%; opacity: 1; }`,
-    `[data-testid="pw-decision-reply-panel-closing"], [data-testid="pw-inline-reply-panel-closing"] { display: flex; flex-direction: column; min-width: 0; width: 100%; overflow: hidden; pointer-events: none !important; animation: pwPanelCollapse 185ms cubic-bezier(0.4, 0, 0.2, 1) forwards; }`,
+    `[data-testid="pw-decision-reply-panel-closing"], [data-testid="pw-inline-reply-panel-closing"] { display: flex; flex-direction: column; min-width: 0; width: 100%; overflow: hidden; pointer-events: none !important; }`,
     `[data-testid="pw-decision-reply-panel-inner"], [data-testid="pw-inline-reply-panel-inner"] { min-width: 0; width: 100%; }`,
     `[data-testid="pw-decision-footer-row"] { animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `[data-testid="pw-decision-locked-reply"] { overflow: hidden; animation: pwPanelReveal 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
     `[data-testid="pw-quote-bar"] { }`,
-    `[data-testid="pw-quote-bar-closing"] { overflow: hidden; animation: pwQuoteBarExit 180ms cubic-bezier(0.4, 0, 0.2, 1) forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-quote-bar-closing"] { overflow: hidden; pointer-events: none !important; }`,
     `[data-testid="pw-quote-bar-content"] { animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
-    `@keyframes pwFallbackReveal { from { opacity: 0; } to { opacity: 1; } }`,
-    `[data-testid="pw-quote-virtualized-fallback"] { animation: pwFallbackReveal 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
-    `[data-testid="pw-quote-virtualized-fallback-closing"] { overflow: hidden; animation: pwFallbackReveal 180ms cubic-bezier(0.4, 0, 0.2, 1) reverse forwards !important; pointer-events: none !important; }`,
+    `[data-testid="pw-quote-virtualized-fallback"] { }`,
+    `[data-testid="pw-quote-virtualized-fallback-closing"] { overflow: hidden; pointer-events: none !important; }`,
     // Smooth horizontal layout glide for decision option checkmarks (zero abrupt text jump).
     `[data-testid="pw-check-slot-off"] { width: 0px !important; margin-right: 0px !important; opacity: 0; transform: scale(0.6); transition: width 195ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 195ms cubic-bezier(0.22, 1, 0.36, 1), opacity 165ms ease, transform 195ms cubic-bezier(0.22, 1, 0.36, 1); }`,
     `[data-testid="pw-check-slot-on"] { width: 14px !important; margin-right: 6px !important; opacity: 1; transform: scale(1); transition: width 195ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 195ms cubic-bezier(0.22, 1, 0.36, 1), opacity 165ms ease, transform 195ms cubic-bezier(0.22, 1, 0.36, 1); }`,

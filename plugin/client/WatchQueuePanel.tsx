@@ -72,6 +72,7 @@ import {
   animateWebCollapseHeight,
   animateWebRevealHeight,
   prefersReducedMotion,
+  stopWebHeightAnimation,
 } from "./watchMotion";
 import {
   bindWebPasteFiles,
@@ -140,8 +141,7 @@ function AnimatedQueueCardSlot({
     } else if (prev.exiting || (entering && !prev.entering)) {
       animateWebRevealHeight(slotRef.current, {
         duration: 240,
-        translateY: -8,
-        scale: 0.985,
+        layoutOnly: true,
       });
     }
   }, [entering, exiting]);
@@ -174,6 +174,12 @@ function AnimatedInlineReplySlot({
   const didCollapseRef = useRef(false);
   const onExitedRef = useRef(onExited);
   onExitedRef.current = onExited;
+
+  useEffect(() => {
+    return () => {
+      stopWebHeightAnimation(panelRef.current);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (Platform.OS !== "web") return;

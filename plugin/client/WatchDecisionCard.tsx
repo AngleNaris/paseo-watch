@@ -20,6 +20,7 @@ import {
   animateWebRevealHeight,
   measureWebHeight,
   prefersReducedMotion,
+  stopWebHeightAnimation,
 } from "./watchMotion";
 import { extractErrorMessage, formatRelativeTime } from "./watchTypes";
 import { ensureWatchCardStyles } from "./web";
@@ -93,17 +94,23 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   const restoreReplyFocus = useRef(false);
   const prevReplyExpandedRef = useRef(replyExpanded);
   const shouldRevealPanelRef = useRef(false);
+  const didCollapsePanelRef = useRef(false);
+  const replyCollapseTokenRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
     return () => {
       mountedRef.current = false;
+      replyCollapseTokenRef.current += 1;
+      stopWebHeightAnimation(replyPanelRef.current);
+      stopWebHeightAnimation(cardRef.current);
     };
   }, []);
 
   useEffect(() => {
     if (!hasOptions) {
+      didCollapsePanelRef.current = false;
       setClosingReplyPanel(false);
       setReplyExpanded(true);
     }
@@ -115,13 +122,34 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
     if (Platform.OS !== "web") return;
     if (shouldRevealPanelRef.current && replyExpanded && !isResolving) {
       shouldRevealPanelRef.current = false;
-      animateWebRevealHeight(replyPanelRef.current, { duration: 220, translateY: -6 });
-    } else if (closingReplyPanel && !replyExpanded && !isResolving) {
-      const exit = animateWebCollapseHeight(replyPanelRef.current, { duration: 185, translateY: -4, fadeStop: 0.45 });
-      if (!exit) setClosingReplyPanel(false);
-      else void exit.then((finished) => { if (finished && mountedRef.current) setClosingReplyPanel(false); });
+      didCollapsePanelRef.current = false;
+      replyCollapseTokenRef.current += 1;
+      animateWebRevealHeight(replyPanelRef.current, {
+        duration: 220,
+        translateY: -6,
+        fromHeight: hasOptions ? 30 : 0,
+      });
+    } else if (closingReplyPanel && !replyExpanded && !isResolving && !didCollapsePanelRef.current) {
+      didCollapsePanelRef.current = true;
+      const token = ++replyCollapseTokenRef.current;
+      const exit = animateWebCollapseHeight(replyPanelRef.current, {
+        duration: 185,
+        translateY: -4,
+        targetHeight: hasOptions ? 30 : 0,
+      });
+      if (!exit) {
+        didCollapsePanelRef.current = false;
+        setClosingReplyPanel(false);
+      } else {
+        void exit.then((finished) => {
+          if (finished && mountedRef.current && replyCollapseTokenRef.current === token) {
+            didCollapsePanelRef.current = false;
+            setClosingReplyPanel(false);
+          }
+        });
+      }
     }
-  }, [closingReplyPanel, isResolving, replyExpanded]);
+  }, [closingReplyPanel, hasOptions, isResolving, replyExpanded]);
 
   useLayoutEffect(() => {
     if (Platform.OS !== "web") return;
@@ -246,6 +274,8 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
   );
 
   const handleExpandReply = useCallback(() => {
+    replyCollapseTokenRef.current += 1;
+    didCollapsePanelRef.current = false;
     setClosingReplyPanel(false);
     shouldRevealPanelRef.current = true;
     setReplyExpanded(true);
@@ -256,6 +286,7 @@ export const WatchDecisionCard = memo(function WatchDecisionCard({
     setSelectedOptionId(null);
     setErrorText(null);
     if (Platform.OS === "web" && !prefersReducedMotion()) {
+      didCollapsePanelRef.current = false;
       setClosingReplyPanel(true);
       setReplyExpanded(false);
       return;

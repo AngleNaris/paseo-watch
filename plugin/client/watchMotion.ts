@@ -72,13 +72,19 @@ function asAnimatable(node: unknown): WebAnimatableNode | null {
   return typeof el.animate === "function" ? el : null;
 }
 
+export function stopWebHeightAnimation(node: unknown): void {
+  const el = asAnimatable(node);
+  if (!el) return;
+  stopHeight(el);
+}
+
 /**
  * Exact-height reveal via WAAPI (fail-open: no fill-forwards so height/overflow
  * return to natural auto/visible as soon as the animation completes or cancels).
  */
 export function animateWebRevealHeight(
   node: unknown,
-  options?: { duration?: number; translateY?: number; scale?: number; layoutOnly?: boolean },
+  options?: { duration?: number; translateY?: number; scale?: number; layoutOnly?: boolean; fromHeight?: number },
 ): void {
   const el = asAnimatable(node);
   if (!el) return;
@@ -88,12 +94,13 @@ export function animateWebRevealHeight(
     if (prefersReducedMotion()) return;
     const target = currentVisual(el);
     if (target.height <= 0) return;
+    const startHeight = from?.height ?? Math.max(0, Math.min(target.height, Math.round(options?.fromHeight ?? 0)));
     if (options?.layoutOnly) {
-      playHeight(el, [{ height: `${from?.height ?? 0}px`, overflow: "hidden" }, { height: `${target.height}px`, overflow: "hidden" }], options.duration ?? 220);
+      playHeight(el, [{ height: `${startHeight}px`, overflow: "hidden" }, { height: `${target.height}px`, overflow: "hidden" }], options.duration ?? 220);
       return;
     }
     playHeight(el, [
-      { height: `${from?.height ?? 0}px`, opacity: from?.opacity ?? 0, overflow: "hidden",
+      { height: `${startHeight}px`, opacity: from?.opacity ?? 0, overflow: "hidden",
         transform: from?.transform ?? `translate3d(0, ${options?.translateY ?? -6}px, 0) scale(${options?.scale ?? 1})` },
       { height: `${target.height}px`, opacity: 1, overflow: "hidden", transform: "none" },
     ], options?.duration ?? 220);
@@ -102,30 +109,48 @@ export function animateWebRevealHeight(
   }
 }
 
-/** Finish at zero until the owner removes the region, or a reversal cancels the fill. */
+/**
+ * Single continuous monotonic collapse via WAAPI: height, opacity, and transform
+ * ease together in one pass from t=0 to targetHeight (default 0px) with zero
+ * frozen-height fade plateau or secondary height jump.
+ */
 export function animateWebCollapseHeight(
   node: unknown,
-  options?: { duration?: number; translateY?: number; scale?: number; fadeStop?: number; layoutOnly?: boolean },
+  options?: { duration?: number; translateY?: number; scale?: number; fadeStop?: number; layoutOnly?: boolean; targetHeight?: number },
 ): Promise<boolean> | undefined {
   const el = asAnimatable(node);
   if (!el) return;
   try {
     const from = currentVisual(el);
     stopHeight(el);
-    if (prefersReducedMotion() || from.height <= 0) return;
+    const targetHeight = Math.max(0, Math.round(options?.targetHeight ?? 0));
+    if (prefersReducedMotion() || from.height <= targetHeight + 1) return;
     if (options?.layoutOnly) {
       return playHeight(el, [
         { height: `${from.height}px`, overflow: "hidden" },
-        { height: "0px", overflow: "hidden" },
+        { height: `${targetHeight}px`, overflow: "hidden" },
       ], options.duration ?? 200, true);
     }
-    const end = { opacity: 0, overflow: "hidden",
-      transform: `translate3d(0, ${options?.translateY ?? -4}px, 0) scale(${options?.scale ?? 1})` };
+    const endTransform = `translate3d(0, ${options?.translateY ?? -4}px, 0) scale(${options?.scale ?? 1})`;
     return playHeight(el, [
       { height: `${from.height}px`, opacity: from.opacity, overflow: "hidden", transform: from.transform },
-      { ...end, height: `${from.height}px`, offset: Math.max(0.25, Math.min(0.65, options?.fadeStop ?? 0.42)) },
-      { ...end, height: "0px", marginTop: "0px", marginBottom: "0px", paddingTop: "0px", paddingBottom: "0px" },
-    ], options?.duration ?? 200, true);
+      {
+        height: `${targetHeight}px`,
+        opacity: 0,
+        overflow: "hidden",
+        transform: endTransform,
+        ...(targetHeight === 0
+          ? {
+              marginTop: "0px",
+              marginBottom: "0px",
+              paddingTop: "0px",
+              paddingBottom: "0px",
+              borderTopWidth: "0px",
+              borderBottomWidth: "0px",
+            }
+          : {}),
+      },
+    ], options?.duration ?? 185, true);
   } catch {
     stopHeight(el);
   }

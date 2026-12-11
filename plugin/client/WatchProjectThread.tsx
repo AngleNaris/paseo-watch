@@ -46,6 +46,7 @@ import {
   animateWebCollapseHeight,
   animateWebRevealHeight,
   prefersReducedMotion,
+  stopWebHeightAnimation,
 } from "./watchMotion";
 import { formatRelativeTime } from "./watchTypes";
 import { WatchRichContent } from "./WatchMediaBlock";
@@ -155,8 +156,9 @@ export function WatchProjectThread({
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
   const [hoveredControl, setHoveredControl] = useState<string | null>(null);
   const [focusedControl, setFocusedControl] = useState<string | null>(null);
-  const [closingQuoteSnippet, setClosingQuoteSnippet] = useState<string | null>(null);
-  const quoteCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [closingQuote, setClosingQuote] = useState<{ key: string; snippet: string } | null>(null);
+  const quoteCollapseTokenRef = useRef(0);
+  const didCollapseQuoteRef = useRef(false);
   const quoteBarRef = useRef<unknown>(null);
   const prevQuoteVisibleRef = useRef(false);
 
@@ -187,7 +189,8 @@ export function WatchProjectThread({
       sendGenRef.current += 1;
       setPrimaryLoadingActive("watch-project-rn", false);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
-      if (quoteCloseTimerRef.current) clearTimeout(quoteCloseTimerRef.current);
+      quoteCollapseTokenRef.current += 1;
+      stopWebHeightAnimation(quoteBarRef.current);
       if (pickerCloseTimerRef.current) clearTimeout(pickerCloseTimerRef.current);
     };
   }, []);
@@ -265,16 +268,32 @@ export function WatchProjectThread({
     const wasVisible = prevQuoteVisibleRef.current;
     prevQuoteVisibleRef.current = isVisible;
     if (Platform.OS !== "web") return;
-    if (isVisible && !wasVisible) {
-      animateWebRevealHeight(quoteBarRef.current, { duration: 210, translateY: 6 });
-    } else if (!isVisible && closingQuoteSnippet) {
-      animateWebCollapseHeight(quoteBarRef.current, {
+    if (isVisible) {
+      didCollapseQuoteRef.current = false;
+      quoteCollapseTokenRef.current += 1;
+      if (!wasVisible) {
+        animateWebRevealHeight(quoteBarRef.current, { duration: 210, translateY: 6 });
+      }
+    } else if (closingQuote && !didCollapseQuoteRef.current) {
+      didCollapseQuoteRef.current = true;
+      const token = ++quoteCollapseTokenRef.current;
+      const exit = animateWebCollapseHeight(quoteBarRef.current, {
         duration: 185,
         translateY: 4,
-        fadeStop: 0.45,
       });
+      if (!exit) {
+        didCollapseQuoteRef.current = false;
+        setClosingQuote(null);
+      } else {
+        void exit.then((finished) => {
+          if (finished && mountedRef.current && quoteCollapseTokenRef.current === token) {
+            didCollapseQuoteRef.current = false;
+            setClosingQuote(null);
+          }
+        });
+      }
     }
-  }, [closingQuoteSnippet, effectiveQuote]);
+  }, [closingQuote, effectiveQuote]);
 
   useEffect(() => {
     if (propProjectKey !== undefined) {
@@ -1432,7 +1451,7 @@ export function WatchProjectThread({
           },
         ]}
       >
-        {effectiveQuote || closingQuoteSnippet ? (
+        {effectiveQuote || closingQuote ? (
           <View
             ref={quoteBarRef as never}
             testID={effectiveQuote ? "pw-quote-bar" : "pw-quote-bar-closing"}
@@ -1446,7 +1465,7 @@ export function WatchProjectThread({
             ]}
           >
             <View
-              key={effectiveQuote?.quoteRef.refId ?? "closing"}
+              key={effectiveQuote?.quoteRef.refId ?? closingQuote?.key ?? "closing"}
               testID="pw-quote-bar-content"
               style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}
             >
@@ -1455,7 +1474,7 @@ export function WatchProjectThread({
                 style={[styles.quotePreviewText, { color: theme.colors.foregroundMuted }]}
                 numberOfLines={1}
               >
-                {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuoteSnippet}
+                {effectiveQuote ? effectiveQuote.quoteRef.snippet : closingQuote?.snippet}
               </Text>
             </View>
             <IconTooltipButton
@@ -1469,14 +1488,13 @@ export function WatchProjectThread({
               onPress={() => {
                 if (!effectiveQuote) return;
                 const snippet = effectiveQuote.quoteRef.snippet;
+                const key = effectiveQuote.quoteRef.refId;
                 clearActiveQuoteDraft(host.id);
                 if (Platform.OS === "web" && !prefersReducedMotion()) {
-                  if (quoteCloseTimerRef.current) clearTimeout(quoteCloseTimerRef.current);
-                  setClosingQuoteSnippet(snippet);
-                  quoteCloseTimerRef.current = setTimeout(() => {
-                    quoteCloseTimerRef.current = null;
-                    setClosingQuoteSnippet(null);
-                  }, 190);
+                  didCollapseQuoteRef.current = false;
+                  setClosingQuote({ key, snippet });
+                } else {
+                  setClosingQuote(null);
                 }
               }}
             />

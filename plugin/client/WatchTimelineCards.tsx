@@ -13,6 +13,7 @@ import {
   animateWebCollapseHeight,
   animateWebRevealHeight,
   prefersReducedMotion,
+  stopWebHeightAnimation,
 } from "./watchMotion";
 import {
   getCachedProjects,
@@ -1055,7 +1056,8 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
   const [expandedFallback, setExpandedFallback] = useState(false);
   const [closingFallback, setClosingFallback] = useState(false);
   const fallbackRef = useRef<unknown>(null);
-  const fallbackCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevFallbackOpenRef = useRef(false);
+  const fallbackCollapseTokenRef = useRef(0);
   const cardRef = useRef<unknown>(null);
   const hostId = host?.id ?? null;
 
@@ -1082,40 +1084,41 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
   useEffect(() => {
     if (Platform.OS === "web") ensureWatchCardStyles();
     return () => {
-      if (fallbackCloseTimerRef.current) {
-        clearTimeout(fallbackCloseTimerRef.current);
-        fallbackCloseTimerRef.current = null;
-      }
+      fallbackCollapseTokenRef.current += 1;
+      stopWebHeightAnimation(fallbackRef.current);
     };
   }, []);
 
   useLayoutEffect(() => {
+    const wasOpen = prevFallbackOpenRef.current;
+    prevFallbackOpenRef.current = expandedFallback;
     if (Platform.OS !== "web") return;
     if (expandedFallback) {
-      animateWebRevealHeight(fallbackRef.current, { duration: 210, translateY: 0 });
-    } else if (closingFallback) {
-      animateWebCollapseHeight(fallbackRef.current, { duration: 180, translateY: 0, fadeStop: 0.45 });
+      fallbackCollapseTokenRef.current += 1;
+      if (!wasOpen) {
+        animateWebRevealHeight(fallbackRef.current, { duration: 210, translateY: 0 });
+      }
+    } else if (closingFallback && wasOpen) {
+      const token = ++fallbackCollapseTokenRef.current;
+      const exit = animateWebCollapseHeight(fallbackRef.current, { duration: 180, translateY: 0 });
+      if (!exit) {
+        setClosingFallback(false);
+      } else {
+        void exit.then((finished) => {
+          if (finished && fallbackCollapseTokenRef.current === token && !prevFallbackOpenRef.current) {
+            setClosingFallback(false);
+          }
+        });
+      }
     }
   }, [closingFallback, expandedFallback]);
 
   const handleJump = useCallback(() => {
     const located = scrollToWatchMessageInDom(quoteRef.refId);
     if (!located) {
-      if (fallbackCloseTimerRef.current) {
-        clearTimeout(fallbackCloseTimerRef.current);
-        fallbackCloseTimerRef.current = null;
-      }
       setExpandedFallback((prev) => {
         if (prev) {
-          if (Platform.OS === "web" && !prefersReducedMotion()) {
-            setClosingFallback(true);
-            fallbackCloseTimerRef.current = setTimeout(() => {
-              fallbackCloseTimerRef.current = null;
-              setClosingFallback(false);
-            }, 185);
-          } else {
-            setClosingFallback(false);
-          }
+          setClosingFallback(Platform.OS === "web" && !prefersReducedMotion());
           return false;
         }
         setClosingFallback(false);

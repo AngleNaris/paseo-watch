@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -15,7 +15,7 @@ import type { WatchEventItem } from "../shared/contracts";
 import { mapQuestionAnswers } from "../shared/questions";
 import { WatchActionMenu } from "./WatchActionMenu";
 import { IconTooltipButton } from "./IconTooltipButton";
-import { WatchCollapsible } from "./WatchCollapsible";
+import { animateWebHeightDelta, measureWebHeight, stopWebHeightAnimation } from "./watchMotion";
 import { WatchRichContent, buildTailPreview, parseWatchRichContent } from "./WatchMediaBlock";
 import { formatRelativeTime, getCategoryPresentation } from "./watchTypes";
 import { ensureWatchCardStyles, stabilizeCardToggleScroll } from "./web";
@@ -157,10 +157,28 @@ export const EventCard = memo(function EventCard({
   const [answerError, setAnswerError] = useState<string | null>(null);
   const [focusedQuestion, setFocusedQuestion] = useState<string | null>(null);
   const cardRef = useRef<unknown>(null);
+  const bodyPairRef = useRef<unknown>(null);
+  const prevBodyHeightRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      stopWebHeightAnimation(bodyPairRef.current);
+    };
+  }, []);
 
   const handleToggleExpand = useCallback(() => {
     stabilizeCardToggleScroll(cardRef.current, expanded);
+    prevBodyHeightRef.current = measureWebHeight(bodyPairRef.current);
     setExpanded((prev) => !prev);
+  }, [expanded]);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    const prevH = prevBodyHeightRef.current;
+    if (prevH > 0) {
+      prevBodyHeightRef.current = 0;
+      animateWebHeightDelta(bodyPairRef.current, prevH, { duration: 195 });
+    }
   }, [expanded]);
 
   const presentation = useMemo(
@@ -477,9 +495,9 @@ export const EventCard = memo(function EventCard({
           ))}
         </View>
       ) : (
-        <View style={styles.collapsiblePair}>
-          <WatchCollapsible open={!expanded} keepMounted>
-            <View style={styles.detailBlock}>
+        <View ref={bodyPairRef as never} style={styles.collapsiblePair}>
+          {!expanded ? (
+            <View testID="pw-event-summary-body" style={styles.detailBlock}>
               <Text
                 style={[styles.summaryText, { color: theme.colors.foreground }]}
                 numberOfLines={3}
@@ -487,9 +505,8 @@ export const EventCard = memo(function EventCard({
                 {tailInfo.preview || event.summary}
               </Text>
             </View>
-          </WatchCollapsible>
-          <WatchCollapsible open={expanded}>
-            <View style={styles.detailBlock}>
+          ) : (
+            <View testID="pw-collapse-open" style={styles.detailBlock}>
               <View
                 style={[
                   styles.detailContainer,
@@ -524,7 +541,7 @@ export const EventCard = memo(function EventCard({
                 </View>
               </View>
             </View>
-          </WatchCollapsible>
+          )}
         </View>
       )}
 
