@@ -118,6 +118,48 @@ test("KFL 2.2 frontend consolidation on isolated real Chromium", {timeout: 24000
     await page.waitForFunction(()=>window.__harness.calls.filter(c=>c.name==="watch.get-state"&&c.input.includeProviders===true).length===1);
     await page.getByRole("button",{name:"关闭",exact:true}).click();
     assert.equal((await calls("watch.get-state")).filter(c=>c.input.includeProviders===true).length,1);
+    const completedCard=page.getByTestId("pw-event-card").filter({hasText:"检查发布说明"}).first();
+    await completedCard.hover();
+    assert.equal(await completedCard.getByTestId("pw-overflow-trigger").count(),0);
+    const openBtn=completedCard.getByTestId("pw-event-open-agent-btn");
+    const handledBtn=completedCard.getByTestId("pw-event-handled-btn");
+    assert.equal(await openBtn.getAttribute("aria-label"),"打开原对话");
+    assert.equal(await handledBtn.getAttribute("aria-label"),"标为已处理");
+    for (const btn of [openBtn, handledBtn]) {
+      const box=await btn.boundingBox();
+      assert.ok(box && Math.abs(box.width-box.height)<=1 && box.width>=24);
+      await btn.focus();
+      const focusStyles=await btn.evaluate(el=>{const s=getComputedStyle(el);return [s.outlineStyle,s.boxShadow];});
+      assert.deepEqual(focusStyles,["none","none"]);
+    }
+    const permCard=page.getByTestId("pw-event-card").filter({hasText:"发布前构建权限确认"}).first();
+    await permCard.hover();
+    assert.equal(await permCard.getByTestId("pw-event-open-agent-btn").count(),1);
+    assert.equal(await permCard.getByTestId("pw-event-handled-btn").count(),1);
+    const permMore=permCard.getByTestId("pw-overflow-trigger");
+    assert.equal(await permMore.count(),1);
+    await permMore.click();
+    assert.equal(await page.getByTestId("pw-tooltip-box").filter({hasText:"事件更多操作"}).count(),0);
+    const permMenuItems=await permCard.getByTestId("pw-overflow-menu").locator("button").allTextContents();
+    assert.deepEqual(permMenuItems,["回复","交给 Bot"]);
+    await page.keyboard.press("Escape");
+    assert.equal(await permMore.evaluate(el=>el===document.activeElement),true);
+    if (w===1440 && theme==="dark") {
+      await completedCard.hover();
+      await openBtn.hover();
+      const openTip=page.getByTestId("pw-tooltip-box").filter({hasText:"打开原对话"});
+      await openTip.waitFor();
+      assert.equal(await openTip.textContent(),"打开原对话");
+      await openBtn.click();
+      assert.equal((await calls("navigation.openAgent")).length,1);
+      await handledBtn.focus();
+      const handledTip=page.getByTestId("pw-tooltip-box").filter({hasText:"标为已处理"});
+      await handledTip.waitFor();
+      assert.equal(await handledTip.textContent(),"标为已处理");
+      await handledBtn.click();
+      await page.waitForFunction(()=>window.__harness.calls.some(c=>c.name==="watch.dismiss-event"));
+      assert.equal((await calls("watch.dismiss-event")).length,1);
+    }
   }
   await page.setViewportSize({width:760,height:640});
   await page.goto(`${fixture.url}h/review-host/workspace/review-ws?scene=topbar&theme=light`);

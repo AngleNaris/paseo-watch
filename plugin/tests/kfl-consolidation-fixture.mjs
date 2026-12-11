@@ -54,16 +54,20 @@ const entry = String.raw`
   let memories=[{id:"review-memory",key:"pref.tone",category:"preference",content:"先给结论，再说明需要我决定的事项。",updatedAt:now}];
   const baseEvent={seq:2,createdAt:now,category:"completed",serverId:null,hostLabel:host.label,agentId:"review-agent",
     agentTitle:"检查发布说明",workspaceId:"review-ws",workspaceName:"样例项目",provider:"codex",
-    summary:"已完成版本说明核对。",detail:"两处旧链接已更新。\n仍需确认维护窗口。",handled:false};
-  let events=[{...baseEvent,id:"review-event"}, {...baseEvent,id:"review-handled",seq:1,handled:true}];
+    summary:"已完成版本说明核对。",detail:"两处旧链接已更新。\n仍需确认维护窗口。\n其余发布项已全部通过复查，可直接归档或打开原对话继续核对。",handled:false};
+  const permEvent={id:"review-permission",seq:3,createdAt:now,category:"permission",serverId:null,hostLabel:host.label,agentId:"review-perm-agent",
+    agentTitle:"发布前构建权限确认",workspaceId:"review-ws",workspaceName:"样例项目",provider:"codex",
+    summary:"请求执行发布前构建校验脚本。",detail:"请求执行发布前构建校验脚本。\n将在样例项目目录运行只读类型检查并汇总结果。",handled:false,
+    permission:{requestId:"req-review-1",kind:"tool",toolName:"bash",title:"执行发布前构建校验",description:"只读运行类型检查与单测。",resolved:false}};
+  let events=[permEvent, {...baseEvent,id:"review-event"}, {...baseEvent,id:"review-handled",seq:1,handled:true}];
   const hosts=Array.from({length:23},(_,i)=>({serverId:i===0?host.id:"review-"+i,hostLabel:i===0?host.label:"测试主机 "+i,
-    running:0,question:0,permission:0,failed:0,completed:1,totalActive:1,authoritative:i===0}));
-  const counts={running:0,question:0,permission:0,failed:0,completed:1,totalActive:1,hosts};
+    running:0,question:0,permission:1,failed:0,completed:1,totalActive:2,authoritative:i===0}));
+  const counts={running:0,question:0,permission:1,failed:0,completed:1,totalActive:2,hosts};
   const status=()=>({running:false,botAgentId:"review-bot",botWorkspaceId:"review-ws",provider:"codex",model:"review-model",modeId:null,thinkingOptionId:null,persona,error:null});
   const calls=[];
   window.__harness={toasts:[],calls, personaFails:true,async invokeRpc(name,input){
     calls.push({name,input});
-    if(name==="watch.get-state") return {latestSeq:2,unreadCount:1,localHostLabel:host.label,counts,events,botMessages:[],botStatus:status(),activeAgents:[],providers,memories};
+    if(name==="watch.get-state") return {latestSeq:3,unreadCount:2,localHostLabel:host.label,counts,events,botMessages:[],botStatus:status(),activeAgents:[],providers,memories};
     if(name==="watch.get-bot-settings") return {pool:[],persona,providers};
     if(name==="watch.save-bot-persona") {
       if(window.__harness.personaFails) return {ok:false,botStatus:status(),error:"internal fixture failure"};
@@ -72,6 +76,10 @@ const entry = String.raw`
     if(name==="watch.get-project-thread") return {ok:true,items:[],decisions:[],projects:[],totalCount:0,hasMore:false};
     if(name==="watch.save-dispatch-pool") return {pool:input.pool};
     if(name==="watch.delete-memory") memories=memories.filter(x=>x.id!==input.id);
+    if(name==="watch.dismiss-event") {
+      events=events.map(x=>x.id===input.eventId?{...x,handled:Boolean(input.handled)}:x);
+      return {ok:true,event:events.find(x=>x.id===input.eventId)||null};
+    }
     if(name==="watch.clear-handled") events=events.filter(x=>!x.handled);
     return {ok:true};
   }};
@@ -92,7 +100,7 @@ const entry = String.raw`
   document.body.style.color=theme.colors.foreground;
   ensureWatchCardStyles(theme.colors);
   const mount=document.getElementById("root");
-  const props={theme,host,layout,navigation:{openAgent(){}},params:{},onOpenSettings(){}};
+  const props={theme,host,layout,navigation:{openAgent(agentId,serverId){calls.push({name:"navigation.openAgent",input:{agentId,serverId}});}},params:{},onOpenSettings(){}};
   const imageData="data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="560" height="340" viewBox="0 0 560 340"><rect width="560" height="340" fill="#334554"/><path d="M0 280L130 130 210 237 351 61 560 300V340H0" fill="#9FAAB8"/><path d="M0 330L175 224 270 296 415 190 560 315V340H0" fill="#566475"/><circle cx="124" cy="80" r="30" fill="#F5D7A3"/></svg>');
   function Motion() {
     const [open,set]=React.useState(false);

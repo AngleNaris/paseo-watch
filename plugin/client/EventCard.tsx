@@ -308,44 +308,85 @@ export const EventCard = memo(function EventCard({
           ) : null}
         </View>
 
-        <View testID="pw-event-meta" style={styles.headerRight}>
-          <View testID="pw-event-time" style={styles.headerRight}>
+        <View testID="pw-event-meta" style={[styles.headerRight, compact && styles.headerRightCompact]}>
+          <View testID="pw-event-time" style={[styles.headerRight, compact && styles.headerRightCompact]}>
           {event.handled ? (
-            <Text style={[styles.handledText, { color: theme.colors.foregroundMuted }]}>
+            <Text style={[styles.handledText, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
               已处理
             </Text>
           ) : null}
           {relativeTime ? (
-            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]}>
+            <Text style={[styles.timeText, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
               {relativeTime}
             </Text>
           ) : null}
           </View>
-          <View testID="pw-event-tools" style={styles.utilityActions}>
+          <View testID="pw-event-tools" style={[styles.utilityActions, compact && styles.utilityActionsCompact]}>
             {canExpand && !questions?.length ? (
-              <IconTooltipButton theme={theme} icon={expanded ? "ChevronUp" : "ChevronDown"}
-                tooltip={expanded ? "收起完整回复" : "展开完整回复"} expanded={expanded}
-                size={26} onPress={handleToggleExpand} />
+              <IconTooltipButton
+                theme={theme}
+                icon={expanded ? "ChevronUp" : "ChevronDown"}
+                tooltip={expanded ? "收起完整回复" : "展开完整回复"}
+                testID="pw-event-expand-btn"
+                expanded={expanded}
+                size={26}
+                onPress={handleToggleExpand}
+              />
             ) : null}
-            <WatchActionMenu theme={theme} size={26} label="事件更多操作">
-              {(close) => {
-                const row = (title: string, icon: string, run: () => void, disabled = false) => (
-                  <Pressable accessibilityRole="button" disabled={disabled}
-                    onPress={() => { close(); run(); }}
-                    style={[styles.menuRow, { borderColor: theme.colors.border }]}>
-                    <Icon name={icon} size={13} color={theme.colors.foregroundMuted} />
-                    <Text style={[styles.actionButtonText, { color: theme.colors.foreground }]}>{title}</Text>
-                  </Pressable>
-                );
-                return <>
-                  {pendingPermission ? row("回复", "CornerDownLeft", () => onReplyTarget(event)) : null}
-                  {pendingPermission ? row("交给 Bot", "Bot", () => onFocusBot(event)) : null}
-                  {canOpenAgent && onOpenAgent ? row("打开原对话", "ExternalLink", () => onOpenAgent(event.agentId, event.serverId)) : null}
-                  {row(event.handled ? "恢复为待处理" : "标为已处理", event.handled ? "RotateCcw" : "CheckCircle",
-                    () => onToggleHandled(event), dismissing)}
-                </>;
-              }}
-            </WatchActionMenu>
+            {canOpenAgent && onOpenAgent ? (
+              <IconTooltipButton
+                theme={theme}
+                icon="ExternalLink"
+                tooltip="打开原对话"
+                testID="pw-event-open-agent-btn"
+                size={26}
+                onPress={() => onOpenAgent(event.agentId, event.serverId)}
+              />
+            ) : null}
+            <IconTooltipButton
+              theme={theme}
+              icon={event.handled ? "RotateCcw" : "CheckCircle"}
+              iconColor={event.handled ? theme.colors.foregroundMuted : theme.colors.statusSuccess}
+              tooltip={event.handled ? "恢复为待处理" : "标为已处理"}
+              testID="pw-event-handled-btn"
+              size={26}
+              disabled={dismissing}
+              loading={dismissing}
+              onPress={() => onToggleHandled(event)}
+            />
+            {pendingPermission ? (
+              <WatchActionMenu theme={theme} size={26} label="事件更多操作">
+                {(close) => {
+                  const row = (title: string, icon: string, run: () => void, disabled = false) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={() => { close(); run(); }}
+                      style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
+                        styles.menuRow,
+                        NO_OUTLINE_WEB,
+                        {
+                          backgroundColor: !disabled && (hovered || focused) ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: !disabled && focused
+                            ? theme.colors.accent
+                            : !disabled && hovered
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
+                          opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon name={icon} size={13} color={theme.colors.foregroundMuted} />
+                      <Text style={[styles.actionButtonText, { color: theme.colors.foreground }]}>{title}</Text>
+                    </Pressable>
+                  );
+                  return <>
+                    {row("回复", "CornerDownLeft", () => onReplyTarget(event))}
+                    {row("交给 Bot", "Bot", () => onFocusBot(event))}
+                  </>;
+                }}
+              </WatchActionMenu>
+            ) : null}
           </View>
         </View>
       </View>
@@ -670,6 +711,9 @@ const styles = StyleSheet.create({
     gap: 8,
     flexShrink: 0,
   },
+  headerRightCompact: {
+    gap: 6,
+  },
   categoryTag: {
     flexDirection: "row",
     alignItems: "center",
@@ -867,6 +911,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
+  },
+  utilityActionsCompact: {
+    gap: 4,
   },
   actionButton: {
     flex: 1,

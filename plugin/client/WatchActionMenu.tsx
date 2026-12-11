@@ -56,7 +56,7 @@ export function WatchActionMenu({ theme, label, size, onDismiss, children }: {
   return (
     <View ref={rootRef as never} style={[styles.anchor, open && styles.open]}>
       <IconTooltipButton theme={theme} icon="MoreHorizontal" tooltip={label} size={size}
-        testID="pw-overflow-trigger" expanded={open} controls={id} onPress={() => open ? close() : setOpen(true)} />
+        testID="pw-overflow-trigger" expanded={open} controls={id} hideTooltip={open} onPress={() => open ? close() : setOpen(true)} />
       {open ? <View ref={bodyRef as never} nativeID={id} accessibilityLabel={label}
         testID="pw-overflow-menu" style={[styles.panel, {
           backgroundColor: theme.colors.surface1, borderColor: theme.colors.border,

@@ -75,6 +75,7 @@ export interface IconTooltipButtonProps {
   borderColor?: string;
   placement?: "bottom" | "top";
   align?: "right" | "left" | "center";
+  hideTooltip?: boolean;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -98,6 +99,7 @@ export function IconTooltipButton({
   borderColor,
   placement = "bottom",
   align = "right",
+  hideTooltip = false,
   style,
 }: IconTooltipButtonProps) {
   const [hovered, setHovered] = useState(false);
@@ -109,7 +111,7 @@ export function IconTooltipButton({
     if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
   }, [theme.colors]);
 
-  const showTip = hovered || focused;
+  const showTip = !hideTooltip && (hovered || focused);
   useLayoutEffect(() => {
     const g = globalThis as unknown as TooltipGlobal;
     const doc = g.document;
@@ -150,11 +152,19 @@ export function IconTooltipButton({
     };
   }, [useBodyTooltip, showTip, tooltip, placement, align, theme.colors]);
 
-  const resolvedIconColor = iconColor ?? theme.colors.foregroundMuted;
-  const resolvedBg = backgroundColor ?? theme.colors.surface1;
-  const resolvedBorder = focused
+  const activeHover = hovered && !disabled;
+  const activeFocus = focused && !disabled;
+  const resolvedIconColor =
+    activeHover || activeFocus
+      ? (iconColor ?? theme.colors.foreground)
+      : (iconColor ?? theme.colors.foregroundMuted);
+  const resolvedBg =
+    activeHover || activeFocus
+      ? theme.colors.surface2
+      : (backgroundColor ?? theme.colors.surface1);
+  const resolvedBorder = activeFocus
     ? theme.colors.accent
-    : hovered
+    : activeHover
       ? theme.colors.foregroundMuted
       : (borderColor ?? theme.colors.border);
 
