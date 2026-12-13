@@ -50,6 +50,12 @@ async function pruneOldUploads(uploadDir: string) {
   }
 }
 
+async function releaseTimeline(subscription?: { release(): Promise<void> }) {
+  if (!subscription) return;
+  // Cleanup cannot change a confirmed decision or hold the per-host lease indefinitely.
+  try { await deadline(subscription.release(), 2000); } catch { /* The isolated client is disposed next. */ }
+}
+
 export class Actions {
   private replyQueues = new Map<string, { tail: Promise<unknown>; count: number }>();
   constructor(
@@ -315,7 +321,7 @@ export class Actions {
       const answers = mapQuestionAnswers(questions, input.answers, input.message);
       if (resolved.serverId) {
         const sub = ref.timeline.subscribe(({ event: update }) => {
-          if (update.type === "permission_resolved" && update.requestId === requestId) {
+          if (subscription && update.type === "permission_resolved" && update.requestId === requestId) {
             this.monitor.noteResolution(resolved.serverId, input.agentId, requestId, update.resolution.behavior);
           }
         });
@@ -336,7 +342,10 @@ export class Actions {
       if (decision !== "allow") throw new Error("问题已由其他客户端取消");
       return this.monitor.permission(input.agentId, requestId, resolved.serverId);
     } finally {
-      try { await subscription?.release(); } finally { await resolved.release(); }
+      const closing = subscription;
+      subscription = undefined;
+      await releaseTimeline(closing);
+      await resolved.release();
     }
   }
 
@@ -387,7 +396,7 @@ export class Actions {
       if (serverId) {
         // The SDK send only acknowledges a frame. Listen before sending to confirm the daemon decision.
         const sub = ref.timeline.subscribe(({ event: update }) => {
-          if (update.type === "permission_resolved" && update.requestId === input.requestId) {
+          if (subscription && update.type === "permission_resolved" && update.requestId === input.requestId) {
             this.monitor.noteResolution(serverId, input.agentId, input.requestId, update.resolution.behavior);
           }
         });
@@ -424,7 +433,10 @@ export class Actions {
       this.remoteHosts.reportFailure(serverId, err, paseo);
       throw err;
     } finally {
-      try { await subscription?.release(); } finally { await resolved.release(); }
+      const closing = subscription;
+      subscription = undefined;
+      await releaseTimeline(closing);
+      await resolved.release();
     }
   }
 }

@@ -260,13 +260,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getWatchStateRpc, async ({ includeProviders }, { paseo }) => {
     await ready();
     const live = getLiveSession();
-    if (live) {
+    const backgroundApi = live?.paseo ?? dutyApi;
+    if (backgroundApi) {
       // Only trigger background remote refresh when stale; live timers & hooks already maintain state without feedback loops.
       if (!remoteHosts.isSnapshotFresh(15_000)) {
-        void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+        void remoteHosts.syncAll(backgroundApi, live?.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
       }
     } else if (!remoteHosts.isSnapshotFresh()) {
-      // No active subscriber or stale snapshot: await an ephemeral remote sync before this RPC's PaseoApi is disposed.
+      // Only the RPC-scoped API is available. Finish its work before returning.
       const controller = new AbortController();
       // An ephemeral scope must stay alive for relay core reads and optional discovery.
       // Live subscribers keep the usual cached, non-blocking path above.
@@ -536,32 +537,29 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(watchEventsSubscription, ({ sinceSeq }, context) => {
-    const session: LiveSession = { paseo: context.paseo, signal: context.signal };
-    if (!context.signal.aborted) {
-      liveSessions.add(session);
-      rebindHostObserver();
-      context.signal.addEventListener(
-        "abort",
-        () => {
-          liveSessions.delete(session);
-          remoteHosts.invalidateOrigin(context.paseo);
-          if (liveSessions.size === 0) {
-            remoteHosts.markSnapshotStale();
-          }
-          if (observedSession === session) {
-            observedSession = null;
-            // Paseo disposes the shared API then aborts all subscriptions in one shutdown batch.
-            queueMicrotask(rebindHostObserver);
-          }
-        },
-        { once: true },
-      );
-    }
+    if (context.signal.aborted) return Promise.resolve();
+    const lifetime = new AbortController();
+    const session: LiveSession = { paseo: context.paseo, signal: lifetime.signal };
+    liveSessions.add(session);
+    rebindHostObserver();
     void monitor.reconcile(context.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
-    void remoteHosts.syncAll(context.paseo, context.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+    void remoteHosts.syncAll(context.paseo, session.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
     return new Promise<void>((resolve, reject) => {
-      if (context.signal.aborted) { resolve(); return; }
-      store.subscribe(sinceSeq, e => context.push(e), context.signal, error => { if (error) reject(error); else resolve(); });
+      // Store closes on failed pushes and queue overflow as well as SDK abort.
+      const finish = (error?: Error) => {
+        lifetime.abort();
+        liveSessions.delete(session);
+        remoteHosts.releaseAbortedClients();
+        if (!liveSessions.size) remoteHosts.markSnapshotStale();
+        if (observedSession === session) {
+          observedSession = null;
+          // Allow all subscriptions in the same SDK shutdown batch to close first.
+          queueMicrotask(rebindHostObserver);
+        }
+        if (error) reject(error); else resolve();
+      };
+      if (context.signal.aborted) finish();
+      else store.subscribe(sinceSeq, e => context.push(e), context.signal, finish);
     });
   });
 

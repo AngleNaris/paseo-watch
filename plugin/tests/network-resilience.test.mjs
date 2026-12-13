@@ -46,6 +46,103 @@ function fixture(t) {
 }
 const host = serverId => ({ serverId, label: serverId, enabled: true, status: "online" });
 
+test("weak link: one failed directory read incurs one backoff even with overlapping polls", async t => {
+  const { remote } = fixture(t), local = api(), held = deferred();
+  t.mock.timers.enable({apis:["Date","setTimeout"], now:2_000_000});
+  let calls = 0;
+  local.hosts.list = () => { calls++; return held.promise; };
+  const polls = Array.from({ length: 8 }, () => remote.syncAll(local));
+  await tick(); held.reject(Error("offline")); await Promise.all(polls);
+  assert.equal(calls, 1);
+  local.hosts.list = async () => { calls++; return {self:{serverId:"self"}, hosts:[]}; };
+  t.mock.timers.tick(4999); await remote.syncAll(local); assert.equal(calls, 1);
+  t.mock.timers.tick(1); await remote.syncAll(local); assert.equal(calls, 2);
+});
+
+test("weak link: delayed directory from an older origin cannot evict a recovered host", async t => {
+  const { remote } = fixture(t), previous = api(), current = api([], [host("peer")]), held = deferred();
+  previous.hosts.list = () => held.promise;
+  current.hosts.client = async () => api([agent("new", { status:"running" })]);
+  const oldPoll = remote.syncAll(previous); await tick();
+  await remote.syncAll(current);
+  held.resolve({self:{serverId:"self"}, hosts:[]}); await oldPoll;
+  assert.deepEqual(remote.getCachedRemoteActiveAgents().map(a => a.id), ["new"]);
+});
+
+test("weak link: offline then online cancels the old scan before a late permission can reappear", async t => {
+  const { remote, store } = fixture(t), hosts = [host("peer")], local = api([], hosts);
+  const old = api([agent("old", { pendingPermissions:[{id:"stale", name:"tool", title:"old"}] })]);
+  const fresh = api([agent("new", {status:"running"})]), held = deferred();
+  const list = old.agents.list; let opens = 0;
+  old.agents.list = input => input.scope ? held.promise : list(input);
+  local.hosts.client = async () => ++opens === 1 ? old : fresh;
+  const first = remote.syncAll(local); await tick();
+  hosts[0].status = "offline"; await remote.syncAll(local);
+  hosts[0].status = "online"; const recovery = remote.syncAll(local); await tick();
+  const opensBeforeLatePage = opens;
+  held.resolve(await list()); await Promise.all([first, recovery]);
+  assert.equal(opensBeforeLatePage, 2);
+  assert.deepEqual(remote.getCachedRemoteActiveAgents().map(a => a.id), ["new"]);
+  assert.equal(store.state.events.some(e => e.permission?.requestId === "stale"), false);
+});
+
+test("weak link: an incomplete or repeated active cursor cannot publish a partial snapshot", async () => {
+  for (const nextCursor of [undefined, "duplicate"]) {
+    const local = api(); let reads = 0;
+    local.agents.list = async () => ({entries:[], pageInfo:{hasMore:++reads < 4, nextCursor}});
+    await assert.rejects(listActiveAgents(local), /游标/);
+    assert.equal(reads, nextCursor ? 2 : 1);
+  }
+});
+
+test("weak link: a hung remote unsubscribe cannot hold a confirmed approval or block the next lease", async t => {
+  const f = fixture(t), local = api([], [host("peer")]), held = deferred();
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:2_000_000});
+  const pendingPermissions = [{id:"p", name:"tool", title:"approval"}];
+  const peer = api([agent("a", {pendingPermissions})]), ref = peer.agents.ref;
+  let listener, writes = 0, opens = 0;
+  local.hosts.client = async () => { opens++; return peer; };
+  peer.agents.ref = id => ({...ref(id), pendingPermissions,
+    timeline:{subscribe(fn) { listener = fn; return {ready:Promise.resolve(), release:() => held.promise}; }},
+    respondToPermission:async ({requestId,response}) => {
+      writes++; listener({event:{type:"permission_resolved", requestId, resolution:response}});
+    },
+  });
+  const approval = f.actions.resolve(local, {serverId:"peer", agentId:"a", requestId:"p", decision:"allow"});
+  await tick();
+  const queued = f.remote.apiFor(local, "peer"); await tick();
+  t.mock.timers.tick(2000); await tick();
+  const opensBeforeCleanup = opens;
+  held.resolve(); await approval; await (await queued).release();
+  assert.equal(writes, 1); assert.equal(opensBeforeCleanup, 2);
+});
+
+test("weak link: a directory flap cannot bypass a write lease still awaiting its receipt", async t => {
+  const { remote } = fixture(t), hosts = [host("peer")], local = api([], hosts);
+  let opens = 0;
+  local.hosts.client = async () => { opens++; return api(); };
+  const lease = await remote.apiFor(local, "peer");
+  hosts[0].status = "offline"; await remote.syncAll(local);
+  hosts[0].status = "online";
+  const next = remote.apiFor(local, "peer"); await tick();
+  const beforeRelease = opens;
+  await lease.release(); await (await next).release();
+  assert.equal(beforeRelease, 1);
+  assert.equal(opens, 2);
+});
+
+test("weak link: a successful response during retry backoff avoids a duplicate RPC", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  t.mock.method(Math, "random", () => 1);
+  const held = deferred(); let reads = 0;
+  const result = retryRead(() => ++reads === 1 ? held.promise : Promise.resolve("duplicate"),
+    new AbortController().signal, { attempts:2, timeoutMs:1000, baseMs:250 });
+  await tick(); t.mock.timers.tick(1000); await tick();
+  held.resolve("original"); await tick(); t.mock.timers.tick(250);
+  assert.equal(await result, "original");
+  assert.equal(reads, 1);
+});
+
 test("registered host survives first RPC failure, backoff, offline and recovery in counts and stream", async t => {
   const f = fixture(t), sid = "srv_remote_host", remote = api([agent("working", { status: "running" })]);
   const hosts = [{ ...host(sid), label: "远端主机" }], local = api([], hosts);

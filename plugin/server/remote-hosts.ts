@@ -49,7 +49,9 @@ export class RemoteHostWatcher {
   private operationGenerations = new Map<string, number>();
   private listBackoff = { failures: 0, nextRetryAtMs: 0 };
 
-  private hostFlights = new Map<string, Promise<void>>();
+  private hostFlights = new Map<string, { controller: AbortController; job: Promise<void> }>();
+  private directoryRequest = 0;
+  private appliedDirectory = 0;
   private syncGen = 0;
   private lastSyncedAtMs = 0;
   private lastLoggedSummary = "";
@@ -62,14 +64,19 @@ export class RemoteHostWatcher {
     return budget;
   }
   private async acquire(sid: string, signal?: AbortSignal) {
-    const releaseHost = await this.hostBudget(sid).acquire(signal);
+    const budget = this.hostBudget(sid);
+    const release = await budget.acquire(signal);
+    const releaseHost = () => {
+      release();
+      if (budget.idle && this.hostBudgets.get(sid) === budget) this.hostBudgets.delete(sid);
+    };
     try {
       if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) throw new Error("目标主机正在退避，请稍后核对状态");
       const cached = this.clients.get(sid)?.api;
       if (cached && hasExpiredRead(cached, ["active"])) {
         // Retire an unresponsive transport before granting the single half-open probe.
         this.clients.delete(sid);
-        await readWithTimeout(cached.dispose(), 2000);
+        await readWithTimeout(cached.dispose(), 2000).catch(() => {});
       }
       const releaseGlobal = await this.budget.acquire(signal);
       return () => { releaseGlobal(); releaseHost(); };
@@ -136,14 +143,10 @@ export class RemoteHostWatcher {
     if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error, paseo);
   }
 
-  invalidateOrigin(origin: PaseoApi): void {
-    this.syncGen++;
-    this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
+  releaseAbortedClients(): void {
+    // Subscriptions can share a PaseoApi. Retire only the ended owner's clients and keep host backoff.
     for (const [sid, entry] of this.clients.entries()) {
-      if (entry.origin === origin || entry.signal?.aborted) {
-        this.dropClient(sid);
-        this.retries.delete(sid);
-      }
+      if (entry.signal?.aborted) this.dropClient(sid);
     }
   }
 
@@ -155,7 +158,6 @@ export class RemoteHostWatcher {
     this.missingCursors.delete(serverId);
     this.discoveries.delete(serverId);
     this.remoteHostLabels.delete(serverId);
-    this.hostBudgets.delete(serverId);
     const prefix = `${serverId}:`;
     for (const key of Array.from(this.workspaceNames.keys())) {
       if (key.startsWith(prefix)) this.workspaceNames.delete(key);
@@ -307,13 +309,20 @@ export class RemoteHostWatcher {
       return;
     }
 
+    const request = ++this.directoryRequest;
     let dir;
     try {
       dir = await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list(), LOCAL_BUSINESS_READ_MS, signal);
+      if (isStale() || request < this.appliedDirectory) return;
+      this.appliedDirectory = request;
       this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
       this.store.rememberSelf(dir.self.serverId);
     } catch (err) {
-      if (!isStale()) {
+      if (!isStale() && request >= this.appliedDirectory) {
+        this.appliedDirectory = request;
+        // Multiple polls can share one rejected SDK promise. Charge the outage only once.
+        if (Date.now() < this.listBackoff.nextRetryAtMs) return;
+        this.markSnapshotStale();
         const failures = this.listBackoff.failures + 1;
         const delay = 5_000 * 2 ** Math.min(failures - 1, 3);
         this.listBackoff = { failures, nextRetryAtMs: Date.now() + delay };
@@ -334,6 +343,14 @@ export class RemoteHostWatcher {
     const registered = new Set(this.directory.filter(h => !h.isLocal).map(h => h.serverId));
     const retained = new Set(dir.hosts.filter(h => h.enabled && (h.status === "online" || h.status === "connecting"))
       .map(h => h.serverId));
+    // Revoke only the affected background read. An offline/online transition must not
+    // rejoin a dead flight, accept its late page, or cancel an isolated write.
+    const online = new Set(dir.hosts.filter(h => h.enabled && h.status === "online").map(h => h.serverId));
+    for (const [sid, flight] of this.hostFlights) {
+      if (online.has(sid)) continue;
+      this.hostFlights.delete(sid);
+      flight.controller.abort();
+    }
     for (const sid of new Set([...this.clients.keys(), ...this.samples.keys(), ...this.discoveries.keys(), ...this.retries.keys(),
       ...this.auxiliaryRetries.keys(), ...this.operationGenerations.keys()])) {
       if (!registered.has(sid)) {
@@ -359,26 +376,26 @@ export class RemoteHostWatcher {
       if (isStale()) return;
       const sid = host.serverId;
       if (!sid || !this.store.hostId(sid) || !host.enabled || host.status !== "online") return;
-      if (this.clients.get(sid)?.signal?.aborted) {
-        this.dropClient(sid);
-        this.retries.delete(sid);
-      }
+      if (this.clients.get(sid)?.signal?.aborted) this.dropClient(sid);
       if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) return;
       const existing = this.hostFlights.get(sid);
-      if (existing) return existing;
+      if (existing) return existing.job;
+      const controller = new AbortController();
+      const hostSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      const hostStale = () => hostSignal.aborted || isStale();
       const job = (async () => {
         const sample = await this.readOnlineHost(localPaseo, sid, host.label,
-          signal, cacheClients, refreshDiscovery, isStale);
-        if (isStale()) return;
+          hostSignal, cacheClients, refreshDiscovery, hostStale);
+        if (hostStale()) return;
         if (sample && !this.retries.has(sid)) {
           this.samples.set(sid, sample);
           this.publishSnapshots();
         }
-      })().finally(() => { if (this.hostFlights.get(sid) === job) this.hostFlights.delete(sid); });
-      this.hostFlights.set(sid, job);
+      })().finally(() => { if (this.hostFlights.get(sid)?.job === job) this.hostFlights.delete(sid); });
+      this.hostFlights.set(sid, { controller, job });
       return job;
     }));
-    if (isStale()) return;
+    if (isStale() || request !== this.appliedDirectory) return;
 
     const hostSnapshots = [...this.samples.values()].map(s => s.snapshot);
     this.publishSnapshots();
@@ -744,6 +761,8 @@ export class RemoteHostWatcher {
   }
 
   dispose() {
+    for (const flight of this.hostFlights.values()) flight.controller.abort();
+    this.hostFlights.clear();
     this.samples.clear();
     this.retries.clear();
     this.auxiliaryRetries.clear();

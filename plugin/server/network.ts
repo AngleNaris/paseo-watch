@@ -64,6 +64,7 @@ export class NetworkBudget {
   private active = 0;
   private queue: { start: () => void; reject: (error: Error) => void }[] = [];
   constructor(private limit = 4, private maxQueue = 32, private queueMs = 5000) {}
+  get idle() { return this.active === 0; }
   acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.active >= this.limit && this.queue.length >= this.maxQueue) return Promise.reject(new Error("网络请求队列已满"));

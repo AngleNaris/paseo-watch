@@ -174,15 +174,100 @@ test("final structural sharing rejects a snapshot which resolves after a newer s
   assert.equal(share(before,newer).latestSeq,5);
 });
 
-function globalFixture(t, rpc){
+function globalFixture(t, rpc, ready = () => Promise.resolve()){
   const surface=createSurface(),directory=deferred(),subscriptions=[];
   const noop=()=>()=>{};
   const client=new Proxy({paseo:{hosts:{list:()=>directory.promise}},rpc,subscribe:(contract,input,onEvent,options)=>{
-    const handle=()=>{};handle.ready=Promise.resolve();subscriptions.push({input,onEvent,options});return handle;
+    const sub={input,onEvent,options,releases:0};
+    const handle=()=>{sub.releases++;};handle.ready=ready();subscriptions.push(sub);return handle;
   }},{get:(obj,key)=>key in obj?obj[key]:noop});
   const dispose=contribute(client);t.after(dispose);
   return {surface,directory,subscriptions,dispose};
 }
+
+test("weak link: a dead global subscription cannot interrupt its replacement or publish late frames", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  const f = globalFixture(t, async () => snapshot(7, 7));
+  await tick();
+  const old = f.subscriptions[0];
+  old.options.onClosed({});
+  t.mock.timers.tick(501); await tick();
+  assert.equal(f.subscriptions.length, 2);
+  f.subscriptions[1].onEvent({type:"counts", seq:7, countsRevision:8, counts:{running:8}});
+  old.options.onClosed({});
+  old.onEvent({type:"counts", seq:99, countsRevision:99, counts:{running:99}});
+  t.mock.timers.tick(2000); await tick();
+  assert.equal(f.subscriptions.length, 2);
+  assert.equal(f.surface.counts.at(-1).running, 8);
+});
+
+test("weak link: missing subscription handshake recovers even when summaries also hang", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  const held = deferred();
+  const f = globalFixture(t, () => held.promise, () => held.promise);
+  const runtime = createRuntime(); t.after(() => runtime.dispose());
+  runtime.status = "connecting"; runtime.render(() => useWatchStreamSync("pending-handshake"));
+  t.mock.timers.tick(29_999); await tick();
+  assert.equal(f.subscriptions.length, 1);
+  assert.equal(runtime.subscription.input.recoveryEpoch, 0);
+  t.mock.timers.tick(1); await tick();
+  t.mock.timers.tick(501); await tick();
+  assert.equal(f.subscriptions.length, 2);
+  assert.equal(f.subscriptions[0].releases, 1);
+  assert.equal(runtime.subscription.input.recoveryEpoch, 1);
+  f.dispose();
+  t.mock.timers.tick(60_000); await tick();
+  assert.equal(f.subscriptions.length, 2);
+});
+
+test("weak link: rapid live-close flaps retain backoff and recovery survives a prolonged outage", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  t.mock.method(Math, "random", () => 1);
+  const f = globalFixture(t, () => new Promise(() => {}));
+  await tick();
+  for (const delay of [500, 1000, 2000, 4000, 8000, 15000, 15000]) {
+    const count = f.subscriptions.length, sub = f.subscriptions.at(-1);
+    sub.onEvent({type:"counts", seq:0, countsRevision:count, counts:{running:0}});
+    sub.options.onClosed({});
+    t.mock.timers.tick(delay - 1); await tick();
+    assert.equal(f.subscriptions.length, count);
+    t.mock.timers.tick(1); await tick();
+    assert.equal(f.subscriptions.length, count + 1);
+  }
+});
+
+test("weak link: only a sustained gap between the summary and a live stream triggers recovery", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  let revision = 1;
+  const f = globalFixture(t, async () => snapshot(1, revision));
+  const counts = () => f.subscriptions[0].onEvent({type:"counts", seq:1, countsRevision:revision, counts:{running:revision}});
+  counts(); await tick();
+  t.mock.timers.tick(60_000); await tick();
+  assert.equal(f.subscriptions.length, 1, "a quiet stream is healthy");
+  revision++; t.mock.timers.tick(15_000); await tick();
+  t.mock.timers.tick(20_000); counts(); await tick();
+  t.mock.timers.tick(15_000); await tick();
+  assert.equal(f.subscriptions.length, 1, "a delayed frame clears suspicion");
+  revision++; t.mock.timers.tick(15_000); await tick();
+  assert.equal(f.surface.counts.at(-1).running, revision);
+  t.mock.timers.tick(30_000); await tick();
+  t.mock.timers.tick(501); await tick();
+  assert.equal(f.subscriptions.length, 2);
+  assert.equal(f.subscriptions[0].releases, 1);
+});
+
+test("weak link: a timed-out summary rejoined after a live update cannot restore stale badges", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  const held = deferred(); let reads = 0;
+  const f = globalFixture(t, () => { reads++; return held.promise; });
+  f.subscriptions[0].onEvent({type:"counts", seq:8, countsRevision:10, counts:{running:2}, activeEvents:[{id:"a"}]});
+  await tick(); t.mock.timers.tick(12_000); await tick();
+  t.mock.timers.tick(801); await tick();
+  held.resolve({...snapshot(7, 9), unreadCount:12, botStatus:{botWorkspaceId:"old"}});
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(f.surface.updates.at(-1).unreadCount, 1);
+});
 
 test("global summary generation and shared revision gate cannot roll back newer live counts",async t=>{
   t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
@@ -203,6 +288,29 @@ test("global summary failure retries with bounded backoff and terminal reconnect
   assert.equal(calls,2);assert.equal(f.surface.counts.at(-1).running,30);
   f.subscriptions[0].options.onClosed({error:Error("terminated")});t.mock.timers.tick(501);await tick();
   assert.equal(f.subscriptions.at(-1).input.sinceSeq,19);assert.ok(calls<=3);f.dispose();
+});
+
+test("weak link: authoritative counts restore the event bus when the startup directory never returns", async t => {
+  const hostId = "directory-stuck";
+  const f = globalFixture(t, async () => ({...snapshot(0, 1), counts:{running:0, hosts:[
+    {serverId:"peer", authoritative:false}, {serverId:hostId, authoritative:true},
+  ]}}));
+  await tick();
+  f.subscriptions[0].onEvent({type:"attention",seq:1,event:{id:"notice",seq:1,handled:false,createdAt:"2026-12-01"}});
+  assert.deepEqual(watchSnapshotSharing(hostId)(undefined,snapshot()).events.map(e => e.id), ["notice"]);
+});
+
+test("weak link: a passive sidebar catches up across a replay gap without advancing the data cursor", t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const runtime = createRuntime(), host = "passive-gap";
+  t.after(() => runtime.dispose());
+  runtime.render(() => useWatchStreamBusSync(host));
+  const key = watchStateQueryKey(host, false);
+  runtime.queryClient.setQueryData(key, snapshot(3, 5));
+  for (let i = 0; i < 5; i++) publishWatchStreamEvent(host, {type:"counts", subscriptionStart:true, seq:8, countsRevision:6, counts:{running:1}});
+  t.mock.timers.tick(351);
+  assert.equal(runtime.invalidated.filter(k => k[3] === "lite").length, 1);
+  assert.equal(runtime.queryClient.getQueryData(key).latestSeq, 3);
 });
 
 test("global early events buffer until host identity resolves and replay into the first snapshot",async t=>{

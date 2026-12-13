@@ -30,7 +30,7 @@ import {
   type WatchProjectSummary,
 } from "./watchCollabBus";
 import { applyWatchStreamEvent, upsertEventInList, WatchCacheGate } from "./watchTypes";
-import { backoff, deadline } from "../shared/network";
+import { backoff, deadline, STREAM_CONNECT_MS, STREAM_STABLE_MS } from "../shared/network";
 const PENDING_SNAPSHOT_GRACE_MS = 60_000;
 const pendingSnapshots = new Map<string, { promise: Promise<WatchState>; expiredAt?: number }>();
 export function loadWatchSnapshot(hostId: string, full: boolean, read: () => Promise<WatchState>, signal?: AbortSignal) {
@@ -205,16 +205,18 @@ export function useWatchStreamBusSync(hostId: string): void {
     let staleTimer: ReturnType<typeof setTimeout> | null = null;
     const listener: StreamBusListener = (streamEvent) => {
       syncDecisionEvent(queryClient, hostId, streamEvent);
-      if (streamEvent.type === "snapshot_stale") {
+      const resumeGap = streamEvent.type === "counts" && streamEvent.subscriptionStart &&
+        streamEvent.seq > (queryClient.getQueryData<WatchState>(liteKey)?.latestSeq ?? 0);
+      if (streamEvent.type === "snapshot_stale" || resumeGap) {
         if (!staleTimer) {
           staleTimer = setTimeout(() => {
             staleTimer = null;
-            void queryClient.invalidateQueries({ queryKey: liteKey });
-            void queryClient.invalidateQueries({ queryKey: fullKey });
-            void queryClient.invalidateQueries({ queryKey: watchProjectMetaQueryKey(hostId) });
+            void queryClient.invalidateQueries({ queryKey: liteKey }, { cancelRefetch: false });
+            void queryClient.invalidateQueries({ queryKey: fullKey }, { cancelRefetch: false });
+            void queryClient.invalidateQueries({ queryKey: watchProjectMetaQueryKey(hostId) }, { cancelRefetch: false });
           }, 350);
         }
-        return;
+        if (streamEvent.type === "snapshot_stale") return;
       }
       queryClient.setQueryData<WatchState>(fullKey, (prev) =>
         applyWatchStreamEvent(prev, streamEvent),
@@ -309,7 +311,14 @@ export function useWatchStreamSync(hostId: string) {
   const recoveryAttempts = useRef(0);
   useEffect(() => { recoveryAttempts.current = 0; }, [hostId]);
   useEffect(() => {
-    if (subscription.status === "live") { recoveryAttempts.current = 0; return; }
+    if (subscription.status === "live") {
+      const stable = setTimeout(() => { recoveryAttempts.current = 0; }, STREAM_STABLE_MS);
+      return () => clearTimeout(stable);
+    }
+    if (subscription.status === "connecting") {
+      const timeout = setTimeout(() => setRecoveryEpoch(epoch => epoch + 1), STREAM_CONNECT_MS);
+      return () => clearTimeout(timeout);
+    }
     if (subscription.status !== "closed" && subscription.status !== "error") return;
     decisionGate(queryClient, hostId)?.pause();
     const attempt = ++recoveryAttempts.current;

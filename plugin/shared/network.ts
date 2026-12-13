@@ -1,3 +1,6 @@
+export const STREAM_CONNECT_MS = 30_000;
+export const STREAM_STABLE_MS = 15_000;
+
 /** Deadlines stop the caller; owners must also cancel the transport or retain its in-flight slot. */
 export function timeoutError(message = "网络读取超时") {
   return Object.assign(new Error(message), { code: "DAEMON_REQUEST_TIMEOUT" });
@@ -37,7 +40,8 @@ export async function retryRead<T>(read: () => Promise<T>, signal: AbortSignal, 
       if (!pending) {
         const raw = Promise.resolve().then(read);
         pending = raw;
-        void raw.finally(() => { if (pending === raw) pending = undefined; }).catch(() => {});
+        // A late success during backoff still satisfies this read. Only rejection allows a new RPC.
+        void raw.catch(() => { if (pending === raw) pending = undefined; });
       }
       return await deadline(pending, options.timeoutMs, signal);
     }

@@ -68,7 +68,7 @@ import {
 } from "./shared/media";
 import type { WatchStreamEvent } from "./shared/contracts";
 import { WATCH_QUOTE_ATTACHMENT_SOURCE_ID, type QuoteRef } from "./shared/quote";
-import { backoff, deadline } from "./shared/network";
+import { backoff, deadline, STREAM_CONNECT_MS, STREAM_STABLE_MS } from "./shared/network";
 import { newerCountsRevision } from "./client/watchTypes";
 
 export default function contribute(client: PluginClientContext) {
@@ -114,6 +114,17 @@ export default function contribute(client: PluginClientContext) {
 
   const hostsFromCounts = (counts: Parameters<typeof notifyAndroidWatchCounts>[0]): WebTopTabsKnownHost[] => {
     if (!counts?.hosts) return knownHosts;
+    // The startup directory lookup may never return. Only the authoritative row identifies this host.
+    if (!selfServerId) {
+      const self = counts.hosts.find(host => host.authoritative);
+      if (self?.serverId) {
+        selfServerId = self.serverId;
+        selfHostLabel = self.hostLabel || selfHostLabel;
+        flushEarlyEvents();
+        if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
+        webTopTabs.update({ serverId: selfServerId, hostLabel: selfHostLabel });
+      }
+    }
     const now = Date.now();
     return counts.hosts.map((h) => ({
       serverId: h.serverId,
@@ -401,6 +412,7 @@ export default function contribute(client: PluginClientContext) {
   let summaryFailures = 0;
   type PendingSummarySlot = {
     promise: ReturnType<typeof client.rpc<typeof getWatchStateRpc.input, typeof getWatchStateRpc.output>>;
+    generation: number;
     expiredAt?: number;
   };
   let pendingSummaryRpc: PendingSummarySlot | null = null;
@@ -425,7 +437,6 @@ export default function contribute(client: PluginClientContext) {
       clearTimeout(summaryTimer);
       summaryTimer = null;
     }
-    const generation = summaryGeneration;
     const run = (async () => {
       try {
         if (pendingSummaryRpc?.expiredAt !== undefined && Date.now() - pendingSummaryRpc.expiredAt >= 60_000) {
@@ -433,6 +444,7 @@ export default function contribute(client: PluginClientContext) {
         }
         if (!pendingSummaryRpc) {
           const slot: PendingSummarySlot = {
+            generation: summaryGeneration,
             promise: client.rpc(getWatchStateRpc, { includeProviders: false }),
           };
           pendingSummaryRpc = slot;
@@ -443,24 +455,28 @@ export default function contribute(client: PluginClientContext) {
           if (activeSlot.expiredAt === undefined) activeSlot.expiredAt = Date.now();
         });
         if (disposed) return;
-        if (generation !== summaryGeneration && state.latestSeq < latestObservedSeq) { summaryPending = true; return; }
+        // A retry may rejoin the same slow RPC long after newer stream frames arrived.
+        if (state.latestSeq < latestObservedSeq) {
+          summaryPending = activeSlot.generation !== summaryGeneration;
+          return;
+        }
         lastSummaryAt = Date.now();
         summaryFailures = 0;
-        if (subscriptionFailures >= 6 && !subscriptionTimer) {
-          subscriptionFailures = 0;
-          subscribe();
-        }
         summaryHealth.lastSuccessfulSummaryAt = lastSummaryAt;
         summaryHealth.stale = state.stale ?? false;
         latestAppliedSeq = Math.max(latestAppliedSeq, state.latestSeq);
-        unreadCount = state.unreadCount;
-        openDecisions = state.counts.openDecisions ?? openDecisions;
+        const revision = state.countsRevision ?? state.counts.countsRevision ?? 0;
+        if (revision >= countsRevision) {
+          unreadCount = state.unreadCount;
+          openDecisions = state.counts.openDecisions ?? openDecisions;
+        }
         activeBotAgentId = state.botStatus.botAgentId ?? activeBotAgentId;
         if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
         if (state.localHostLabel && !selfHostLabel) {
           selfHostLabel = state.localHostLabel;
         }
-        const revision = state.countsRevision ?? state.counts.countsRevision ?? 0;
+        // A changed count should also arrive over the stream. Give delayed frames time to catch up.
+        if (revision > countsRevision) expectStreamEvent();
         if (newerCountsRevision(countsRevision, revision)) {
           countsRevision = revision;
           lastCounts = state.counts;
@@ -492,6 +508,8 @@ export default function contribute(client: PluginClientContext) {
 
   let subscriptionFailures = 0;
   let subscriptionTimer: ReturnType<typeof setTimeout> | null = null;
+  let streamTimer: ReturnType<typeof setTimeout> | undefined;
+  let expectStreamEvent: () => void;
   let subHandle: ReturnType<typeof client.subscribe> | undefined;
   const onEvent = (ev: WatchStreamEvent) => {
     latestObservedSeq = Math.max(latestObservedSeq, ev.seq);
@@ -538,16 +556,34 @@ export default function contribute(client: PluginClientContext) {
   };
   const subscribe = () => {
     if (disposed) return;
+    let ended = false;
+    let streamingSince: number | undefined;
     const closed = () => {
-      if (disposed || subscriptionTimer || subscriptionFailures >= 6) return;
+      if (disposed || ended) return;
+      ended = true;
+      clearTimeout(streamTimer);
+      streamTimer = undefined;
+      if (streamingSince !== undefined && Date.now() - streamingSince >= STREAM_STABLE_MS) subscriptionFailures = 0;
       summaryHealth.stale = true;
-      subscriptionTimer = setTimeout(() => { subscriptionTimer = null; subscribe(); refreshStateSummary(); }, backoff(++subscriptionFailures, 500, 15_000));
+      subscriptionTimer = setTimeout(() => { subscriptionTimer = null; subscribe(); refreshStateSummary(); },
+        backoff(++subscriptionFailures, 500, STREAM_STABLE_MS));
     };
+    try { subHandle?.(); } catch (err) { console.warn("[paseo-watch] subscription cleanup failed:", err); }
+    subHandle = undefined;
+    // Every subscription starts with counts. SDK readiness alone cannot prove the stream is delivering.
+    expectStreamEvent = () => {
+      if (!ended && streamTimer === undefined) streamTimer = setTimeout(closed, STREAM_CONNECT_MS);
+    };
+    expectStreamEvent();
     try {
-      subHandle?.();
-      subHandle = undefined;
-      subHandle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, onEvent, { onClosed: closed });
-      void subHandle.ready?.then(() => { subscriptionFailures = 0; refreshStateSummary(); }, closed);
+      subHandle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, event => {
+        if (disposed || ended) return;
+        streamingSince ??= Date.now();
+        clearTimeout(streamTimer);
+        streamTimer = undefined;
+        onEvent(event);
+      }, { onClosed: closed });
+      void subHandle.ready?.then(() => { if (!ended) refreshStateSummary(); }, closed);
     } catch (err) {
       console.warn("[paseo-watch] background subscription unavailable:", err);
       closed();
@@ -845,6 +881,7 @@ export default function contribute(client: PluginClientContext) {
     disposed = true;
     lifetime.abort();
     clearInterval(summaryPoll);
+    clearTimeout(streamTimer);
     if (subscriptionTimer) clearTimeout(subscriptionTimer);
     if (summaryTimer) {
       clearTimeout(summaryTimer);

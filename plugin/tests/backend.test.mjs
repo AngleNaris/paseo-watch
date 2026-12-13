@@ -2799,6 +2799,67 @@ test("counts.failed strictly matches unhandled failed queue events without phant
   assert.equal(clearedCounts.hosts.find(h => h.serverId === "remote-1").failed, 0);
 });
 
+function streamFixture(t) {
+  const f = setup(t), handlers = new Map();
+  const restore = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dirname(f.path);
+  const dispose = contribute({ ...f.server, handle(definition, handler) { handlers.set(definition.name, handler); },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: f.settings }), subscribe: () => () => {} }) });
+  t.after(async () => {
+    await dispose();
+    if (restore === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = restore;
+  });
+  return { ...f, stream: handlers.get(watchEventsSubscription.name), summary: handlers.get(getWatchStateRpc.name) };
+}
+
+test("weak link: failed pushes release the host observer without waiting for SDK abort", async t => {
+  const f = streamFixture(t), abort = new AbortController(), api = f.api();
+  let releases = 0;
+  api.hosts.observe = () => ({ subscribe: () => () => {}, release: async () => { releases++; } });
+  await assert.rejects(f.stream({}, {paseo:api, signal:abort.signal,
+    push:async () => { throw Error("connection lost"); }}), /connection lost/);
+  await tick(); assert.equal(releases, 1);
+  abort.abort(); await tick(); assert.equal(releases, 1);
+});
+
+test("weak link: a failing secondary stream cannot tear down the healthy owner's relay", async t => {
+  const f = streamFixture(t), owner = new AbortController(), held = deferred(), frames = [];
+  const api = f.api([], [], [], {...directory, hosts:[{serverId:"peer", label:"Peer", enabled:true, status:"online"}]});
+  const peer = f.api([agent("working", {status:"running"})]), list = peer.agents.list;
+  let disposals = 0;
+  peer.agents.list = input => input.scope ? held.promise : list(input);
+  peer.dispose = async () => { disposals++; };
+  api.hosts.observe = () => ({ subscribe: () => () => {}, release: async () => {} });
+  api.hosts.client = async () => peer;
+  const stream = f.stream({}, {paseo:api, signal:owner.signal, push:async frame => frames.push(frame)});
+  await tick();
+  await assert.rejects(f.stream({}, {paseo:api, signal:new AbortController().signal,
+    push:async () => { throw Error("connection lost"); }}), /connection lost/);
+  held.resolve(await list({scope:"active"})); await tick();
+  assert.equal(disposals, 0);
+  assert.ok(frames.some(frame => frame.counts?.hosts?.some(h => h.serverId === "peer" && h.running === 1)));
+  owner.abort(); await stream;
+  assert.equal(disposals, 1);
+});
+
+test("weak link: during a stream outage an available duty API keeps slow peers off the summary path", async t => {
+  const f = streamFixture(t), held = deferred();
+  const dir = {...directory, hosts:[{serverId:"slow", label:"Slow", enabled:true, status:"online"}]};
+  const duty = f.api([], [], [], dir), rpc = f.api([agent("working", {status:"running"})], [], [], dir);
+  const peer = f.api(); let dutyOpens = 0;
+  peer.agents.list = () => held.promise;
+  duty.hosts.client = async () => { dutyOpens++; return peer; };
+  rpc.hosts.client = async () => peer;
+  await f.emit("agent.turn.before", {agent:agent("working"), turnId:"turn"}, duty);
+  let summary;
+  const request = f.summary({includeProviders:false}, {paseo:rpc}).then(value => { summary = value; });
+  await tick();
+  const whilePending = summary;
+  held.resolve({entries:[],pageInfo:{hasMore:false}}); await request; await tick();
+  assert.equal(whilePending?.counts.running, 1);
+  assert.equal(dutyOpens, 1);
+});
+
 test("watch.events initial counts carry the current unhandled alert refs", async t => {
   const f = setup(t), handlers = new Map(), stream = [], abort = new AbortController();
   const oldHome = process.env.PASEO_HOME, oldPlugin = process.env.PASEO_PLUGIN_ID;

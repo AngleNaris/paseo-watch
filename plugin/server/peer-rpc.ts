@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolvePaseoHome } from "./paseo-home";
 import { join } from "node:path";
+import { timeoutError } from "../shared/network";
 
 const HOST_ROUTE_OPCODE = 0x30;
 const MAX_HOST_ROUTE_ID_BYTES = 256;
 const PLUGIN_OUTPUT_OPCODE = 0x21;
 const CONNECT_TIMEOUT_MS = 10_000;
+const PEER_RPC_TIMEOUT_MS = 10_000;
 const PEER_CAPABILITIES = {
   hello_rejection: true,
   plugin_binary_payloads: true,
@@ -349,6 +351,7 @@ export async function openPeerMedia(
   });
   ws.addEventListener("error", () => {
     failAll(new Error("本机 Paseo WebSocket 连接失败"));
+    void close();
   });
   ws.addEventListener("close", event => {
     closed = true;
@@ -432,10 +435,16 @@ export async function openPeerMedia(
             return;
           }
           const requestId = randomUUID();
+          const timer = setTimeout(() => {
+            peerWaiters.delete(requestId);
+            reject(timeoutError("远端媒体请求超时"));
+            void close();
+          }, PEER_RPC_TIMEOUT_MS);
           peerWaiters.set(requestId, {
             responseType: "plugin.rpc.invoke.response",
             resolve,
             reject,
+            timer,
           });
           try {
             const inner = JSON.stringify({
@@ -454,6 +463,7 @@ export async function openPeerMedia(
             });
           } catch (err) {
             peerWaiters.delete(requestId);
+            clearTimeout(timer);
             reject(err instanceof Error ? err : new Error(String(err)));
           }
         });
