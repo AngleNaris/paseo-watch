@@ -248,6 +248,30 @@ test("auto trim follows the visible Bot only, coalesces notifications and preser
   assert.equal(screens[0].params.keepSession, "1");
 });
 
+test("weak link: a hung auto trim RPC times out cleanly and does not permanently wedge later trims", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  const requests = [], replies = [deferred(), deferred()];
+  const f = globalFixture(t, (contract, input) => {
+    if (contract.name !== "watch.trim-bot") return Promise.resolve(snapshot(1, 1));
+    requests.push(input);
+    return replies[requests.length - 1].promise;
+  });
+  f.directory.resolve({ self: { serverId: "local", label: "本机" }, hosts: [] });
+  f.client.composers = () => [{ prompt: "", attachments: [] }];
+  f.surface.conversation = { hostId: "local", agentId: "bot" };
+  await tick();
+  const ready = seq => f.subscriptions[0].onEvent({ type: "bot_status", seq,
+    botStatus: { botAgentId: "bot", botWorkspaceId: "ws", historyReady: true, running: false } });
+  ready(2);
+  assert.equal(requests.length, 1);
+  t.mock.timers.tick(20_001);
+  await tick();
+  ready(3);
+  assert.equal(requests.length, 2);
+  replies[1].resolve({ status: "retained" });
+  await tick();
+});
+
 test("weak link: a dead global subscription cannot interrupt its replacement or publish late frames", async t => {
   t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
   const f = globalFixture(t, async () => snapshot(7, 7));

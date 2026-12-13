@@ -3773,6 +3773,216 @@ test("long history: after reload only the original local child can spend its exi
   assert.equal(action.mock.calls[0].arguments[1], next.botAgentId);
 });
 
+test("long history: in-flight dispatch and reply failures during rotation adopt successor owner without dropping alerts or callbacks", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const createEntered = deferred(), createGate = deferred();
+  const baseWs = h.api.workspaces.ref;
+  h.api.workspaces.ref = id => {
+    const w = baseWs(id);
+    if (id !== "proj-ws") return w;
+    return { ...w, refresh: async () => ({ id, name: "Proj" }), agents: {
+      create: async () => { createEntered.resolve(); await createGate.promise; throw new Error("配置无效"); },
+    } };
+  };
+  h.api.providers = {
+    waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready", models: [{ id: "m1", isDefault: true }], modes: [{ id: "default" }] }] }),
+    listModels: async () => ({ models: [{ id: "m1", isDefault: true }] }),
+    listModes: async () => ({ modes: [{ id: "default" }] }),
+  };
+  const dispatching = f.bot.executeAction(h.api, "bot", {
+    tool: "watch_dispatch_new_agent",
+    input: { workspaceId: "proj-ws", title: "新任务", prompt: "执行" },
+  }, undefined, "disp-create-fail");
+  await createEntered.promise;
+  // Also stage an existing target on worker-prev and start an in-flight reply that will fail after cutover.
+  const prevTarget = f.store.trackBotTarget({
+    agentId: "worker-prev", agentTitle: "旧任务", phase: "running",
+    delegatedAction: { tool: "watch_reply_agent", input: { agentId: "other", message: "ok" } },
+  });
+  const replyEntered = deferred(), replyGate = deferred();
+  const baseRef = h.api.agents.ref;
+  let sentSourceId;
+  h.api.agents.ref = id => {
+    if (id === "worker-prev") return {
+      id,
+      refresh: async () => ({ agent: agent(id, { workspaceId: "proj-ws", status: "idle" }) }),
+      send: async (_text, opts) => { sentSourceId = opts?.sourceAgentId; replyEntered.resolve(); await replyGate.promise; throw new Error("消息被拒"); },
+    };
+    return baseRef(id);
+  };
+  const replying = f.bot.executeAction(h.api, "bot", {
+    tool: "watch_reply_agent",
+    input: { agentId: "worker-prev", message: "追加指令" },
+  }, undefined, "disp-reply-fail");
+  await replyEntered.promise;
+  const next = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(next.status, "rotated");
+  createGate.resolve();
+  replyGate.resolve();
+  await assert.rejects(dispatching, /配置无效/);
+  await assert.rejects(replying, /消息被拒/);
+  const failedCreate = f.store.recentDispatches.find(d => d.dispatchId === "disp-create-fail");
+  assert.equal(failedCreate?.ownerBotId, next.botAgentId);
+  const failedReply = f.store.recentDispatches.find(d => d.dispatchId === "disp-reply-fail");
+  assert.equal(failedReply?.ownerBotId, next.botAgentId);
+  const restored = f.store.getBotTarget(null, "worker-prev");
+  assert.equal(restored?.dispatchId, prevTarget.dispatchId);
+  assert.equal(restored?.ownerBotId, next.botAgentId);
+  assert.equal(restored?.delegatedParentId, "bot");
+  assert.equal(f.store.shouldForwardBotTarget(null, "worker-prev", "turn:next"), true);
+  assert.equal(sentSourceId, "bot");
+});
+
+test("long history: receipt append finishing inside stillIdle aborts cutover, and post-cutover late confirmation still delivers to successor", async t => {
+  // Case 1: receipt finishes appending to predecessor during stillIdle -> historyGeneration aborts cutover (busy), zero loss.
+  {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    const appendEntered = deferred(), appendGate = deferred();
+    const idleEntered = deferred(), idleGate = deferred();
+    const baseRef = h.api.agents.ref;
+    let botRefreshes = 0;
+    h.api.agents.ref = id => {
+      const r = baseRef(id);
+      if (id === "bot") {
+        const origRefresh = r.refresh;
+        r.refresh = async () => {
+          botRefreshes++;
+          if (botRefreshes === 2) {
+            idleEntered.resolve();
+            await idleGate.promise;
+          }
+          return origRefresh();
+        };
+        r.timeline = {
+          ...r.timeline,
+          append: async item => {
+            appendEntered.resolve();
+            await appendGate.promise;
+            h.rows.push({ botId: id, ...item });
+          },
+        };
+      }
+      return r;
+    };
+    f.store.enqueueReceipt("r-toctou", "bot", receiptText("边界回执"));
+    const flushing = f.bot.flushReceipts(h.api);
+    await appendEntered.promise;
+    const trimming = f.bot.trimHistory(h.api, "bot", true);
+    await idleEntered.promise;
+    appendGate.resolve();
+    await flushing;
+    idleGate.resolve();
+    const result = await trimming;
+    assert.equal(result.status, "busy");
+    assert.equal(f.store.state.botAgentId, "bot");
+    assert.deepEqual(f.store.state.receiptOutbox, []);
+  }
+  // Case 2: awaitingConfirmation receipt migrated to successor ignores post-cutover late arrival on predecessor.
+  {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    f.store.enqueueReceipt("r-late-ack", "bot", receiptText("超时回执"));
+    f.store.updateReceipt("r-late-ack", { attempts: 0, nextAttemptAt: 0, awaitingConfirmation: true, confirmationBotId: "bot" });
+    const next = await f.bot.trimHistory(h.api, "bot", true);
+    assert.equal(next.status, "rotated");
+    assert.equal(f.store.state.receiptOutbox[0].confirmationBotId, "bot");
+    assert.equal(f.store.state.receiptOutbox[0].confirmationThrough, 451);
+    // Simulate the timed-out append landing on predecessor AFTER cutover (seqStart 452 > 451).
+    h.sourceRows.push({
+      seqStart: 452, seqEnd: 452, timestamp: new Date().toISOString(), turnId: "late",
+      item: { type: "plugin", id: "watch-receipt:r-late-ack", pluginId: "paseo-watch", kind: "watch-receipt", version: 1, data: {} },
+    });
+    await f.bot.flushReceipts(h.api);
+    assert.equal(f.store.state.receiptOutbox[0].awaitingConfirmation, false);
+    assert.equal(f.store.state.receiptOutbox[0].confirmationBotId, undefined);
+    f.store.updateReceipt("r-late-ack", { attempts: 1, nextAttemptAt: 0 });
+    await f.bot.flushReceipts(h.api);
+    assert.deepEqual(f.store.state.receiptOutbox, []);
+    assert.deepEqual(h.rows.filter(r => r.kind === "watch-receipt").map(r => r.botId), [next.botAgentId]);
+  }
+});
+
+test("long history: overdue patrol serializes with cutover and wakes only the successor once", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const createEntered = deferred(), createGate = deferred();
+  const baseWs = h.api.workspaces.ref;
+  h.api.workspaces.ref = id => {
+    const w = baseWs(id);
+    return { ...w, agents: { create: async input => {
+      createEntered.resolve();
+      await createGate.promise;
+      return w.agents.create(input);
+    } } };
+  };
+  f.store.setNextPatrol(overduePatrol());
+  const trimming = f.bot.trimHistory(h.api, "bot", true);
+  await createEntered.promise;
+  const patrol = f.bot.tickPatrol(h.api);
+  createGate.resolve();
+  const [next] = await Promise.all([trimming, patrol]);
+  assert.equal(next.status, "rotated");
+  assert.deepEqual(h.sent.map(m => m.id), [next.botAgentId]);
+  assert.equal(f.store.getNextPatrol(), null);
+});
+
+test("long history: plugin card mutation invalidates range fingerprint and 0-compaction turnless boundary stops at agentMessage turn", async t => {
+  // Plugin card data mutation between planning and live scan must fail fingerprint validation.
+  {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    h.sourceRows[320].item = {
+      type: "plugin", id: "watch-receipt:r1", pluginId: "paseo-watch", kind: "watch-receipt", version: 1,
+      data: { tool: "watch_reply_agent", status: "accepted", message: "原始回执", rawText: "原始回执" },
+    };
+    h.intercept = options => {
+      if (options.limit === 80) h.sourceRows[320].item = {
+        ...h.sourceRows[320].item,
+        data: { tool: "watch_reply_agent", status: "accepted", message: "被篡改回执", rawText: "被篡改回执" },
+      };
+    };
+    assert.equal((await f.bot.trimHistory(h.api, "bot", true)).status, "unavailable");
+    assert.equal(f.store.state.botAgentId, "bot");
+  }
+  // 0-compaction fallback landing on a turnless plugin card stops at preceding agentMessage turn instead of walking to 0.
+  {
+    const f = setup(t), h = longHistory(t, f, 260);
+    f.bot.register(f.server, () => {});
+    for (let i = 0; i < h.sourceRows.length; i++) {
+      const turn = `t-${Math.floor(i / 2)}`;
+      h.sourceRows[i].turnId = turn;
+      h.sourceRows[i].item = i % 2 === 0
+        ? { type: "tool_call", name: "agent_message", agentMessage: { event: "message", sender: { id: "bot" }, text: `回传 ${i}` } }
+        : { type: "assistant_message", text: `回复 ${i}` };
+    }
+    // Index 60 (= 260 - 200) is a turnless append-only plugin card between turns t-29 (58,59) and t-30 (61...).
+    h.sourceRows[60].turnId = undefined;
+    h.sourceRows[60].item = { type: "plugin", id: "watch-receipt:mid", pluginId: "paseo-watch", kind: "watch-receipt", version: 1,
+      data: { tool: "watch_reply_agent", status: "accepted", message: "中间回执", rawText: "中间回执" } };
+    const res = await f.bot.trimHistory(h.api, "bot", true);
+    assert.equal(res.status, "rotated");
+    assert.equal(f.store.state.botHandoff.ranges[0].from, 59); // seqStart of index 58 (start of turn t-29), not 1!
+  }
+});
+
+test("long history: cached preparedHistory handles sameTail network failure without unhandled rejection", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  await f.emit("agent.turn.after", { agent: h.records.get("bot"), turnId: "turn-225", outcome: { kind: "completed" } }, h.api);
+  await f.bot.historyJob;
+  let failedOnce = false;
+  h.intercept = options => {
+    if (options.limit === 1 && !failedOnce) {
+      failedOnce = true;
+      throw new Error("network flap");
+    }
+  };
+  const next = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(next.status, "rotated");
+});
+
 test("long history: refuse directory junction, broken file and invalid key, preserve live conversation", async t => {
   const f = setup(t), h = longHistory(t, f);
   const outside = mkdtempSync(join(tmpdir(), "history-outside-"));

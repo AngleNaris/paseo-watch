@@ -369,7 +369,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 39;
+const SHARED_MANAGER_REVISION = 40;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -2775,8 +2775,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `@keyframes pwWebMenuExit { from { opacity: 1; transform: scaleY(1); clip-path: inset(0 0 0% 0); } to { opacity: 0; transform: scaleY(0.93); clip-path: inset(0 0 22% 0); } }`,
     `@keyframes pwWebSelFloatEnter { from { opacity: 0; transform: translate3d(0, 7px, 0) scale(0.92); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
     `@keyframes pwWebSelFloatExit { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, 5px, 0) scale(0.93); } }`,
-    `@keyframes pwWebFloatEnter { from { opacity: 0; transform: translate3d(0, 2px, 0) scale(0.88); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }`,
-    `@keyframes pwWebFloatExit { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, 2px, 0) scale(0.9); } }`,
+    `@keyframes pwWebFloatEnter { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: scale(1); } }`,
+    `@keyframes pwWebFloatExit { from { opacity: 1; transform: scale(1); } to { opacity: 0; transform: scale(0.94); } }`,
     `@keyframes pwWebNoticeEnter { from { opacity: 0; transform: translate3d(0, 7px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwWebNoticeExit { from { opacity: 1; transform: translate3d(0, 0, 0); } to { opacity: 0; transform: translate3d(0, -4px, 0); } }`,
     `@keyframes pwWebViewEnter { from { opacity: 0; transform: translate3d(0, 5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
@@ -2858,7 +2858,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${SEL_QUOTE_ID}[data-pw-state="closing"] { animation: pwWebSelFloatExit 165ms cubic-bezier(0.4, 0, 0.2, 1) forwards; pointer-events: none; }`,
     `#${SEL_QUOTE_ID}:hover { background-color: var(--pw-accent); border-color: var(--pw-accent); color: var(--pw-accent-fg); }`,
     `#${SEL_QUOTE_ID}:focus-visible { background-color: var(--pw-focus-bg); border-color: var(--pw-fg); color: var(--pw-fg); }`,
-    `#${HOVER_QUOTE_ID} { position: fixed; z-index: 99970; width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); transform-origin: bottom center; }`,
+    `#${HOVER_QUOTE_ID} { position: fixed; z-index: 99970; width: 24px; height: 24px; padding: 0; margin: 0; line-height: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-muted); transform-origin: top right; }`,
     `#${HOVER_QUOTE_ID}[data-pw-state="open"] { animation: pwWebFloatEnter 190ms cubic-bezier(0.22, 1, 0.36, 1) both; }`,
     `#${HOVER_QUOTE_ID}[data-pw-state="closing"] { animation: pwWebFloatExit 165ms cubic-bezier(0.4, 0, 0.2, 1) forwards; pointer-events: none; }`,
     `#${HOVER_QUOTE_ID}:hover { background-color: var(--pw-focus-bg); border-color: var(--pw-accent); color: var(--pw-fg); }`,
@@ -3510,6 +3510,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   let hoverQuoteBtn: DomElement | null = null;
   let hoverQuoteRow: DomElement | null = null;
+  let lastHoverPointer: { x: number; y: number } | null = null;
+  let hoverSuppress: { x: number; y: number; until: number } | null = null;
   let hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
   let hoverCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let viewEnterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3686,6 +3688,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       hoverCloseTimer = null;
     }
     if (hoverQuoteBtn) {
+      if (hoverQuoteBtn.style.display !== "none" && lastHoverPointer) {
+        hoverSuppress = { x: lastHoverPointer.x, y: lastHoverPointer.y, until: Date.now() + 250 };
+      }
       removeAttrIfPresent(hoverQuoteBtn, "data-pw-state");
       hoverQuoteBtn.style.display = "none";
     }
@@ -3708,6 +3713,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     hoverCloseTimer = setTimeout(() => {
       hoverCloseTimer = null;
       if (hoverQuoteBtn && !hoverQuoteRow) {
+        if (lastHoverPointer) {
+          hoverSuppress = { x: lastHoverPointer.x, y: lastHoverPointer.y, until: Date.now() + 250 };
+        }
         removeAttrIfPresent(hoverQuoteBtn, "data-pw-state");
         hoverQuoteBtn.style.display = "none";
       }
@@ -4544,6 +4552,28 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }, 30);
   };
 
+  const isPointerInHoverCorridor = (
+    ev: { clientX?: number; clientY?: number },
+    row: DomElement | null,
+    btn: DomElement | null,
+  ): boolean => {
+    if (!row || !btn || !row.isConnected || btn.style.display !== "flex") return false;
+    const x = ev.clientX;
+    const y = ev.clientY;
+    if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+    const r = row.getBoundingClientRect();
+    const b = btn.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || b.width <= 0 || b.height <= 0) return false;
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
+    if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) return true;
+    // Continuous horizontal corridor between the paragraph and its top-aligned right quote icon.
+    const minX = Math.min(r.left, b.left);
+    const maxX = Math.max(r.right, b.right);
+    const minY = Math.min(r.top, b.top);
+    const maxY = Math.max(b.bottom, Math.min(r.bottom, b.bottom + 2));
+    return x >= minX && x <= maxX && y >= minY && y <= maxY;
+  };
+
   const ensureHoverQuoteBtn = (): DomElement => {
     if (hoverQuoteBtn && hoverQuoteBtn.isConnected) return hoverQuoteBtn;
     const btn = document.createElement("button");
@@ -4553,7 +4583,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     btn.setAttribute("aria-label", "引用整条消息");
     btn.setAttribute("title", "引用整条消息");
     btn.innerHTML = SVG_QUOTE;
-    btn.addEventListener("pointerenter", () => {
+    const cancelHoverHide = () => {
       if (hoverHideTimer) {
         clearTimeout(hoverHideTimer);
         hoverHideTimer = null;
@@ -4562,9 +4592,25 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         clearTimeout(hoverCloseTimer);
         hoverCloseTimer = null;
       }
+    };
+    btn.addEventListener("pointerenter", cancelHoverHide);
+    btn.addEventListener("focus", cancelHoverHide);
+    btn.addEventListener("pointerleave", (ev: { clientX?: number; clientY?: number; relatedTarget?: DomElement | null }) => {
+      if (
+        (hoverQuoteRow && ev.relatedTarget?.closest?.("[data-message-id]") === hoverQuoteRow) ||
+        isPointerInHoverCorridor(ev, hoverQuoteRow, btn)
+      ) {
+        return;
+      }
+      if (!hoverHideTimer) {
+        hoverHideTimer = setTimeout(fadeOutHoverQuote, 120);
+      }
     });
-    btn.addEventListener("pointerleave", () => {
-      hoverHideTimer = setTimeout(fadeOutHoverQuote, 120);
+    btn.addEventListener("blur", (ev: { relatedTarget?: DomElement | null }) => {
+      if (hoverQuoteRow && ev.relatedTarget?.closest?.("[data-message-id]") === hoverQuoteRow) return;
+      if (!hoverHideTimer) {
+        hoverHideTimer = setTimeout(fadeOutHoverQuote, 120);
+      }
     });
     btn.addEventListener("click", (ev: { stopPropagation?: () => void }) => {
       ev.stopPropagation?.();
@@ -4620,9 +4666,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       btn.style.display !== "flex" ||
       btn.getAttribute?.("data-pw-state") === "closing" ||
       prevRow !== row;
-    // Anchor on the top outer edge of the message row so it never covers message text, timestamps, or jump cues (P0-1).
-    const top = Math.max(bounds.top + 2, Math.min(bounds.bottom - 26, Math.round(rect.top - 22)));
-    const left = Math.max(8, Math.min(Math.min(vw, bounds.right) - 26, Math.round(rect.right - 24)));
+    // Align top edge with the paragraph top inside the row's right edge so horizontal cursor travel stays within the hover hit zone.
+    const top = Math.max(bounds.top, Math.min(bounds.bottom - 24, Math.round(rect.top)));
+    const left = Math.max(8, Math.min(Math.min(vw, bounds.right) - 24, Math.round(rect.right - 24)));
     btn.style.top = `${top}px`;
     btn.style.left = `${left}px`;
     btn.style.display = "flex";
@@ -4641,14 +4687,27 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     showHoverQuoteForRow(hoverQuoteRow);
   };
 
-  const handleDocumentPointerOver = (ev: { target?: DomElement | null }) => {
+  const handleDocumentPointerOver = (ev: { target?: DomElement | null; clientX?: number; clientY?: number }) => {
     if (activeMode !== "bot" || !activeEntry) return;
+    if (typeof ev.clientX === "number" && typeof ev.clientY === "number" && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+      lastHoverPointer = { x: ev.clientX, y: ev.clientY };
+      if (hoverSuppress) {
+        if (Date.now() < hoverSuppress.until && Math.abs(ev.clientX - hoverSuppress.x) <= 1 && Math.abs(ev.clientY - hoverSuppress.y) <= 1) {
+          return;
+        }
+        hoverSuppress = null;
+      }
+    }
     const target = ev.target;
     if (!target) return;
     if (target.closest?.(`#${HOVER_QUOTE_ID}`)) {
       if (hoverHideTimer) {
         clearTimeout(hoverHideTimer);
         hoverHideTimer = null;
+      }
+      if (hoverCloseTimer) {
+        clearTimeout(hoverCloseTimer);
+        hoverCloseTimer = null;
       }
       return;
     }
@@ -4660,13 +4719,56 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       showHoverQuoteForRow(row);
       return;
     }
+    if (isPointerInHoverCorridor(ev, hoverQuoteRow, hoverQuoteBtn)) {
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
+      }
+      return;
+    }
     if (hoverQuoteRow && !hoverHideTimer) {
+      hoverHideTimer = setTimeout(fadeOutHoverQuote, 140);
+    }
+  };
+
+  const handleDocumentPointerMove = (ev: { target?: DomElement | null; clientX?: number; clientY?: number }) => {
+    if (typeof ev.clientX === "number" && typeof ev.clientY === "number" && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+      lastHoverPointer = { x: ev.clientX, y: ev.clientY };
+      if (hoverSuppress && (Math.abs(ev.clientX - hoverSuppress.x) > 1 || Math.abs(ev.clientY - hoverSuppress.y) > 1)) {
+        hoverSuppress = null;
+      }
+    }
+    if (!hoverQuoteRow || activeMode !== "bot" || !activeEntry) return;
+    const target = ev.target;
+    if (target?.closest?.(`#${HOVER_QUOTE_ID}`)) {
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
+      }
+      return;
+    }
+    const row = target?.closest?.("[data-message-id]");
+    if (row === hoverQuoteRow || isPointerInHoverCorridor(ev, hoverQuoteRow, hoverQuoteBtn)) {
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
+      }
+      return;
+    }
+    if (!hoverHideTimer) {
       hoverHideTimer = setTimeout(fadeOutHoverQuote, 140);
     }
   };
 
   const handleDocumentFocusIn = (ev: { target?: DomElement | null }) => {
     if (activeMode !== "bot" || !activeEntry) return;
+    if (ev.target?.closest?.(`#${HOVER_QUOTE_ID}`)) {
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
+      }
+      return;
+    }
     const row = ev.target?.closest?.("[data-message-id]");
     if (
       row &&
@@ -7106,6 +7208,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     window.removeEventListener("keyup", handleSelectionEvent);
     document.removeEventListener?.("selectionchange", handleSelectionEvent);
     window.removeEventListener("pointerover", handleDocumentPointerOver);
+    window.removeEventListener("pointermove", handleDocumentPointerMove);
     window.removeEventListener("focusin", handleDocumentFocusIn);
     window.removeEventListener("scroll", handleScrollSyncHover, true);
     window.removeEventListener("mouseleave", hideHoverQuote);
@@ -7544,6 +7647,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     window.addEventListener("keyup", handleSelectionEvent);
     document.addEventListener?.("selectionchange", handleSelectionEvent);
     window.addEventListener("pointerover", handleDocumentPointerOver);
+    window.addEventListener("pointermove", handleDocumentPointerMove);
     window.addEventListener("focusin", handleDocumentFocusIn);
     window.addEventListener("scroll", handleScrollSyncHover, true);
     window.addEventListener("mouseleave", hideHoverQuote);

@@ -121,7 +121,13 @@ type Point = {
 type Segment = { range: HistoryRange; points: Point[] };
 const endOf = (row: Row) => row.seqEnd ?? row.seqStart;
 const stamp = (row: Row) => digest(JSON.stringify([row.seqStart, endOf(row), row.turnId, row.timestamp, row.item.type,
-  row.item.type === "compaction" ? row.item.status : describe(row)?.text]));
+  row.item.type === "compaction" ? row.item.status :
+  row.item.type === "plugin" ? [row.item.pluginId, row.item.kind, row.item.data] :
+  row.item.type === "tool_call" ? [row.item.name, row.item.agentMessage?.event, row.item.agentMessage?.sender, row.item.agentMessage?.text] :
+  [describe(row)?.text,
+    "attachments" in row.item && Array.isArray(row.item.attachments) ? row.item.attachments.length : 0,
+    "clientMessageId" in row.item ? row.item.clientMessageId : undefined,
+    "messageId" in row.item ? row.item.messageId : undefined]]));
 const fingerprint = (rows: { stamp: string }[]) => digest(rows.map(r => r.stamp).join(""));
 
 function checkedPage(page: Page, botId: string, anchor: Page["startCursor"]) {
@@ -177,16 +183,21 @@ async function trustedSource(store: Store, paseo: PaseoApi, id: string, signal?:
 }
 
 function boundary(points: Point[], keep: number) {
+  const count = Math.max(1, Math.trunc(keep));
   const cuts = points.flatMap((point, i) => point.completed ? [i] : []);
-  if (cuts.length) return cuts.at(-keep) ?? cuts[0];
+  if (cuts.length) return cuts.at(-count) ?? cuts[0];
   let i = points.length - FALLBACK_ROWS;
   if (i <= 0) return 0;
   // An append-only card can sit between two rows of the same turn.
-  const turn = points[i].turnId;
-  if (turn) {
-    while (i > 0 && !points[i].start && (!points[i - 1].turnId || points[i - 1].turnId === turn)) i--;
-  } else {
-    while (i > 0 && !points[i].start) i--;
+  let turn = points[i].turnId;
+  while (i > 0 && !points[i].start) {
+    const prevTurn = points[i - 1].turnId;
+    if (turn) {
+      if (prevTurn && prevTurn !== turn) break;
+    } else if (prevTurn) {
+      turn = prevTurn;
+    }
+    i--;
   }
   return i;
 }
@@ -197,7 +208,9 @@ export async function prepareHistory(store: Store, paseo: PaseoApi, botId: strin
   const until = Date.now() + 30_000;
   const current = () => valid() && !signal?.aborted && store.state.historyHead === head && Date.now() < until;
   const point = (row: Row): Point => ({
-    seq: row.seqStart, end: endOf(row), stamp: stamp(row), turnId: row.turnId, start: row.item.type === "user_message",
+    seq: row.seqStart, end: endOf(row), stamp: stamp(row), turnId: row.turnId,
+    start: row.item.type === "user_message" ||
+      (row.item.type === "tool_call" && (row.item.agentMessage !== undefined || row.item.name === "heartbeat")),
     completed: row.item.type === "compaction" && row.item.status === "completed", summary: summarize(row)[0],
   });
   const latest = await scan(paseo, botId, undefined, point, current, signal);

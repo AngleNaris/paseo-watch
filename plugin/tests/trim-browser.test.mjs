@@ -108,12 +108,28 @@ test("Chromium: trim a running project's Bot, configure compression count and pa
     await page.goto(fixture.url + "?scene=recent&bot=" + id);
     await connect();
     await page.getByTestId("pw-timeline-strip-toggle").click();
-    await page.getByText("查看近期对话", { exact: true }).last().click();
+    const openBtn = page.getByRole("button", { name: "查看近期对话" });
+    await openBtn.focus();
+    const openFocus = await openBtn.evaluate(el => {
+      const cs = getComputedStyle(el);
+      return { outline: cs.outlineStyle, shadow: cs.boxShadow };
+    });
+    assert.equal(openFocus.outline, "none");
+    assert.equal(openFocus.shadow, "none");
+    await openBtn.click();
     const recent = page.getByTestId("pw-recent-conversation");
     await recent.getByText(/消息 241 /).waitFor();
     assert.equal(await recent.locator("img,a").count(), 0);
     assert.ok(await recent.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-    await recent.getByText("更早对话").click();
+    const olderBtn = recent.getByRole("button", { name: "更早对话" });
+    await olderBtn.focus();
+    const olderFocus = await olderBtn.evaluate(el => {
+      const cs = getComputedStyle(el);
+      return { outline: cs.outlineStyle, shadow: cs.boxShadow };
+    });
+    assert.equal(olderFocus.outline, "none");
+    assert.equal(olderFocus.shadow, "none");
+    await olderBtn.click();
     await recent.getByText(/消息 217 /).waitFor();
     assert.doesNotMatch(await recent.textContent(), /消息 241 /);
   }

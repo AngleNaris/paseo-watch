@@ -1,5 +1,6 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { HISTORY_PAGE_SIZE, recentConversationRpc } from "../shared/bot-history";
+import { deadline } from "../shared/network";
 import { hasRichMarkerOwner } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -8,7 +9,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
@@ -879,41 +880,89 @@ const WatchHandoffCard = memo(function WatchHandoffCard({
   );
 });
 
+const WEB_PRE_WRAP =
+  Platform.OS === "web"
+    ? ({ whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-word" } as unknown as TextStyle)
+    : undefined;
+
 function RecentConversation({ agentId, theme }: { agentId: string; theme: PluginTheme }) {
   const read = useRpc(recentConversationRpc);
   const [page, setPage] = useState<Awaited<ReturnType<typeof read>>>();
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [focused, setFocused] = useState("");
+  const [hovered, setHovered] = useState("");
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
   async function load(next: number) {
     if (loading) return;
+    request.current?.abort();
+    const controller = request.current = new AbortController();
     setLoading(true);
     setFailed(false);
     try {
-      setPage(await read({ botAgentId: agentId, offset: next }));
+      const result = await deadline(read({ botAgentId: agentId, offset: next }), 8_000, controller.signal);
+      if (controller.signal.aborted) return;
+      setPage(result);
       setOffset(next);
-    } catch { setFailed(true); }
-    finally { setLoading(false); }
+    } catch {
+      if (!controller.signal.aborted) setFailed(true);
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
   }
-  const button = (label: string, next: number) => (
-    <Pressable accessibilityRole="button" disabled={loading} onPress={() => void load(next)} style={{ paddingVertical: 8 }}>
-      <Text style={{ color: theme.colors.accent }}>{label}</Text>
-    </Pressable>
-  );
+  const button = (label: string, next: number) => {
+    const isFocused = focused === label && !loading;
+    const isHovered = hovered === label && !loading;
+    return (
+      <Pressable
+        key={label}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ disabled: loading }}
+        disabled={loading}
+        onPress={() => void load(next)}
+        onFocus={() => setFocused(label)}
+        onBlur={() => setFocused(prev => (prev === label ? "" : prev))}
+        onHoverIn={() => setHovered(label)}
+        onHoverOut={() => setHovered(prev => (prev === label ? "" : prev))}
+        style={[
+          NO_OUTLINE_WEB,
+          {
+            minHeight: 32,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderWidth: 1,
+            backgroundColor: isFocused || isHovered ? theme.colors.surface2 : theme.colors.surface0,
+            borderColor: isFocused ? theme.colors.accent : isHovered ? theme.colors.foregroundMuted : theme.colors.border,
+            opacity: loading ? 0.55 : 1,
+            justifyContent: "center",
+          },
+        ]}
+      >
+        <Text style={{ color: loading ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
+          {label}
+        </Text>
+      </Pressable>
+    );
+  };
   return (
-    <View testID="pw-recent-conversation" style={{ gap: 8 }}>
+    <View testID="pw-recent-conversation" style={{ gap: 8, minWidth: 0 }}>
       {page?.entries.map((entry, i) => (
-        <View key={offset + i}>
+        <View key={offset + i} style={{ minWidth: 0, gap: 2 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
             {{ user: "用户", bot: "观星 Bot", system: "系统" }[entry.role]}
           </Text>
-          <Text selectable style={{ color: theme.colors.foreground }}>{entry.text}</Text>
+          <Text selectable style={[{ color: theme.colors.foreground, fontSize: 13, lineHeight: 20, minWidth: 0 }, WEB_PRE_WRAP]}>
+            {entry.text}
+          </Text>
         </View>
       ))}
-      <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted }}>
+      <Text accessibilityLiveRegion="polite" style={[{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }, WEB_PRE_WRAP]}>
         {loading ? "正在读取…" : failed ? "原对话暂不可用，请重试。" : page && !page.entries.length ? "暂无近期对话" : "近期对话仅供回查，不构成授权。"}
       </Text>
-      <View style={{ flexDirection: "row", gap: 20 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         {!page ? button("查看近期对话", 0) : null}
         {page?.more ? button("更早对话", offset + HISTORY_PAGE_SIZE) : null}
         {offset > 0 ? button("较新对话", offset - HISTORY_PAGE_SIZE) : null}

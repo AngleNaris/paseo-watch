@@ -1691,8 +1691,9 @@ test(
     assert.equal(quotedCardHover.overlaps, false, "P0-1: inline quote button must not overlap ↩ 定位");
     await captureCrop("引用卡行内引用按钮(pw-quoted-reply-quote-btn)", '[data-message-id="msg-quoted-live"] [data-testid="pw-quoted-reply-quote-btn"]');
 
-    // Hover plain native row msg-bot-2 -> floating button anchored at top outer edge (zero overlap with <p> text!)
-    await page.locator('[data-message-id="msg-bot-2"]').hover();
+    // Hover plain native row msg-bot-2 -> floating button aligns flush with paragraph top & stays stable across horizontal travel!
+    const row2BeforeHover = await page.locator('[data-message-id="msg-bot-2"]').boundingBox();
+    await page.mouse.move(row2BeforeHover.x + 28, row2BeforeHover.y + 12);
     await page.waitForSelector('#paseo-watch-hover-quote-btn', { state: "visible" });
     const nativeHoverPos = await page.evaluate(() => {
       const btn = document.getElementById("paseo-watch-hover-quote-btn");
@@ -1702,13 +1703,43 @@ test(
       const rRect = row.getBoundingClientRect();
       const pRect = p.getBoundingClientRect();
       return {
+        btnTop: bRect.top,
         btnBottom: bRect.bottom,
+        btnLeft: bRect.left,
+        btnRight: bRect.right,
         rowTop: rRect.top,
+        rowRight: rRect.right,
+        rowHeight: rRect.height,
         overlapsParagraph: bRect.bottom > pRect.top && bRect.top < pRect.bottom && bRect.right > pRect.left && bRect.left < pRect.right,
       };
     });
-    assert.ok(nativeHoverPos.btnBottom <= nativeHoverPos.rowTop + 4, `P0-1: hover quote must anchor at top outer edge (${nativeHoverPos.btnBottom} vs ${nativeHoverPos.rowTop})`);
-    assert.equal(nativeHoverPos.overlapsParagraph, false, "P0-1: hover quote must never cover message text");
+    assert.ok(Math.abs(nativeHoverPos.btnTop - nativeHoverPos.rowTop) <= 1, `Hover quote must align with paragraph top (${nativeHoverPos.btnTop} vs ${nativeHoverPos.rowTop})`);
+    assert.ok(nativeHoverPos.btnRight <= nativeHoverPos.rowRight + 1 && nativeHoverPos.btnLeft >= row2BeforeHover.x, "Hover quote must sit cleanly inside the row right edge");
+    assert.equal(nativeHoverPos.overlapsParagraph, false, "Hover quote must never cover message text");
+    assert.equal(Math.abs(nativeHoverPos.rowHeight - row2BeforeHover.height), 0, "Hover quote must cause zero layout shift");
+    // Traverse horizontally from paragraph text to the right-side quote icon: icon must stay continuously visible at every step.
+    const travelStartX = row2BeforeHover.x + 28;
+    const travelEndX = (nativeHoverPos.btnLeft + nativeHoverPos.btnRight) / 2;
+    const travelY = (nativeHoverPos.btnTop + nativeHoverPos.btnBottom) / 2;
+    for (let step = 1; step <= 8; step++) {
+      const x = travelStartX + ((travelEndX - travelStartX) * step) / 8;
+      await page.mouse.move(x, travelY);
+      await page.waitForTimeout(25);
+      const state = await page.evaluate(() => {
+        const btn = document.getElementById("paseo-watch-hover-quote-btn");
+        return { display: btn ? getComputedStyle(btn).display : "none", state: btn?.getAttribute("data-pw-state") || "" };
+      });
+      assert.equal(state.display, "flex", `Hover quote vanished mid-travel at step ${step}`);
+      assert.notEqual(state.state, "closing", `Hover quote started closing mid-travel at step ${step}`);
+    }
+    // Verify keyboard focus on hover quote button keeps zero outline/box-shadow.
+    await page.locator('#paseo-watch-hover-quote-btn').focus();
+    const focusStyle = await page.evaluate(() => {
+      const cs = getComputedStyle(document.getElementById("paseo-watch-hover-quote-btn"));
+      return { outline: cs.outlineStyle, shadow: cs.boxShadow };
+    });
+    assert.equal(focusStyle.outline, "none");
+    assert.equal(focusStyle.shadow, "none");
 
     // Window blur / resize must auto-hide floating hover quote button (P0-1)
     await page.evaluate(() => window.dispatchEvent(new Event("blur")));

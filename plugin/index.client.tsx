@@ -531,7 +531,7 @@ export default function contribute(client: PluginClientContext) {
     try {
       if (!visible()) return;
       autoTrimming = true;
-      const result = await client.rpc(trimBotRpc, { botAgentId: id, manual: false });
+      const result = await deadline(client.rpc(trimBotRpc, { botAgentId: id, manual: false }), 20_000, lifetime.signal);
       if (result.status === "rotated" && visible()) openWatchWorkspace(undefined, true);
     } catch { /* Opening the watchtower retries with a fresh snapshot. */ }
     finally { autoTrimming = false; }

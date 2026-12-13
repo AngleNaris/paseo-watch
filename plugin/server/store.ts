@@ -112,7 +112,8 @@ const schema = z.object({
   botMessageIndex: z.array(BotMessageIndexEntrySchema).default([]),
   failedReceipts: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), failedAt: z.string(), error: z.string() })).default([]),
   receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number(),
-    awaitingConfirmation: z.boolean().optional(), confirmationBotId: z.string().optional() })).default([]),
+    awaitingConfirmation: z.boolean().optional(), confirmationBotId: z.string().optional(),
+    confirmationThrough: z.number().int().nonnegative().optional() })).default([]),
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
     manuallyReopened: z.boolean().optional(),
@@ -1112,7 +1113,7 @@ export class Store {
     }
     this.commit((s, seq) => { s.receiptOutbox = [...s.receiptOutbox, { id, botId, text, attempts: 0, nextAttemptAt: 0 }]; return { type: "snapshot_stale", seq }; });
   }
-  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number; awaitingConfirmation?: boolean; confirmationBotId?: string }) {
+  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number; awaitingConfirmation?: boolean; confirmationBotId?: string; confirmationThrough?: number }) {
     this.commit((s, seq) => { s.receiptOutbox = s.receiptOutbox.flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []); return { type: "snapshot_stale", seq }; });
   }
   failReceipt(id: string, botId: string, text: string, error: string) {
@@ -1664,6 +1665,7 @@ export class Store {
       // Commit the pointer and every callback destination in a single durable snapshot.
       // Keep the original parent for a bound local grant and the original ACK source.
       if (from && to) {
+        const fromTailEnd = patch.botHandoff?.ranges?.find(r => r.botId === from)?.tailEnd;
         const adopt = (target: BotTrackedTarget) => target.ownerBotId && target.ownerBotId !== from ? target : {
           ...target, ownerBotId: to,
           ...(target.delegatedAction ? { delegatedParentId: target.delegatedParentId ?? from } : {}),
@@ -1671,7 +1673,11 @@ export class Store {
         s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, adopt(target)]));
         s.persistedRecentDispatches = this.recentDispatches.map(adopt);
         s.receiptOutbox = s.receiptOutbox.map(r => r.botId !== from ? r : {
-          ...r, botId: to, attempts: 0, nextAttemptAt: 0, ...(r.awaitingConfirmation ? { confirmationBotId: r.confirmationBotId ?? from } : {}),
+          ...r, botId: to, attempts: 0, nextAttemptAt: 0,
+          ...(r.awaitingConfirmation ? {
+            confirmationBotId: r.confirmationBotId ?? from,
+            confirmationThrough: r.confirmationThrough ?? fromTailEnd,
+          } : {}),
         });
       }
       Object.assign(s,patch);

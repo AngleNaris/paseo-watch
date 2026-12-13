@@ -897,9 +897,13 @@ export function WatchSettingsScreen({ theme, layout, host, navigation }: PluginS
             actionLabel={trimming ? "裁剪中…" : "立即裁剪"}
             disabled={trimming || settings.saving || currentDraft.botKeepCompactions !== savedValues.botKeepCompactions}
             onPress={() => void handleTrim()} />
-          {trimFeedback ? <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted }}>{trimFeedback}</Text> : null}
+          {trimFeedback ? (
+            <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              {trimFeedback}
+            </Text>
+          ) : null}
         </SettingsCard>
-        <WatchHistoryPanel key={host.id + historyVersion} theme={theme} />
+        <WatchHistoryPanel key={`${host.id}:${historyVersion}`} theme={theme} />
       </SettingsSection>
 
       {/* 3. Duty Bot Own Model & Automation Behavior */}

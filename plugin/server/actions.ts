@@ -74,7 +74,7 @@ export class Actions {
     return { ref, agent: found.agent };
   }
 
-  async reply(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string) {
+  async reply(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     const sid = await this.remoteHosts.eventHost(paseo, input.serverId, event);
     const key = this.store.targetKey(sid, input.agentId);
@@ -89,7 +89,7 @@ export class Actions {
       if (target?.phase === "stalled" && target.blockedReason?.includes("确认不明")) {
         throw new Error(`前次消息 ${target.messageId ?? target.dispatchId} 确认不明，请先核对原对话，勿重复派发`);
       }
-      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId);
+      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId, resolveOwner);
     };
     const result = (previous ? previous.catch(() => {}).then(run) : run()).finally(() => {
       if (--currentQueue.count === 0 && this.replyQueues.get(key) === currentQueue) this.replyQueues.delete(key);
@@ -98,7 +98,7 @@ export class Actions {
     return result;
   }
 
-  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string) {
+  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
       if (!event) throw new Error("指定事件不存在或已清理");
@@ -264,11 +264,12 @@ export class Actions {
       }
       const trackedAfterSend = this.store.getBotTarget(serverId, input.agentId);
 
+      const effectiveSource = sourceAgentId ? (resolveOwner?.(sourceAgentId) ?? sourceAgentId) : undefined;
       try {
         // Cross-host send doesn't pass local sourceAgentId if target is on a remote host (daemon validates sourceAgentId locally).
         await deadline(ref.send(effectiveText, {
           messageId,
-          sourceAgentId: remote ? undefined : sourceAgentId,
+          sourceAgentId: remote ? undefined : effectiveSource,
           activeTurnBehavior: input.activeTurnBehavior,
           ...(sendImages ? { images: sendImages } : {}),
           ...(sendAttachments.length > 0 ? { attachments: sendAttachments } : {}),
@@ -284,10 +285,22 @@ export class Actions {
             agentTitle: agent.title || input.agentId, messageId, dispatchId, notifyBot: false, actionKind: "reply", phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
           throw Object.assign(new Error(`消息确认不明（${messageId}），请核对原对话，勿重复派发`), { code: "ACK_UNCERTAIN" });
         }
-        if (trackedAfterSend) this.store.rememberFinished({ ...(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend),
-          pendingDispatchAlert: Boolean(sourceAgentId) }, "failed", String(sendErr));
+        const adopt = <T extends NonNullable<typeof previousTarget>>(target: T): T => {
+          if (!resolveOwner || !target.ownerBotId) return target;
+          const owner = resolveOwner(target.ownerBotId);
+          if (owner === target.ownerBotId) return target;
+          return {
+            ...target,
+            ownerBotId: owner,
+            ...(target.delegatedAction ? { delegatedParentId: target.delegatedParentId ?? target.ownerBotId } : {}),
+          };
+        };
+        if (trackedAfterSend) this.store.rememberFinished({
+          ...adopt(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend),
+          pendingDispatchAlert: Boolean(sourceAgentId),
+        }, "failed", String(sendErr));
         if (this.store.getBotTarget(serverId, input.agentId)?.dispatchId === trackedAfterSend?.dispatchId) {
-          this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
+          this.store.restoreBotTarget(serverId, input.agentId, previousTarget ? adopt(previousTarget) : undefined);
         }
         throw sendErr;
       }

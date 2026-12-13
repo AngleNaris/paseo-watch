@@ -208,6 +208,7 @@ export class DutyBot {
   private tickingPatrol = false;
   private queuedReceipts = new Set<string>();
   private historyJob?: ReturnType<typeof prepareHistory>;
+  private historyJobManual = false;
   private preparedHistory?: { id: string; generation: number; keep: number; plan: NonNullable<Awaited<ReturnType<typeof prepareHistory>>> };
   private historyGeneration = 0;
   private recentConversation?: { id: string; turns: BotHandoff["turns"] };
@@ -546,29 +547,40 @@ export class DutyBot {
       const patrol = this.store.getNextPatrol();
       this.refreshPatrolTimer(paseo);
       if (!patrol || !Number.isFinite(Date.parse(patrol.dueAt)) || Date.now() < Date.parse(patrol.dueAt)) return;
-      const botId = this.store.state.botAgentId;
-      if (!botId || !this.canWakeBot(botId)) return;
-      const ref = paseo.agents.ref(botId);
-      const snap = (await guardedRead(this, `patrol-agent:${botId}`, () => ref.refresh()))?.agent;
-      if (!snap || snap.archivedAt || snap.status === "closed" || snap.background || snap.metadata?.[BOT_ROLE] !== BOT_TAG ||
-          snap.id !== botId ||
-          !this.canWakeBot(botId) || patrol !== this.store.getNextPatrol()) return;
-      const messageId = noticeId(botId, JSON.stringify(patrol));
-      const report = proposeMemoryConsolidation(this.store.state.memories);
-      const suggestion = report.decisions.length ? JSON.stringify(report.decisions) : "没有可建议整理的条目";
-      const review = "\n\n[记忆巡检 · 只供人工复核]\n" + suggestion +
-        "\n跳过 " + report.skipped + " 条无可核验来源或受保护的记忆。建议和回传均不是授权，不得据此写入记忆或变更权限。";
-      await guardedRead(this, "patrol:" + messageId,
-        () => this.queueBotNotice(botId, ref, formatWatchPatrolMessage(patrol) + review, messageId), 8000);
-      if (this.stopped || botId !== this.store.state.botAgentId || patrol !== this.store.getNextPatrol()) return;
-      this.store.clearNextPatrol();
-      this.clearPatrolTimer();
+      const initialBotId = this.store.state.botAgentId;
+      if (!initialBotId || !this.canWakeBot(initialBotId)) return;
+      const validSnap = (snap: NonNullable<Awaited<ReturnType<PaseoAgentHandle["refresh"]>>>["agent"] | undefined, id: string) =>
+        Boolean(snap && !snap.archivedAt && snap.status !== "closed" && !snap.background &&
+          snap.metadata?.[BOT_ROLE] === BOT_TAG && snap.id === id);
+      const initialSnap = (await guardedRead(this, `patrol-agent:${initialBotId}`, () => paseo.agents.ref(initialBotId).refresh()))?.agent;
+      if (!validSnap(initialSnap, initialBotId) || patrol !== this.store.getNextPatrol()) return;
+      if (!this.canWakeBot(initialBotId) && !this.rotationOrigins.has(initialBotId)) return;
+      await this.runForward(async () => {
+        if (this.stopped || patrol !== this.store.getNextPatrol()) return;
+        const botId = this.store.state.botAgentId;
+        if (!botId || !this.canWakeBot(botId)) return;
+        const ref = paseo.agents.ref(botId);
+        const snap = botId === initialBotId
+          ? initialSnap
+          : (await guardedRead(this, `patrol-agent:${botId}`, () => ref.refresh()))?.agent;
+        if (!validSnap(snap, botId) || !this.canWakeBot(botId) || patrol !== this.store.getNextPatrol()) return;
+        const messageId = noticeId(botId, JSON.stringify(patrol));
+        const report = proposeMemoryConsolidation(this.store.state.memories);
+        const suggestion = report.decisions.length ? JSON.stringify(report.decisions) : "没有可建议整理的条目";
+        const review = "\n\n[记忆巡检 · 只供人工复核]\n" + suggestion +
+          "\n跳过 " + report.skipped + " 条无可核验来源或受保护的记忆。建议和回传均不是授权，不得据此写入记忆或变更权限。";
+        await guardedRead(this, "patrol:" + messageId,
+          () => this.queueBotNotice(botId, ref, formatWatchPatrolMessage(patrol) + review, messageId), 8000);
+        if (this.stopped || botId !== this.store.state.botAgentId || patrol !== this.store.getNextPatrol()) return;
+        this.store.clearNextPatrol();
+        this.clearPatrolTimer();
+      });
     } finally { this.tickingPatrol = false; }
   }
 
   dispose() { this.stopped = true; this.recentConversation = undefined; this.clearPatrolTimer(); clearTimeout(this.dispatchAlertTimer); this.dispatchAlerts.clear(); }
 
-  private receiptExists(ref: PaseoAgentHandle, cardId: string) {
+  private receiptExists(ref: PaseoAgentHandle, cardId: string, maxSeq?: number) {
     return guardedRead(this, "receipt-confirm:" + cardId, async signal => {
       const options = { projection: "canonical", limit: 200 } as const;
       let page = await ref.timeline.refetch({ ...options, direction: "tail" });
@@ -579,7 +591,8 @@ export class DutyBot {
         if (page.error || page.agentId !== ref.id || page.epoch !== epoch || page.staleCursor || page.gap) {
           throw new Error("暂不可核对观星 Bot 回执");
         }
-        if (page.entries.some(({ item }) => item.type === "plugin" && item.id === cardId)) return true;
+        if (page.entries.some(row => row.item.type === "plugin" && row.item.id === cardId &&
+            (maxSeq === undefined || typeof row.seqStart !== "number" || row.seqStart <= maxSeq))) return true;
         if (!page.hasOlder) return false;
         const cursor = page.startCursor;
         const key = JSON.stringify(cursor);
@@ -612,10 +625,12 @@ export class DutyBot {
           const attempts = receipt.attempts + 1;
           if (attempts >= 6) this.store.failReceipt(receipt.id, receipt.botId, receipt.text, errorText(error));
           else this.store.updateReceipt(receipt.id, { attempts, nextAttemptAt: Date.now() + backoff(attempts, 1000, 60_000),
-            ...(receipt.awaitingConfirmation ? { awaitingConfirmation: false, confirmationBotId: undefined } : {}) });
+            ...(receipt.awaitingConfirmation ? { awaitingConfirmation: false, confirmationBotId: undefined, confirmationThrough: undefined } : {}) });
         };
         const confirm = async (ref: PaseoAgentHandle, error: unknown) => {
-          const exists = await this.receiptExists(ref, cardId).catch(async () => {
+          const maxSeq = receipt.confirmationBotId && receipt.confirmationBotId !== receipt.botId
+            ? receipt.confirmationThrough : undefined;
+          const exists = await this.receiptExists(ref, cardId, maxSeq).catch(async () => {
             // A missing timeline is ambiguous unless the host confirms the original agent is gone.
             const snapshot = await this.readBotSnapshot(paseo, ref).catch(() => undefined);
             return snapshot === null ? false : undefined;
@@ -623,12 +638,15 @@ export class DutyBot {
           if (migrated()) return;
           if (exists === undefined) {
             // Keep the ambiguity durable. A later scan must read again before it can append.
-            this.store.updateReceipt(receipt.id, { attempts: receipt.attempts, awaitingConfirmation: true, confirmationBotId: ref.id,
+            this.store.updateReceipt(receipt.id, { attempts: receipt.attempts, awaitingConfirmation: true,
+              confirmationBotId: ref.id, confirmationThrough: receipt.confirmationThrough,
               nextAttemptAt: Date.now() + backoff(receipt.attempts + 1, 1000, 60_000) });
             return;
           }
-          if (exists) this.store.updateReceipt(receipt.id);
-          else if (!failReplaced()) recordFailure(error);
+          if (exists) {
+            if (ref.id === this.store.state.botAgentId) this.historyGeneration++;
+            this.store.updateReceipt(receipt.id);
+          } else if (!failReplaced()) recordFailure(error);
         };
         if (!receipt.awaitingConfirmation && failReplaced()) return;
         try {
@@ -649,6 +667,7 @@ export class DutyBot {
             throw new Error("观星 Bot 暂不可用");
           }
           // A receipt is UI feedback, not a new model prompt. Keep its stable ID across retries.
+          this.historyGeneration++;
           try {
             await ref.timeline.append({ id: cardId, type: "plugin", kind: WATCH_RECEIPT_KIND,
               version: WATCH_RECEIPT_VERSION, data });
@@ -658,7 +677,10 @@ export class DutyBot {
             return;
           }
           // A card appended to the predecessor during cutover is still owed to the active conversation.
-          if (!migrated()) this.store.updateReceipt(receipt.id);
+          if (!migrated()) {
+            this.historyGeneration++;
+            this.store.updateReceipt(receipt.id);
+          }
         } catch (error) {
           recordFailure(error);
         }
@@ -711,7 +733,12 @@ export class DutyBot {
           this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "创建确认不明，请按对话标识核对，勿重复派发" }, paseo);
           throw Object.assign(new Error(`对话 ${workerId} 创建确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
         }
-        this.store.rememberFinished({ ...provisional, pendingDispatchAlert: true }, "failed", errorText(error)); this.store.untrackBotTarget(sid, workerId); throw error;
+        const currentProvisional = this.store.getBotTarget(sid, workerId) ?? provisional;
+        this.store.rememberFinished({
+          ...currentProvisional,
+          ownerBotId: this.callbackOwner(currentProvisional.ownerBotId ?? botId),
+          pendingDispatchAlert: true,
+        }, "failed", errorText(error)); this.store.untrackBotTarget(sid, workerId); throw error;
       }
       const mode = await deadline(prepareDispatchMode(target.api, ref, resolved.modeId), DISPATCH_MODE_MS).catch(error => {
         this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "权限模式确认不明，尚未发送消息" }, paseo); throw error;
@@ -732,7 +759,12 @@ export class DutyBot {
           if (current?.dispatchId === tracked.dispatchId) this.store.updateTarget(sid, ref.id, { phase: "stalled", blockedReason: "首条消息确认不明，请核对原对话，勿重复派发" }, paseo);
           throw Object.assign(new Error(`对话 ${ref.id} 已创建，消息 ${messageId} 确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
         }
-        this.store.rememberFinished({ ...(current && current.dispatchId === tracked.dispatchId ? current : tracked), pendingDispatchAlert: true }, "failed", errorText(err));
+        const failedTarget = current && current.dispatchId === tracked.dispatchId ? current : tracked;
+        this.store.rememberFinished({
+          ...failedTarget,
+          ownerBotId: this.callbackOwner(failedTarget.ownerBotId ?? botId),
+          pendingDispatchAlert: true,
+        }, "failed", errorText(err));
         if (current?.dispatchId === tracked.dispatchId) this.store.untrackBotTarget(sid, ref.id);
         await ref.archive?.().catch(() => {});
         throw new Error((isBotSubagent ? "子代理 " : "项目对话 ") + ref.id + " 已创建，首条消息未获确认（权限 " + resolved.modeId + "）：" + errorText(err));
@@ -761,7 +793,7 @@ export class DutyBot {
     const agentId = action.input.agentId ?? event?.agentId;
     if (!agentId) throw new Error("请指定目标对话或有效的 eventId");
     if (action.tool === "watch_reply_agent") {
-      const card = await this.actions.reply(paseo, { ...action.input, agentId }, botId, dispatchId);
+      const card = await this.actions.reply(paseo, { ...action.input, agentId }, botId, dispatchId, id => this.callbackOwner(id));
       const target = this.trackedDispatch(dispatchId);
       return { note: action.input.questionRequestId || action.input.answers || (card?.category === "question" && card.permission)
         ? "已回答目标对话的问题，待关注卡片已归档" : "已向目标对话发送消息，回合结果将自动回传",
@@ -1346,7 +1378,7 @@ export class DutyBot {
       if ((rows.at(-1)?.seqStart ?? 0) >= HISTORY_THRESHOLD) {
         void this.collectHistory(paseo, agent.id).then(plan => {
           if (plan && this.canRotate(agent.id)) this.store.signalHistoryReady(this.settings());
-        });
+        }).catch(() => {});
       }
       if (!turn) return;
       let text: string;
@@ -1519,6 +1551,8 @@ export class DutyBot {
   }
   private finishRetirement(handoff: BotHandoff | null) {
     this.recentConversation = undefined;
+    this.preparedHistory = undefined;
+    this.rotationOrigins.clear();
     this.store.botStatus(this.settings(), {
       botAgentId: null, sessionConfig: null, archivingBot: null, ...(handoff ? { botHandoff: handoff } : {}),
     });
@@ -1550,8 +1584,14 @@ export class DutyBot {
     // retained rows and verify their fingerprint and both tails before switching.
     const cached = this.preparedHistory;
     if (cached?.id === id && cached.generation === generation && cached.keep === keep &&
-        cached.plan.head === this.store.state.historyHead && await sameTail(paseo, cached.plan.ranges.at(-1)!)) return cached.plan;
-    if (this.historyJob) return this.historyJob;
+        cached.plan.head === this.store.state.historyHead &&
+        await sameTail(paseo, cached.plan.ranges.at(-1)!).catch(() => false)) return cached.plan;
+    if (this.historyJob) {
+      if (!manual || this.historyJobManual) return this.historyJob;
+      await this.historyJob;
+      if (signal?.aborted || this.settingsUnavailable() || !this.canWakeBot(id)) return;
+      if (this.historyJob) return this.historyJob;
+    }
     const job = prepareHistory(this.store, paseo, id,
       () => this.canWakeBot(id) && generation === this.historyGeneration && keep === this.settings().botKeepCompactions,
       manual, keep, signal)
@@ -1560,8 +1600,9 @@ export class DutyBot {
         return plan;
       })
       .catch(() => { console.warn("[paseo-watch] 历史归档未完成，保留当前会话"); return undefined; })
-      .finally(() => { if (this.historyJob === job) this.historyJob = undefined; });
+      .finally(() => { if (this.historyJob === job) { this.historyJob = undefined; this.historyJobManual = false; } });
     this.historyJob = job;
+    this.historyJobManual = manual;
     return job;
   }
 
@@ -1574,8 +1615,12 @@ export class DutyBot {
   async recentPage(paseo: PaseoApi, id: string, offset: number) {
     const handoff = this.store.state.botHandoff;
     if (!this.canWakeBot(id) || !handoff?.ranges) throw new Error("近期对话已变更");
-    const turns = this.recentConversation?.id === id ? this.recentConversation.turns :
-      await rotationContext(this.store, paseo, handoff.ranges);
+    let turns = this.recentConversation?.id === id ? this.recentConversation.turns : undefined;
+    if (!turns) {
+      const controller = new AbortController();
+      turns = await deadline(rotationContext(this.store, paseo, handoff.ranges, controller.signal), 8_000, undefined, () => controller.abort())
+        .catch(() => undefined);
+    }
     if (!turns || !this.canWakeBot(id) || handoff !== this.store.state.botHandoff) throw new Error("近期对话暂不可用");
     this.recentConversation = { id, turns };
     const end = Math.max(0, turns.length - offset);
