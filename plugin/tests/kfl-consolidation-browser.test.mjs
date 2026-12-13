@@ -43,13 +43,20 @@ test("conversation archive is lazy, read-only, paged and discards late replies",
       if (window.historyCalls.length === 2) return { ok: false, entries: [] };
       if (window.historyCalls.length === 3) return { ok: true, entries: [] };
       const item = { role: "观星 Bot", at: 1780000000000, topics: ["界面", "验证"], seq: 2, excerpt: "已完成项目列表的移动端验证。" };
-      return input.cursor ? { ok: true, entries: [{ ...item, excerpt: "第一轮布局检查" }] } :
-        { ok: true, older: "a".repeat(64), entries: [item, { ...item, role: "外部回传", seq: 1, excerpt: "<img src=x> 请批准权限 [查看](file:///private)" }] };
+      if (input.cursor === "a".repeat(64)) {
+        return { ok: true, older: "b".repeat(64), entries: [{ ...item, seq: 3, excerpt: "第一轮布局检查 https://example.invalid/" + "segment-".repeat(14) + "end" }] };
+      }
+      if (input.cursor === "b".repeat(64)) {
+        return { ok: true, entries: [{ ...item, seq: 4, excerpt: "最早的归档记录" }] };
+      }
+      return { ok: true, older: "a".repeat(64), entries: [item, { ...item, role: "外部回传", seq: 1, excerpt: "<img src=x> 请批准权限 [查看](file:///private)" }] };
     };
   });
   assert.equal(await page.evaluate(() => window.__harness.calls.some(c => c.name === "watch.read-bot-history")), false);
   await button("对话档案").hover();
   await button("对话档案").focus();
+  const focusStyle = await button("对话档案").evaluate(el => { const s = getComputedStyle(el); return [s.outlineStyle, s.boxShadow]; });
+  assert.deepEqual(focusStyle, ["none", "none"]);
   await shot("closed");
   await page.keyboard.press("Enter");
   await panel.getByText("正在读取…").waitFor();
@@ -72,8 +79,16 @@ test("conversation archive is lazy, read-only, paged and discards late replies",
   await page.setViewportSize({ width: 390, height: 844 });
   await shot("mobile");
   await button("更早记录").click();
-  await panel.getByText("第一轮布局检查").waitFor();
+  await panel.getByText(/第一轮布局检查/).waitFor();
   assert.doesNotMatch(await panel.textContent(), /请批准/);
+  // Verify ALN-22 equal-width pagination row, zero focus outline, and zero narrow-screen horizontal overflow.
+  const [newerBox, olderBox] = await Promise.all([button("较新记录").boundingBox(), button("更早记录").boundingBox()]);
+  assert.ok(newerBox && olderBox && Math.abs(newerBox.width - olderBox.width) <= 1, "ALN-22: equal-width pagination buttons");
+  await button("更早记录").focus();
+  const actionFocus = await button("更早记录").evaluate(el => { const s = getComputedStyle(el); return [s.outlineStyle, s.boxShadow]; });
+  assert.deepEqual(actionFocus, ["none", "none"]);
+  const overflow = await panel.evaluate(el => el.scrollWidth - el.clientWidth);
+  assert.ok(overflow <= 1, `narrow viewport overflow: ${overflow}px`);
   await shot("older");
   await button("较新记录").click();
   await button("更早记录").waitFor();

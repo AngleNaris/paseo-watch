@@ -551,7 +551,7 @@ export class DutyBot {
     } finally { this.tickingPatrol = false; }
   }
 
-  dispose() { this.stopped = true; this.clearPatrolTimer(); clearTimeout(this.dispatchAlertTimer); this.dispatchAlerts.clear(); }
+  dispose() { this.stopped = true; this.recentConversation = undefined; this.clearPatrolTimer(); clearTimeout(this.dispatchAlertTimer); this.dispatchAlerts.clear(); }
 
   private receiptExists(ref: PaseoAgentHandle, cardId: string) {
     return guardedRead(this, "receipt-confirm:" + cardId, async signal => {
@@ -1024,6 +1024,7 @@ export class DutyBot {
       projectKeys: projectKey ? [projectKey] : [], snippetPreview: quoteSnippet(text), quoteRef, decisionId: quoteRef?.decisionId };
     try {
       if (!this.canWakeBot(ref.id)) throw new Error("值班 Bot 暂不可用");
+      this.historyGeneration++;
       if (!this.store.getBotMessage(ref.id, messageId)) this.store.indexBotMessages([{ ...entry, watchPending: true }], true);
       await guardedRead(this, `structured-reply:${messageId}`, async () => {
         if (!this.canWakeBot(ref.id)) throw new Error("值班 Bot 暂不可用");
@@ -1035,6 +1036,7 @@ export class DutyBot {
       if (sendFailureKind(error) !== "uncertain") onNotSent?.();
       throw error;
     }
+    this.historyGeneration++;
     this.store.markBotMessageSent(ref.id, messageId);
     return messageId;
   }
@@ -1328,8 +1330,11 @@ export class DutyBot {
           } });
         return { ...request, tools: [...request.tools.filter(tool => tool.name !== bound.name), bound] };
       }
+      const isActiveSuccessor = agentId === this.successor?.id &&
+        Boolean(this.store.state.historyHead) &&
+        request.metadata["paseoWatch.rotation"] === this.store.state.historyHead;
       if (request.metadata[BOT_ROLE] !== BOT_TAG ||
-        (agentId !== this.store.state.botAgentId && agentId !== this.store.state.pendingBot?.id && agentId !== this.successor?.id)) return;
+        (agentId !== this.store.state.botAgentId && agentId !== this.store.state.pendingBot?.id && !isActiveSuccessor)) return;
       observe(paseo);
       if (ready) {
         try { await deadline(Promise.resolve().then(ready), 1_500); }
@@ -1481,6 +1486,7 @@ export class DutyBot {
     return deadline(ref.archive(), 8_000, undefined, undefined, "归档观星 Bot 超时，旧会话将不再复用");
   }
   private finishRetirement(handoff: BotHandoff | null) {
+    this.recentConversation = undefined;
     this.store.botStatus(this.settings(), {
       botAgentId: null, sessionConfig: null, archivingBot: null, ...(handoff ? { botHandoff: handoff } : {}),
     });
@@ -1504,12 +1510,14 @@ export class DutyBot {
     return this.runSerialized(() => this.ensureNativeInternal(paseo, recreate));
   }
 
-  private async collectHistory(paseo: PaseoApi, id: string, force = false) {
+  private async collectHistory(paseo: PaseoApi, id: string, force = false, signal?: AbortSignal) {
     if (this.historyJob) {
       if (!force) return this.historyJob;
       await this.historyJob;
+      if (signal?.aborted) return;
       if (this.historyJob) return this.historyJob;
     }
+    if (signal?.aborted) return;
     const generation = this.historyGeneration;
     const job = archiveHistory(this.store, paseo, id,
       () => this.canWakeBot(id) && generation === this.historyGeneration, force)
@@ -1543,18 +1551,20 @@ export class DutyBot {
     const until = Date.now() + 15_000;
     const generation = this.historyGeneration;
     const ref = paseo.agents.ref(id);
-    const probe = async () => {
-      const snap = (await guardedRead(paseo, "watch-open:" + id, () => ref.refresh(), 1500))?.agent;
-      if (!snap || snap.id !== id || snap.background || snap.archivedAt || snap.metadata?.[BOT_ROLE] !== BOT_TAG ||
+    const probeController = new AbortController();
+    const probe = async (signal: AbortSignal) => {
+      const snap = (await guardedRead(paseo, "watch-open:" + id, () => ref.refresh(), 1500, signal))?.agent;
+      if (signal.aborted || !snap || snap.id !== id || snap.background || snap.archivedAt || snap.metadata?.[BOT_ROLE] !== BOT_TAG ||
           snap.workspaceId !== workspaceId || snap.status !== "idle" ||
           snap.activeTurn || snap.pendingPermissions?.length !== 0) return;
       const { updatedAt, lastUserMessageAt } = snap;
-      const head = await this.collectHistory(paseo, id, true);
-      if (!head || !this.canRotate(id)) return;
-      const recent = await rotationContext(this.store, paseo, id, head);
-      if (recent) return { head, recent, updatedAt, lastUserMessageAt };
+      const head = await this.collectHistory(paseo, id, true, signal);
+      if (signal.aborted || !head || !this.canRotate(id)) return;
+      const recent = await rotationContext(this.store, paseo, id, head, signal);
+      if (!signal.aborted && recent) return { head, recent, updatedAt, lastUserMessageAt };
     };
-    const ready = await deadline(probe(), 2500).catch(() => undefined);
+    const ready = await deadline(probe(probeController.signal), 2500, undefined, () => probeController.abort()).catch(() => undefined);
+    probeController.abort();
     if (!ready) return this.ensureNative(paseo);
     return this.runSerialized(async () => {
       const requested = this.store.config(this.settings());
@@ -1590,22 +1600,26 @@ export class DutyBot {
       // A lost create acknowledgement reuses the same identity, even after reload.
       const agentId = noticeId(id, JSON.stringify(["history", ready.head, workspaceId, prepared.resolved]));
       const candidate = { id: agentId, turns: ready.recent.map(({ role, text }) => ({ role, text: handoffText(text) })) };
-      this.successor = candidate;
-      try {
-        const next = await guardedRead(this, "history-create:" + agentId, () => paseo.workspaces.ref(workspaceId).agents.create({
+      const next = await guardedRead(this, "history-create:" + agentId, () => {
+        this.successor = candidate;
+        const creating = Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).agents.create({
           agentId, idempotencyKey: "paseo-watch:bot:" + agentId, config: prepared.config,
           title: "观星 Bot", metadata: { [BOT_ROLE]: BOT_TAG, "paseoWatch.rotation": ready.head },
-        }), 5000).catch(() => undefined);
-        const verified = next?.id === agentId
-          ? (await guardedRead(this, "history-verify:" + agentId, () => next.refresh(), 1500).catch(() => null))?.agent : null;
-        if (!next || verified?.id !== agentId || verified.archivedAt || verified.background || verified.activeTurn ||
-            verified.pendingPermissions?.length !== 0 || verified.status !== "idle" || verified.workspaceId !== workspaceId ||
-            verified.metadata?.[BOT_ROLE] !== BOT_TAG || verified.metadata["paseoWatch.rotation"] !== ready.head ||
-            !await stillIdle()) return stay();
-        const result = this.confirmCreatedBot(next, workspaceId, prepared.resolved, requested, "history", handoff);
-        this.recentConversation = candidate;
-        return result;
-      } finally { this.successor = undefined; }
+        }));
+        void creating.finally(() => {
+          if (this.successor === candidate) this.successor = undefined;
+        }).catch(() => {});
+        return creating;
+      }, 5000).catch(() => undefined);
+      const verified = next?.id === agentId
+        ? (await guardedRead(this, "history-verify:" + agentId, () => next.refresh(), 1500).catch(() => null))?.agent : null;
+      if (!next || verified?.id !== agentId || verified.archivedAt || verified.background || verified.activeTurn ||
+          verified.pendingPermissions?.length !== 0 || verified.status !== "idle" || verified.workspaceId !== workspaceId ||
+          verified.metadata?.[BOT_ROLE] !== BOT_TAG || verified.metadata["paseoWatch.rotation"] !== ready.head ||
+          !await stillIdle()) return stay();
+      const result = this.confirmCreatedBot(next, workspaceId, prepared.resolved, requested, "history", handoff);
+      this.recentConversation = candidate;
+      return result;
     });
   }
   private async ensureNativeInternal(paseo: PaseoApi, recreate: boolean, reason = recreate ? "recreate" : "session-restart"): Promise<{ workspaceId: string; botAgentId: string }> {
@@ -1840,8 +1854,10 @@ export class DutyBot {
       // The selected event contributes identifiers, never its summary or callback prose.
       const workingMemory = focus?.workspaceId ? buildMemoryContext(this.store.listMemories({ recall: false }),
         this.memoryContext(focus.serverId, focus.workspaceId, focus.workspaceName)).active : "";
+      this.historyGeneration++;
       await ref.send("星台上下文（数据）\n" + context + (workingMemory ? "\n\n" + workingMemory : "") + "\n\n用户本次指令\n" + input.prompt,
         { messageId: userMessage.id, activeTurnBehavior: "steer" });
+      this.historyGeneration++;
       this.store.recordManualForward(input.prompt);
       return { ok: true, userMessage };
     } catch (err) {

@@ -37,7 +37,7 @@ const topics: [HistoryRow["topics"][number], RegExp][] = [
 // This filter is for transient previews and the existing short handoff only.
 // Disk summaries are a closed vocabulary even for an unlabelled, unfamiliar credential.
 export function sensitiveHistory(text: string) {
-  return /密码|口令|令牌|密[钥碼]|私钥|公钥|凭证|凭据|验证码|授权码|访问码|pass(?:word|wd|phrase|code)|\bpwd\b|secret|token|auth(?:orization)?\b|bearer|cookie|credential|(?:api|access|private|ssh|session)[_. -]?key|\bkey\s*[:=]|-----BEGIN|:\/\/[^\s/]+@|[a-z0-9_+/=-]{28,}|(?:sk|gh[pousr]|xox[baprs])[-_]/iu.test(text);
+  return /密码|口令|令牌|密[钥碼]|私钥|公钥|凭证|凭据|验证码|授权码|访问码|pass(?:word|wd|phrase|code)|\bpwd\b|secret|token|\bjwt\b|auth(?:orization)?\b|bearer|\bbasic\s+[a-z0-9+/=]{8,}|cookie|credential|(?:api|access|private|ssh|session)[_. -]?key|\bkey\s*[:=]|-----BEGIN|:\/\/[^\s/]+@|(?:akia|asia)[0-9a-z]{16}|glpat-[a-z0-9_-]{12,}|[a-z0-9_+/=-]{28,}|(?:sk|gh[pousr]|xox[baprs])[-_]/iu.test(text);
 }
 
 function describe({ item }: Row) {
@@ -78,7 +78,7 @@ function readBlock(store: Store, key: string) {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const stat = fstatSync(fd);
-    if (stat.ino !== info.ino || stat.dev !== info.dev || stat.size !== info.size) throw new Error("历史文件已变化");
+    if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== info.ino || stat.dev !== info.dev || stat.size !== info.size) throw new Error("历史文件已变化");
     const bytes = Buffer.alloc(info.size);
     if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length || digest(bytes.toString()) !== key)
       throw new Error("历史文件校验失败");
@@ -114,11 +114,11 @@ function validPage(page: Page, botId: string) {
 
 // Re-read from the current host, never from archived prose. Only the closed
 // summary is persisted. Recent conversational text lives for this handoff.
-export async function rotationContext(store: Store, paseo: PaseoApi, botId: string, head: string) {
+export async function rotationContext(store: Store, paseo: PaseoApi, botId: string, head: string, signal?: AbortSignal) {
   const block = readBlock(store, head);
   const tail = await guardedRead(paseo, "rotation-tail:" + botId, () => paseo.agents.ref(botId).timeline.refetch({
     direction: "tail", projection: "projected", limit: 80,
-  }), 1500);
+  }), 1500, signal);
   const last = tail.entries.at(-1);
   if (botId !== block.botId || !validPage(tail, botId) || !last || digest(tail.epoch) !== block.epochHash ||
       (last.seqEnd ?? last.seqStart) !== block.through) return;
@@ -237,7 +237,13 @@ export async function readHistory(store: Store, paseo: PaseoApi, cursor?: string
           const source = describe(row);
           if (!entry || !source || entry.role !== source.role || entry.role === "系统记录" ||
               entry.topics.includes("敏感内容已省略") || sensitiveHistory(source.text)) continue;
-          excerpts.set(entry.seq, source.text.replace(/[\s\u0000-\u001f\u202a-\u202e\u2066-\u2069]+/gu, " ")
+          let preview = source.text;
+          if (row.item.type === "user_message" && preview.startsWith("[星台项目 ")) {
+            const id = row.item.clientMessageId ?? row.item.messageId;
+            if (id && store.verifyReply(botId, id, preview)) preview = decodeProjectReply(preview)?.text ?? preview;
+          }
+          if (sensitiveHistory(preview)) continue;
+          excerpts.set(entry.seq, preview.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")
             .trim().slice(0, 240).replace(/[\uD800-\uDBFF]$/, ""));
         }
       }

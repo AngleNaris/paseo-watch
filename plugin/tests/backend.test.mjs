@@ -3326,6 +3326,107 @@ test("long history: activity during successor creation prevents cutover even if 
   assert.equal(h.sent.length, 0);
 });
 
+test("long history: structured reply during openWatchtower probe prevents rotation even before daemon updates snapshot", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  f.bot.register(f.server, () => {});
+  const probeGate = deferred(), enteredProbe = deferred();
+  let blockedOnce = false;
+  h.intercept = async opts => {
+    if (!blockedOnce && opts.limit === 80) {
+      blockedOnce = true;
+      enteredProbe.resolve();
+      await probeGate.promise;
+    }
+  };
+  const opening = f.bot.openWatchtower(h.api);
+  await enteredProbe.promise;
+  const reply = await f.bot.sendReply(h.api, { replyText: "保留这条项目回复", projectKey: "proj:a" });
+  assert.equal(reply.ok, true);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].id, "bot");
+  probeGate.resolve();
+  const result = await opening;
+  assert.equal(result.botAgentId, "bot");
+  assert.equal(f.store.state.botAgentId, "bot");
+  assert.equal(h.order.some(x => x.startsWith("create:")), false);
+});
+
+test("long history: timed-out openWatchtower probe stops without firing wasted rotation tail reads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const refreshGate = deferred(), refreshEntered = deferred();
+  const baseRef = h.api.agents.ref;
+  let delayedOnce = false;
+  h.api.agents.ref = id => {
+    const handle = baseRef(id);
+    return { ...handle, refresh: async () => {
+      if (!delayedOnce) {
+        delayedOnce = true;
+        refreshEntered.resolve();
+        await refreshGate.promise;
+      }
+      return handle.refresh();
+    } };
+  };
+  const opening = f.bot.openWatchtower(h.api);
+  await refreshEntered.promise;
+  t.mock.timers.tick(2501);
+  assert.equal((await opening).botAgentId, "bot");
+  const readsBefore = h.reads.length;
+  refreshGate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.reads.length, readsBefore);
+});
+
+test("long history: late successor open after create timeout still receives watch tools and short secrets/BiDi are sanitized", async t => {
+  const { encodeProjectReply } = await import("../server/project-thread.ts");
+  const { sensitiveHistory } = await import("../server/bot-history.ts");
+  assert.equal(sensitiveHistory("AKIAIOSFODNN7EXAMPLE"), true);
+  assert.equal(sensitiveHistory("glpat-1234567890abcdef"), true);
+  assert.equal(sensitiveHistory("Basic dXNlcjpwYXNz"), true);
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const projectWire = encodeProjectReply("proj:a", "检查\u200e按钮\u202e对齐");
+  h.sourceRows.at(-1).item = {
+    type: "user_message",
+    text: projectWire,
+    clientMessageId: f.store.signReply("bot", projectWire),
+    messageId: "msg-proj",
+  };
+  h.sourceRows.at(-2).item.text = "AKIAIOSFODNN7EXAMPLE";
+  const head = await archiveHistory(f.store, h.api, "bot", () => true);
+  assert.ok(head);
+  const page = await readHistory(f.store, h.api);
+  assert.equal(page.entries[0].excerpt, "检查 按钮 对齐");
+  assert.equal(page.entries[1].excerpt, undefined);
+
+  // Slow create exceeds the 5s caller deadline; daemon finishes opening afterward and must still receive watch tools.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const workspaceRef = h.api.workspaces.ref;
+  const createGate = deferred(), createStarted = deferred();
+  h.api.workspaces.ref = id => {
+    const ws = workspaceRef(id);
+    return { ...ws, agents: { create: async input => {
+      createStarted.resolve();
+      await createGate.promise;
+      return ws.agents.create(input);
+    } } };
+  };
+  const opening = f.bot.openWatchtower(h.api);
+  await createStarted.promise;
+  t.mock.timers.tick(5001);
+  assert.equal((await opening).botAgentId, "bot");
+  createGate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const lateOpened = h.opened.at(-1);
+  assert.ok(lateOpened?.tools?.some(tool => tool.name === "watch_list_attention"));
+  assert.match(lateOpened.appendSystemPrompt.join("\n"), /不构成新的操作授权/);
+});
+
 test("long history: failed publication, interrupted writes and foreign previews fail closed", async t => {
   const f = setup(t), h = longHistory(t, f);
   const publish = f.store.publishHistory.bind(f.store);

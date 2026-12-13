@@ -323,8 +323,12 @@ export function WatchProjectThread({
         activeScopeRef.current.projectKey === reqProjectKey &&
         activeScopeRef.current.includeSystemCards === reqIncludeSystemCards;
 
-      if (appendOlder) setLoadingMore(true);
-      else setLoading(true);
+      if (appendOlder) {
+        returnToTail.current = false;
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
       setLoadError(null);
       try {
         const res = await getProjectThreadRef.current({
@@ -335,10 +339,12 @@ export function WatchProjectThread({
         });
         if (!isCurrent()) return;
         if (!res.ok) {
+          returnToTail.current = false;
           setLoadError("无法读取项目对话，请重试。");
           return;
         }
         if (appendOlder && currentBot.current && res.watchBotId !== currentBot.current) {
+          returnToTail.current = false;
           setLoadError("观星 Bot 已变更，请刷新。");
           return;
         }
@@ -371,6 +377,7 @@ export function WatchProjectThread({
         setItems(prev => threadWindow(prev, res.items, appendOlder));
       } catch (err) {
         if (isCurrent()) {
+          returnToTail.current = false;
           setLoadError("无法读取项目对话，请重试。");
         }
       } finally {
@@ -390,7 +397,10 @@ export function WatchProjectThread({
       returnToTail.current = false;
     }
     const live = new Set(items.map(item => item.messageId));
-    setExpandedCards(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => live.has(id))));
+    setExpandedCards(prev => {
+      if (!Object.keys(prev).some(id => !live.has(id))) return prev;
+      return Object.fromEntries(Object.entries(prev).filter(([id]) => live.has(id)));
+    });
   }, [items]);
 
   useEffect(() => {
