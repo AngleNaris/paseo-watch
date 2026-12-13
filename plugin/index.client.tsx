@@ -1,6 +1,7 @@
 import type {
   PluginClientContext,
   PluginSidebarItemProps,
+  PluginSurfaceProps,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
@@ -177,6 +178,7 @@ export default function contribute(client: PluginClientContext) {
     if (disposed) return Promise.resolve(null);
     if (botHydrateInFlight) return botHydrateInFlight;
     const run = (async (): Promise<string | null> => {
+      const initialBotId = activeBotAgentId;
       let discoveredId: string | null = null;
       try {
         const state = await deadline(
@@ -185,6 +187,7 @@ export default function contribute(client: PluginClientContext) {
           lifetime.signal,
         );
         if (disposed) return null;
+        if (activeBotAgentId !== initialBotId || state.latestSeq < latestAppliedSeq) return activeBotAgentId;
         if (state.botStatus.botWorkspaceId) {
           activeWorkspaceId = state.botStatus.botWorkspaceId;
         }
@@ -205,6 +208,7 @@ export default function contribute(client: PluginClientContext) {
         if (typeof listAgents === "function") {
           const page = await deadline(listAgents({ page: { limit: 50 } }), 5_000, lifetime.signal);
           if (disposed) return null;
+          if (activeBotAgentId !== (discoveredId ?? initialBotId)) return activeBotAgentId;
           const entries = Array.isArray(page?.entries) ? page.entries : [];
           const listed = entries
             .map((entry) => ("agent" in entry && entry.agent ? entry.agent : entry) as {
@@ -377,7 +381,7 @@ export default function contribute(client: PluginClientContext) {
         if (disposed || !res.ok) return;
         cachedProjects = res.projects;
         openDecisions = res.decisions.filter((d) => isActiveDecisionStatus(d.status)).length;
-        if (res.watchBotId) {
+        if (res.watchBotId && !activeBotAgentId) {
           activeBotAgentId = res.watchBotId;
           setWatchBotAgentId(selfServerId, activeBotAgentId);
         }
@@ -417,6 +421,7 @@ export default function contribute(client: PluginClientContext) {
   let lastSummaryAt = 0;
   let summaryFailures = 0;
   type PendingSummarySlot = {
+    botId: string | null;
     promise: ReturnType<typeof client.rpc<typeof getWatchStateRpc.input, typeof getWatchStateRpc.output>>;
     generation: number;
     expiredAt?: number;
@@ -450,6 +455,7 @@ export default function contribute(client: PluginClientContext) {
         }
         if (!pendingSummaryRpc) {
           const slot: PendingSummarySlot = {
+            botId: activeBotAgentId,
             generation: summaryGeneration,
             promise: client.rpc(getWatchStateRpc, { includeProviders: false }),
           };
@@ -476,7 +482,7 @@ export default function contribute(client: PluginClientContext) {
           unreadCount = state.unreadCount;
           openDecisions = state.counts.openDecisions ?? openDecisions;
         }
-        activeBotAgentId = state.botStatus.botAgentId ?? activeBotAgentId;
+        if (activeSlot.botId === activeBotAgentId) activeBotAgentId = state.botStatus.botAgentId ?? activeBotAgentId;
         if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
         if (state.localHostLabel && !selfHostLabel) {
           selfHostLabel = state.localHostLabel;
@@ -518,37 +524,70 @@ export default function contribute(client: PluginClientContext) {
   let expectStreamEvent: () => void;
   let subHandle: ReturnType<typeof client.subscribe> | undefined;
   let autoTrimming = false;
+  const visibleBot = (id: string) => {
+    const route = getWebTimelineConversation();
+    if (disposed || !selfServerId || route?.hostId !== selfServerId) return false;
+    const composers = client.composers({ agentId: id });
+    const focused = !route.agentId && route.workspaceId === activeWorkspaceId &&
+      client.composers({ focused: true }).some(c => composers.includes(c));
+    return (route.agentId === id || focused) && !composers.some(c => c.prompt || c.attachments?.length);
+  };
+
+  // The durable status frame and RPC can arrive in either order. Settings surfaces
+  // don't receive host navigation. Composer focus reveals the native agent tab.
+  let openedTrimId: string | undefined;
+  const followTrim = async (previousId: string, agentId: string, manual = false) => {
+    if (disposed || (activeBotAgentId && activeBotAgentId !== previousId && activeBotAgentId !== agentId)) return;
+    activeBotAgentId = agentId;
+    setWatchBotAgentId(selfServerId, agentId);
+    syncNonWebComposerPill();
+    if (openedTrimId === agentId || (!manual && !visibleBot(previousId))) return;
+    openedTrimId = agentId;
+    setActiveProjectFilter(selfServerId, null);
+    try {
+      const composer = client.composers({ agentId })[0];
+      if (composer?.focus) return await composer.focus();
+    } catch { /* The host may still be registering the new agent. */ }
+    if (disposed || activeBotAgentId !== agentId || (!manual && !visibleBot(previousId))) return;
+    try {
+      client.openScreen({ screenId: "watchtower", params: {
+        openNative: "1", agentId, keepSession: "1", nonce: String(++openNonce),
+      } });
+    } catch (err) {
+      openedTrimId = undefined;
+      throw err;
+    }
+  };
+
   const trimVisibleBot = async (id: string) => {
-    const visible = () => {
-      const route = getWebTimelineConversation();
-      if (disposed || !selfServerId || route?.hostId !== selfServerId) return false;
-      const composers = client.composers({ agentId: id });
-      const focused = !route.agentId && route.workspaceId === activeWorkspaceId &&
-        client.composers({ focused: true }).some(c => composers.includes(c));
-      return (route.agentId === id || focused) && !composers.some(c => c.prompt || c.attachments?.length);
-    };
     if (autoTrimming || !isWebPlatform()) return;
     try {
-      if (!visible()) return;
+      if (!visibleBot(id)) return;
       autoTrimming = true;
       const result = await deadline(client.rpc(trimBotRpc, { botAgentId: id, manual: false }), 20_000, lifetime.signal);
-      if (result.status === "rotated" && visible()) openWatchWorkspace(undefined, true);
+      if (result.status === "rotated" && result.botAgentId) await followTrim(id, result.botAgentId);
     } catch { /* Opening the watchtower retries with a fresh snapshot. */ }
     finally { autoTrimming = false; }
   };
   const onEvent = (ev: WatchStreamEvent) => {
+    const live = ev.seq > latestObservedSeq;
     latestObservedSeq = Math.max(latestObservedSeq, ev.seq);
     publishEvent(ev);
     if (ev.type === "bot_status") {
+      if (ev.seq < latestAppliedSeq || (ev.seq === latestAppliedSeq && !live)) return;
       summaryGeneration++;
-      if (ev.botStatus.historyReady && ev.botStatus.botAgentId && ev.seq > latestAppliedSeq)
-        void trimVisibleBot(ev.botStatus.botAgentId);
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
       const prevRunning = lastBotRunning;
       lastBotRunning = ev.botStatus.running;
       activeBotAgentId = ev.botStatus.botAgentId ?? activeBotAgentId;
       if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
       syncWorkspaceSwitchers(ev.botStatus.botWorkspaceId);
+      if (live && ev.trimmedFromAgentId && ev.botStatus.botAgentId) {
+        void followTrim(ev.trimmedFromAgentId, ev.botStatus.botAgentId).catch(err =>
+          reportWatchNavigationError("无法打开观星台", err));
+      } else if (live && ev.botStatus.historyReady && ev.botStatus.botAgentId) {
+        void trimVisibleBot(ev.botStatus.botAgentId);
+      }
       if (prevRunning !== null && prevRunning !== ev.botStatus.running) {
         refreshWebActiveProjectThread();
       }
@@ -688,6 +727,10 @@ export default function contribute(client: PluginClientContext) {
     return <WatchtowerScreen {...props} onOpenQueuePanel={undefined} />;
   }
 
+  function BoundWatchSettingsScreen(props: PluginSurfaceProps) {
+    return <WatchSettingsScreen {...props} onTrimmed={(from, to) => followTrim(from, to, true)} />;
+  }
+
   function BoundWatchProjectThread(
     props: Parameters<typeof WatchProjectThread>[0],
   ) {
@@ -769,7 +812,7 @@ export default function contribute(client: PluginClientContext) {
       id: "watch-settings",
       title: "观星台",
       icon: STARGAZE_SVG_ICON,
-      Component: WatchSettingsScreen,
+      Component: BoundWatchSettingsScreen,
     }),
   );
 
@@ -795,7 +838,7 @@ export default function contribute(client: PluginClientContext) {
           lifetime.signal,
         );
         if (res.ok) {
-          if (res.watchBotId) {
+          if (res.watchBotId && !activeBotAgentId) {
             activeBotAgentId = res.watchBotId;
             setWatchBotAgentId(selfServerId, activeBotAgentId);
           }

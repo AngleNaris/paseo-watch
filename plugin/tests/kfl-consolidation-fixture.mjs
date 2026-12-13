@@ -21,6 +21,7 @@ const PASEO = PASEO_SHIM.replace(
   export const SettingsSelect = p=>row({...p,children:React.createElement("select",{"aria-label":p.label,value:p.value,disabled:p.disabled,onChange:e=>p.onValueChange(e.target.value)},p.options.map(x=>React.createElement("option",{key:x.value,value:x.value},x.label)))});
   export const SettingsAction = p=>row({...p,children:React.createElement("button",{onClick:p.onPress,disabled:p.disabled},p.actionLabel)});
   export const useSettings=()=>React.useSyncExternalStore(window.__settings.subscribe,window.__settings.get);
+  export const SidebarRow=()=>null;
 `;
 
 const entry = String.raw`
@@ -28,6 +29,7 @@ const entry = String.raw`
   import {createRoot} from "react-dom/client";
   import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
   import {WatchSettingsScreen} from "./client/WatchSettingsScreen";
+  import contribute from "./index.client";
   import {WatchQueuePanel} from "./client/WatchQueuePanel";
   import {WatchMemoryPanel} from "./client/WatchMemoryPanel";
   import {WatchCollapsible} from "./client/WatchCollapsible";
@@ -108,14 +110,14 @@ const entry = String.raw`
       React.createElement("button",{"data-testid":"motion-trigger",onClick:()=>set(!open)},"详细记录"),
       React.createElement(WatchCollapsible,{open},React.createElement("p",{"data-testid":"motion-body",style:{minHeight:70}},"已完成两项检查。")));
   }
-  function Timeline() {
+  function Timeline({botId=params.get("bot")}={}) {
     const renderers=new Map();
     contributeWatchTimelineCards({
       addTimelineTransformer:()=>()=>{},
       addTimelineRenderer:d=>{renderers.set(d.kind,d.Component);return ()=>{}},
-    },()=>host.id,()=> "review-bot");
-    if(scene==="recent") return React.createElement(renderers.get("watch-context-restored"),{
-      ...props, agentId:params.get("bot"), timestamp:new Date(), item:{data:{
+    },()=>host.id,()=>botId || "review-bot");
+    if(scene==="recent" || scene==="trim") return React.createElement(renderers.get("watch-context-restored"),{
+      ...props, agentId:botId, timestamp:new Date(), item:window.__harness.card ?? {data:{
         reason:"history",turnCount:30,activeDispatchCount:1,recentDispatchCount:0,memoryCount:0,summary:"较早记录已归档",
       }},
     });
@@ -146,7 +148,35 @@ const entry = String.raw`
           React.createElement("span",{"data-testid":"plugin-surface-title"},"观星台"))),
       React.createElement("main",{"data-testid":"agent-chat-scroll",style:{padding:16}},"隔离验收 · 样例会话"));
   }
-  const content=scene==="topbar" ? React.createElement(Topbar)
+  function TrimHost() {
+    const [agentId,select]=React.useState("review-bot");
+    const [screen,show]=React.useState(null);
+    React.useEffect(()=>{
+      const open = id => {
+        calls.push({name:"select",id});
+        select(id);
+      };
+      return contribute(new Proxy({
+        paseo:{hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})}},
+        rpc:(def,input)=>window.__harness.invokeRpc(def.name,input),
+        subscribe:(_def,_input,emit)=>{window.__harness.emit=emit; return ()=>{};},
+        addSettingsScreen:def=>{ show(()=>def.Component); return ()=>{}; },
+        composers:({agentId:id})=>id ? [{focus:async()=>open(id)}] : [],
+      },{get:(obj,key)=>key in obj ? obj[key] : ()=>()=>{}}));
+    },[]);
+    // Paseo's settings host only supplies theme/layout/host, without navigation.
+    return agentId==="review-bot"
+      ? <><div data-testid="old-timeline">旧对话</div>{screen && !params.has("auto") && React.createElement(screen,{theme,host,layout})}</>
+      : <div data-testid="current-timeline" data-agent={agentId}>
+          <Timeline botId={agentId}/>
+          <input aria-label="发送消息" onKeyDown={e=>{
+            if(e.key==="Enter") window.__harness.invokeRpc("fixture.send",{agentId,text:e.currentTarget.value})
+              .then(()=>window.__harness.sent=true);
+          }}/>
+        </div>;
+  }
+  const content=scene==="trim" ? React.createElement(TrimHost)
+    : scene==="topbar" ? React.createElement(Topbar)
     : scene==="timeline"||scene==="recent" ? React.createElement(Timeline)
     : scene==="memory" ? React.createElement("div",{style:{padding:16}},React.createElement(WatchMemoryPanel,{
       theme,memories,collapsible:true,defaultExpanded:false,onSave:async()=>true,onDelete:async()=>{},

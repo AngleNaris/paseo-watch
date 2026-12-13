@@ -53,11 +53,12 @@ function isolatedBot(t, markers) {
     create: async input => ref(next = { ...agent, id: input.agentId, metadata: input.metadata }),
   } }) } };
   return { agent, store, sent, cards, async rpc(name, input, keep) {
+    if (name === "fixture.send") return api.agents.ref(input.agentId).send(input.text);
     if (name === "watch.recent-conversation") return bot.recentPage(api, input.botAgentId, input.offset);
     assert.equal(name, "watch.trim-bot");
-    assert.deepEqual(input, { botAgentId: id, manual: true });
+    assert.equal(input.botAgentId, id);
     settings.botKeepCompactions = keep;
-    const res = await bot.trimHistory(api, id, true);
+    const res = await bot.trimHistory(api, id, input.manual);
     if (res.status === "rotated") {
       await bot.forwardReplyToBot(api, { ...worker, category: "completed", summary: "项目已完成", forwardKey: "turn:test" });
     }
@@ -65,7 +66,7 @@ function isolatedBot(t, markers) {
   } };
 }
 
-test("Chromium: trim a running project's Bot, configure compression count and page the retained dialogue", { timeout: 60000 }, async t => {
+test("Chromium: manual and automatic trims replace the live Bot, route replies and page retained dialogue without reload", { timeout: 60000 }, async t => {
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
@@ -73,30 +74,52 @@ test("Chromium: trim a running project's Bot, configure compression count and pa
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
   let run;
-  await page.exposeFunction("trimFixture", (...args) => run.rpc(...args));
+  await page.exposeFunction("trimFixture", async (name, input, keep) => {
+    if (name === "watch.trim-bot") assert.equal(input.manual, run.manual);
+    const res = await run.rpc(name, input, keep);
+    if (res?.status === "rotated") {
+      const frame = run.store.state.journal.find(e => e.trimmedFromAgentId === "review-bot");
+      assert.equal(frame.botStatus.botAgentId, res.botAgentId);
+      assert.equal(run.cards[0].id, "context-restored:" + res.botAgentId);
+      await page.evaluate(({ event, card }) => {
+        window.__harness.card = card;
+        window.__harness.emit(event);
+      }, { event: frame, card: run.cards[0] });
+    }
+    return res;
+  });
   const connect = () => page.evaluate(() => {
     const h = window.__harness, rpc = h.invokeRpc.bind(h);
-    h.invokeRpc = (name, input) => ["watch.trim-bot", "watch.recent-conversation"].includes(name)
+    h.invokeRpc = (name, input) => ["watch.trim-bot", "watch.recent-conversation", "fixture.send"].includes(name)
       ? window.trimFixture(name, input, window.__settings.get().values.botKeepCompactions) : rpc(name, input);
   });
-  for (const [markers, keep, start] of [[[], 2, 42], [[61], 2, 61], [[40, 160], 2, 40], [[12, 52, 118, 203], 3, 52]]) {
+  for (const [markers, keep, start, manual = true] of [[[], 2, 42], [[61], 2, 61], [[40, 160], 2, 40],
+    [[12, 52, 118, 203], 3, 52], [[], 2, 42, false]]) {
     run = isolatedBot(t, markers);
-    await page.goto(fixture.url + "?scene=settings");
+    run.manual = manual;
+    await page.goto(fixture.url + (manual ? "?scene=trim" : "h/review-host/agent/review-bot?scene=trim&auto"));
     await connect();
-    const select = page.getByLabel("主对话保留范围");
-    assert.equal(await select.inputValue(), "2");
-    const trim = page.getByRole("button", { name: "立即裁剪" });
-    if (keep !== 2) {
-      await select.selectOption(String(keep));
-      assert.ok(await trim.isDisabled());
-      await page.getByRole("button", { name: "保存观星台设置" }).click();
+    if (manual) {
+      const select = page.getByLabel("主对话保留范围");
+      assert.equal(await select.inputValue(), "2");
+      const trim = page.getByRole("button", { name: "立即裁剪" });
+      if (keep !== 2) {
+        await select.selectOption(String(keep));
+        assert.ok(await trim.isDisabled());
+        await page.getByRole("button", { name: "保存观星台设置" }).click();
+      }
+      run.agent.activeTurn = { turnId: "busy" };
+      await trim.click();
+      await page.getByText(/请在当前回合结束后重试/).waitFor();
+      run.agent.activeTurn = null;
+      await trim.click();
+    } else {
+      await page.waitForFunction(() => !!window.__harness.emit);
+      await page.evaluate(() => window.__harness.emit({ type: "bot_status", seq: 4,
+        botStatus: { botAgentId: "review-bot", botWorkspaceId: "review-ws", historyReady: true, running: false } }));
     }
-    run.agent.activeTurn = { turnId: "busy" };
-    await trim.click();
-    await page.getByText(/请在当前回合结束后重试/).waitFor();
-    run.agent.activeTurn = null;
-    await trim.click();
-    await page.getByText(/已裁剪。近期对话/).waitFor();
+    const timeline = page.getByTestId("current-timeline");
+    await timeline.waitFor();
     const id = run.store.state.botAgentId;
     assert.notEqual(id, "review-bot");
     assert.equal(run.store.state.botHandoff.ranges[0].from, start);
@@ -104,9 +127,14 @@ test("Chromium: trim a running project's Bot, configure compression count and pa
     assert.deepEqual(run.sent.map(s => s.id), [id]);
     assert.match(run.sent[0].text, /项目已完成/);
     assert.equal(run.cards.length, 1);
-    assert.equal(await page.evaluate(() => window.__harness.calls.find(c => c.name === "navigation.openAgent").input.agentId.agentId), id);
-    await page.goto(fixture.url + "?scene=recent&bot=" + id);
-    await connect();
+    assert.equal(await page.getByTestId("old-timeline").count(), 0);
+    assert.equal(await timeline.getAttribute("data-agent"), id);
+    const composer = page.getByLabel("发送消息");
+    await composer.fill("继续");
+    await composer.press("Enter");
+    await page.waitForFunction(() => window.__harness.sent);
+    assert.deepEqual(run.sent.at(-1), { id, text: "继续" });
+    assert.deepEqual(await page.evaluate(() => window.__harness.calls.filter(c => c.name === "select")), [{ name: "select", id }]);
     await page.getByTestId("pw-timeline-strip-toggle").click();
     const openBtn = page.getByRole("button", { name: "查看近期对话" });
     await openBtn.focus();

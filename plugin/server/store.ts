@@ -1683,7 +1683,7 @@ export class Store {
       Object.assign(s,patch);
       if (patch.botPersonaOverride !== undefined) s.botPersonaBase = settings.botPersona;
       if (patch.botConfig) s.botConfigBase = this.defaults(settings);
-      return { type: "bot_status", seq, botStatus: status };
+      return { type: "bot_status", seq, botStatus: status, ...(from ? { trimmedFromAgentId: from } : {}) };
     }, Boolean(from) || patch.botPersonaOverride != null || patch.pendingBot !== undefined || patch.archivingBot !== undefined);
     if (from) this.recentDispatches.splice(0, this.recentDispatches.length, ...this.value.persistedRecentDispatches);
     return status;

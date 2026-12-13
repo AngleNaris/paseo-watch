@@ -650,6 +650,7 @@ export const WatchStreamEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("bot_status"),
     seq: z.number().int().nonnegative(),
+    trimmedFromAgentId: z.string().optional(),
     botStatus: BotStatusSchema,
   }),
   z.object({

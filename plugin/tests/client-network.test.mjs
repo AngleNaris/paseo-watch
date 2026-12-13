@@ -246,6 +246,41 @@ test("auto trim follows the visible Bot only, coalesces notifications and preser
   assert.equal(requests.length, 2);
   assert.equal(screens.length, 1);
   assert.equal(screens[0].params.keepSession, "1");
+  assert.equal(screens[0].params.agentId, "next");
+});
+
+for (const first of ["stream", "rpc"]) test("trim follows the successor once when " + first + " arrives first", async t => {
+  const summary = deferred(), trim = deferred(), project = deferred(), focused = [];
+  const f = globalFixture(t, contract => {
+    if (contract.name === "watch.trim-bot") return trim.promise;
+    if (contract.name === "watch.get-project-thread") return project.promise;
+    return summary.promise;
+  });
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  const old = { prompt: "", attachments: [] };
+  f.client.composers = sel => sel.agentId === "next"
+    ? [{ focus: async () => focused.push(sel.agentId) }] : [old];
+  f.surface.conversation = { hostId: "local", workspaceId: "ws" };
+  await tick();
+  const emit = f.subscriptions[0].onEvent;
+  const ready = { type: "bot_status", seq: 2, botStatus: { botAgentId: "bot", botWorkspaceId: "ws", historyReady: true } };
+  emit(ready);
+  f.surface.options.onRefreshProjects();
+  const push = () => emit({ type: "bot_status", seq: 3, trimmedFromAgentId: "bot",
+    botStatus: { botAgentId: "next", botWorkspaceId: "ws" } });
+  const reply = () => trim.resolve({ status: "rotated", botAgentId: "next" });
+  (first === "stream" ? push : reply)();
+  await tick();
+  assert.deepEqual(focused, ["next"]);
+  summary.resolve({ ...snapshot(2), botStatus: ready.botStatus });
+  project.resolve({ ok: true, projects: [], decisions: [], watchBotId: "bot", snapshotSeq: 2 });
+  await tick();
+  assert.deepEqual(f.surface.binding, { hostId: "local", agentId: "next" });
+  (first === "stream" ? reply : push)();
+  await tick();
+  emit(ready);
+  assert.equal(f.surface.binding.agentId, "next");
+  assert.deepEqual(focused, ["next"]);
 });
 
 test("weak link: a hung auto trim RPC times out cleanly and does not permanently wedge later trims", async t => {

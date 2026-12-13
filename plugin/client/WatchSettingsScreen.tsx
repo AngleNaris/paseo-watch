@@ -85,7 +85,9 @@ function parseExtraMediaDirs(raw: string): string[] {
   return out;
 }
 
-export function WatchSettingsScreen({ theme, layout, host, navigation }: PluginSurfaceProps) {
+export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSurfaceProps & {
+  onTrimmed: (previousId: string, agentId: string) => Promise<void>;
+}) {
   const trimBot = useRpc(trimBotRpc);
   const [trimming, setTrimming] = useState(false);
   const [trimFeedback, setTrimFeedback] = useState("");
@@ -429,7 +431,8 @@ export function WatchSettingsScreen({ theme, layout, host, navigation }: PluginS
       setHistoryVersion(v => v + 1);
       setTrimFeedback("已裁剪。近期对话可在新会话的恢复卡中查看。");
       void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "settings-watch-state", host.id] });
-      try { await navigation?.openAgent({ agentId: result.botAgentId, serverId: host.id, focusHost: true }); }
+      void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "state", host.id] });
+      try { await onTrimmed(botAgentId, result.botAgentId); }
       catch { setTrimFeedback("已裁剪，请重新打开观星台查看近期对话。"); }
     } catch { setTrimFeedback("暂时无法确认裁剪结果，请重新打开观星台核对。"); }
     finally { setTrimming(false); }

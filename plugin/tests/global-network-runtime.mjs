@@ -36,5 +36,5 @@ export function resolveProjectDisplayName(key){return key;}
 export function subscribeLocateBotMessage(){return ()=>{};}
 export function isActiveDecisionStatus(status){return status==="open"||status==="resolving";}
 export function getWatchBotAgentId(){return null;}
-export function setWatchBotAgentId(){}
+export function setWatchBotAgentId(hostId,agentId){surface.binding={hostId,agentId};}
 export function subscribeWatchBotAgentId(){return ()=>{};}
