@@ -3,6 +3,27 @@ import { z } from "zod";
 
 export const historyCursor = z.string().regex(/^[a-f0-9]{64}$/);
 export const HISTORY_PAGE_SIZE = 24;
+export const DEFAULT_COMPACTIONS = 2;
+export const MAX_COMPACTIONS = 10;
+export const FALLBACK_ROWS = 200;
+
+export const trimBotRpc = defineRpc({
+  name: "watch.trim-bot",
+  input: z.strictObject({ botAgentId: z.string().min(1), manual: z.boolean() }),
+  output: z.strictObject({
+    status: z.enum(["rotated", "busy", "retained", "unavailable"]),
+    botAgentId: z.string().optional(),
+  }),
+});
+
+export const recentConversationRpc = defineRpc({
+  name: "watch.recent-conversation",
+  input: z.strictObject({ botAgentId: z.string().min(1), offset: z.number().int().nonnegative() }),
+  output: z.strictObject({
+    entries: z.array(z.strictObject({ role: z.enum(["user", "bot", "system"]), text: z.string() })).max(HISTORY_PAGE_SIZE),
+    more: z.boolean(),
+  }),
+});
 export const historyRow = z.strictObject({
   seq: z.number().int().nonnegative(),
   at: z.number().int().min(0).max(8_640_000_000_000_000),

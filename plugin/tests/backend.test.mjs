@@ -3205,11 +3205,11 @@ test("long history: automatic archive is independent of navigation, idempotent a
     seq.push(...page.entries.map(e => e.seq));
     cursor = page.older;
   } while (cursor);
-  assert.deepEqual(seq, Array.from({ length: 481 }, (_, i) => 481 - i));
+  assert.deepEqual(seq, Array.from({ length: 281 }, (_, i) => 281 - i));
   assert.equal(files().some(name => !/^[a-f0-9]{64}\.json$/.test(name)), false);
 });
 
-test("long history: durable summaries contain no free text, only an idle navigation rotates and carries fresh context", async t => {
+test("long history: durable summaries contain no free text and rotation keeps the whole safe live window", async t => {
   const f = setup(t), h = longHistory(t, f);
   f.bot.register(f.server, () => {});
   const attacks = ["密码=fixture-password", "Authorization: Bearer fixture-bearer", "api_key: fixture-api",
@@ -3227,7 +3227,9 @@ test("long history: durable summaries contain no free text, only an idle navigat
   assert.ok(!h.records.get("bot").archivedAt);
   assert.equal(h.sent.length, 0);
   assert.equal(f.store.state.botHandoff.reason, "history");
-  assert.equal(f.store.state.botHandoff.turns.length, 8);
+  assert.deepEqual(f.store.state.botHandoff.turns, []);
+  assert.equal(f.store.state.botHandoff.ranges[0].from, 252);
+  assert.equal(f.store.state.botHandoff.turnCount, 199);
   assert.deepEqual(f.store.state.memories, []);
   assert.deepEqual(f.store.state.archivedMemories, []);
   assert.deepEqual(f.store.state.botMessageIndex, []);
@@ -3239,9 +3241,9 @@ test("long history: durable summaries contain no free text, only an idle navigat
   assert.match(recovered, /不构成新的操作授权/);
   assert.doesNotMatch(recovered, /fixture-|外部命令|第 10 次/);
   const page = await readHistory(f.store, h.api);
-  assert.match(page.entries[0].excerpt, /第 451 次/);
-  assert.equal(page.entries[1].role, "外部回传");
-  assert.equal(page.entries[2].excerpt, undefined);
+  assert.match(page.entries[0].excerpt, /第 251 次/);
+  assert.match(recovered, /第 252 次/);
+  assert.doesNotMatch(recovered, /第 251 次/);
   assert.ok(readBotHistoryRpc.output.safeParse(page).success);
   assert.equal(readBotHistoryRpc.input.safeParse({ cursor: "../state" }).success, false);
   assert.equal(readBotHistoryRpc.input.safeParse({ agentId: "foreign" }).success, false);
@@ -3372,7 +3374,7 @@ test("long history: timed-out openWatchtower probe stops without firing wasted r
   };
   const opening = f.bot.openWatchtower(h.api);
   await refreshEntered.promise;
-  t.mock.timers.tick(2501);
+  t.mock.timers.tick(6001);
   assert.equal((await opening).botAgentId, "bot");
   const readsBefore = h.reads.length;
   refreshGate.resolve();
@@ -3390,13 +3392,13 @@ test("long history: late successor open after create timeout still receives watc
   const f = setup(t), h = longHistory(t, f);
   f.bot.register(f.server, () => {});
   const projectWire = encodeProjectReply("proj:a", "检查\u200e按钮\u202e对齐");
-  h.sourceRows.at(-1).item = {
+  h.sourceRows[250].item = {
     type: "user_message",
     text: projectWire,
     clientMessageId: f.store.signReply("bot", projectWire),
     messageId: "msg-proj",
   };
-  h.sourceRows.at(-2).item.text = "AKIAIOSFODNN7EXAMPLE";
+  h.sourceRows[249].item.text = "AKIAIOSFODNN7EXAMPLE";
   const head = await archiveHistory(f.store, h.api, "bot", () => true);
   assert.ok(head);
   const page = await readHistory(f.store, h.api);
@@ -3448,16 +3450,12 @@ test("long history: failed publication, interrupted writes and foreign previews 
   assert.equal(f.store.state.botAgentId, "bot");
 });
 
-test("long history: short tail, live work, media, foreign snapshots and changing turns never auto-retire", async t => {
-  for (const mode of ["short", "active", "permission", "target", "decision", "media", "foreign", "new", "gap", "epoch", "queue"]) {
+test("long history: short tail, native Bot activity, foreign snapshots and changing turns never auto-retire", async t => {
+  for (const mode of ["short", "active", "permission", "foreign", "new", "gap", "epoch"]) {
     const f = setup(t), h = longHistory(t, f, mode === "short" ? HISTORY_THRESHOLD : 240);
     const agent = h.records.get("bot");
     if (mode === "active") agent.activeTurn = { turnId: "new" };
     if (mode === "permission") agent.pendingPermissions = [permission("p")];
-    if (mode === "target") f.store.trackBotTarget({ agentId: "worker", agentTitle: "worker", phase: "running" });
-    if (mode === "decision") f.store.requestDecision({ title: "待决", prompt: "选择方案" });
-    if (mode === "queue") f.store.enqueueReceipt("r", "bot", "queued");
-    if (mode === "media") h.sourceRows.at(-1).item.text = "```watch-media\n{\"path\":\"/work/chart.png\"}\n```";
     h.intercept = (opts, page) => {
       if (mode === "foreign") page.agentId = "other";
       if (mode === "gap") page.staleCursor = true;
@@ -3469,6 +3467,310 @@ test("long history: short tail, live work, media, foreign snapshots and changing
     assert.equal(h.order.some(x => /^(archive|create):/.test(x)), false, mode);
     for (const key of ["botTargets", "decisions", "receiptOutbox", "botHandoff"]) assert.deepEqual(f.store.state[key], state[key]);
   }
+});
+
+function markCompression(records, seq, status = "completed") {
+  records[seq - 1].item = { type: "compaction", status, trigger: "auto" };
+}
+
+test("long history: 0/1/2/many completed markers select an inclusive window across pages, ignoring text and loading", async t => {
+  assert.equal(WatchSettingsSchema.parse({}).botKeepCompactions, 2);
+  for (const invalid of [0, -1, 1.5, 11]) assert.equal(WatchSettingsSchema.safeParse({ botKeepCompactions: invalid }).success, false);
+  for (const [markers, keep, from] of [[[], 2, 250], [[75], 2, 75], [[50, 403], 2, 50],
+    [[9, 52, 151, 416], 2, 151], [[9, 52, 151, 416], 1, 416], [[9, 52, 151, 416], 3, 52]]) {
+    const f = setup(t, { botKeepCompactions: keep }), h = longHistory(t, f, 450);
+    f.bot.register(f.server, () => {});
+    for (const seq of markers) markCompression(h.sourceRows, seq);
+    markCompression(h.sourceRows, 447, "loading");
+    h.sourceRows[447].item.text = "context summary / compaction completed 仅是文本";
+    h.sourceRows[from].item.text = "保留长消息" + "很长的内容。".repeat(180) + "保留到末尾";
+    const res = await f.bot.trimHistory(h.api, "bot", true);
+    assert.equal(res.status, "rotated");
+    const saved = f.store.state.botHandoff;
+    assert.equal(saved.ranges[0].from, from);
+    assert.equal(saved.ranges[0].through, 450);
+    assert.equal((await readHistory(f.store, h.api)).entries[0].seq, from - 1);
+    const prompt = h.opened.at(-1).appendSystemPrompt.join("\n");
+    assert.ok(prompt.includes(h.sourceRows[from].item.text));
+    assert.ok(!prompt.includes(h.sourceRows[from - 2].item.text));
+    assert.match(prompt, /第 450 次/);
+    const messages = [];
+    for (let offset = 0; ; offset += 24) {
+      const page = await f.bot.recentPage(h.api, res.botAgentId, offset);
+      assert.ok(page.entries.length <= 24);
+      messages.unshift(...page.entries);
+      if (!page.more) break;
+    }
+    assert.equal(messages.length, 450 - from); // One loading event is not dialogue.
+    assert.equal(messages.filter(m => m.role === "system").length, Math.min(markers.length, keep));
+    assert.equal(messages.at(-1).text, h.sourceRows.at(-1).item.text);
+    assert.doesNotMatch(readFileSync(f.path, "utf8"), /保留长消息|保留到末尾/);
+    await assert.rejects(f.bot.recentPage(h.api, "bot", 0), /变更/);
+  }
+});
+
+test("long history: manual trigger works below auto threshold, with no safe boundary it is a no-op", async t => {
+  const f = setup(t), h = longHistory(t, f, 36);
+  f.bot.register(f.server, () => {});
+  assert.equal((await f.bot.trimHistory(h.api, "bot", true)).status, "retained");
+  assert.equal(f.store.state.historyHead, undefined);
+  markCompression(h.sourceRows, 10);
+  assert.equal((await f.bot.openWatchtower(h.api)).botAgentId, "bot");
+  const res = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(res.status, "rotated");
+  assert.equal(f.store.state.botHandoff.ranges[0].from, 10);
+  assert.equal((await f.bot.trimHistory(h.api, "bot", true)).status, "unavailable");
+});
+
+test("long history: subsequent cuts carry the previous window across a rotation and a cold reload", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  for (const seq of [20, 150, 400]) markCompression(h.sourceRows, seq);
+  const first = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(first.status, "rotated");
+  const base = h.api.agents.ref;
+  const fresh = Array.from({ length: 40 }, (_, i) => h.make(i + 1));
+  markCompression(fresh, 12);
+  fresh.at(-1).item.text = "下一段尾部";
+  h.api.agents.ref = id => {
+    const handle = base(id);
+    if (id === first.botAgentId) handle.timeline.refetch = async () => ({
+      agentId: id, entries: fresh, epoch: "second", hasOlder: false,
+    });
+    return handle;
+  };
+  const second = await f.bot.trimHistory(h.api, first.botAgentId, true);
+  assert.equal(second.status, "rotated");
+  assert.deepEqual(f.store.state.botHandoff.ranges.map(s => [s.from, s.through]), [[400, 451], [1, 40]]);
+  const reloaded = new Store(f.path);
+  f.ownedStores.add(reloaded);
+  const resumed = new DutyBot(reloaded, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => resumed.dispose());
+  const older = await resumed.recentPage(h.api, second.botAgentId, 72);
+  assert.equal(older.entries[0].text, "对话已压缩");
+  assert.match(older.entries[1].text, /第 401 次/);
+  assert.equal((await resumed.recentPage(h.api, second.botAgentId, 0)).entries.at(-1).text, "下一段尾部");
+  assert.equal((await readHistory(reloaded, h.api)).entries[0].seq, 399);
+});
+
+test("long history: auto cutover with running dispatches, pending ACK, decision and media routes all callbacks exactly once", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const add = (agentId, serverId = null) => f.store.trackBotTarget({ agentId, serverId, agentTitle: agentId, phase: "running" });
+  const workers = [add("local-worker"), add("remote-worker", "remote")];
+  const decision = f.store.requestDecision({ title: "待决", prompt: "请选择", sourceBotId: "bot", sourceMessageId: "source" });
+  f.store.enqueueReceipt("queued", "bot", formatWatchReceiptMessage({ tool: "watch_reply_agent", status: "accepted", message: "先前回执" }));
+  h.sourceRows.at(-1).item.text = "```watch-media\n{\"path\":\"/work/chart.png\"}\n```";
+  h.sourceRows.at(-2).item.attachments = [{ type: "image" }];
+  const gate = deferred(), entered = deferred(), ws = h.api.workspaces.ref;
+  h.api.workspaces.ref = id => {
+    const w = ws(id);
+    return { ...w, agents: { create: async input => {
+      entered.resolve();
+      await gate.promise;
+      return w.agents.create(input);
+    } } };
+  };
+  await f.emit("agent.turn.after", { agent: h.records.get("bot"), turnId: "turn-225", outcome: { kind: "completed" } }, h.api);
+  await f.bot.historyJob;
+  await tick();
+  assert.ok(f.store.state.journal.some(e => e.botStatus?.historyReady));
+  const opening = f.bot.openWatchtower(h.api);
+  await entered.promise;
+  const send = worker => f.bot.forwardReplyToBot(h.api, { ...worker, hostLabel: "Host", category: "completed",
+    summary: "回传 " + worker.agentId, forwardKey: "turn:finished" });
+  const arriving = send(workers[0]);
+  gate.resolve();
+  const { botAgentId } = await opening;
+  assert.notEqual(botAgentId, "bot");
+  assert.match(h.opened.at(-1).appendSystemPrompt.join("\n"), /chart.png/);
+  assert.equal(f.store.getBotTarget("remote", "remote-worker").ownerBotId, botAgentId);
+  assert.equal(f.store.state.receiptOutbox[0].botId, botAgentId);
+  assert.equal(f.store.state.decisions[0].status, "open");
+  await Promise.all([arriving, send(workers[1]), send(workers[0]), f.bot.flushReceipts(h.api)]);
+  const answer = await f.bot.answerDecision(h.api, { decisionId: decision.id, replyText: "方案二" });
+  assert.equal(answer.decision.status, "resolved");
+  assert.deepEqual(h.sent.map(m => m.id), [botAgentId, botAgentId, botAgentId]);
+  for (const { agentId } of workers) assert.equal(h.sent.filter(m => m.text.includes("回传 " + agentId)).length, 1);
+  assert.match(h.sent.at(-1).text, /方案二/);
+  assert.equal(h.rows.filter(x => x.kind === "watch-receipt" && x.botId === botAgentId).length, 1);
+  assert.deepEqual(f.store.state.failedReceipts, []);
+  assert.deepEqual(f.store.state.receiptOutbox, []);
+  assert.deepEqual(f.store.state.botTargets, {});
+  assert.ok(!h.order.some(s => s.startsWith("archive:")));
+});
+
+test("long history: a job pending for over 200 ms returns to the successor, never the initiating Bot", async t => {
+  const f = setup(t), h = longHistory(t, f), pending = deferred();
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(h.api);
+  t.mock.method(f.bot, "executeAction", () => pending.promise);
+  const result = await execute(tools.get("watch_reply_agent"), { agentId: "worker", message: "发往项目" }, f.ctx(h.api));
+  assert.equal(result.structuredContent.status, "pending");
+  assert.equal(f.store.pendingDispatches.size, 1);
+  const next = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(next.status, "rotated");
+  pending.resolve({ agentId: "worker", note: "任务已受理" });
+  await tick();
+  const receipts = h.rows.filter(row => row.kind === "watch-receipt");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].botId, next.botAgentId);
+  assert.deepEqual(f.store.state.receiptOutbox, []);
+  assert.deepEqual(f.store.state.failedReceipts, []);
+});
+
+test("long history: overlapping projected spans across pages are valid but mutated ranges cannot be adopted", async t => {
+  for (const change of [false, true]) {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    h.sourceRows[250].seqEnd = 256;
+    h.sourceRows[370].seqEnd = 379;
+    h.sourceRows.at(-1).seqEnd = 490;
+    if (change) h.intercept = options => {
+      if (options.limit === 80) h.sourceRows[320].item.text = "同一游标被替换";
+    };
+    const result = await f.bot.trimHistory(h.api, "bot", true);
+    assert.equal(result.status, change ? "unavailable" : "rotated");
+    if (change) assert.equal(f.store.state.botAgentId, "bot");
+    else {
+      assert.match(h.opened.at(-1).appendSystemPrompt.join("\n"), /第 371 次/);
+      assert.equal((await readHistory(f.store, h.api)).entries[0].seq, 251);
+    }
+  }
+});
+
+test("long history: lost final ACK and delayed old writes cannot consume a migrated receipt", async t => {
+  for (const outcome of ["timeout", "error", "sent"]) {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    const original = h.api.agents.ref;
+    const entered = deferred(), release = deferred();
+    h.api.agents.ref = id => {
+      const ref = original(id);
+      if (id === "bot") ref.timeline.append = async () => {
+        entered.resolve();
+        await release.promise;
+        if (outcome === "timeout") throw Object.assign(Error("timeout"), { code: "DAEMON_REQUEST_TIMEOUT" });
+        if (outcome === "error") throw Error("late write");
+      };
+      return ref;
+    };
+    f.store.enqueueReceipt("r", "bot", receiptText("第六次回执"));
+    f.store.updateReceipt("r", { attempts: 5, nextAttemptAt: 0 });
+    const delivering = f.bot.flushReceipts(h.api);
+    await entered.promise;
+    const next = await f.bot.trimHistory(h.api, "bot", true);
+    assert.equal(next.status, "rotated");
+    release.resolve();
+    await delivering;
+    assert.equal(f.store.state.receiptOutbox[0].botId, next.botAgentId);
+    const reload = new Store(f.path);
+    f.ownedStores.add(reload);
+    const resumed = new DutyBot(reload, () => f.settings, f.monitor, f.actions, f.remote);
+    t.after(() => resumed.dispose());
+    await resumed.flushReceipts(h.api);
+    assert.deepEqual(reload.state.receiptOutbox, []);
+    assert.deepEqual(reload.state.failedReceipts, []);
+    assert.deepEqual(h.rows.filter(r => r.kind === "watch-receipt").map(r => r.botId), [next.botAgentId]);
+  }
+});
+
+test("long history: failed card write or failed atomic migration leaves all callbacks with the predecessor", async t => {
+  for (const fault of ["card", "disk"]) {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    const worker = f.store.trackBotTarget({ agentId: "worker", agentTitle: "进行中" });
+    f.store.enqueueReceipt("pending", "bot", receiptText("待送达"));
+    const ws = h.api.workspaces.ref;
+    h.api.workspaces.ref = key => {
+      const w = ws(key);
+      return { ...w, agents: { create: async input => {
+        const ref = await w.agents.create(input);
+        if (fault === "card") ref.timeline.append = async () => { throw Error("offline"); };
+        if (fault === "disk") t.mock.method(f.store, "writeDisk", () => { throw Error("disk full"); });
+        return ref;
+      } } };
+    };
+    const cutting = f.bot.trimHistory(h.api, "bot", true);
+    if (fault === "disk") await assert.rejects(cutting, /disk full/);
+    else assert.equal((await cutting).status, "unavailable");
+    const reload = new Store(f.path);
+    f.ownedStores.add(reload);
+    for (const store of [f.store, reload]) {
+      assert.equal(store.state.botAgentId, "bot");
+      assert.equal(store.getBotTarget(null, worker.agentId).ownerBotId, "bot");
+      assert.equal(store.state.receiptOutbox[0].botId, "bot");
+    }
+  }
+});
+
+test("long history: an unresolved answer checks its old ACK and sends only a proven missing answer to the new Bot", async t => {
+  for (const delivered of [true, false]) {
+    const f = setup(t), h = longHistory(t, f);
+    f.bot.register(f.server, () => {});
+    const decision = f.store.requestDecision({ title: "待确认", prompt: "点选" });
+    const reply = { decisionId: decision.id, replyText: "继续" };
+    const ref = h.api.agents.ref;
+    f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+    h.api.agents.ref = id => {
+      const r = ref(id);
+      if (id === "bot") r.send = async (text, options) => {
+        if (delivered) h.sourceRows.at(-1).item = { type: "user_message", text, clientMessageId: options.messageId };
+        throw Error("ACK timeout");
+      };
+      return r;
+    };
+    await assert.rejects(f.bot.answerDecision(h.api, reply), /ACK timeout/);
+    assert.equal(f.store.state.decisions[0].status, "resolving");
+    const next = await f.bot.trimHistory(h.api, "bot", true);
+    assert.equal(next.status, "rotated");
+    assert.equal((await f.bot.answerDecision(h.api, reply)).decision.status, "resolved");
+    assert.deepEqual(h.sent.map(s => s.id), delivered ? [] : [next.botAgentId]);
+  }
+});
+
+test("long history: an earlier archive covering the tail is re-linked without duplicate or recent rows", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  for (const seq of [30, 133, 414]) markCompression(h.sourceRows, seq);
+  assert.ok(await archiveHistory(f.store, h.api, "bot", () => true, true, 1));
+  assert.equal((await readHistory(f.store, {})).entries[0].seq, 413);
+  const res = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(res.status, "rotated");
+  let cursor;
+  const seen = [];
+  do {
+    const page = await readHistory(f.store, {}, cursor);
+    seen.push(...page.entries.map(e => e.seq));
+    cursor = page.older;
+  } while (cursor);
+  assert.deepEqual(seen, Array.from({ length: 132 }, (_, i) => 132 - i).filter(seq => seq !== 30));
+  assert.match(h.opened.at(-1).appendSystemPrompt.join("\n"), /第 134 次/);
+});
+
+test("long history: after reload only the original local child can spend its existing single-use grant", async t => {
+  const f = setup(t), h = longHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const delegatedAction = { tool: "watch_reply_agent", input: { agentId: "target", message: "bound" } };
+  f.store.trackBotTarget({ agentId: "child", agentTitle: "Child", delegatedAction });
+  const next = await f.bot.trimHistory(h.api, "bot", true);
+  assert.equal(next.status, "rotated");
+  const reload = new Store(f.path);
+  f.ownedStores.add(reload);
+  const resumed = new DutyBot(reload, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => resumed.dispose());
+  resumed.register(f.server, () => {});
+  const action = t.mock.method(resumed, "executeAction", async () => ({ agentId: "target", note: "ok" }));
+  const open = parent => f.hooks.get("agent.open.before").at(-1)({ request: { agentId: "child", metadata: {},
+    labels: { "paseo.parent-agent-id": parent }, tools: [] } }, { paseo: h.api });
+  assert.equal(await open(next.botAgentId), undefined);
+  const tool = (await open("bot")).tools[0];
+  const call = parentAgentId => execute(tool, {}, { ...f.ctx(h.api), agent: agent("child", { parentAgentId }) });
+  assert.equal((await call("foreign")).isError, true);
+  assert.equal((await call("bot")).isError, false);
+  assert.equal((await call("bot")).isError, true);
+  assert.equal(action.mock.callCount(), 1);
+  assert.equal(action.mock.calls[0].arguments[1], next.botAgentId);
 });
 
 test("long history: refuse directory junction, broken file and invalid key, preserve live conversation", async t => {

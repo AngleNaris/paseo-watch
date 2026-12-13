@@ -114,6 +114,11 @@ const entry = String.raw`
       addTimelineTransformer:()=>()=>{},
       addTimelineRenderer:d=>{renderers.set(d.kind,d.Component);return ()=>{}},
     },()=>host.id,()=> "review-bot");
+    if(scene==="recent") return React.createElement(renderers.get("watch-context-restored"),{
+      ...props, agentId:params.get("bot"), timestamp:new Date(), item:{data:{
+        reason:"history",turnCount:30,activeDispatchCount:1,recentDispatchCount:0,memoryCount:0,summary:"较早记录已归档",
+      }},
+    });
     const Receipt=renderers.get("watch-receipt");
     return React.createElement("div",{style:{padding:16}},React.createElement("div",{"data-message-id":"review-receipt"},
       React.createElement(Receipt,{...props,agentId:"review-bot",timestamp:new Date(),item:{data:{
@@ -142,7 +147,7 @@ const entry = String.raw`
       React.createElement("main",{"data-testid":"agent-chat-scroll",style:{padding:16}},"隔离验收 · 样例会话"));
   }
   const content=scene==="topbar" ? React.createElement(Topbar)
-    : scene==="timeline" ? React.createElement(Timeline)
+    : scene==="timeline"||scene==="recent" ? React.createElement(Timeline)
     : scene==="memory" ? React.createElement("div",{style:{padding:16}},React.createElement(WatchMemoryPanel,{
       theme,memories,collapsible:true,defaultExpanded:false,onSave:async()=>true,onDelete:async()=>{},
     }))

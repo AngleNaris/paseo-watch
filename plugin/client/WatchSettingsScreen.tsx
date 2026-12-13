@@ -46,6 +46,7 @@ import {
   type DispatchPoolHostChoice,
 } from "./DispatchPoolEditor";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import { FALLBACK_ROWS, MAX_COMPACTIONS, trimBotRpc } from "../shared/bot-history";
 import { WatchHistoryPanel } from "./WatchHistoryPanel";
 import { dispatchPoolsEqual, normalizeDispatchPool } from "./dispatchPoolModel";
 import { watchStateQueryKey } from "./useWatchStore";
@@ -84,7 +85,11 @@ function parseExtraMediaDirs(raw: string): string[] {
   return out;
 }
 
-export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
+export function WatchSettingsScreen({ theme, layout, host, navigation }: PluginSurfaceProps) {
+  const trimBot = useRpc(trimBotRpc);
+  const [trimming, setTrimming] = useState(false);
+  const [trimFeedback, setTrimFeedback] = useState("");
+  const [historyVersion, setHistoryVersion] = useState(0);
   const settings = useSettings(watchSettings);
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -409,6 +414,26 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
     maxEventsText.trim() !== String(savedValues.maxEvents) ||
     autoArchiveText.trim() !== String(savedValues.completedAutoArchiveMinutes ?? 30) ||
     JSON.stringify(parsedExtraDirs) !== JSON.stringify(savedValues.mediaExtraAllowedDirs ?? []);
+
+  async function handleTrim() {
+    if (trimming) return;
+    setTrimming(true);
+    setTrimFeedback("");
+    try {
+      const botAgentId = (await getWatchState({ includeProviders: false })).botStatus.botAgentId;
+      if (!botAgentId) return setTrimFeedback("尚未建立观星 Bot 对话。");
+      const result = await trimBot({ botAgentId, manual: true });
+      if (result.status === "busy") return setTrimFeedback("对话正在更新，请在当前回合结束后重试。");
+      if (result.status === "retained") return setTrimFeedback("当前对话都在保留范围内，无需裁剪。");
+      if (result.status !== "rotated" || !result.botAgentId) return setTrimFeedback("无法核对完整对话，已保留原会话。");
+      setHistoryVersion(v => v + 1);
+      setTrimFeedback("已裁剪。近期对话可在新会话的恢复卡中查看。");
+      void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "settings-watch-state", host.id] });
+      try { await navigation?.openAgent({ agentId: result.botAgentId, serverId: host.id, focusHost: true }); }
+      catch { setTrimFeedback("已裁剪，请重新打开观星台查看近期对话。"); }
+    } catch { setTrimFeedback("暂时无法确认裁剪结果，请重新打开观星台核对。"); }
+    finally { setTrimming(false); }
+  }
 
   async function handleSavePersona(recreateBot: boolean) {
     setPersonaError(null);
@@ -853,7 +878,28 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           onSave={handleSaveMemory}
           onDelete={handleDeleteMemory}
         />
-        <WatchHistoryPanel key={host.id} theme={theme} />
+        <SettingsCard>
+          <SettingsSelect
+            label="主对话保留范围"
+            hint={`从倒数所选次数的压缩完成处保留至今。次数不足时从首次压缩保留。没有压缩标记时，至少保留最近 ${FALLBACK_ROWS} 条记录及所在完整回合。`}
+            value={String(currentDraft.botKeepCompactions)}
+            options={Array.from({ length: MAX_COMPACTIONS }, (_, i) => ({ value: String(i + 1), label: `最近 ${i + 1} 次压缩至今` }))}
+            disabled={settings.saving || trimming}
+            onValueChange={value => {
+              setDraft(prev => prev && { ...prev, botKeepCompactions: Number(value) });
+              setSavedFeedback(null);
+              setTrimFeedback("");
+            }}
+          />
+          <SettingsAction label="裁剪观星 Bot 主对话"
+            hint={currentDraft.botKeepCompactions !== savedValues.botKeepCompactions ? "请先保存设置以应用新的保留范围。" :
+              "较早对话归档后切换到新会话。进行中的派发和待决卡继续有效。"}
+            actionLabel={trimming ? "裁剪中…" : "立即裁剪"}
+            disabled={trimming || settings.saving || currentDraft.botKeepCompactions !== savedValues.botKeepCompactions}
+            onPress={() => void handleTrim()} />
+          {trimFeedback ? <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted }}>{trimFeedback}</Text> : null}
+        </SettingsCard>
+        <WatchHistoryPanel key={host.id + historyVersion} theme={theme} />
       </SettingsSection>
 
       {/* 3. Duty Bot Own Model & Automation Behavior */}

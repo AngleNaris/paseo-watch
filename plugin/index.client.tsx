@@ -16,6 +16,7 @@ import { publishWatchStreamEvent } from "./client/useWatchStore";
 import { registerWatchMediaFence } from "./client/WatchMediaBlock";
 import { WatchProjectThread } from "./client/WatchProjectThread";
 import { WatchQueuePanel } from "./client/WatchQueuePanel";
+import { trimBotRpc } from "./shared/bot-history";
 import { WatchSettingsScreen } from "./client/WatchSettingsScreen";
 import { WatchSidebarItem } from "./client/WatchSidebarItem";
 import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
@@ -516,11 +517,32 @@ export default function contribute(client: PluginClientContext) {
   let streamTimer: ReturnType<typeof setTimeout> | undefined;
   let expectStreamEvent: () => void;
   let subHandle: ReturnType<typeof client.subscribe> | undefined;
+  let autoTrimming = false;
+  const trimVisibleBot = async (id: string) => {
+    const visible = () => {
+      const route = getWebTimelineConversation();
+      if (disposed || !selfServerId || route?.hostId !== selfServerId) return false;
+      const composers = client.composers({ agentId: id });
+      const focused = !route.agentId && route.workspaceId === activeWorkspaceId &&
+        client.composers({ focused: true }).some(c => composers.includes(c));
+      return (route.agentId === id || focused) && !composers.some(c => c.prompt || c.attachments?.length);
+    };
+    if (autoTrimming || !isWebPlatform()) return;
+    try {
+      if (!visible()) return;
+      autoTrimming = true;
+      const result = await client.rpc(trimBotRpc, { botAgentId: id, manual: false });
+      if (result.status === "rotated" && visible()) openWatchWorkspace(undefined, true);
+    } catch { /* Opening the watchtower retries with a fresh snapshot. */ }
+    finally { autoTrimming = false; }
+  };
   const onEvent = (ev: WatchStreamEvent) => {
     latestObservedSeq = Math.max(latestObservedSeq, ev.seq);
     publishEvent(ev);
     if (ev.type === "bot_status") {
       summaryGeneration++;
+      if (ev.botStatus.historyReady && ev.botStatus.botAgentId && ev.seq > latestAppliedSeq)
+        void trimVisibleBot(ev.botStatus.botAgentId);
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
       const prevRunning = lastBotRunning;
       lastBotRunning = ev.botStatus.running;

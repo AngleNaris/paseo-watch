@@ -39,6 +39,7 @@ const botTargetSchema = z.object({
   awaitingFirstTurn: z.boolean().default(true),
   lastForwardedKey: z.string().nullable().default(null),
   ownerBotId: z.string().optional(),
+  delegatedParentId: z.string().optional(),
   delegatedAction: delegatedAction.optional(),
   initialAttention: z.string().nullable().optional(),
   messageId: z.string().optional(),
@@ -77,7 +78,17 @@ function trimDispatchHistory(recent: BotTrackedTarget[]) {
   return recent.filter(target => keep(target) || ordinary.has(target));
 }
 
+const rangeSchema = z.strictObject({
+  botId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), epochHash: historyCursor,
+  from: z.number().int().nonnegative(), through: z.number().int().nonnegative(),
+  tailEnd: z.number().int().nonnegative(), count: z.number().int().positive(), fingerprint: historyCursor,
+});
+export type HistoryRange = z.infer<typeof rangeSchema>;
+
 const botHandoffSchema = z.object({
+  ranges: z.array(rangeSchema).optional(),
+  rotationKey: historyCursor.optional(),
+  rotationRequest: configSchema.optional(),
   previousBotId: z.string().nullable().optional(),
   reason: z.string().optional(),
   capturedAt: z.string(),
@@ -101,7 +112,7 @@ const schema = z.object({
   botMessageIndex: z.array(BotMessageIndexEntrySchema).default([]),
   failedReceipts: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), failedAt: z.string(), error: z.string() })).default([]),
   receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number(),
-    awaitingConfirmation: z.boolean().optional() })).default([]),
+    awaitingConfirmation: z.boolean().optional(), confirmationBotId: z.string().optional() })).default([]),
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
     manuallyReopened: z.boolean().optional(),
@@ -1101,7 +1112,7 @@ export class Store {
     }
     this.commit((s, seq) => { s.receiptOutbox = [...s.receiptOutbox, { id, botId, text, attempts: 0, nextAttemptAt: 0 }]; return { type: "snapshot_stale", seq }; });
   }
-  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number; awaitingConfirmation?: boolean }) {
+  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number; awaitingConfirmation?: boolean; confirmationBotId?: string }) {
     this.commit((s, seq) => { s.receiptOutbox = s.receiptOutbox.flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []); return { type: "snapshot_stale", seq }; });
   }
   failReceipt(id: string, botId: string, text: string, error: string) {
@@ -1633,6 +1644,10 @@ export class Store {
     });
     return message;
   }
+  signalHistoryReady(settings: WatchSettings) {
+    this.commit((_, seq) => ({ type: "bot_status", seq, botStatus: { ...this.status(settings), historyReady: true } }));
+  }
+
   botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}) {
     const status = this.status(settings);
     if (patch.botAgentId !== undefined) status.botAgentId = patch.botAgentId;
@@ -1642,12 +1657,29 @@ export class Store {
       const c = patch.botConfig;
       Object.assign(status, { provider: c.provider, model: c.model || null, modeId: c.modeId || null, thinkingOptionId: c.thinkingOptionId || null });
     }
+    const from = patch.botHandoff?.reason === "history" && patch.botHandoff.ranges && patch.botHandoff.previousBotId;
+    const to = patch.botAgentId;
+    if (from && (!to || from !== this.value.botAgentId)) throw new Error("观星 Bot 已变更");
     this.commit((s,seq) => {
+      // Commit the pointer and every callback destination in a single durable snapshot.
+      // Keep the original parent for a bound local grant and the original ACK source.
+      if (from && to) {
+        const adopt = (target: BotTrackedTarget) => target.ownerBotId && target.ownerBotId !== from ? target : {
+          ...target, ownerBotId: to,
+          ...(target.delegatedAction ? { delegatedParentId: target.delegatedParentId ?? from } : {}),
+        };
+        s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, adopt(target)]));
+        s.persistedRecentDispatches = this.recentDispatches.map(adopt);
+        s.receiptOutbox = s.receiptOutbox.map(r => r.botId !== from ? r : {
+          ...r, botId: to, attempts: 0, nextAttemptAt: 0, ...(r.awaitingConfirmation ? { confirmationBotId: r.confirmationBotId ?? from } : {}),
+        });
+      }
       Object.assign(s,patch);
       if (patch.botPersonaOverride !== undefined) s.botPersonaBase = settings.botPersona;
       if (patch.botConfig) s.botConfigBase = this.defaults(settings);
       return { type: "bot_status", seq, botStatus: status };
-    }, patch.botPersonaOverride != null || patch.pendingBot !== undefined || patch.archivingBot !== undefined);
+    }, Boolean(from) || patch.botPersonaOverride != null || patch.pendingBot !== undefined || patch.archivingBot !== undefined);
+    if (from) this.recentDispatches.splice(0, this.recentDispatches.length, ...this.value.persistedRecentDispatches);
     return status;
   }
 }

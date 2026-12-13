@@ -204,8 +204,49 @@ function globalFixture(t, rpc, ready = () => Promise.resolve()){
     const handle=()=>{sub.releases++;};handle.ready=ready();subscriptions.push(sub);return handle;
   }},{get:(obj,key)=>key in obj?obj[key]:noop});
   const dispose=contribute(client);t.after(dispose);
-  return {surface,directory,subscriptions,dispose};
+  return {surface,directory,subscriptions,dispose,client};
 }
+
+test("auto trim follows the visible Bot only, coalesces notifications and preserves drafts and navigation", async t => {
+  const requests = [], screens = [], replies = [deferred(), deferred()];
+  const f = globalFixture(t, (contract, input) => {
+    if (contract.name !== "watch.trim-bot") return Promise.resolve(snapshot(1, 1));
+    requests.push(input);
+    return replies[requests.length - 1].promise;
+  });
+  f.directory.resolve({ self: { serverId: "local", label: "本机" }, hosts: [] });
+  const composer = { prompt: "未发草稿", attachments: [] };
+  f.client.composers = () => [composer];
+  f.client.openScreen = input => screens.push(input);
+  f.surface.conversation = { hostId: "local", agentId: "bot" };
+  await tick();
+  const ready = seq => f.subscriptions[0].onEvent({ type: "bot_status", seq,
+    botStatus: { botAgentId: "bot", botWorkspaceId: "ws", historyReady: true, running: false } });
+  ready(2);
+  composer.prompt = "";
+  composer.attachments = [{}];
+  ready(3);
+  composer.attachments = [];
+  f.surface.conversation.hostId = "remote";
+  ready(4);
+  assert.equal(requests.length, 0);
+  f.surface.conversation.hostId = "local";
+  ready(5);
+  ready(6);
+  assert.deepEqual(requests, [{ botAgentId: "bot", manual: false }]);
+  f.surface.conversation.agentId = "elsewhere";
+  replies[0].resolve({ status: "rotated", botAgentId: "next" });
+  await tick();
+  assert.equal(screens.length, 0);
+  f.surface.conversation.agentId = "bot";
+  ready(6);
+  ready(7);
+  replies[1].resolve({ status: "rotated", botAgentId: "next" });
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(screens.length, 1);
+  assert.equal(screens[0].params.keepSession, "1");
+});
 
 test("weak link: a dead global subscription cannot interrupt its replacement or publish late frames", async t => {
   t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});

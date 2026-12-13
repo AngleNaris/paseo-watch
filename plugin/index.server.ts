@@ -33,7 +33,7 @@ import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
 import { getProjectThread } from "./server/project-thread";
 import { readHistory } from "./server/bot-history";
-import { readBotHistoryRpc } from "./shared/bot-history";
+import { readBotHistoryRpc, recentConversationRpc, trimBotRpc } from "./shared/bot-history";
 import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
 import { deadline } from "./shared/network";
@@ -484,6 +484,15 @@ export default function contribute(server: PluginServerContext) {
     try { return { ok: true, botStatus: await bot.reset(paseo) }; }
     catch (err) { return { ok: false, botStatus: { ...store.status(values), error: errorText(err) } }; }
   });
+
+  server.handle(trimBotRpc, async ({ botAgentId, manual }, { paseo }) => {
+    try {
+      await ready();
+      const result = await bot.trimHistory(paseo, botAgentId, manual);
+      return result.status === "rotated" ? { status: result.status, botAgentId: result.botAgentId } : result;
+    } catch { return { status: "unavailable" as const }; }
+  });
+  server.handle(recentConversationRpc, ({ botAgentId, offset }, { paseo }) => bot.recentPage(paseo, botAgentId, offset));
 
   server.handle(readBotHistoryRpc, async ({ cursor }, { paseo }) => {
     try { return await readHistory(store, paseo, cursor); }

@@ -6,6 +6,7 @@ import {
   PluginAttachmentSearchPayloadSchema,
 } from "@getpaseo/plugin";
 import { z } from "zod";
+import { DEFAULT_COMPACTIONS, MAX_COMPACTIONS } from "./bot-history";
 import { QuestionAnswersSchema, WatchQuestionSchema } from "./questions";
 
 export const WATCH_PLUGIN_ID = "paseo-watch";
@@ -135,6 +136,7 @@ export const saveDispatchPoolRpc = defineRpc({
 });
 
 export const BotStatusSchema = z.object({
+  historyReady: z.boolean().optional(),
   running: z.boolean(),
   botAgentId: z.string().nullable(),
   botWorkspaceId: z.string().nullable().optional(),
@@ -156,6 +158,7 @@ export const DispatchPermissionModeSchema = z.enum([
 export type DispatchPermissionMode = z.infer<typeof DispatchPermissionModeSchema>;
 
 export const WatchSettingsSchema = z.object({
+  botKeepCompactions: z.number().int().min(1).max(MAX_COMPACTIONS).default(DEFAULT_COMPACTIONS),
   botProvider: z.string().default("codex"),
   botModel: z.string().default(""),
   botModeId: z.string().default("full-access"),

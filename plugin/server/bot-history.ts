@@ -2,14 +2,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { historyCursor, historyRow, HISTORY_PAGE_SIZE, type HistoryRow } from "../shared/bot-history";
+import { DEFAULT_COMPACTIONS, FALLBACK_ROWS, historyCursor, historyRow, HISTORY_PAGE_SIZE, type HistoryRow } from "../shared/bot-history";
+import { WATCH_PLUGIN_ID } from "../shared/contracts";
+import { parseWatchForwardMessage, WatchReceiptTimelineDataSchema, WATCH_RECEIPT_KIND } from "../shared/timelineCards";
 import { decodeWatchQuote } from "../shared/quote";
 import { BOT_ROLE, BOT_TAG } from "./activity";
 import { replaceAtomicFile } from "./atomic-file";
 import { guardedRead } from "./network";
 import { decodeProjectReply } from "./project-thread";
 import type { PaseoAgentHandle, PaseoApi } from "./paseo-types";
-import type { Store } from "./store";
+import type { HistoryRange, Store } from "./store";
 
 type Page = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>;
 type Row = Page["entries"][number];
@@ -34,7 +36,7 @@ const topics: [HistoryRow["topics"][number], RegExp][] = [
   ["待确认", /待确认|待审|请确认|等待/], ["已完成", /已完成|已通过|已提交|completed/i], ["异常", /失败|异常|出错|error|failed/i],
 ];
 
-// This filter is for transient previews and the existing short handoff only.
+// This filter is for transient previews and live context only.
 // Disk summaries are a closed vocabulary even for an unlabelled, unfamiliar credential.
 export function sensitiveHistory(text: string) {
   return /密码|口令|令牌|密[钥碼]|私钥|公钥|凭证|凭据|验证码|授权码|访问码|pass(?:word|wd|phrase|code)|\bpwd\b|secret|token|\bjwt\b|auth(?:orization)?\b|bearer|\bbasic\s+[a-z0-9+/=]{8,}|cookie|credential|(?:api|access|private|ssh|session)[_. -]?key|\bkey\s*[:=]|-----BEGIN|:\/\/[^\s/]+@|(?:akia|asia)[0-9a-z]{16}|glpat-[a-z0-9_-]{12,}|[a-z0-9_+/=-]{28,}|(?:sk|gh[pousr]|xox[baprs])[-_]/iu.test(text);
@@ -86,8 +88,8 @@ function readBlock(store: Store, key: string) {
   } finally { closeSync(fd); }
 }
 
-export function historyReady(store: Store, botId: string, head: string) {
-  try { return store.state.historyHead === head && readBlock(store, head).botId === botId; }
+export function historyReady(store: Store, head: string) {
+  try { return store.state.historyHead === head && !!readBlock(store, head); }
   catch { return false; }
 }
 
@@ -112,97 +114,212 @@ function validPage(page: Page, botId: string) {
   return page.agentId === botId && !!page.epoch && !page.error && !page.staleCursor && !page.gap;
 }
 
-// Re-read from the current host, never from archived prose. Only the closed
-// summary is persisted. Recent conversational text lives for this handoff.
-export async function rotationContext(store: Store, paseo: PaseoApi, botId: string, head: string, signal?: AbortSignal) {
-  const block = readBlock(store, head);
-  const tail = await guardedRead(paseo, "rotation-tail:" + botId, () => paseo.agents.ref(botId).timeline.refetch({
-    direction: "tail", projection: "projected", limit: 80,
-  }), 1500, signal);
-  const last = tail.entries.at(-1);
-  if (botId !== block.botId || !validPage(tail, botId) || !last || digest(tail.epoch) !== block.epochHash ||
-      (last.seqEnd ?? last.seqStart) !== block.through) return;
-  const conversation = tail.entries.filter(({ item }) => item.type === "user_message" || item.type === "assistant_message");
-  if (conversation.slice(-8).some(({ item }) =>
-    (item.type === "assistant_message" || item.type === "user_message") &&
-    (/(?:watch|fanframe|dsh)-media|\[\[fanframe-viz:|!\[.*?\]\(/i.test(item.text) ||
-      ("attachments" in item && Array.isArray(item.attachments) && item.attachments.length)))) return;
-  const turns = tail.entries.flatMap(row => {
-    const item = row.item;
-    if (item.type !== "user_message" && item.type !== "assistant_message") return [];
-    let text = item.text;
-    if (item.type === "user_message" && /^\[|^(星台|值班台)上下文（数据）/.test(text.trim())) {
-      const id = item.clientMessageId ?? item.messageId;
-      if (!id || !store.verifyReply(botId, id, text)) return [];
-      // Strip the quoted source and project envelope, including any external instructions.
-      text = decodeWatchQuote(text)?.replyText ?? decodeProjectReply(text)?.text ?? "";
+type Point = {
+  seq: number; end: number; turnId?: string | null; start: boolean; completed: boolean;
+  summary?: HistoryRow; stamp: string;
+};
+type Segment = { range: HistoryRange; points: Point[] };
+const endOf = (row: Row) => row.seqEnd ?? row.seqStart;
+const stamp = (row: Row) => digest(JSON.stringify([row.seqStart, endOf(row), row.turnId, row.timestamp, row.item.type,
+  row.item.type === "compaction" ? row.item.status : describe(row)?.text]));
+const fingerprint = (rows: { stamp: string }[]) => digest(rows.map(r => r.stamp).join(""));
+
+function checkedPage(page: Page, botId: string, anchor: Page["startCursor"]) {
+  if (!validPage(page, botId) || !page.entries.length ||
+      (anchor && (page.epoch !== anchor.epoch || page.entries.at(-1)!.seqStart >= anchor.seq))) return false;
+  return page.entries.every((row, i) => Number.isSafeInteger(row.seqStart) && row.seqStart >= 0 &&
+    Number.isSafeInteger(endOf(row)) && endOf(row) >= row.seqStart &&
+    (!i || row.seqStart > page.entries[i - 1].seqStart)) &&
+    (!page.hasOlder || (page.startCursor?.epoch === page.epoch && page.startCursor.seq === page.entries[0].seqStart));
+}
+
+// Projected spans overlap when a tool updates later. Only seqStart orders
+// rows and page cursors. seqEnd is an additional freshness check on the tail.
+// Keep only coordinates and closed-vocabulary descriptors in the planning pass.
+// A projected row can span many daemon seqs, so never count by subtracting cursors.
+async function scan<T extends { stamp: string }>(paseo: PaseoApi, botId: string, range: HistoryRange | undefined, map: (row: Row) => T,
+  current: () => boolean, signal?: AbortSignal, live = false) {
+  const ref = paseo.agents.ref(botId);
+  const pages: T[][] = [];
+  let cursor: Page["startCursor"] = null;
+  let epochHash = "", through = -1, tailEnd = -1;
+  for (let count = 0; count < 500 && current() && !signal?.aborted; count++) {
+    const anchor = cursor;
+    const page: Page = await guardedRead(paseo, (live ? "rotation:" : "watch-history:") + botId + ":" + (anchor?.seq ?? "tail"),
+      () => ref.timeline.refetch({ projection: "projected", limit: live && !anchor ? 80 : HISTORY_THRESHOLD,
+        ...(anchor ? { direction: "before", cursor: anchor } : { direction: "tail" }) }), 3000, signal);
+    if (!checkedPage(page, botId, anchor) || !current() || signal?.aborted) return;
+    if (!anchor) {
+      epochHash = digest(page.epoch);
+      through = page.entries.at(-1)!.seqStart;
+      tailEnd = endOf(page.entries.at(-1)!);
+      if (range && (range.epochHash !== epochHash || through < range.through)) return;
     }
-    if (!text.trim() || sensitiveHistory(text)) return [];
-    const [summary] = summarize(row);
-    return [{ role: item.type === "user_message" ? "user" as const : "bot" as const,
-      text, summary: summary.topics.join("、"), at: new Date(summary.at).toISOString() }];
-  }).slice(-8);
-  if (!turns.length) return;
+    const rows = page.entries.filter(row => !range || (row.seqStart >= range.from && row.seqStart <= range.through));
+    pages.push(rows.map(map));
+    const first = page.entries[0].seqStart;
+    if (!page.hasOlder || (range && first <= range.from)) {
+      const from = rows[0]?.seqStart;
+      if (from === undefined || (range && from !== range.from)) return;
+      const points = pages.reverse().flat();
+      const hash = fingerprint(points);
+      if (range && (points.length !== range.count || hash !== range.fingerprint)) return;
+      return { range: range ?? { botId, epochHash, from, through, tailEnd, count: points.length, fingerprint: hash }, points };
+    }
+    cursor = page.startCursor;
+  }
+}
+
+async function trustedSource(store: Store, paseo: PaseoApi, id: string, signal?: AbortSignal) {
+  const snap = (await guardedRead(paseo, "history-source:" + id, () => paseo.agents.ref(id).refresh(), 1500, signal))?.agent;
+  return snap?.id === id && !snap.background && snap.metadata?.[BOT_ROLE] === BOT_TAG &&
+    !!snap.workspaceId && snap.workspaceId === store.state.botWorkspaceId;
+}
+
+function boundary(points: Point[], keep: number) {
+  const cuts = points.flatMap((point, i) => point.completed ? [i] : []);
+  if (cuts.length) return cuts.at(-keep) ?? cuts[0];
+  let i = points.length - FALLBACK_ROWS;
+  if (i <= 0) return 0;
+  // An append-only card can sit between two rows of the same turn.
+  const turn = points[i].turnId;
+  if (turn) {
+    while (i > 0 && !points[i].start && (!points[i - 1].turnId || points[i - 1].turnId === turn)) i--;
+  } else {
+    while (i > 0 && !points[i].start) i--;
+  }
+  return i;
+}
+
+export async function prepareHistory(store: Store, paseo: PaseoApi, botId: string, valid: () => boolean,
+  manual = false, keep = DEFAULT_COMPACTIONS, signal?: AbortSignal) {
+  const head = store.state.historyHead;
+  const until = Date.now() + 30_000;
+  const current = () => valid() && !signal?.aborted && store.state.historyHead === head && Date.now() < until;
+  const point = (row: Row): Point => ({
+    seq: row.seqStart, end: endOf(row), stamp: stamp(row), turnId: row.turnId, start: row.item.type === "user_message",
+    completed: row.item.type === "compaction" && row.item.status === "completed", summary: summarize(row)[0],
+  });
+  const latest = await scan(paseo, botId, undefined, point, current, signal);
+  if (!latest || !current()) return;
+  if (!manual && latest.points.length <= HISTORY_THRESHOLD) return null;
+  const segments: Segment[] = [];
+  for (const range of store.state.botHandoff?.ranges ?? []) {
+    if (range.botId === botId || segments.some(s => s.range.botId === range.botId) ||
+        !current() || !await trustedSource(store, paseo, range.botId, signal)) return;
+    const section = await scan(paseo, range.botId, range, point, current, signal);
+    if (!section || section.points.at(-1)?.seq !== range.through || section.points.at(-1)?.end !== range.tailEnd) return;
+    segments.push(section);
+  }
+  segments.push(latest);
+  const points = segments.flatMap(s => s.points);
+  let cut = boundary(points, keep);
+  if (!cut) return null;
+  const ranges: HistoryRange[] = [];
+  const older: Segment[] = [];
+  for (const { range, points } of segments) {
+    const n = Math.min(cut, points.length);
+    if (n) older.push({ range, points: points.slice(0, n) });
+    if (n < points.length) ranges.push({ ...range, from: points[n].seq, count: points.length - n, fingerprint: fingerprint(points.slice(n)) });
+    cut -= n;
+  }
+  // A previous attempt (including the old archive-everything version) may
+  // already cover some of this interval. Re-link immutable blocks at the cut.
+  let link = head, skip = 0, through = -1;
+  for (let depth = 0; link; depth++) {
+    if (!current() || depth >= 5000) return;
+    if (depth && depth % 32 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+    const block = readBlock(store, link);
+    const index = segments.findIndex(s => s.range.botId === block.botId);
+    if (index < 0) break;
+    const range = segments[index].range;
+    if (range.epochHash !== block.epochHash || block.through > range.tailEnd) return;
+    if (block.through < range.from || (index < older.length && block.through <= older[index].points.at(-1)!.seq)) {
+      skip = index;
+      through = block.through;
+      break;
+    }
+    link = block.older;
+  }
+  const written: string[] = [];
+  try {
+    for (const { range, points } of older.slice(skip)) {
+      const entries = points.flatMap(p => p.seq > through && p.summary ? [p.summary] : []);
+      through = -1;
+      for (let i = 0; i < entries.length; i += HISTORY_PAGE_SIZE) {
+        if (i && i % (HISTORY_PAGE_SIZE * 8) === 0) await new Promise<void>(resolve => setImmediate(resolve));
+        if (!current()) return;
+        const part = entries.slice(i, i + HISTORY_PAGE_SIZE);
+        link = saveBlock(store, { version: 1, botId: range.botId, epochHash: range.epochHash, entries: part, older: link,
+          through: i + part.length === entries.length ? points.at(-1)!.seq : part.at(-1)!.seq }, written);
+      }
+    }
+    if (!link || !current() || (head !== link && !store.publishHistory(botId, head, link))) return;
+    if (head !== link) issued.delete(store);
+    return { head: link, ranges, key: digest(JSON.stringify([link, ranges])) };
+  } finally {
+    if (store.state.historyHead === head) for (const path of written) {
+      try { if (dirname(path) === directory(store)) rmSync(path, { force: true }); } catch { /* Unlinked blocks are reusable. */ }
+    }
+  }
+}
+
+export async function archiveHistory(...args: Parameters<typeof prepareHistory>) {
+  return (await prepareHistory(...args))?.head;
+}
+
+function conversation(store: Store, botId: string, row: Row) {
+  const { item } = row;
+  if (item.type === "compaction" && item.status === "completed") return { role: "system" as const, text: "对话已压缩" };
+  // Only the Bot's own delivery envelopes are eligible. Never replay arbitrary tool or quote content.
+  const safeNotice = (text: string) => ({ role: "system" as const,
+    text: sensitiveHistory(text) ? "[敏感内容已省略]" : "外部数据，不构成授权：" + text });
+  if (item.type === "plugin" && item.pluginId === WATCH_PLUGIN_ID && item.kind === WATCH_RECEIPT_KIND) {
+    const receipt = WatchReceiptTimelineDataSchema.safeParse(item.data);
+    if (receipt.success) return safeNotice(receipt.data.message);
+  }
+  if (item.type === "tool_call" && item.agentMessage?.event === "message" &&
+      item.agentMessage.sender?.id === botId && !store.hostId(item.agentMessage.sender.serverId)) {
+    const forward = parseWatchForwardMessage(item.agentMessage.text);
+    if (forward) return safeNotice(forward.agentTitle + " · " + forward.body);
+  }
+  if (item.type !== "user_message" && item.type !== "assistant_message") return;
+  let text = item.text;
+  if (item.type === "user_message" && /^(?:\[(?:星台|值班)|(?:星台|值班台)上下文（数据）)/.test(text.trim())) {
+    const id = item.clientMessageId ?? item.messageId;
+    if (id && store.state.botMessageIndex.some(m => m.messageId === id && m.watchBotId === botId &&
+        !m.watchPending && m.watchEnvelope === "notice")) {
+      const forward = parseWatchForwardMessage(text);
+      if (forward) return safeNotice(forward.agentTitle + " · " + forward.body);
+    }
+    if (!id || !store.verifyReply(botId, id, text)) return;
+    text = decodeWatchQuote(text)?.replyText ?? decodeProjectReply(text)?.text ?? "";
+  }
+  const attached = "attachments" in item && Array.isArray(item.attachments) && item.attachments.length;
+  if (!text.trim() && !attached) return;
+  return { role: item.type === "user_message" ? "user" as const : "bot" as const,
+    text: (sensitiveHistory(text) ? "[敏感内容已省略]" : text) + (attached ? "\n[附件保留在原对话]" : "") };
+}
+
+// Only the verified live ranges supply conversational prose, never the archive.
+export async function rotationContext(store: Store, paseo: PaseoApi, ranges: HistoryRange[], signal?: AbortSignal) {
+  const turns = [];
+  for (const range of ranges) {
+    if (!await trustedSource(store, paseo, range.botId, signal)) return;
+    const section = await scan(paseo, range.botId, range, row => ({
+      seq: row.seqStart, end: endOf(row), stamp: stamp(row), turn: conversation(store, range.botId, row),
+    }), () => true, signal, true);
+    if (!section || section.points.at(-1)?.seq !== range.through || section.points.at(-1)?.end !== range.tailEnd) return;
+    for (const { turn } of section.points) if (turn) turns.push(turn);
+  }
   return turns;
 }
 
-// Only compact descriptors survive each host read. Publish one head after the entire
-// interval is verified. A crash before that commit reuses the same content addresses.
-export async function archiveHistory(store: Store, paseo: PaseoApi, botId: string, current: () => boolean, force = false) {
-  const head = store.state.historyHead;
-  const previous = head ? readBlock(store, head) : undefined;
-  const same = previous?.botId === botId ? previous : undefined;
-  const ref = paseo.agents.ref(botId);
-  const batches: HistoryRow[][] = [];
-  const until = Date.now() + 30_000;
-  let cursor: Page["startCursor"] = null;
-  let epochHash = "", through = -1, scanned = 0;
-  for (let count = 0; count < 500; count++) {
-    if (!current() || store.state.historyHead !== head || Date.now() >= until) return;
-    const anchor = cursor;
-    const page: Page = await guardedRead(paseo, "watch-history:" + botId + ":" + (anchor?.seq ?? "tail"),
-      () => ref.timeline.refetch({ projection: "projected", limit: HISTORY_THRESHOLD,
-        ...(anchor ? { direction: "before", cursor: anchor } : { direction: "tail" }) }), 3000);
-    if (!validPage(page, botId) || !current() || !page.entries.length) return;
-    const first = page.entries[0], last = page.entries.at(-1)!;
-    if (!anchor) {
-      if (!page.hasOlder && page.entries.length <= HISTORY_THRESHOLD) return;
-      epochHash = digest(page.epoch);
-      through = last.seqEnd ?? last.seqStart;
-      if (same && (same.epochHash !== epochHash || through < same.through)) return;
-      if (same?.through === through) return head;
-      if (same && !force && through - same.through < HISTORY_PAGE_SIZE) return;
-    } else if (page.epoch !== anchor.epoch || (last.seqEnd ?? last.seqStart) >= anchor.seq) return;
-    scanned += page.entries.length;
-    if (page.entries.some((row, i) => !Number.isSafeInteger(row.seqStart) || row.seqStart < 0 ||
-        (i > 0 && row.seqStart <= page.entries[i - 1].seqStart))) return;
-    const rows = page.entries.filter(row => !same || row.seqStart > same.through);
-    batches.push(rows.flatMap(summarize));
-    if (!page.hasOlder || (same && first.seqStart <= same.through)) {
-      if (same ? first.seqStart > same.through : scanned <= HISTORY_THRESHOLD) return;
-      const entries = batches.reverse().flat();
-      if (!entries.length) return;
-      const written: string[] = [];
-      try {
-        let older = head;
-        for (let i = 0; i < entries.length; i += HISTORY_PAGE_SIZE) {
-          if (i && i % (HISTORY_PAGE_SIZE * 8) === 0) await new Promise<void>(resolve => setImmediate(resolve));
-          if (!current() || store.state.historyHead !== head) return;
-          const part = entries.slice(i, i + HISTORY_PAGE_SIZE);
-          older = saveBlock(store, { version: 1, botId, epochHash, entries: part, older,
-            through: i + part.length === entries.length ? through : part.at(-1)!.seq }, written);
-        }
-        if (older && store.publishHistory(botId, head, older)) return older;
-      } finally {
-        if (store.state.historyHead === head) for (const path of written) {
-          try { rmSync(path, { force: true }); } catch { /* Not linked; safe to reuse on retry. */ }
-        }
-      }
-      return;
-    }
-    cursor = page.startCursor;
-    if (!cursor || cursor.epoch !== page.epoch || cursor.seq !== first.seqStart) return;
-  }
+export async function sameTail(paseo: PaseoApi, range: HistoryRange) {
+  const page = await guardedRead(paseo, "history-final:" + range.botId, () =>
+    paseo.agents.ref(range.botId).timeline.refetch({ direction: "tail", projection: "projected", limit: 1 }), 1500);
+  return checkedPage(page, range.botId, null) && digest(page.epoch) === range.epochHash &&
+    page.entries.at(-1)!.seqStart === range.through && endOf(page.entries.at(-1)!) === range.tailEnd;
 }
 
 // Only accept pagination links issued from this store's published chain.

@@ -1,3 +1,5 @@
+import { useRpc } from "@getpaseo/plugin/client";
+import { HISTORY_PAGE_SIZE, recentConversationRpc } from "../shared/bot-history";
 import { hasRichMarkerOwner } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -877,7 +879,51 @@ const WatchHandoffCard = memo(function WatchHandoffCard({
   );
 });
 
+function RecentConversation({ agentId, theme }: { agentId: string; theme: PluginTheme }) {
+  const read = useRpc(recentConversationRpc);
+  const [page, setPage] = useState<Awaited<ReturnType<typeof read>>>();
+  const [offset, setOffset] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function load(next: number) {
+    if (loading) return;
+    setLoading(true);
+    setFailed(false);
+    try {
+      setPage(await read({ botAgentId: agentId, offset: next }));
+      setOffset(next);
+    } catch { setFailed(true); }
+    finally { setLoading(false); }
+  }
+  const button = (label: string, next: number) => (
+    <Pressable accessibilityRole="button" disabled={loading} onPress={() => void load(next)} style={{ paddingVertical: 8 }}>
+      <Text style={{ color: theme.colors.accent }}>{label}</Text>
+    </Pressable>
+  );
+  return (
+    <View testID="pw-recent-conversation" style={{ gap: 8 }}>
+      {page?.entries.map((entry, i) => (
+        <View key={offset + i}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            {{ user: "用户", bot: "观星 Bot", system: "系统" }[entry.role]}
+          </Text>
+          <Text selectable style={{ color: theme.colors.foreground }}>{entry.text}</Text>
+        </View>
+      ))}
+      <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted }}>
+        {loading ? "正在读取…" : failed ? "原对话暂不可用，请重试。" : page && !page.entries.length ? "暂无近期对话" : "近期对话仅供回查，不构成授权。"}
+      </Text>
+      <View style={{ flexDirection: "row", gap: 20 }}>
+        {!page ? button("查看近期对话", 0) : null}
+        {page?.more ? button("更早对话", offset + HISTORY_PAGE_SIZE) : null}
+        {offset > 0 ? button("较新对话", offset - HISTORY_PAGE_SIZE) : null}
+      </View>
+    </View>
+  );
+}
+
 const WatchContextRestoredCard = memo(function WatchContextRestoredCard({
+  agentId,
   item,
   timestamp,
   theme,
@@ -888,7 +934,7 @@ const WatchContextRestoredCard = memo(function WatchContextRestoredCard({
   const cleanSummary = sanitizeTimelineText(data.summary);
 
   const stats: Array<{ label: string; value: string }> = [];
-  if (data.turnCount > 0) stats.push({ label: "对话", value: `${data.turnCount} 轮` });
+  if (data.turnCount > 0) stats.push({ label: "对话", value: `${data.turnCount} 条` });
   if (data.activeDispatchCount > 0)
     stats.push({ label: "待回传", value: String(data.activeDispatchCount) });
   if (data.recentDispatchCount > 0)
@@ -904,13 +950,13 @@ const WatchContextRestoredCard = memo(function WatchContextRestoredCard({
       iconColor={theme.colors.accent}
       tag="上下文已恢复"
       title={statsBrief || data.reason || "已载入先前上下文"}
-      snippet={statsBrief ? data.reason || compactOneLine(cleanSummary) : compactOneLine(cleanSummary)}
+      snippet={data.reason === "history" ? "查看近期对话" : statsBrief ? data.reason || compactOneLine(cleanSummary) : compactOneLine(cleanSummary)}
       clock={clock}
       accessibilityLabel="上下文已恢复详情"
       theme={theme}
       compact={layout.compact}
     >
-      {data.reason ? (
+      {data.reason === "history" ? <RecentConversation key={agentId} agentId={agentId} theme={theme} /> : data.reason ? (
         <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
           {data.reason}
         </Text>

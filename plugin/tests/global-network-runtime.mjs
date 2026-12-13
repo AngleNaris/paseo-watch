@@ -11,7 +11,7 @@ export function disposeWatchImageLightbox(){}
 export function updateWebTopTabsTheme(){}
 export function reportWatchNavigationError(title, err){surface.reported=[title,err];}
 export function isWebPlatform(){return true;}
-export function getWebTimelineConversation(){return null;}
+export function getWebTimelineConversation(){return surface.conversation ?? null;}
 export function setWebQuoteDraft(){}
 export function showWebWatchNotice(){}
 export function locateWebWatchMessage(){return false;}
