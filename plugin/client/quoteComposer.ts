@@ -82,6 +82,8 @@ export function resolveDutyBotComposerSync(deps: QuoteComposerDeps): PluginCompo
   if (knownBotId) {
     const byId = safeComposers(deps.composers, { agentId: knownBotId })[0];
     if (isAcceptableForVerifiedBot(byId)) return byId;
+    // A previous Duty Bot can still be mounted. Hydrate the current ID before falling back.
+    return (deps.getMountedComposer ?? getMountedDutyBotComposer)(hostId, knownBotId);
   }
 
   // 2. Cold-start fast path: inspect live URL agentId and accept ONLY if verified as Duty Bot metadata.

@@ -31,7 +31,7 @@ export function WatchtowerScreen({
   // starts a new attempt, not a callback identity change.
   const inputs = useRef({ ensureNativeBot, navigation, queryClient });
   inputs.current = { ensureNativeBot, navigation, queryClient };
-  const { agentId: presetAgentId, workspaceId, nonce } = params;
+  const { agentId: presetAgentId, workspaceId, nonce, keepSession } = params;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -43,7 +43,9 @@ export function WatchtowerScreen({
         if (!current.navigation?.openAgent) {
           throw new Error("当前客户端不支持直接跳转到原生对话，请前往待关注队列。");
         }
-        const res = await confirmNativeBot(current.ensureNativeBot, signal);
+        const res = await confirmNativeBot(() => current.ensureNativeBot(
+          keepSession || presetAgentId ? {} : { openWatchtower: true },
+        ), signal);
         if (signal.aborted) return;
         for (const full of [true, false]) {
           current.queryClient.setQueryData<WatchState>(watchStateQueryKey(host.id, full), prev =>
@@ -62,7 +64,7 @@ export function WatchtowerScreen({
     // Deferring also prevents the discarded StrictMode setup from issuing an RPC.
     void Promise.resolve().then(() => { if (!signal.aborted) return openNativeBot(); });
     return () => controller.abort();
-  }, [attempt, host.id, nonce, presetAgentId, workspaceId]);
+  }, [attempt, host.id, nonce, presetAgentId, workspaceId, keepSession]);
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>

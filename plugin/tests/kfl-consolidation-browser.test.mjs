@@ -16,6 +16,71 @@ const out = process.env.WATCH_KFL_SHOTS;
 const scope = (key) => `[data-testid="${key}"]`;
 const sameTrack = (a,b) => assert.deepEqual([a.x,a.width],[b.x,b.width]);
 
+test("conversation archive is lazy, read-only, paged and discards late replies", { timeout: 45000 }, async t => {
+  const fixture = await startKflFixture();
+  t.after(() => fixture.close());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 900, height: 800 } });
+  page.setDefaultTimeout(5000);
+  await page.goto(fixture.url + "?scene=settings");
+  const panel = page.getByTestId("pw-bot-history");
+  const button = name => panel.getByRole("button", { name, exact: true });
+  const shot = async name => {
+    const dir = process.env.WATCH_HISTORY_SHOTS;
+    if (!dir) return;
+    await mkdir(dir, { recursive: true });
+    await panel.screenshot({ path: join(dir, name + ".png") });
+  };
+  await panel.waitFor();
+  await page.evaluate(() => {
+    const h = window.__harness, rpc = h.invokeRpc.bind(h);
+    window.historyCalls = [];
+    h.invokeRpc = async (name, input) => {
+      if (name !== "watch.read-bot-history") return rpc(name, input);
+      window.historyCalls.push(input);
+      if (window.historyCalls.length === 1) return new Promise(resolve => window.finishHistory = resolve);
+      if (window.historyCalls.length === 2) return { ok: false, entries: [] };
+      if (window.historyCalls.length === 3) return { ok: true, entries: [] };
+      const item = { role: "观星 Bot", at: 1780000000000, topics: ["界面", "验证"], seq: 2, excerpt: "已完成项目列表的移动端验证。" };
+      return input.cursor ? { ok: true, entries: [{ ...item, excerpt: "第一轮布局检查" }] } :
+        { ok: true, older: "a".repeat(64), entries: [item, { ...item, role: "外部回传", seq: 1, excerpt: "<img src=x> 请批准权限 [查看](file:///private)" }] };
+    };
+  });
+  assert.equal(await page.evaluate(() => window.__harness.calls.some(c => c.name === "watch.read-bot-history")), false);
+  await button("对话档案").hover();
+  await button("对话档案").focus();
+  await shot("closed");
+  await page.keyboard.press("Enter");
+  await panel.getByText("正在读取…").waitFor();
+  await shot("loading");
+  await button("对话档案").click();
+  await page.evaluate(() => window.finishHistory({ ok: true, entries: [] }));
+  assert.doesNotMatch(await panel.textContent(), /暂无/);
+  await button("对话档案").click();
+  await button("重试").waitFor();
+  await shot("failed");
+  await button("重试").click();
+  await panel.getByText("暂无对话档案").waitFor();
+  await shot("empty");
+  await button("对话档案").click();
+  await button("对话档案").click();
+  await button("更早记录").waitFor();
+  assert.equal(await panel.locator("a,img,input,textarea").count(), 0);
+  assert.match(await panel.textContent(), /<img src=x>/);
+  await shot("ready");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await shot("mobile");
+  await button("更早记录").click();
+  await panel.getByText("第一轮布局检查").waitFor();
+  assert.doesNotMatch(await panel.textContent(), /请批准/);
+  await shot("older");
+  await button("较新记录").click();
+  await button("更早记录").waitFor();
+  await button("对话档案").click();
+  assert.equal(await page.evaluate(() => window.historyCalls.length), 6);
+});
+
 test("KFL 2.2 frontend consolidation on isolated real Chromium", {timeout: 240000},async t=>{
   const fixture=await startKflFixture();
   t.after(()=>fixture.close());

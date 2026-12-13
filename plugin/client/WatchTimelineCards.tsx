@@ -1427,7 +1427,7 @@ const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
   );
 });
 
-const MAX_TRANSFORM_CACHE = 512;
+const MAX_TRANSFORM_CACHE = 128;
 const MAX_REPLY_PROOFS = 8_192;
 const MAX_REPLY_PROOF_CHARS = 8 * 1024 * 1024;
 type CachedTransformOutput = ReturnType<
@@ -1435,6 +1435,8 @@ type CachedTransformOutput = ReturnType<
 >;
 
 function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
+  // Avoid retaining large replies, base64 attachments or negative media lookups by their entire body.
+  if (key.length > 8192) return value;
   if (map.size >= MAX_TRANSFORM_CACHE) {
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);

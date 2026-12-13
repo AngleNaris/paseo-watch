@@ -406,6 +406,24 @@ test("cold-start URL agentId fast path accepts verified Duty Bot and rejects ord
   }
 });
 
+test("a still-mounted historical Duty Bot cannot take quotes intended for its successor", async () => {
+  const { contribute, __webState, resetWebStub, setWatchBotAgentId } = await modPromise;
+  resetWebStub();
+  setWatchBotAgentId("srv_local", null);
+  const host = createRealPaseoComposerHost({
+    agentsById: { old: { prompt: "旧草稿" } }, focusedAgentId: "old", stateBotAgentId: "current",
+    listedAgents: [{ id: "old", status: "idle", metadata: { "paseoWatch.role": "duty-bot" } }],
+  });
+  const dispose = contribute(host.client);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await __webState.options.onFillQuoteDraft({ refId: "m", role: "assistant", kind: "reply", snippet: "只给新会话" });
+    const old = host.composersById.get("old").__stats();
+    assert.equal(old.attachments.length, 0);
+    assert.equal(old.prompt, "旧草稿");
+  } finally { dispose(); }
+});
+
 test("stale/archived botAgentId recovers via paseo.agents.list() to live Duty Bot composer", async () => {
   const { contribute, __webState, resetWebStub, setWatchBotAgentId } = await modPromise;
   resetWebStub();

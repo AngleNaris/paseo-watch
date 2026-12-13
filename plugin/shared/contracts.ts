@@ -440,6 +440,7 @@ export const ensureNativeBotRpc = defineRpc({
   name: "watch.ensure-native-bot",
   input: z.object({
     recreate: z.boolean().optional(),
+    openWatchtower: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -599,7 +600,7 @@ export const getProjectThreadRpc = defineRpc({
     projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
     items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(), hiddenSystemCardCount: z.number().int().nonnegative(),
     hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional(), nextBeforeMessageId: identifier.optional(),
-    partial: z.boolean().optional(), partialReason: z.string().optional(), watchBotId: identifier.optional() }),
+    partial: z.boolean().optional(), partialReason: z.string().optional(), watchBotId: identifier.optional(), windowed: z.boolean().optional() }),
 });
 export const sendBotReplyRpc = defineRpc({
   name: "watch.send-bot-reply",

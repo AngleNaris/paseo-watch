@@ -26,6 +26,7 @@ import {
   type WatchProjectThreadItemSchema,
 } from "../shared/contracts";
 import { quoteSnippet, type QuoteRef } from "../shared/quote";
+import { THREAD_PAGE, threadWindow } from "../shared/history-window";
 import type { z } from "zod";
 import { WatchActionMenu } from "./WatchActionMenu";
 import { IconTooltipButton } from "./IconTooltipButton";
@@ -131,7 +132,12 @@ export function WatchProjectThread({
   const [decisions, setDecisions] = useState<WatchDecisionRecord[]>([]);
   const [items, setItems] = useState<ThreadItem[]>([]);
   const [watchBotId, setWatchBotId] = useState<string | undefined>(undefined);
+  const currentBot = useRef<string | undefined>(undefined);
   const [totalCount, setTotalCount] = useState(0);
+  const [windowed, setWindowed] = useState(false);
+  const [lookingBack, setLookingBack] = useState(false);
+  const scroll = useRef<import("react-native").ScrollView>(null);
+  const returnToTail = useRef(false);
   const [hiddenSystemCardCount, setHiddenSystemCardCount] = useState(0);
   const [knownSystemCardsScope, setKnownSystemCardsScope] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -324,7 +330,7 @@ export function WatchProjectThread({
         const res = await getProjectThreadRef.current({
           ...(reqProjectKey ? { projectKey: reqProjectKey } : {}),
           ...(beforeMessageId ? { beforeMessageId } : { offset: 0 }),
-          limit: 100,
+          limit: THREAD_PAGE,
           includeSystemCards: reqIncludeSystemCards,
         });
         if (!isCurrent()) return;
@@ -332,8 +338,13 @@ export function WatchProjectThread({
           setLoadError("无法读取项目对话，请重试。");
           return;
         }
+        if (appendOlder && currentBot.current && res.watchBotId !== currentBot.current) {
+          setLoadError("观星 Bot 已变更，请刷新。");
+          return;
+        }
+        currentBot.current = res.watchBotId;
+        setWatchBotId(res.watchBotId);
         if (res.watchBotId) {
-          setWatchBotId(res.watchBotId);
           setWatchBotAgentId(reqHostId, res.watchBotId);
         }
         setProjects(res.projects);
@@ -344,6 +355,8 @@ export function WatchProjectThread({
           ),
         );
         setTotalCount(res.totalCount);
+        setWindowed(Boolean(res.windowed));
+        setLookingBack(appendOlder);
         const nextHidden =
           typeof res.hiddenSystemCardCount === "number" ? res.hiddenSystemCardCount : 0;
         setHiddenSystemCardCount(nextHidden);
@@ -355,15 +368,7 @@ export function WatchProjectThread({
         setPartialReason(
           res.partial ? (res.partialReason || "观星 Bot 历史暂不完整，请刷新后重试") : null,
         );
-        if (appendOlder) {
-          setItems((prev) => {
-            const seen = new Set(prev.map((x) => x.messageId));
-            const older = res.items.filter((x) => !seen.has(x.messageId));
-            return [...older, ...prev];
-          });
-        } else {
-          setItems(res.items);
-        }
+        setItems(prev => threadWindow(prev, res.items, appendOlder));
       } catch (err) {
         if (isCurrent()) {
           setLoadError("无法读取项目对话，请重试。");
@@ -379,6 +384,15 @@ export function WatchProjectThread({
     [host.id, includeSystemCards, selectedProjectKey],
   );
 
+  useLayoutEffect(() => {
+    if (returnToTail.current) {
+      scroll.current?.scrollToEnd?.({ animated: false });
+      returnToTail.current = false;
+    }
+    const live = new Set(items.map(item => item.messageId));
+    setExpandedCards(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => live.has(id))));
+  }, [items]);
+
   useEffect(() => {
     activeScopeRef.current = {
       hostId: host.id,
@@ -388,6 +402,8 @@ export function WatchProjectThread({
     loadGenRef.current += 1;
     sendGenRef.current += 1;
     setItems([]);
+    setLookingBack(false);
+    returnToTail.current = false;
     setDecisions([]);
     setTotalCount(0);
     setHiddenSystemCardCount(0);
@@ -596,7 +612,7 @@ export function WatchProjectThread({
             style={[styles.countText, layout.compact && { flexShrink: 0 }, { color: theme.colors.foregroundMuted }]}
             numberOfLines={1}
           >
-            {layout.compact
+            {windowed ? `当前 ${items.length} 条` : layout.compact
               ? `${totalCount} 条`
               : includeSystemCards
                 ? `项目记录 · ${totalCount} 条`
@@ -626,7 +642,7 @@ export function WatchProjectThread({
           <IconTooltipButton
             theme={theme}
             icon="RefreshCw"
-            tooltip="刷新项目对话"
+            tooltip={lookingBack ? "回到最新记录" : "刷新项目对话"}
             testID="pw-project-refresh-btn"
             size={26}
             iconSize={13}
@@ -634,6 +650,7 @@ export function WatchProjectThread({
             loading={manualRefreshing && !showBodyLoading && !loadingMore && !sending}
             onPress={() => {
               setManualRefreshing(true);
+              returnToTail.current = lookingBack;
               void loadPage(undefined, false);
             }}
           />
@@ -799,7 +816,7 @@ export function WatchProjectThread({
         </View>
       ) : null}
 
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+      <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={styles.scrollContent}>
         {showBodyLoading ? (
           <View style={styles.centerState}>
             <Loading />
@@ -878,7 +895,7 @@ export function WatchProjectThread({
               ) : null}
             </View>
           </View>
-        ) : items.length === 0 && sortedDecisions.length === 0 ? (
+        ) : !hasMore && items.length === 0 && sortedDecisions.length === 0 ? (
           <View style={styles.centerState}>
             <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
@@ -950,7 +967,7 @@ export function WatchProjectThread({
           </View>
         ) : (
           <View style={styles.messageList}>
-            {partialReason ? (
+            {partialReason || loadError ? (
               <View
                 testID="pw-project-partial-banner"
                 style={[
@@ -964,7 +981,7 @@ export function WatchProjectThread({
                 <View style={styles.partialLeft}>
                   <Icon name="AlertTriangle" size={12} color={theme.colors.statusWarning} />
                   <Text style={[styles.partialText, { color: theme.colors.foregroundMuted }]}>
-                    {partialReason}
+                    {loadError || partialReason}
                   </Text>
                 </View>
                 <Pressable

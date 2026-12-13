@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
+import { historyCursor } from "../shared/bot-history";
+import { BOT_MESSAGE_LIMIT } from "../shared/history-window";
 import { goalVersion, isIdleGoal, memoryActivity, memoryIsProtected, newerGoalVersion, normalizeMemoryScope } from "./memory-context";
 import { attentionKey, isBotDelegatableTurnEvent, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
@@ -91,6 +93,7 @@ const botPatrolSchema = z.object({
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
+  historyHead: historyCursor.optional(),
   replySigningKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   dispatchAlertBatches: z.record(z.string(), z.object({ sentDispatchIds: z.array(z.string()), text: z.string() })).default({}),
   decisions: z.array(WatchDecisionRecordSchema).default([]),
@@ -107,7 +110,7 @@ const schema = z.object({
   monitorCursors: z.record(z.string(), observationSchema).default({}),
   monitorHosts: z.record(z.string(), z.string()).default({}),
   lastSeenAt: z.string().nullable().default(null),
-  botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
+  botMessages: z.array(BotMessageItemSchema).transform(items => items.slice(-BOT_MESSAGE_LIMIT)), botAgentId: z.string().nullable(),
   pendingBot: z.object({ id: z.string(), workspaceId: z.string(), config: configSchema, requested: configSchema }).nullable().default(null),
   archivingBot: z.object({ id: z.string(), handoff: botHandoffSchema.nullable() }).nullable().default(null),
   botWorkspaceId: z.string().nullable().default(null),
@@ -416,6 +419,16 @@ export class Store {
   }
 
   get state(): Readonly<State> { return this.value; }
+  get historyDirectory() { return join(dirname(this.path), "bot-history"); }
+
+  publishHistory(botId: string, previous: string | undefined, head: string) {
+    if (this.disposed || this.value.botAgentId !== botId || this.value.historyHead !== previous) return false;
+    this.commit((s, seq) => {
+      s.historyHead = historyCursor.parse(head);
+      return { type: "snapshot_stale", seq };
+    }, true);
+    return true;
+  }
   get localServerId(): string { return this.liveLocalServerId; }
   rememberSelf(id?: string | null) {
     if (id?.trim()) this.liveLocalServerId = id.trim();
@@ -1098,7 +1111,7 @@ export class Store {
       s.failedReceipts = [...s.failedReceipts.filter(item => item.id !== id), failed].slice(-128);
       const message = { id: randomUUID(), seq, createdAt: failed.failedAt, role: "system" as const,
         text: `回执 ${id} 补发失败：${error}。操作追踪仍保留，请核对派发状态；无需重新派发。` };
-      s.botMessages = [...s.botMessages, message].slice(-100);
+      s.botMessages = [...s.botMessages, message].slice(-BOT_MESSAGE_LIMIT);
       return { type: "bot_message", seq, message };
     });
   }
@@ -1615,7 +1628,7 @@ export class Store {
   message(input: Omit<BotMessageItem, "id"|"seq"|"createdAt">) {
     const message = { ...input, seq: this.value.seq + 1, id: randomUUID(), createdAt: new Date().toISOString() };
     this.commit((s,seq) => {
-      s.botMessages = [...s.botMessages, message].slice(-100);
+      s.botMessages = [...s.botMessages, message].slice(-BOT_MESSAGE_LIMIT);
       return { type: "bot_message", seq, message };
     });
     return message;

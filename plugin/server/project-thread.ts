@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { win32 } from "node:path";
+import { randomUUID } from "node:crypto";
+import { THREAD_PAGE } from "../shared/history-window";
 import { type BotMessageIndexEntry, type WatchProjectSummarySchema, type WatchProjectThreadItemSchema } from "../shared/contracts";
 import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID } from "../shared/quote";
 import {
@@ -51,7 +53,7 @@ export function encodeProjectReply(projectKey: string, text: string) {
   return `[星台项目 ${JSON.stringify(projectKey).replace(/\]/g, "\\u005d")}]\n${text}`;
 }
 
-function decodeProjectReply(text: string) {
+export function decodeProjectReply(text: string) {
   const match = /^\[星台项目 ("[^\r\n]+")\]\r?\n([\s\S]+)$/.exec(text);
   if (!match) return;
   try {
@@ -60,16 +62,27 @@ function decodeProjectReply(text: string) {
   } catch { /* Plain user text. */ }
 }
 
+type Cursor = { epoch: string; seq: number };
+// Only retain navigation coordinates, never host pages or RPC results. Start at
+// the page containing the anchor so attribution still sees the complete turn.
+type Anchor = { cursor: Cursor; continuation?: boolean };
+const anchors = new WeakMap<Store, Map<string, Anchor>>();
+type ThreadWindow = {
+  start?: Cursor;
+  sufficient: (rows: TimelineRows, before: Cursor | null, count: number, hasOlder: boolean) => boolean;
+  more?: Cursor;
+};
+
 export async function readProjectTimeline(paseo: PaseoApi, botId: string, recentLimit?: number,
-  stopAt?: (rows: TimelineRows) => boolean) {
+  stopAt?: (rows: TimelineRows) => boolean, window?: ThreadWindow) {
   const ref = paseo.agents.ref(botId);
   const options = { projection: "projected", limit: recentLimit ?? 200, wholeTurns: true } as const;
   const pages: TimelineRows[] = [];
   const cursors = new Set<number>();
   const until = Date.now() + (recentLimit ? 1500 : 8000);
   type Page = Awaited<ReturnType<typeof ref.timeline.refetch>>;
-  let cursor: Page["startCursor"] = null;
-  let epoch: Page["epoch"] | undefined;
+  let cursor: Page["startCursor"] = window?.start ?? null;
+  let epoch: Page["epoch"] | undefined = cursor?.epoch;
   try {
     for (let pageCount = 0; pageCount < 100; pageCount++) {
       const remaining = until - Date.now();
@@ -82,6 +95,12 @@ export async function readProjectTimeline(paseo: PaseoApi, botId: string, recent
         throw new Error("历史游标已失效或存在缺口");
       }
       pages.push(page.entries);
+      if (window?.sufficient(page.entries, anchor, pages.length, page.hasOlder) && page.hasOlder) {
+        if (!page.startCursor || page.startCursor.epoch !== epoch || (anchor && page.startCursor.seq >= anchor.seq))
+          throw new Error("历史时间线无法继续分页");
+        window.more = page.startCursor;
+        return { rows: pages.reverse().flat(), partialReason: undefined };
+      }
       if (recentLimit || !page.hasOlder) return { rows: pages.reverse().flat(), partialReason: undefined };
       if (stopAt?.(page.entries)) return { rows: pages.reverse().flat(), partialReason: "已定位目标历史" };
       cursor = page.startCursor;
@@ -375,7 +394,38 @@ async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Proj
 export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean }) {
   const botId = store.state.botAgentId;
   const listOnly = !input.projectKey && !input.beforeMessageId && !input.offset && input.limit <= 1;
-  const result = botId && !listOnly ? await readProjectTimeline(paseo, botId) : { rows: [], partialReason: undefined };
+  const key = (id: string) => JSON.stringify([botId, input.projectKey, !!input.includeSystemCards, id]);
+  const cache = anchors.get(store) ?? new Map<string, Anchor>();
+  anchors.set(store, cache);
+  const resume = input.beforeMessageId ? cache.get(key(input.beforeMessageId)) : undefined;
+  const beforeId = resume?.continuation ? undefined : input.beforeMessageId;
+  const locations = new Map<string, Cursor>();
+  let reached = !beforeId;
+  let found = 0;
+  const window: ThreadWindow = {
+    start: resume?.cursor,
+    sufficient(rows, before, count, hasOlder) {
+      if (before) for (const row of rows) {
+        const id = timelineMessageId(botId!, row);
+        if (id) locations.set(id, before);
+      }
+      if (!hasOlder) return false;
+      // Cover the 600-entry index plus one cold page for evicted, signed
+      // replies. A sparse project then continues with a scoped cursor.
+      if (count >= 4 && !input.offset && input.limit <= THREAD_PAGE) return true;
+      if (rows.length < THREAD_PAGE && !before) return false;
+      const { timeline } = projectTimeline(store, botId!, rows);
+      for (let i = timeline.length - 1; i >= 0; i--) {
+        const item = timeline[i];
+        if (!reached) { reached = item.messageId === beforeId; continue; }
+        if (input.projectKey && !item.projectKeys.includes(input.projectKey)) continue;
+        if (!input.includeSystemCards && item.card && systemCards.has(item.card.kind)) continue;
+        if (++found > input.limit + (input.offset ?? 0)) return true;
+      }
+      return false;
+    },
+  };
+  const result = botId && !listOnly ? await readProjectTimeline(paseo, botId, undefined, undefined, window) : { rows: [], partialReason: undefined };
   if (store.state.botAgentId !== botId) throw new Error("观星 Bot 已变更，请刷新");
   if (botId) bindDecisionSources(store, botId, result.rows);
   const { timeline, index, projects } = projectTimeline(store, botId ?? "", result.rows);
@@ -387,16 +437,27 @@ export async function getProjectThread(store: Store, paseo: PaseoApi, input: { p
   const hiddenSystemCardCount = input.includeSystemCards ? 0 : scoped.length - visible.length;
   const matches = input.includeSystemCards ? scoped : visible;
   const offset = input.beforeMessageId ? 0 : input.offset ?? 0;
-  const anchor = input.beforeMessageId ? matches.findIndex(item => item.messageId === input.beforeMessageId) : undefined;
+  const anchor = beforeId ? matches.findIndex(item => item.messageId === beforeId) : undefined;
   const end = anchor === undefined ? Math.max(0, matches.length - offset) : Math.max(0, anchor);
   const items = matches.slice(Math.max(0, end - input.limit), end);
-  const hasMore = end > items.length;
+  const hasMore = anchor !== -1 && (end > items.length || !!window.more);
+  let next = items[0]?.messageId;
+  if (window.more && end === items.length && hasMore) {
+    // No matching row left to anchor on. Issue a scoped, opaque continuation.
+    next = "watch-page:" + randomUUID();
+    cache.set(key(next), { cursor: window.more, continuation: true });
+  } else if (hasMore && next && locations.has(next)) {
+    cache.set(key(next), { cursor: locations.get(next)! });
+  }
+  if (cache.size > 128) cache.delete(cache.keys().next().value!);
+  if (input.beforeMessageId && (result.partialReason || anchor === -1)) cache.delete(key(input.beforeMessageId));
   const partialReason = result.partialReason ?? (anchor === -1 ? "历史分页锚点不再可用，请刷新" : undefined);
   const { seq: snapshotSeq, decisions } = store.state;
   return { ok: true, snapshotSeq, items, projects, totalCount: matches.length, hiddenSystemCardCount, hasMore, watchBotId: botId ?? undefined,
+    windowed: window.start || window.more ? true : undefined,
     partial: partialReason ? true : undefined, partialReason,
-    nextOffset: hasMore && !input.beforeMessageId ? offset + items.length : undefined,
-    nextBeforeMessageId: hasMore ? items[0]?.messageId : undefined,
+    nextOffset: hasMore && items.length && !input.beforeMessageId ? offset + items.length : undefined,
+    nextBeforeMessageId: hasMore ? next : undefined,
     decisions: decisions.filter(item =>
       (!input.projectKey || item.projectKey === input.projectKey) &&
       (item.status === "open" || item.status === "resolving" || (Boolean(input.projectKey) && item.status === "resolved"))) };

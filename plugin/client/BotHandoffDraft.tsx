@@ -151,7 +151,7 @@ export function getMountedDutyBotComposer(
       if (snap.live && (!normalizedAgent || snap.liveAgentId === normalizedAgent)) {
         if (isDutyBotComposer(snap.live) || normalizedAgent) return snap.live;
       }
-      if (isDutyBotComposer(snap.mounted)) return snap.mounted;
+      if (!normalizedAgent && isDutyBotComposer(snap.mounted)) return snap.mounted;
     } catch {
       // Ignore isolated reader errors.
     }
@@ -360,7 +360,7 @@ export function BotHandoffDraft({ host }: PluginComposerItemProps) {
         (!incoming.agentId || incoming.agentId === knownBotAgentIdRef.current)
           ? liveAgentComposerRef.current
           : null;
-      const composer = liveForTarget ?? mountedDuty;
+      const composer = liveForTarget ?? (incoming.agentId ? null : mountedDuty);
       if (!composer) return false;
       if (!claimDraft(incoming)) return true;
       try {
@@ -446,7 +446,7 @@ function DeliverDraft({
       ? mountedComposerRef.current
       : null;
     const composer = draft.agentId
-      ? (resolvedComposer ?? mountedDuty)
+      ? resolvedComposer
       : (mountedDuty ?? (isDutyBotComposer(resolvedComposer) ? resolvedComposer : null));
     if (!composer) return;
     // Claim before inserting so multiple mounted composer contributions can't duplicate it.

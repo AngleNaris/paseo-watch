@@ -2203,6 +2203,38 @@ test(
     );
     assert.equal(loadOlderCall?.input.beforeMessageId, "msg-old-virtualized", "B-P1-4: load more must pass nextBeforeMessageId");
 
+    // Exercise actual DOM retention and the return-to-tail path over multiple windows.
+    await page.evaluate(() => {
+      const h = window.__harness;
+      h.originalRpc = h.invokeRpc;
+      h.invokeRpc = async (name, input) => {
+        const result = await h.originalRpc(name, input);
+        if (name !== "watch.get-project-thread" || !input.projectKey || input.limit !== 64) return result;
+        const end = input.beforeMessageId ? Number(input.beforeMessageId.slice(5)) : 4096;
+        const items = Array.from({ length: 64 }, (_, i) => ({
+          messageId: "long-" + (end - 64 + i), role: "assistant", watchBotId: "bot-1",
+          text: "历史记录 " + (end - 64 + i), snippetPreview: "历史记录",
+          projectKeys: [input.projectKey], createdAt: "2026-12-09T11:50:00.000Z",
+        }));
+        return { ...result, items, hasMore: true, windowed: true, nextBeforeMessageId: items[0].messageId };
+      };
+    });
+    const refreshThread = page.locator('[data-testid="paseo-watch-project-refresh"]');
+    const longRows = page.locator('#paseo-watch-project-thread [data-message-id^="long-"]');
+    await refreshThread.click();
+    await page.waitForSelector('#paseo-watch-project-thread [data-message-id="long-4095"]');
+    assert.equal(await longRows.count(), 64);
+    for (let i = 1; i <= 4; i++) {
+      await page.locator('[data-testid="paseo-watch-project-load-more"]').click();
+      await page.waitForSelector('#paseo-watch-project-thread [data-message-id="long-' + (4032 - i * 64) + '"]');
+      assert.equal(await longRows.count(), 128);
+    }
+    assert.equal(await refreshThread.getAttribute("aria-label"), "回到最新记录");
+    await refreshThread.click();
+    await page.waitForSelector('#paseo-watch-project-thread [data-message-id="long-4095"]');
+    assert.equal(await longRows.count(), 64);
+    await page.evaluate(() => { window.__harness.invokeRpc = window.__harness.originalRpc; });
+
     // Capture 07-project-empty-state.png & 08-project-error-state.png (P0-5)
     await page.locator('[data-testid="paseo-watch-project-filter"]').click();
     await page.locator('[data-testid="paseo-watch-project-search"]').fill("empty-sandbox");

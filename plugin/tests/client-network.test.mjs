@@ -20,6 +20,28 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});retur
 const tick=()=>new Promise(r=>setImmediate(r));
 const snapshot=(seq=0,revision=0)=>({latestSeq:seq,countsRevision:revision,counts:{running:revision,countsRevision:revision},events:[],botMessages:[],providers:[],unreadCount:0,botStatus:{}});
 
+test("history windows stay bounded through replay and repeated older pages without slicing media", async () => {
+  const { threadWindow, THREAD_WINDOW, THREAD_PAGE, BOT_MESSAGE_LIMIT } = await import("../shared/history-window.ts");
+  const media = "```watch-media\n{\"path\":\"/work/preview.png\"}\n```";
+  let items = [], state = snapshot();
+  const stream = seq => ({ type: "bot_message", message: { id: String(seq), seq, text: media }, seq });
+  for (let seq = 1; seq <= 3000; seq++) state = applyWatchStreamEvent(state, stream(seq));
+  state = applyWatchStreamEvent(state, stream(1));
+  state = applyWatchStreamEvent(state, stream(3000));
+  assert.equal(state.botMessages.length, BOT_MESSAGE_LIMIT);
+  assert.equal(state.botMessages.at(-1).seq, 3000);
+  const page = start => Array.from({ length: THREAD_PAGE }, (_, i) => ({ messageId: String(start + i), text: media }));
+  for (let i = 60; i > 0; i--) {
+    const older = page(i * THREAD_PAGE);
+    items = threadWindow(items, [...older, older[0]], true);
+    assert.equal(items[0].messageId, older[0].messageId);
+    assert.ok(items.length <= THREAD_WINDOW);
+    assert.equal(new Set(items.map(item => item.messageId)).size, items.length);
+    assert.ok(items.every(item => item.text === media));
+  }
+  assert.deepEqual(threadWindow(items, page(5000), false), page(5000));
+});
+
 // Drive both production subscription callbacks and TanStack's final cache write independently.
 function decisionFixture(t) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
@@ -479,6 +501,23 @@ const walk = function* (node) {
 };
 const content = runtime => [...walk(runtime.result)].filter(node => typeof node === "string").join("");
 const retry = runtime => [...walk(runtime.result)].find(node => node.type === "button")?.props.onPress();
+
+test("only explicit Watchtower navigation without a draft or a preset opts into rotation", async () => {
+  for (const params of [{}, { keepSession: "1" }, { agentId: "pinned" }]) {
+    const runtime = createRuntime(), inputs = [];
+    try {
+      runtime.rpc.set(ensureNativeBotRpc.name, async input => {
+        inputs.push(input);
+        return { ok: true, botAgentId: "current" };
+      });
+      runtime.render(() => WatchtowerScreen({
+        host: { id: "local", label: "本机" }, theme: { colors: {} }, params, navigation: { openAgent() {} },
+      }));
+      await tick();
+      assert.deepEqual(inputs, [Object.keys(params).length ? {} : { openWatchtower: true }]);
+    } finally { runtime.dispose(); }
+  }
+});
 
 for (const preset of [false, true]) test("watchtower surfaces " + (preset ? "preset navigation failure" : "RPC timeout and resolved navigation failure") + " and retries", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

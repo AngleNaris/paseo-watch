@@ -46,6 +46,7 @@ import {
   type DispatchPoolHostChoice,
 } from "./DispatchPoolEditor";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import { WatchHistoryPanel } from "./WatchHistoryPanel";
 import { dispatchPoolsEqual, normalizeDispatchPool } from "./dispatchPoolModel";
 import { watchStateQueryKey } from "./useWatchStore";
 import { ensureWatchCardStyles } from "./web";
@@ -852,6 +853,7 @@ export function WatchSettingsScreen({ theme, layout, host }: PluginSurfaceProps)
           onSave={handleSaveMemory}
           onDelete={handleDeleteMemory}
         />
+        <WatchHistoryPanel key={host.id} theme={theme} />
       </SettingsSection>
 
       {/* 3. Duty Bot Own Model & Automation Behavior */}

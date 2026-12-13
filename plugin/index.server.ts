@@ -32,6 +32,8 @@ import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
 import { getProjectThread } from "./server/project-thread";
+import { readHistory } from "./server/bot-history";
+import { readBotHistoryRpc } from "./shared/bot-history";
 import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
 import { deadline } from "./shared/network";
@@ -483,10 +485,16 @@ export default function contribute(server: PluginServerContext) {
     catch (err) { return { ok: false, botStatus: { ...store.status(values), error: errorText(err) } }; }
   });
 
-  server.handle(ensureNativeBotRpc, async ({ recreate }, { paseo }) => {
+  server.handle(readBotHistoryRpc, async ({ cursor }, { paseo }) => {
+    try { return await readHistory(store, paseo, cursor); }
+    catch { return { ok: false, entries: [] }; }
+  });
+
+  server.handle(ensureNativeBotRpc, async ({ recreate, openWatchtower }, { paseo }) => {
     try {
       await ready().catch(err => console.warn("[paseo-watch] Bot ensure settings fallback:", errorText(err)));
-      const { workspaceId, botAgentId } = await bot.ensureNative(paseo, Boolean(recreate));
+      const { workspaceId, botAgentId } = openWatchtower && !recreate
+        ? await bot.openWatchtower(paseo) : await bot.ensureNative(paseo, Boolean(recreate));
       return { ok: true, workspaceId, botAgentId, botStatus: store.status(values) };
     } catch (err) {
       return { ok: false, workspaceId: null, botAgentId: null, botStatus: store.status(values), error: errorText(err) };

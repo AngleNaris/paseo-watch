@@ -7,6 +7,7 @@ import type {
   WatchEventItem,
 } from "../shared/contracts";
 import { retryRead } from "../shared/network";
+import { THREAD_PAGE, threadWindow } from "../shared/history-window";
 import type { QuoteRef } from "../shared/quote";
 import {
   parseForwardedMarkdownImages,
@@ -216,6 +217,7 @@ export interface WebProjectThreadItem {
 
 export interface WebProjectThreadResponse {
   ok: boolean;
+  windowed?: boolean;
   error?: string;
   projects: WebTopTabsProject[];
   decisions: WatchDecisionRecord[];
@@ -367,7 +369,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 38;
+const SHARED_MANAGER_REVISION = 39;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -3559,6 +3561,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     error: string | null;
     items: WebProjectThreadItem[];
     totalCount: number;
+    windowed?: boolean;
+    lookingBack?: boolean;
     hasMore: boolean;
     nextBeforeMessageId?: string;
     partial?: boolean;
@@ -5234,6 +5238,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     disposeProjectThreadMedia();
     threadState.includeSystemCards = nextInclude;
     threadState.items = [];
+    threadState.lookingBack = false;
+    threadState.windowed = false;
     threadState.totalCount = 0;
     threadState.hiddenSystemCardCount = 0;
     threadState.hasMore = false;
@@ -5268,7 +5274,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         ? (threadState.includeSystemCards ? "项目记录" : "项目汇报")
         : threadState.manualRefreshing && threadState.loading
           ? "刷新中…"
-          : threadState.includeSystemCards
+          : threadState.windowed ? `当前 ${threadState.items.length} 条` : threadState.includeSystemCards
             ? `项目记录 · ${threadState.totalCount} 条`
             : `项目汇报 · ${threadState.totalCount} 条`;
     }
@@ -5297,10 +5303,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
     }
     if (partialEl) {
-      if (threadState.partial && threadState.items.length > 0) {
+      if ((threadState.partial || threadState.error) && threadState.items.length > 0) {
         if (partialTextEl) {
           partialTextEl.textContent =
-            threadState.partialReason || "观星 Bot 历史暂不完整，请刷新后重试";
+            threadState.error || threadState.partialReason || "观星 Bot 历史暂不完整，请刷新后重试";
         }
         removeAttrIfPresent(partialEl, "hidden");
       } else {
@@ -5320,6 +5326,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
     if (refreshEl) {
       refreshEl.disabled = threadState.loading;
+      const label = threadState.lookingBack ? "回到最新记录" : "刷新项目对话";
+      setAttrIfChanged(refreshEl, "aria-label", label);
+      setAttrIfChanged(refreshEl, "title", label);
     }
   };
 
@@ -5330,7 +5339,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       threadState.scopeKey,
       threadState.includeSystemCards,
       isEmptyLoading,
-      threadState.loadingMore,
       threadState.error,
       threadState.hasMore,
       threadState.nextBeforeMessageId ?? "",
@@ -5432,7 +5440,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const visibleDecisions = threadState.decisions.filter(
       (d) => d.status === "open" || d.status === "resolving" || d.status === "resolved",
     );
-    if (threadState.items.length === 0 && visibleDecisions.length === 0) {
+    if (!threadState.hasMore && threadState.items.length === 0 && visibleDecisions.length === 0) {
       const box = document.createElement("div");
       box.setAttribute("class", "pw-pt-state");
       box.setAttribute("data-testid", "paseo-watch-project-empty");
@@ -5900,8 +5908,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       threadState.includeSystemCards === reqIncludeSystemCards;
 
     const prevScrollEl = projectThreadEl?.querySelector?.(".pw-pt-scroll") ?? null;
-    const prevHeight = appendOlder && prevScrollEl ? (prevScrollEl.scrollHeight ?? 0) : 0;
-    const prevTop = appendOlder && prevScrollEl ? (prevScrollEl.scrollTop ?? 0) : 0;
+    const wasLookingBack = threadState.lookingBack;
+    const anchorId = threadState.items[0]?.messageId;
+    const anchorTop = (root?: DomElement | null) => Array.from(root?.querySelectorAll?.("[data-message-id]") ?? [])
+      .find(row => row.getAttribute?.("data-message-id") === anchorId)?.getBoundingClientRect().top;
+    const prevAnchor = appendOlder ? anchorTop(prevScrollEl) : undefined;
 
     const sameScopeWithContent =
       threadState.scopeKey === reqScopeKey &&
@@ -5916,7 +5927,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
     threadState.error = null;
     // Never wipe existing messages/decisions when refreshing an already-loaded project scope.
-    if (sameScopeWithContent && !appendOlder) {
+    if (appendOlder) {
+      const more = projectThreadEl?.querySelector?.(".pw-pt-more");
+      if (more) { more.disabled = true; more.textContent = "加载中…"; }
+    } else if (sameScopeWithContent) {
       updateProjectThreadChrome();
     } else {
       renderProjectThreadBody();
@@ -5926,21 +5940,23 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const res = await reqEntry.onLoadProjectThread({
         projectKey,
         ...(beforeMessageId ? { beforeMessageId } : { offset: 0 }),
-        limit: 100,
+        limit: THREAD_PAGE,
         includeSystemCards: reqIncludeSystemCards,
       });
       if (!isCurrentFetch()) return;
       if (!res.ok) {
         threadState.error = res.error || "读取项目对话失败";
+      } else if (appendOlder && threadState.watchBotId && threadState.watchBotId !== res.watchBotId) {
+        threadState.error = "观星 Bot 已变更，请刷新。";
       } else {
         if (res.projects.length > 0) {
           reqEntry.projects = res.projects;
         }
-        if (res.watchBotId) {
-          threadState.watchBotId = res.watchBotId;
-        }
+        threadState.watchBotId = res.watchBotId;
         threadState.decisions = res.decisions;
         threadState.totalCount = res.totalCount;
+        threadState.windowed = res.windowed;
+        threadState.lookingBack = appendOlder;
         threadState.hiddenSystemCardCount =
           typeof res.hiddenSystemCardCount === "number" ? res.hiddenSystemCardCount : 0;
         threadState.knownHasSystemCards = reqIncludeSystemCards
@@ -5953,12 +5969,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         threadState.partialReason = res.partial
           ? (res.partialReason || "观星 Bot 历史暂不完整，请刷新后重试")
           : undefined;
-        if (appendOlder) {
-          const seen = new Set(threadState.items.map((x) => x.messageId));
-          const older = res.items.filter((x) => !seen.has(x.messageId));
-          threadState.items = [...older, ...threadState.items];
-        } else {
-          threadState.items = res.items;
+        threadState.items = threadWindow(threadState.items, res.items, appendOlder);
+        const live = new Set(threadState.items.map(item => item.messageId));
+        for (const expanded of [threadState.expandedCards, threadState.expandedQuotes]) {
+          for (const id of expanded) if (!live.has(id)) expanded.delete(id);
         }
       }
     } catch (err) {
@@ -5969,12 +5983,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         threadState.loading = false;
         threadState.manualRefreshing = false;
         threadState.loadingMore = false;
+        const more = projectThreadEl?.querySelector?.(".pw-pt-more");
+        if (more) { more.disabled = false; more.textContent = "加载更早记录"; }
         const didLocate = renderProjectThreadBody();
         const curScrollEl = projectThreadEl?.querySelector?.(".pw-pt-scroll") ?? null;
         if (curScrollEl) {
-          if (appendOlder && prevHeight > 0) {
-            curScrollEl.scrollTop = prevTop + Math.max(0, (curScrollEl.scrollHeight ?? 0) - prevHeight);
-          } else if (!appendOlder && !sameScopeWithContent && !didLocate && !pendingLocateMessageId) {
+          if (appendOlder && prevAnchor !== undefined && !didLocate) {
+            const nextAnchor = anchorTop(curScrollEl);
+            if (nextAnchor !== undefined) curScrollEl.scrollTop = (curScrollEl.scrollTop ?? 0) + nextAnchor - prevAnchor;
+          } else if (!appendOlder && (!sameScopeWithContent || (wasLookingBack && !threadState.error)) && !didLocate && !pendingLocateMessageId) {
             curScrollEl.scrollTop = curScrollEl.scrollHeight ?? 0;
           }
         }
@@ -6126,6 +6143,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
     notifyWebProjectLoading(false);
     disposeProjectThreadMedia();
+    threadState.items = [];
+    threadState.decisions = [];
+    threadState.expandedCards.clear();
+    threadState.expandedQuotes.clear();
+    threadState.expandedDecisions.clear();
     renderedThreadScopeKey = null;
     lastRenderedThreadSig = null;
     lastAnimatedThreadScopeKey = null;

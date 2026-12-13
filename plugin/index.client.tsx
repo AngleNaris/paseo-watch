@@ -142,8 +142,11 @@ export default function contribute(client: PluginClientContext) {
     catch (err) { reportWatchNavigationError("无法打开待关注队列", err); }
   };
 
-  const openWatchWorkspace = (openScreen = (input: Parameters<typeof client.openScreen>[0]) => client.openScreen(input)) => {
-    try { return openScreen({ screenId: "watchtower", params: { openNative: "1", nonce: String(++openNonce) } }); }
+  const openWatchWorkspace = (openScreen = (input: Parameters<typeof client.openScreen>[0]) => client.openScreen(input), keepSession = false) => {
+    try {
+      if (activeBotAgentId && client.composers?.({ agentId: activeBotAgentId }).some(c => c.prompt || c.attachments?.length)) keepSession = true;
+    } catch { keepSession = true; }
+    try { return openScreen({ screenId: "watchtower", params: { openNative: "1", nonce: String(++openNonce), ...(keepSession ? { keepSession: "1" } : {}) } }); }
     catch (err) { reportWatchNavigationError("无法打开观星台", err); }
   };
 
@@ -202,14 +205,16 @@ export default function contribute(client: PluginClientContext) {
           const page = await deadline(listAgents({ page: { limit: 50 } }), 5_000, lifetime.signal);
           if (disposed) return null;
           const entries = Array.isArray(page?.entries) ? page.entries : [];
-          const candidates = entries
+          const listed = entries
             .map((entry) => ("agent" in entry && entry.agent ? entry.agent : entry) as {
               id?: string;
               status?: string;
               archivedAt?: string | null;
               updatedAt?: string;
               metadata?: Record<string, unknown>;
-            })
+            });
+          if (discoveredId && !listed.some(a => a.id === discoveredId && a.archivedAt)) return discoveredId;
+          const candidates = listed
             .filter(
               (a) =>
                 typeof a?.id === "string" &&
@@ -223,7 +228,7 @@ export default function contribute(client: PluginClientContext) {
               if (aClosed !== bClosed) return aClosed - bClosed;
               return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
             });
-          const liveDuty = candidates[0]?.id?.trim() || null;
+          const liveDuty = candidates[0]?.id?.trim() ?? null;
           if (liveDuty) {
             activeBotAgentId = liveDuty;
             setWatchBotAgentId(selfServerId, liveDuty);
@@ -266,7 +271,7 @@ export default function contribute(client: PluginClientContext) {
             toastMessage: "已附加引用到观星 Bot",
           }),
         openWatchWorkspace: () => {
-          void openWatchWorkspace();
+          void openWatchWorkspace(undefined, true);
         },
         notify: (message, variant) => {
           if (isWebPlatform()) {
