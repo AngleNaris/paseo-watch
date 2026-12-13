@@ -457,7 +457,7 @@ export default function contribute(client: PluginClientContext) {
         if (disposed) return;
         // A retry may rejoin the same slow RPC long after newer stream frames arrived.
         if (state.latestSeq < latestObservedSeq) {
-          summaryPending = activeSlot.generation !== summaryGeneration;
+          if (activeSlot.generation !== summaryGeneration) summaryPending = true;
           return;
         }
         lastSummaryAt = Date.now();
@@ -537,7 +537,10 @@ export default function contribute(client: PluginClientContext) {
     }
     if (ev.type === "counts") {
       // Every server-side subscription resume emits counts, including SDK-transparent recovery.
-      if (ev.seq > latestAppliedSeq) refreshStateSummary();
+      if (ev.seq > latestAppliedSeq) {
+        summaryGeneration++;
+        refreshStateSummary();
+      }
       const revision = ev.countsRevision ?? ev.counts.countsRevision ?? 0;
       if (!newerCountsRevision(countsRevision, revision)) return;
       summaryGeneration++;
@@ -558,32 +561,42 @@ export default function contribute(client: PluginClientContext) {
     if (disposed) return;
     let ended = false;
     let streamingSince: number | undefined;
+    const releaseCurrent = () => {
+      const handle = subHandle;
+      subHandle = undefined;
+      try { handle?.(); } catch (err) { console.warn("[paseo-watch] subscription cleanup failed:", err); }
+    };
     const closed = () => {
       if (disposed || ended) return;
       ended = true;
       clearTimeout(streamTimer);
       streamTimer = undefined;
+      releaseCurrent();
       if (streamingSince !== undefined && Date.now() - streamingSince >= STREAM_STABLE_MS) subscriptionFailures = 0;
       summaryHealth.stale = true;
       subscriptionTimer = setTimeout(() => { subscriptionTimer = null; subscribe(); refreshStateSummary(); },
         backoff(++subscriptionFailures, 500, STREAM_STABLE_MS));
     };
-    try { subHandle?.(); } catch (err) { console.warn("[paseo-watch] subscription cleanup failed:", err); }
-    subHandle = undefined;
+    releaseCurrent();
     // Every subscription starts with counts. SDK readiness alone cannot prove the stream is delivering.
     expectStreamEvent = () => {
       if (!ended && streamTimer === undefined) streamTimer = setTimeout(closed, STREAM_CONNECT_MS);
     };
     expectStreamEvent();
     try {
-      subHandle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, event => {
+      const handle = client.subscribe(watchEventsSubscription, { sinceSeq: latestAppliedSeq }, event => {
         if (disposed || ended) return;
         streamingSince ??= Date.now();
         clearTimeout(streamTimer);
         streamTimer = undefined;
         onEvent(event);
       }, { onClosed: closed });
-      void subHandle.ready?.then(() => { if (!ended) refreshStateSummary(); }, closed);
+      if (disposed || ended) {
+        try { handle?.(); } catch (err) { console.warn("[paseo-watch] subscription cleanup failed:", err); }
+        return;
+      }
+      subHandle = handle;
+      void handle.ready?.then(() => { if (!ended) refreshStateSummary(); }, closed);
     } catch (err) {
       console.warn("[paseo-watch] background subscription unavailable:", err);
       closed();

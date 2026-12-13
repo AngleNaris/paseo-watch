@@ -269,6 +269,42 @@ test("weak link: a timed-out summary rejoined after a live update cannot restore
   assert.equal(f.surface.updates.at(-1).unreadCount, 1);
 });
 
+test("weak link: a resume counts frame with unchanged revision still schedules catch-up past an older summary", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  const second = deferred(); let reads = 0;
+  const f = globalFixture(t, () => {
+    reads++;
+    if (reads === 1) return Promise.resolve(snapshot(5, 10));
+    if (reads === 2) return second.promise;
+    return Promise.resolve(snapshot(6, 10));
+  });
+  f.subscriptions[0].onEvent({type:"counts", subscriptionStart:true, seq:5, countsRevision:10, counts:{running:10}});
+  await tick();
+  assert.equal(reads, 1);
+  // Trigger a slow poll at seq 5 while a stream resume reports seq 6 with identical countsRevision.
+  t.mock.timers.tick(15_000); await tick();
+  assert.equal(reads, 2);
+  f.subscriptions[0].onEvent({type:"counts", subscriptionStart:true, seq:6, countsRevision:10, counts:{running:10}});
+  second.resolve(snapshot(5, 10)); await tick();
+  t.mock.timers.tick(501); await tick();
+  assert.equal(reads, 3);
+  f.subscriptions[0].options.onClosed({});
+  t.mock.timers.tick(501); await tick();
+  assert.equal(f.subscriptions.at(-1).input.sinceSeq, 6);
+});
+
+test("weak link: stalled stream timeout releases the dead subscription immediately before backoff completes", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
+  const held = deferred();
+  const f = globalFixture(t, () => held.promise, () => held.promise);
+  t.mock.timers.tick(30_000); await tick();
+  assert.equal(f.subscriptions[0].releases, 1);
+  assert.equal(f.subscriptions.length, 1);
+  t.mock.timers.tick(501); await tick();
+  assert.equal(f.subscriptions.length, 2);
+  assert.equal(f.subscriptions[0].releases, 1);
+});
+
 test("global summary generation and shared revision gate cannot roll back newer live counts",async t=>{
   t.mock.timers.enable({apis:["setTimeout","setInterval","Date"],now:1_000_000});
   const pending=deferred();let calls=0;

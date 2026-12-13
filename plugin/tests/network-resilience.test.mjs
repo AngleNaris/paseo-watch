@@ -131,6 +131,25 @@ test("weak link: a directory flap cannot bypass a write lease still awaiting its
   assert.equal(opens, 2);
 });
 
+test("weak link: synchronous dispose error on isolated remote client cannot clobber a confirmed approval", async t => {
+  const f = fixture(t), local = api([], [host("peer")]);
+  const pendingPermissions = [{id:"p", name:"tool", title:"approval"}];
+  const peer = api([agent("a", {pendingPermissions})]), ref = peer.agents.ref;
+  let listener, opens = 0;
+  peer.dispose = () => { throw new Error("socket already destroyed"); };
+  local.hosts.client = async () => { opens++; return peer; };
+  peer.agents.ref = id => ({...ref(id), pendingPermissions,
+    timeline:{subscribe(fn) { listener = fn; return {ready:Promise.resolve(), release:async () => {}}; }},
+    respondToPermission:async ({requestId,response}) => {
+      listener({event:{type:"permission_resolved", requestId, resolution:response}});
+    },
+  });
+  await f.actions.resolve(local, {serverId:"peer", agentId:"a", requestId:"p", decision:"allow"});
+  const next = await f.remote.apiFor(local, "peer");
+  await next.release();
+  assert.equal(opens, 2);
+});
+
 test("weak link: a successful response during retry backoff avoids a duplicate RPC", async t => {
   t.mock.timers.enable({apis:["setTimeout"]});
   t.mock.method(Math, "random", () => 1);

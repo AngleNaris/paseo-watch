@@ -63,9 +63,19 @@ export class RemoteHostWatcher {
     if (!budget) { budget = new NetworkBudget(1, 8, 35_000); this.hostBudgets.set(sid, budget); }
     return budget;
   }
+  private safeDispose(api?: PaseoApi) {
+    return api ? readWithTimeout(Promise.resolve().then(() => api.dispose()), 2000).catch(() => {}) : Promise.resolve();
+  }
   private async acquire(sid: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const budget = this.hostBudget(sid);
-    const release = await budget.acquire(signal);
+    let release: () => void;
+    try {
+      release = await budget.acquire(signal);
+    } catch (error) {
+      if (budget.idle && this.hostBudgets.get(sid) === budget) this.hostBudgets.delete(sid);
+      throw error;
+    }
     const releaseHost = () => {
       release();
       if (budget.idle && this.hostBudgets.get(sid) === budget) this.hostBudgets.delete(sid);
@@ -76,7 +86,7 @@ export class RemoteHostWatcher {
       if (cached && hasExpiredRead(cached, ["active"])) {
         // Retire an unresponsive transport before granting the single half-open probe.
         this.clients.delete(sid);
-        await readWithTimeout(cached.dispose(), 2000).catch(() => {});
+        await this.safeDispose(cached);
       }
       const releaseGlobal = await this.budget.acquire(signal);
       return () => { releaseGlobal(); releaseHost(); };
@@ -214,7 +224,7 @@ export class RemoteHostWatcher {
       }
     } catch (error) {
       this.deferHost(serverId, error, localPaseo);
-      try { await readWithTimeout(api?.dispose() ?? Promise.resolve(), 2000).catch(() => {}); }
+      try { await this.safeDispose(api); }
       finally { releaseSlot(); }
       throw error;
     }
@@ -228,7 +238,7 @@ export class RemoteHostWatcher {
       serverId,
       hostLabel: label,
       release: async () => {
-        try { await readWithTimeout(api!.dispose(), 2000).catch(() => {}); } finally { releaseSlot(); }
+        try { await this.safeDispose(api); } finally { releaseSlot(); }
       },
     };
   }
@@ -440,7 +450,7 @@ export class RemoteHostWatcher {
         if (!api) {
           api = await this.createClient(localPaseo, sid, signal);
           if (isStale()) {
-            await readWithTimeout(api.dispose(), 2000).catch(() => {});
+            await this.safeDispose(api);
             return null;
           }
           if (cacheClients) this.clients.set(sid, { api, origin: localPaseo, signal });
@@ -464,13 +474,13 @@ export class RemoteHostWatcher {
         return null;
       } finally {
         release();
-        if ((!entries || isStale()) && ephemeral) await readWithTimeout(ephemeral.dispose(), 2000).catch(() => {});
+        if ((!entries || isStale()) && ephemeral) await this.safeDispose(ephemeral);
       }
       try {
         const label = directoryLabel?.trim() || this.remoteHostLabels.get(sid)?.label || sid;
         return await this.syncHost(localPaseo, sid, label, api!, entries!, isStale, refreshDiscovery, signal);
       } finally {
-        if (ephemeral) await readWithTimeout(ephemeral.dispose(), 2000).catch(() => {});
+        if (ephemeral) await this.safeDispose(ephemeral);
       }
     }
     return null;

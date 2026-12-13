@@ -440,6 +440,7 @@ export async function openPeerMedia(
             reject(timeoutError("远端媒体请求超时"));
             void close();
           }, PEER_RPC_TIMEOUT_MS);
+          (timer as unknown as { unref?: () => void }).unref?.();
           peerWaiters.set(requestId, {
             responseType: "plugin.rpc.invoke.response",
             resolve,
