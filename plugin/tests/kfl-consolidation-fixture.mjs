@@ -69,6 +69,8 @@ const entry = String.raw`
   const calls=[];
   window.__harness={toasts:[],calls, personaFails:true,async invokeRpc(name,input){
     calls.push({name,input});
+    if(scene==="conversation" && ["watch.ensure-native-bot","watch.read-bot-conversation","watch.send-conversation","watch.trim-bot"].includes(name))
+      return window.chatFixture(name,input);
     if(name==="watch.get-state") return {latestSeq:3,unreadCount:2,localHostLabel:host.label,counts,events,botMessages:[],botStatus:status(),activeAgents:[],providers,memories};
     if(name==="watch.get-bot-settings") return {pool:[],persona,providers};
     if(name==="watch.save-bot-persona") {
@@ -185,7 +187,33 @@ const entry = String.raw`
           }}/>
         </div>;
   }
-  const content=scene==="trim" ? React.createElement(TrimHost)
+  function ConversationHost() {
+    const [screen, show] = React.useState(null);
+    React.useEffect(()=>{
+      const h = window.__harness;
+      h.observers = new Map();
+      h.stream = (agentId,type="timeline") => h.observers.get(agentId)?.({agentId,event:{type}});
+      const paseo = {
+        hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})},
+        agents:{ref: agentId => ({timeline:{subscribe(fn){
+          h.observers.set(agentId,fn);
+          const off = () => { if (h.observers.get(agentId)===fn) h.observers.delete(agentId); };
+          off.ready = Promise.resolve();
+          return off;
+        }}})},
+      };
+      return contribute(new Proxy({
+        paseo, rpc:(def,input)=>h.invokeRpc(def.name,input),
+        subscribe:(_def,_input,emit)=>{h.emit=emit;return ()=>{};},
+        addScreen:def=>{if(def.id==="watchtower") show(()=>def.Component);return ()=>{};},
+        openScreen:input=>calls.push({name:"openScreen",input}),
+        composers:()=>[],
+      },{get:(obj,key)=>key in obj?obj[key]:()=>()=>{}}));
+    },[]);
+    return screen && React.createElement(screen,props);
+  }
+  const content=scene==="conversation" ? React.createElement(ConversationHost)
+    : scene==="trim" ? React.createElement(TrimHost)
     : scene==="topbar" ? React.createElement(Topbar)
     : scene==="timeline"||scene==="recent" ? React.createElement(Timeline)
     : scene==="memory" ? React.createElement("div",{style:{padding:16}},React.createElement(WatchMemoryPanel,{

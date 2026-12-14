@@ -136,6 +136,7 @@ export const saveDispatchPoolRpc = defineRpc({
 });
 
 export const BotStatusSchema = z.object({
+  conversationId: z.string().optional(),
   historyReady: z.boolean().optional(),
   running: z.boolean(),
   botAgentId: z.string().nullable(),

@@ -1540,6 +1540,25 @@ function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
   return value;
 }
 
+/** The same validated renderers as the native timeline. Never render a
+ * restoration prompt or execute a transformer on untrusted historical text. */
+export function WatchConversationCard({ item, ...props }: PluginTimelineItemProps) {
+  function render<T>(schema: z.ZodType<T>, Component: React.ComponentType<PluginTimelineItemProps<T>>) {
+    const parsed = schema.safeParse(item.data);
+    if (parsed.success) return <Component {...props} item={{ ...item, data: parsed.data }} />;
+    return <Text style={{ color: props.theme.colors.foregroundMuted }}>此卡片无法显示</Text>;
+  }
+  switch (item.kind) {
+    case WATCH_FORWARD_KIND: return render(WatchForwardTimelineDataSchema, WatchForwardCard);
+    case WATCH_RECEIPT_KIND: return render(WatchReceiptTimelineDataSchema, WatchReceiptCard);
+    case WATCH_DISPATCH_STATUS_KIND: return render(WatchDispatchStatusTimelineDataSchema, WatchDispatchStatusBar);
+    case WATCH_HANDOFF_KIND: return render(WatchHandoffTimelineDataSchema, WatchHandoffCard);
+    case WATCH_MEMORY_NOTICE_KIND: return render(WatchMemoryNoticeTimelineDataSchema, WatchMemoryNoticeBar);
+    case WATCH_PATROL_KIND: return render(WatchPatrolTimelineDataSchema, WatchPatrolCard);
+    default: return null;
+  }
+}
+
 export function contributeWatchTimelineCards(
   client: PluginClientContext,
   getHostId: () => string | null = () => null,

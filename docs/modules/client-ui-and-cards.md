@@ -21,7 +21,10 @@
 
 - **注册视图**：
   - `watch-queue`（全屏待关注页）与 `watch-queue-dock`（工作区 `explorer` 侧栏 Dock，共用 `WatchQueuePanel` 组件，通过 `dockMode` 区分紧凑样式与下拉定位）。
-  - `watchtower`（观星台原生跳转页，自动确保本机观星 Bot 工作区就绪并路由至原生 Bot 会话）。
+  - `watchtower` 默认挂载 `WatchBotConversation`。页面按主机隔离，输入框按逻辑对话 ID 挂载。轮换后仅重绑原生时间线订阅，状态通知与裁剪 RPC 无论谁先返回，都不会跳转或抢焦点。缺少时间线订阅的旧客户端和显式原生引用交接仍使用 `WatchtowerScreen` 进入原生会话。
+  - `useConversation` 串行读取尾页与更早的消息，每页最多 48 条。订阅就绪、流式变更和重连触发合并刷新，15 秒轮询兜底。用原会话、时间线版本与起始序号定位消息，替换正在生成的同一行。回执按稳定投递 ID 去重，同文问答保留独立气泡。
+  - Web 同时渲染至多 144 条。上翻补页前记录第一条可见消息及纵坐标，插入后校正位置。回到底部后恢复跟随。正文复用 Markdown、媒体和插件卡片，历史媒体按需加载。普通重置会结束当前逻辑对话，旧草稿不能跨重置提交。
+  - 浏览器回归用 `tests/continuous-chat-browser.test.mjs`。设置 `WATCH_CHAT_SHOTS=1` 可在 `docs/review-shots/continuous-chat-scheme-c/` 生成三张高清截图。使用独立 Chromium、模拟的 Paseo 宿主与测试消息，执行实际页面、服务端裁剪、持久化和发送逻辑。
   - 项目对话在 Web 和 React Native 每页取 64 条，最多保留 128 条消息。向前翻页按消息 ID 去重并裁掉较新端，点「回到最新记录」重新加载尾页。待决卡独立保留。项目记录稀疏时每次最多扫描 4 页原生时间线，结果为空但仍有历史时继续显示翻页入口。
   - `watch-settings`（设置 -> 插件 -> 观星台）。
   - 侧栏入口 `watchtower-nav`（`WatchSidebarItem`）与全局命令面板 `open-watchtower`、`open-watch-queue`。

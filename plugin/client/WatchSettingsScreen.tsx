@@ -458,7 +458,7 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
       const stillActive = isStillActive();
       if (stillActive) {
         setHistoryVersion(v => v + 1);
-        setTrimFeedback("已裁剪。近期对话可在新会话的恢复卡中查看。");
+        setTrimFeedback("已裁剪模型上下文。观星台中仍可向上翻阅历史对话。");
       }
       try { await onTrimmed(botAgentId, result.botAgentId, { manual: stillActive, baseSeq: state.latestSeq }); }
       catch { if (isStillActive()) setTrimFeedback("已裁剪，请重新打开观星台查看近期对话。"); }
@@ -924,7 +924,7 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
           />
           <SettingsAction label="裁剪观星 Bot 主对话"
             hint={currentDraft.botKeepCompactions !== savedValues.botKeepCompactions ? "请先保存设置以应用新的保留范围。" :
-              "较早对话归档后切换到新会话。进行中的派发和待决卡继续有效。"}
+              "仅缩短模型上下文，观星台对话仍可连续回看。派发和待决卡继续有效。"}
             actionLabel={trimming ? "裁剪中…" : "立即裁剪"}
             disabled={trimming || settings.saving || currentDraft.botKeepCompactions !== savedValues.botKeepCompactions}
             onPress={() => void handleTrim()} />

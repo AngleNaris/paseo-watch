@@ -3,6 +3,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type AgentToolContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { resolvePaseoHome } from "./paseo-home";
 import { join } from "node:path";
 import { z } from "zod";
@@ -18,7 +19,9 @@ import { backoff, deadline } from "../shared/network";
 import { prepareDispatchMode, resolveDispatchMode } from "./dispatch-mode";
 import { describePool, selectDispatch } from "./dispatch-pool";
 import { createTask, delegatedAction, permissionTask, replyTask, type DelegatedAction } from "./delegation";
-import { Actions } from "./actions";
+import { Actions, prepareAttachments, validateAttachments } from "./actions";
+import type { sendConversationRpc } from "../shared/conversation";
+import type { HistoryRange } from "./store";
 import { BOT_ROLE, BOT_TAG, Monitor, extractTimelineReply, isDutyBot } from "./monitor";
 import { prepareHistory, HISTORY_THRESHOLD, historyReady, rotationContext, sameTail } from "./bot-history";
 import { HISTORY_PAGE_SIZE } from "../shared/bot-history";
@@ -1077,6 +1080,20 @@ export class DutyBot {
     return rows;
   }
 
+  // Only submit one new user action. Normal chat needs no pending text
+  // persisted in the structured quote / project / decision index.
+  private async postBotMessage(ref: PaseoAgentHandle, wireText: string, messageId: string,
+    uploads?: Awaited<ReturnType<typeof prepareAttachments>>) {
+    await guardedRead(this, `structured-reply:${messageId}`, async () => {
+      if (!this.canWakeBot(ref.id)) throw new Error("值班 Bot 暂不可用");
+      this.structuredSends.add(messageId);
+      try { await ref.send(wireText, { messageId, activeTurnBehavior: "steer",
+        ...(uploads?.images?.length ? { images: uploads.images } : {}),
+        ...(uploads?.attachments.length ? { attachments: uploads.attachments } : {}) }); }
+      finally { this.structuredSends.delete(messageId); }
+    }, 8000);
+  }
+
   private async deliverStructuredReply(ref: PaseoAgentHandle, text: string, projectKey?: string, quoteRef?: QuoteRef,
     reservedId?: string, onNotSent?: () => void) {
     const wireText = quoteRef ? encodeWatchQuote(quoteRef, text) : projectKey ? encodeProjectReply(projectKey, text) : text;
@@ -1088,12 +1105,7 @@ export class DutyBot {
       if (!this.canWakeBot(ref.id)) throw new Error("值班 Bot 暂不可用");
       this.historyGeneration++;
       if (!this.store.getBotMessage(ref.id, messageId)) this.store.indexBotMessages([{ ...entry, watchPending: true }], true);
-      await guardedRead(this, `structured-reply:${messageId}`, async () => {
-        if (!this.canWakeBot(ref.id)) throw new Error("值班 Bot 暂不可用");
-        this.structuredSends.add(messageId);
-        try { await ref.send(wireText, { messageId, activeTurnBehavior: "steer" }); }
-        finally { this.structuredSends.delete(messageId); }
-      }, 8000);
+      await this.postBotMessage(ref, wireText, messageId);
     } catch (error) {
       if (sendFailureKind(error) !== "uncertain") onNotSent?.();
       throw error;
@@ -1101,6 +1113,37 @@ export class DutyBot {
     this.historyGeneration++;
     this.store.markBotMessageSent(ref.id, messageId);
     return messageId;
+  }
+
+  sendConversation(paseo: PaseoApi, input: RpcInput<typeof sendConversationRpc>) {
+    return this.runSerialized(async () => {
+      const chain = this.store.conversation();
+      if (!chain || chain.id !== input.conversationId || !this.canWakeBot(chain.activeBotId))
+        throw new Error("对话已重置，请核对后发送");
+      if (!input.text.trim() && !input.files.length && !input.images.length) throw new Error("请输入消息或选择附件");
+      const ref = paseo.agents.ref(chain.activeBotId);
+      const snap = await this.readBotSnapshot(paseo, ref);
+      if (!snap || snap.archivedAt || snap.background || snap.metadata?.[BOT_ROLE] !== BOT_TAG ||
+          snap.workspaceId !== this.store.state.botWorkspaceId || snap.pendingPermissions?.length !== 0)
+        throw new Error("当前 Bot 不可用或有待确认的请求");
+      const created: string[] = [];
+      let mayHaveSent = false;
+      try {
+        const uploads = await prepareAttachments(validateAttachments(input.images, input.files, false), created);
+        const text = input.text.trim() ? input.text : "请查看附件";
+        const messageId = randomUUID();
+        this.historyGeneration++;
+        await this.postBotMessage(ref, text, messageId, uploads);
+        this.historyGeneration++;
+        mayHaveSent = true;
+        return { messageId, botAgentId: ref.id };
+      } catch (error) {
+        mayHaveSent = sendFailureKind(error) === "uncertain";
+        throw error;
+      } finally {
+        if (!mayHaveSent) await Promise.allSettled(created.map(path => rm(path, { force: true })));
+      }
+    });
   }
 
   async sendReply(paseo: PaseoApi, input: RpcInput<typeof sendBotReplyRpc>) {
@@ -1722,7 +1765,7 @@ export class DutyBot {
       try { await deadline(this.restoreCard(next, handoff, "history"), 2500); }
       catch { return unavailable; }
       if (!await validSuccessor() || !await stillIdle() || !unchanged()) return busy;
-      const result = this.confirmCreatedBot(next, workspaceId, prepared.resolved, requested, "history", handoff);
+      const result = this.confirmCreatedBot(next, workspaceId, prepared.resolved, requested, "history", handoff, ready.display);
       this.recentConversation = candidate;
       return { status: "rotated" as const, ...result };
     }));
@@ -1838,7 +1881,7 @@ export class DutyBot {
     return this.confirmCreatedBot(ref, workspaceId, resolved, requested, reason);
   }
 
-  private confirmCreatedBot(agentRef: PaseoAgentHandle, workspaceId: string, resolved: BotConfig, requested: BotConfig, reason: string, rotation?: BotHandoff) {
+  private confirmCreatedBot(agentRef: PaseoAgentHandle, workspaceId: string, resolved: BotConfig, requested: BotConfig, reason: string, rotation?: BotHandoff, display?: HistoryRange[]) {
     const previousBotId = (rotation ?? this.store.state.botHandoff)?.previousBotId;
     const desired = this.store.config(this.settings());
     const keys = Object.keys(desired) as (keyof BotConfig)[];
@@ -1852,7 +1895,7 @@ export class DutyBot {
         ...(healConfig ? { botConfig: resolved } : {}),
         sessionConfig: resolved,
       } : {}),
-    });
+    }, display);
     if (rotation && previousBotId) this.rotationOrigins.add(previousBotId);
     else this.rotationOrigins.clear();
     if (!rotation) {

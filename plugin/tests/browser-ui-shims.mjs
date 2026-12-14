@@ -87,6 +87,7 @@ export const RN_SHIM = `
 export const PASEO_SHIM = `
   import React from "react";
   const ICONS = {
+    Paperclip: '<path d="M21 11.5 12 20.5a6 6 0 0 1-8.5-8.5l9.5-9.5a4 4 0 0 1 5.7 5.7L9.2 17.7a2 2 0 0 1-2.8-2.8l8.7-8.7"/>',
     MoreHorizontal: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     Trash2: '<path d="M3 6h18M8 6V4h8v2M5 6l1 14h12l1-14M10 10v6m4-6v6"/>',
     Pencil: '<path d="m15 5 4 4M4 20l1-5L16 4l4 4L9 19z"/>',
