@@ -1309,10 +1309,26 @@ test("typing and bot stream updates skip unchanged queue cards and composer layo
       await Promise.resolve();
     }
     await frame();
+    const typing = count - batched;
+    // Moving the composer into an inactive route must detach its observer and emit zero ghosts/reads.
+    const routeWrap = root.parentElement;
+    routeWrap.setAttribute("aria-hidden", "true");
+    await Promise.resolve();
+    await frame();
+    await frame();
+    const beforeInactiveClear = count;
+    root.querySelectorAll('[data-testid="composer-image-attachment-pill"],.paseo-att-pill').forEach(el => el.remove());
+    await Promise.resolve();
+    await frame();
+    const inactiveReads = count - beforeInactiveClear;
+    const inactiveGhosts = document.querySelectorAll('[data-testid="pw-quote-pill-exit-ghost"]').length;
+    routeWrap.removeAttribute("aria-hidden");
+    await Promise.resolve();
+    await frame();
     delete root.getBoundingClientRect;
-    return { sync, batched, typing: count - batched };
+    return { sync, batched, typing, inactiveReads, inactiveGhosts };
   });
-  assert.deepEqual(reads, { sync: 0, batched: 1, typing: 0 });
+  assert.deepEqual(reads, { sync: 0, batched: 1, typing: 0, inactiveReads: 0, inactiveGhosts: 0 });
 
   await page.locator('[aria-label^="直接回复"]').last().click();
   const reply = page.getByTestId("pw-inline-reply-box").locator("textarea");
@@ -1650,7 +1666,11 @@ test(
       getComputedStyle(document.querySelector('[data-testid="pw-decision-send-btn"]')).borderTopColor,
     );
     await page.locator('[data-testid="pw-decision-send-btn"]').focus();
-    await page.waitForTimeout(40);
+    await page.waitForFunction(
+      (before) => getComputedStyle(document.querySelector('[data-testid="pw-decision-send-btn"]')).borderTopColor !== before,
+      decSendBefore,
+      { timeout: 1000 },
+    );
     const decSendFocus = await page.evaluate((beforeBorder) => {
       const btn = document.querySelector('[data-testid="pw-decision-send-btn"]');
       const after = getComputedStyle(btn);
@@ -6018,6 +6038,7 @@ test(
     const oneClickRes = await page.evaluate(() => window.__harness.answeredPayloads[1]);
     assert.equal(oneClickRes.decisionId, "dec-oneclick-1");
     assert.equal(oneClickRes.optionId, "opt-go");
+    await page.waitForSelector('[data-testid="pw-card-slot-exiting"]', { timeout: 2000 });
     const exitSlotAnim = await page.evaluate(() => {
       const slot = document.querySelector('[data-testid="pw-card-slot-exiting"]');
       return slot ? getComputedStyle(slot).animationName : "none";

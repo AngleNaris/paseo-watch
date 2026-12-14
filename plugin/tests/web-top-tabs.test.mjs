@@ -585,6 +585,15 @@ async function exerciseWideSplit(api) {
   await Promise.resolve();
   await frame();
   check(getComputedStyle(lateRow).display === "none", "late native strip leaked");
+  // Spinner/title churn inside a hidden native tab strip must stay ignored.
+  let hiddenChurnRafs = 0;
+  const origRaf = window.requestAnimationFrame;
+  window.requestAnimationFrame = (cb) => { hiddenChurnRafs += 1; return origRaf(cb); };
+  lateRow.append(Object.assign(document.createElement("span"), { textContent: "running" }));
+  await Promise.resolve();
+  window.requestAnimationFrame = origRaf;
+  check(hiddenChurnRafs === 0 && getComputedStyle(lateRow).display === "none",
+    `non-protected churn inside hidden strip scheduled ${hiddenChurnRafs} frames`);
   lateRow.append(document.createElement("textarea"));
   await Promise.resolve();
   await frame();
@@ -601,6 +610,21 @@ async function exerciseWideSplit(api) {
   await frame();
   check(botHost.offsetWidth === 0 && otherHost.offsetWidth === 320 && wrapper.offsetWidth === 320,
     "moving the dock did not transfer visibility and width to its new path");
+  // Inactive retained docks must not claim dock-path attributes.
+  const inactiveRoute = document.createElement("div");
+  inactiveRoute.setAttribute("aria-hidden", "true");
+  const inactiveHost = document.createElement("aside");
+  inactiveHost.id = "file-explorer-gesture-host-inactive";
+  const inactiveDock = document.createElement("div");
+  inactiveDock.dataset.testid = "paseo-watch-queue-dock";
+  inactiveHost.append(inactiveDock);
+  inactiveRoute.append(inactiveHost);
+  document.body.append(inactiveRoute);
+  await Promise.resolve();
+  await frame();
+  check(!inactiveHost.hasAttribute("data-paseo-watch-dock-path") && !inactiveDock.hasAttribute("data-paseo-watch-dock-path"),
+    "inactive retained dock leaked data-paseo-watch-dock-path");
+  inactiveRoute.remove();
   dockParent.append(dock);
   await Promise.resolve();
   await frame();

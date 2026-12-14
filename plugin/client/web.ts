@@ -369,7 +369,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 41;
+const SHARED_MANAGER_REVISION = 42;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -3392,6 +3392,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   const syncDockPath = (docks?: DomNodeList) => {
     const next = new Set<DomElement>();
     for (const dock of Array.from(docks ?? [])) {
+      if (isInsideInactiveRoute(dock)) continue;
       const boundary = dock.closest?.('[id^="file-explorer-gesture-host-"]') ??
         dock.closest?.('[data-testid="workspace-explorer-sidebar"]');
       if (!boundary) continue;
@@ -4001,7 +4002,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const reconcileComposerAttachmentMotion = () => {
     const root = observedComposerRoot;
-    if (!root || !root.isConnected || disposedManager) return;
+    if (!root || !root.isConnected || isInsideInactiveRoute(root) || disposedManager) return;
     const prevPills = trackedComposerPills;
     const prevHeight = trackedComposerHeight;
     const { tray, pills } = findComposerAttachmentState(root);
@@ -4110,8 +4111,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   };
 
   const detachComposerAttachmentMotion = () => {
-    if (composerMotionRaf && window.cancelAnimationFrame) {
-      window.cancelAnimationFrame(composerMotionRaf);
+    if (composerMotionRaf) {
+      window.cancelAnimationFrame?.(composerMotionRaf);
       composerMotionRaf = 0;
     }
     if (observedComposerRoot) {
@@ -4141,7 +4142,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       }
     }
     if (!liveRoot) {
-      if (observedComposerRoot && !observedComposerRoot.isConnected) {
+      if (observedComposerRoot && (!observedComposerRoot.isConnected || isInsideInactiveRoute(observedComposerRoot))) {
         detachComposerAttachmentMotion();
       }
       return;
@@ -7277,6 +7278,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     restoreHeaderSiblings();
     clearHiddenNativeTabBars();
     syncDockPath();
+    for (const el of Array.from(document.querySelectorAll(`[${ATTR_DOCK_PATH}]`))) el.removeAttribute(ATTR_DOCK_PATH);
     mountedRow = null;
     bar.remove();
     for (const row of Array.from(document.querySelectorAll(`[${ATTR_HIDDEN_WS}]`))) row.removeAttribute(ATTR_HIDDEN_WS);
@@ -7746,6 +7748,15 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (node.tagName && LEAF_CONTENT_TAGS.has(node.tagName)) return false;
       return Boolean(node.querySelector?.(anchors));
     };
+    const hasProtectedTabBarNode = (nodes: DomNodeList) => {
+      for (let j = 0; j < nodes.length; j += 1) {
+        const n = nodes[j];
+        if (n && n.nodeType === 1 && (n.matches?.(PROTECTED_TABBAR_CONTENT_SELECTOR) || n.querySelector?.(PROTECTED_TABBAR_CONTENT_SELECTOR))) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     if (window.MutationObserver && document.body) {
       const onMutations = (records?: DomMutationRecord[]) => {
@@ -7784,6 +7795,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
                 target === observedSplitContainer ||
                 target === observedDockHeader ||
                 (attributeName === "data-testid" && (dockPath.has(target) || target.matches?.(anchors))) ||
+                (observedComposerRoot && (attributeName === "aria-hidden" || attributeName === "inert") && target.contains?.(observedComposerRoot)) ||
                 target.matches?.(chromeAttrTargets)
               ) {
                 relevant = true;
@@ -7816,7 +7828,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
               target.matches?.('[data-testid="composer-dock-header"],[data-testid="workspace-pane-main"]') ||
               (target.matches?.('[data-testid="workspace-pane-main"] > div:first-child') &&
                 !target.matches?.(PROTECTED_TABBAR_CONTENT_SELECTOR)) ||
-              target.closest?.(`[${ATTR_HIDDEN_TABBAR}]`)
+              (target.closest?.(`[${ATTR_HIDDEN_TABBAR}]`) && hasProtectedTabBarNode(addedNodes))
             )) {
               relevant = true;
               break;
