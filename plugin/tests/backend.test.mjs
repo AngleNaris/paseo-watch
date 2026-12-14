@@ -241,6 +241,113 @@ test("decision tool dedupes, binds to its assistant turn, preserves manual permi
   assert.equal(f.settings.botCanResolvePermissions, false);
 });
 
+test("native decision is appended once after the final reply, retries offline and stays live across reload", async t => {
+  const f = setup(t);
+  const { getProjectThread } = await import("../server/project-thread.ts");
+  const { WatchDecisionTimelineDataSchema } = await import("../shared/timelineCards.ts");
+  const entries = [], attempts = [];
+  const { api, sent, records } = botLifecycle(t, f, { oldAgent: { activeTurn: { turnId: "turn" } },
+    refetch: id => ({ agentId: id, epoch: "e", entries, hasOlder: false }) });
+  const base = api.agents.ref;
+  api.agents.ref = id => {
+    const ref = base(id);
+    ref.timeline.append = async item => {
+      attempts.push(item);
+      if (attempts.length === 1) throw Error("offline");
+      entries.push({ item: { ...item, pluginId: "paseo-watch" }, seqStart: entries.length, timestamp: new Date().toISOString() });
+    };
+    return ref;
+  };
+  f.bot.register(f.server, () => {});
+  const ask = (await f.tools(api)).get("watch_request_decision");
+  const agent = f.ctx(api).agent;
+  await f.emit("agent.turn.before", { agent, turnId: "turn" }, api);
+  const input = { title: "发布节奏", prompt: "何时发布？", workspaceId: "ws", dedupeKey: "window" };
+  const first = (await execute(ask, input, f.ctx(api))).structuredContent;
+  await execute(ask, { ...input, title: "发布时间" }, f.ctx(api));
+  const list = (await f.tools(api)).get("watch_list_attention");
+  const attention = await execute(list, { query: "发布时间" }, f.ctx(api));
+  assert.deepEqual(attention.structuredContent.pendingDecisions.map(d => d.decisionId), [first.id]);
+  await f.bot.flushReceipts(api);
+  await tick();
+  assert.equal(attempts.length, 0);
+  records.get("bot").activeTurn = null;
+  entries.push({ turnId: "turn", seqStart: 0, timestamp: new Date().toISOString(),
+    item: { type: "assistant_message", messageId: "source", text: "何时发布？" } });
+  await f.emit("agent.turn.after", { agent, turnId: "turn", outcome: { kind: "completed" } }, api);
+  await tick();
+  assert.equal(attempts.length, 1);
+  assert.equal(f.store.state.decisions[0].timelineBotId, undefined);
+  await Promise.all([f.bot.flushReceipts(api), f.bot.flushReceipts(api)]);
+  await tick();
+  assert.deepEqual(attempts.map(item => item.id), Array(2).fill("watch-decision:" + first.id));
+  assert.deepEqual(entries.map(row => row.item.type), ["assistant_message", "plugin"]);
+  assert.equal(entries[1].item.kind, "watch-decision");
+  assert.deepEqual(WatchDecisionTimelineDataSchema.parse(entries[1].item.data), { decisionId: first.id, title: "发布时间" });
+  const thread = await getProjectThread(f.store, api, { projectKey: first.projectKey, limit: 64 });
+  assert.equal(thread.decisions.length, 1);
+  assert.equal(thread.items.filter(row => row.card?.kind === "watch-decision").length, 0);
+  const restored = new Store(f.path);
+  f.ownedStores.add(restored);
+  assert.equal(restored.state.decisions[0].timelineBotId, "bot");
+  await f.bot.dismissDecision({ decisionId: first.id });
+  await f.bot.flushReceipts(api);
+  assert.equal(sent.length, 0);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual((await getProjectThread(f.store, api, { limit: 1 })).decisions, []);
+  assert.equal((await getProjectThread(f.store, api, { limit: 1, includeClosedDecisions: true })).decisions[0].status, "dismissed");
+});
+
+test("decision replies from the native composer exclude notices, unrelated text and ambiguous choices", async t => {
+  const f = setup(t), entries = [];
+  const { api, sent } = botLifecycle(t, f, { refetch: id => ({ agentId: id, epoch: "e", entries, hasOlder: false }) });
+  f.bot.register(f.server, () => {});
+  const open = title => f.store.requestDecision({ title, prompt: "选哪个？", sourceBotId: "bot", sourceTurnId: "asked",
+    options: [{ id: "a", label: "立即发布" }, { id: "b", label: "分两批" }] });
+  const first = open("发布"), other = open("上线");
+  const reply = async (text, extra = {}, turnId = "answer") => {
+    entries.splice(0, entries.length, { item: { type: "user_message", text, ...extra }, turnId,
+      timestamp: new Date(Date.now() + 10).toISOString(), seqStart: 42 });
+    await f.emit("agent.turn.before", { agent: f.ctx(api).agent, turnId }, api);
+  };
+  await reply("选 B");
+  assert.equal(f.store.counts().openDecisions, 2);
+  await f.bot.dismissDecision({ decisionId: other.id });
+  await reply("先说下进度");
+  await reply("选 B", { sourceAgentId: "worker" });
+  await reply("分两批\n<paseo-message kind=\"agent-message\"/>");
+  await reply("[处理事件：示例 | agentId=x]\n> 选 B");
+  await reply("选 B", {}, "asked");
+  assert.equal(f.store.counts().openDecisions, 1);
+  await reply("选 B");
+  const result = f.store.state.decisions.find(d => d.id === first.id);
+  assert.equal(result.status, "resolved");
+  assert.equal(result.resolutionNote, "选 B");
+  assert.equal(sent.length, 0, "observing a real reply must not send it again");
+});
+
+test("a project reply to the actual decision source closes only that card after successful delivery", async t => {
+  const f = setup(t);
+  const { api, sent } = botLifecycle(t, f);
+  f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
+  const add = id => f.store.requestDecision({ title: id, prompt: "怎么安排？", sourceBotId: "bot",
+    sourceMessageId: id, projectKey: "release" });
+  const goal = add("first"), other = add("other");
+  f.store.indexBotMessages([{ watchBotId: "bot", messageId: "first", role: "assistant",
+    projectKeys: ["release"], snippetPreview: goal.prompt, createdAt: goal.createdAt }]);
+  const input = { projectKey: "release", quoteRef: { kind: "reply", refId: "first", role: "assistant", snippet: "ignore" },
+    replyText: "先做小范围验证，再决定日期" };
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), send: async () => { throw Error("Transport not connected"); } });
+  await assert.rejects(f.bot.sendReply(api, input), /Transport not connected/);
+  assert.equal(f.store.counts().openDecisions, 2);
+  api.agents.ref = base;
+  await f.bot.sendReply(api, input);
+  assert.equal(sent.length, 1);
+  assert.equal(f.store.state.decisions.find(d => d.id === goal.id).resolutionNote, input.replyText);
+  assert.equal(f.store.state.decisions.find(d => d.id === other.id).status, "open");
+});
+
 test("native Question is the only pending card until answered, without blocking other project decisions", async t => {
   const f = setup(t), source = agent("native-source", { workspaceId: "ws" }), api = f.api([source]);
   const request = { id: "native-question", kind: "question", name: "request_user_input", title: "发布渠道",
@@ -3898,6 +4005,7 @@ test("long history: auto cutover with running dispatches, pending ACK, decision 
   for (const { agentId } of workers) assert.equal(h.sent.filter(m => m.text.includes("回传 " + agentId)).length, 1);
   assert.match(h.sent.at(-1).text, /方案二/);
   assert.equal(h.rows.filter(x => x.kind === "watch-receipt" && x.botId === botAgentId).length, 1);
+  assert.equal(h.rows.filter(x => x.kind === "watch-decision" && x.botId === botAgentId && x.data.decisionId === decision.id).length, 1);
   assert.deepEqual(f.store.state.failedReceipts, []);
   assert.deepEqual(f.store.state.receiptOutbox, []);
   assert.deepEqual(f.store.state.botTargets, {});

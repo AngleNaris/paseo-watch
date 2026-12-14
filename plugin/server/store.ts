@@ -335,6 +335,12 @@ export class Store {
     if (decision && !decision.sourceMessageId) this.writeDecision({ ...decision, sourceMessageId });
   }
 
+  markDecisionPosted(id: string, botId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current && current.timelineBotId !== botId && this.value.botAgentId === botId)
+      this.writeDecision({ ...current, timelineBotId: botId });
+  }
+
   beginDecisionAnswer(expected: WatchDecisionRecord, optionId: string | undefined,
     createIntent: (current: WatchDecisionRecord) => NonNullable<WatchDecisionRecord["answerIntent"]>) {
     const current = this.value.decisions.find(item => item.id === expected.id);

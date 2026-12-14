@@ -98,6 +98,7 @@ export default function contribute(client: PluginClientContext) {
   let lastBotRunning: boolean | null = null;
   let disposed = false;
   let projectCatalogInFlight = false;
+  let latestDecisionSeq = 0;
   let lastProjectCatalogAt = 0;
   let nonWebPill: ReturnType<PluginClientContext["addComposerPill"]> | null = null;
   let nonWebPillKey = "";
@@ -387,11 +388,13 @@ export default function contribute(client: PluginClientContext) {
     if (disposed || projectCatalogInFlight) return;
     if (!force && Date.now() - lastProjectCatalogAt < 5000) return;
     projectCatalogInFlight = true;
+    let coveredDecisionSeq = latestDecisionSeq;
     lastProjectCatalogAt = Date.now();
     void client
       .rpc(getProjectThreadRpc, { limit: 1, offset: 0, includeSystemCards: false })
       .then((res) => {
-        if (disposed || !res.ok) return;
+        if (disposed || !res.ok || res.snapshotSeq < latestDecisionSeq) return;
+        coveredDecisionSeq = res.snapshotSeq;
         cachedProjects = res.projects;
         openDecisions = res.decisions.filter((d) => isActiveDecisionStatus(d.status)).length;
         if (res.watchBotId && !activeBotAgentId) {
@@ -409,6 +412,8 @@ export default function contribute(client: PluginClientContext) {
       .catch(() => {})
       .finally(() => {
         projectCatalogInFlight = false;
+        // A decision can open and close while an earlier catalog read is in flight.
+        if (coveredDecisionSeq < latestDecisionSeq) refreshProjectCatalog(true);
       });
   };
 
@@ -665,6 +670,7 @@ export default function contribute(client: PluginClientContext) {
       return;
     }
     if (ev.type === "decision_updated") {
+      latestDecisionSeq = Math.max(latestDecisionSeq, ev.seq);
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
       summaryGeneration++;
       refreshProjectCatalog(true);

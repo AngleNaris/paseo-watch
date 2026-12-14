@@ -29,6 +29,7 @@ import { quoteSnippet, type QuoteRef } from "../shared/quote";
 import { THREAD_PAGE, threadWindow } from "../shared/history-window";
 import type { z } from "zod";
 import { WatchActionMenu } from "./WatchActionMenu";
+import { subscribeWatchDecisions } from "./useWatchStore";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
   clearActiveQuoteDraft,
@@ -131,6 +132,8 @@ export function WatchProjectThread({
   const includeSystemCards = systemCardsEnabledScope === scopeKey;
   const [projects, setProjects] = useState<WatchProjectSummary[]>([]);
   const [decisions, setDecisions] = useState<WatchDecisionRecord[]>([]);
+  const decisionSnapshot = useRef(-1);
+  const liveDecisions = useRef(new Map<string, { seq: number; decision: WatchDecisionRecord }>());
   const [items, setItems] = useState<ThreadItem[]>([]);
   const [watchBotId, setWatchBotId] = useState<string | undefined>(undefined);
   const currentBot = useRef<string | undefined>(undefined);
@@ -357,11 +360,16 @@ export function WatchProjectThread({
         }
         setProjects(res.projects);
         setCachedProjects(reqHostId, res.projects);
-        setDecisions(
-          res.decisions.filter(
-            (d) => isActiveDecisionStatus(d.status) || d.status === "resolved",
-          ),
-        );
+        if (res.snapshotSeq >= decisionSnapshot.current || res.snapshotSeq == null) {
+          decisionSnapshot.current = res.snapshotSeq ?? -1;
+          const merged = new Map(res.decisions.map(d => [d.id, d]));
+          for (const [id, update] of liveDecisions.current) {
+            if (update.seq <= decisionSnapshot.current) liveDecisions.current.delete(id);
+            else if (!reqProjectKey || update.decision.projectKey === reqProjectKey) merged.set(id, update.decision);
+            else merged.delete(id);
+          }
+          setDecisions([...merged.values()].filter(d => isActiveDecisionStatus(d.status) || d.status === "resolved"));
+        }
         setTotalCount(res.totalCount);
         setWindowed(Boolean(res.windowed));
         setLookingBack(appendOlder);
@@ -416,6 +424,8 @@ export function WatchProjectThread({
     setItems([]);
     setLookingBack(false);
     returnToTail.current = false;
+    decisionSnapshot.current = -1;
+    liveDecisions.current.clear();
     setDecisions([]);
     setTotalCount(0);
     setHiddenSystemCardCount(0);
@@ -429,7 +439,17 @@ export function WatchProjectThread({
     setExpandedCards({});
     setExpandedDecisions({});
     setFlashMessageId(null);
+    const unsubscribe = subscribeWatchDecisions(host.id, ({ seq, decision }) => {
+      if (seq <= Math.max(decisionSnapshot.current, liveDecisions.current.get(decision.id)?.seq ?? -1)) return;
+      liveDecisions.current.set(decision.id, { seq, decision });
+      setDecisions(prev => {
+        const rest = prev.filter(d => d.id !== decision.id);
+        return (!selectedProjectKey || decision.projectKey === selectedProjectKey) &&
+          (isActiveDecisionStatus(decision.status) || decision.status === "resolved") ? [decision, ...rest] : rest;
+      });
+    });
     void loadPage(undefined, false);
+    return unsubscribe;
   }, [host.id, includeSystemCards, loadPage, selectedProjectKey]);
 
   const showBodyLoading = loading && items.length === 0 && decisions.length === 0;

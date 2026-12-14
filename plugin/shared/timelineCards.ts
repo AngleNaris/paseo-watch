@@ -25,6 +25,15 @@ export const WATCH_DISPATCH_STATUS_VERSION = 1;
 export const WATCH_HANDOFF_KIND = "watch-handoff";
 export const WATCH_HANDOFF_VERSION = 1;
 
+// The timeline owns placement only. Never replay stale action buttons from
+// an immutable copy of a decision saved in a previous conversation.
+export const WATCH_DECISION_KIND = "watch-decision";
+export const WATCH_DECISION_VERSION = 1;
+export const WatchDecisionTimelineDataSchema = z.object({
+  decisionId: z.string().min(1).max(256),
+  title: z.string().min(1).max(80),
+});
+
 export const WATCH_CONTEXT_RESTORED_KIND = "watch-context-restored";
 export const WATCH_CONTEXT_RESTORED_VERSION = 1;
 

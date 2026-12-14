@@ -138,7 +138,8 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const dispose = contribute(client);
   try {
     const timelineRenderers = registrations.filter((r) => r.slot === "timelineRenderer");
-    assert.equal(timelineRenderers.length, 11);
+    assert.equal(timelineRenderers.length, 12);
+    assert.equal(timelineRenderers.filter(r => r.id === "watch-decision/1").length, 1);
     const trailer = '\n\n<paseo-message kind="agent-message" source-agent-id="bot" message-id="m1" length="120"/>';
     for (const [header, kind] of [
       ["星台回传 · 目标对话有新进展", "watch-forward"],

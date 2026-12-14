@@ -371,6 +371,7 @@ async function bundleMajorUxApp() {
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import { WatchQueuePanel } from "./client/WatchQueuePanel";
     import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
+    import { publishWatchStreamEvent } from "./client/useWatchStore";
     import { BotHandoffDraft, getMountedDutyBotComposer, BOT_COMPOSER_DRAFT_EVENT } from "./client/BotHandoffDraft";
     import { attachQuoteToNativeComposer } from "./client/quoteComposer";
     import { WATCH_QUOTE_ATTACHMENT_SOURCE_ID } from "./shared/quote";
@@ -561,6 +562,11 @@ async function bundleMajorUxApp() {
       extraProjects: [],
       streamCb: null,
       PROJ_A, PROJ_B, PROJ_EMPTY,
+      remoteDecision(id, patch) {
+        const idx = decisions.findIndex(d => d.id === id);
+        const decision = decisions[idx] = { ...decisions[idx], ...patch };
+        publishWatchStreamEvent("local", { type: "decision_updated", seq: ++decisionSeq, decision });
+      },
       pushLiveDecision(dec) {
         const idx = decisions.findIndex(d => d.id === dec.id);
         if (idx >= 0) decisions[idx] = dec;
@@ -603,7 +609,8 @@ async function bundleMajorUxApp() {
           const allProjects = [...projects, ...harness.extraProjects];
           const openDecs = decisions.filter(d => (d.status === "open" || d.status === "resolving") && (!key || d.projectKey === key));
           if (!key) {
-            return { ok: true, snapshotSeq: decisionSeq, watchBotId: "bot-1", projects: allProjects, decisions: openDecs, items: [], totalCount: 0, hasMore: false };
+            return { ok: true, snapshotSeq: decisionSeq, watchBotId: "bot-1", projects: allProjects,
+              decisions: structuredClone(input.includeClosedDecisions ? decisions : openDecs), items: [], totalCount: 0, hasMore: false };
           }
           const bucket = projectItemsByKey[key] || { recent: [], older: [] };
           const partial = harness.partialNextProjectLoad;
@@ -636,6 +643,7 @@ async function bundleMajorUxApp() {
           if (!target) return { ok: false, error: "决策不存在" };
           if (target.status === "resolving") return { ok: false, error: "用户回复正在送达" };
           target.status = "resolved";
+          target.resolutionNote = [target.options.find(o => o.id === input.optionId)?.label, input.replyText].filter(Boolean).join(" · ");
           return { ok: true, decision: { ...target }, seq: ++decisionSeq };
         }
         if (name === "watch.dismiss-decision") {
@@ -739,6 +747,13 @@ async function bundleMajorUxApp() {
       theme: THEMES.dark,
     });
     subscribeProjectFilter(() => tabs.update({ activeProjectKey: getActiveProjectFilter("local") }));
+    if (window.__decisionMode) {
+      // The fixture mounts the two contributions without the host's index.client entry.
+      queryClient.getQueryCache().subscribe(({ query, type }) => {
+        if (type === "updated" && query.queryKey[1] === "project-meta" && query.state.data)
+          tabs.update({ openDecisions: query.state.data.decisions.length });
+      });
+    }
     subscribeActiveQuoteDraft(() => {
       const d = getActiveQuoteDraft();
       if (d) {
@@ -799,6 +814,18 @@ async function bundleMajorUxApp() {
       const colors = THEMES[themeName];
       const theme = { colors };
       const host = { id: "local", label: "Windows-Main" };
+      if (window.__decisionMode) {
+        const Card = renderers.get("watch-decision");
+        return React.createElement(QueryClientProvider, { client: queryClient },
+          React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
+            ...decisions.slice(0, 2).flatMap(d => [
+              React.createElement("div", { key: d.id + "-text", style: { fontSize: 14, lineHeight: "22px" } },
+                d.id === "dec-1" ? "验收已完成。发布节奏需要你确认。" : "另一个项目的测试暂时没有进展。"),
+              React.createElement(Card, { key: d.id, host, theme, layout: { compact: innerWidth < 640, platform: "web" },
+                timestamp: new Date(), agentId: "bot-1",
+                item: { type: "plugin", kind: "watch-decision", version: 1, data: { decisionId: d.id, title: d.title } } }),
+            ])));
+      }
       return React.createElement(
         "div",
         { style: { display: "flex", flexDirection: "column", gap: "12px" } },
@@ -1247,6 +1274,83 @@ const RACE_HTML_SHELL = `<!doctype html>
   <div id="probe-react"></div>
   <script src="/race-bundle.js"></script>
 </body>`;
+
+test("native decision rows and the attention list sync replies, dismissals and remote resolutions", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 120000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const { browser } = await sharedBrowser.acquire(t);
+  const page = await browser.newPage({ viewport: { width: 1320, height: 865 } });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.addInitScript(() => { window.__decisionMode = true; });
+  const shell = HTML_SHELL.replace(/<div style="height: 560px;[\s\S]*?<\/div>/, "")
+    .replace("</style>", "@media (max-width: 639px) { #file-explorer-gesture-host-bot { display: none; } }</style>");
+  page.setDefaultTimeout(7000);
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({ contentType: js ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8",
+      body: js ? bundle : shell });
+  });
+  const shots = process.env.WATCH_DECISION_SHOTS;
+  const shot = async name => {
+    if (!shots) return;
+    await mkdir(shots, { recursive: true });
+    await page.screenshot({ path: join(shots, name + ".png"), animations: "disabled" });
+  };
+  const chat = page.locator("#native-timeline-react"), queue = page.locator("#dock-react");
+  const active = scope => scope.getByTestId("pw-decision-card");
+  const results = chat.getByTestId("paseo-watch-decision-result-card");
+  await page.goto("http://watch.invalid/h/local/workspace/bot");
+  await active(chat).nth(1).waitFor();
+  await active(queue).nth(1).waitFor();
+  await shot("01-both-open");
+  await chat.getByTestId("pw-decision-option-opt-a").click();
+  await queue.getByTestId("pw-decision-option-opt-a").waitFor({ state: "detached" });
+  await results.first().waitFor();
+  assert.match(await results.first().innerText(), /已拍板/);
+  assert.equal(await active(chat).count(), 1);
+  await shot("02-chat-answered");
+  await active(queue).hover();
+  await queue.getByTestId("pw-decision-dismiss-btn").click();
+  await results.nth(1).waitFor();
+  assert.match(await results.nth(1).innerText(), /已忽略/);
+  await active(queue).first().waitFor({ state: "detached" });
+  await shot("03-queue-dismissed");
+
+  await page.reload();
+  await active(chat).nth(1).waitFor();
+  await active(queue).nth(1).waitFor();
+  const dockCard = active(queue).filter({ hasText: "发布窗口" });
+  await dockCard.getByTestId("pw-decision-expand-reply").click();
+  await dockCard.getByTestId("pw-decision-reply-input").fill("先做小范围验证");
+  await dockCard.getByTestId("pw-decision-send-btn").click();
+  await results.first().waitFor();
+  assert.match(await results.first().innerText(), /先做小范围验证/);
+  await page.evaluate(() => window.__harness.remoteDecision("dec-2", { status: "resolving" }));
+  await chat.getByTestId("pw-decision-resolving-badge").waitFor();
+  await queue.getByTestId("pw-decision-resolving-badge").waitFor();
+  assert.ok(await chat.getByTestId("pw-decision-option-opt-wait").isDisabled());
+  await page.evaluate(() => window.__harness.remoteDecision("dec-2", { status: "superseded" }));
+  await results.nth(1).waitFor();
+  assert.match(await results.nth(1).innerText(), /已替代/);
+  await active(queue).first().waitFor({ state: "detached" });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await active(chat).first().waitFor();
+  await page.evaluate(() => { window.__setTheme("light"); window.__harness.failNextAnswer = true; });
+  await chat.getByTestId("pw-decision-option-opt-a").click();
+  await chat.getByTestId("pw-decision-error").waitFor();
+  assert.equal(await active(chat).count(), 2);
+  assert.ok(await active(chat).first().evaluate(node => node.getBoundingClientRect().right <= innerWidth + 1));
+  await shot("04-mobile-retry");
+  await chat.getByTestId("pw-decision-option-opt-a").click();
+  await results.first().waitFor();
+  await page.getByText("待关注 3", { exact: true }).first().waitFor();
+  await shot("05-mobile-confirmed");
+  assert.deepEqual(errors, []);
+});
 
 test("typing and bot stream updates skip unchanged queue cards and composer layout reads", {
   skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 45000,

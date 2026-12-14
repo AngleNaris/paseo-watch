@@ -11,6 +11,8 @@ import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
+import { WatchDecisionCard } from "./WatchDecisionCard";
+import { useWatchDecisionActions, useWatchDecisions } from "./useWatchStore";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
   animateWebCollapseHeight,
@@ -40,6 +42,8 @@ import { verifyTimelineRepliesRpc } from "../shared/timeline-reply-origin";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
+  WATCH_DECISION_KIND,
+  WATCH_DECISION_VERSION,
   WATCH_DISPATCH_STATUS_KIND,
   WATCH_DISPATCH_STATUS_VERSION,
   WATCH_FORWARD_KIND,
@@ -55,6 +59,7 @@ import {
   WATCH_RECEIPT_KIND,
   WATCH_RECEIPT_VERSION,
   WatchContextRestoredTimelineDataSchema,
+  WatchDecisionTimelineDataSchema,
   WatchDispatchStatusTimelineDataSchema,
   WatchForwardTimelineDataSchema,
   WatchHandoffTimelineDataSchema,
@@ -844,6 +849,51 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
     </CollapsibleTimelineStrip>
   );
 });
+
+function WatchTimelineDecision({ item, host, layout, theme, timestamp }:
+  PluginTimelineItemProps<z.infer<typeof WatchDecisionTimelineDataSchema>>) {
+  const query = useWatchDecisions(host.id);
+  const { answerDecisionMutation, dismissDecisionMutation } = useWatchDecisionActions(host.id);
+  const decision = query.data?.decisionRecords?.find(d => d.id === item.data.decisionId);
+  const colors = theme.colors;
+  if (decision && (decision.status === "open" || decision.status === "resolving")) {
+    return (
+      <View testID="paseo-watch-decision-card">
+        <WatchDecisionCard key={decision.id} decision={decision} theme={theme} compact={layout.compact}
+          hostId={host.id}
+          onAnswer={async (current, payload) => {
+            const res = await answerDecisionMutation.mutateAsync({ decisionId: current.id, ...payload });
+            if (!res.ok) throw new Error(res.error ?? "提交决策回复失败，请重试");
+          }}
+          onDismiss={async current => {
+            const res = await dismissDecisionMutation.mutateAsync({ decisionId: current.id });
+            if (!res.ok) throw new Error(res.error ?? "关闭决策失败，请重试");
+          }} />
+      </View>
+    );
+  }
+  if (!decision && query.isError) {
+    return (
+      <Pressable accessibilityRole="button" onPress={() => void query.refetch()} style={{ padding: 12 }}>
+        <Text style={{ color: colors.statusDanger }}>{item.data.title} · 无法读取决策，点击重试</Text>
+      </Pressable>
+    );
+  }
+  const tag = decision?.status === "resolved" ? "已拍板" : decision?.status === "dismissed" ? "已忽略" :
+    decision?.status === "superseded" ? "已替代" : query.isLoading ? "同步中" : "已归档";
+  const title = decision?.title ?? item.data.title;
+  return (
+    <CollapsibleTimelineStrip testID="paseo-watch-decision-result-card" icon="ListChecks"
+      iconColor={decision?.status === "resolved" ? colors.statusSuccess : colors.foregroundMuted}
+      tag={tag} title={title} snippet={decision?.resolutionNote ?? ""}
+      clock={formatClock(timestamp)} accessibilityLabel={tag + " · " + title} theme={theme} compact={layout.compact}>
+      <Text style={[styles.bodyText, { color: colors.foregroundMuted }]}>{decision?.prompt ?? title}</Text>
+      {decision?.resolutionNote ? (
+        <Text style={[styles.bodyText, { color: colors.foreground }]}>{decision.resolutionNote}</Text>
+      ) : null}
+    </CollapsibleTimelineStrip>
+  );
+}
 
 const WatchHandoffCard = memo(function WatchHandoffCard({
   item,
@@ -1909,6 +1959,13 @@ export function contributeWatchTimelineCards(
     Component: WatchContextRestoredRenderer,
   });
 
+  const removeDecisionRenderer = client.addTimelineRenderer({
+    kind: WATCH_DECISION_KIND,
+    version: WATCH_DECISION_VERSION,
+    schema: WatchDecisionTimelineDataSchema,
+    Component: props => <WatchTimelineDecision {...props} />,
+  });
+
   const removeMemoryNoticeRenderer = client.addTimelineRenderer({
     kind: WATCH_MEMORY_NOTICE_KIND,
     version: WATCH_MEMORY_NOTICE_VERSION,
@@ -1930,6 +1987,7 @@ export function contributeWatchTimelineCards(
     removeProjectReplyRenderer();
     removeQuotedReplyRenderer();
     removeMemoryNoticeRenderer();
+    removeDecisionRenderer();
     removeContextRestoredRenderer();
     removeHandoffRenderer();
     removeStatusRenderer();

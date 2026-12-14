@@ -23,10 +23,10 @@ import {
   type WatchStreamEvent,
 } from "../shared/contracts";
 import {
+  getCachedProjects,
   setCachedProjects,
   setWatchBotAgentId,
   sortActiveDecisions,
-  upsertOpenDecisionList,
   type WatchProjectSummary,
 } from "./watchCollabBus";
 import { applyWatchStreamEvent, upsertEventInList, WatchCacheGate } from "./watchTypes";
@@ -63,11 +63,24 @@ const EMPTY_DECISIONS: WatchDecisionRecord[] = [];
 const EMPTY_PROJECTS: WatchProjectSummary[] = [];
 
 class WatchDecisionGate {
+  private observers = 0;
+  private disconnect?: () => void;
   private snapshotSeq = -1;
   private resumeSeq = -1;
   private paused = false;
   private updates = new Map<string, { seq: number; decision: WatchDecisionRecord }>();
   private refreshTimer?: ReturnType<typeof setTimeout>;
+
+  // A long conversation can mount dozens of rows for the same host.
+  observe(connect: () => () => void) {
+    if (this.observers++ === 0) this.disconnect = connect();
+    return () => {
+      if (--this.observers === 0) {
+        this.disconnect?.();
+        this.disconnect = undefined;
+      }
+    };
+  }
 
   pause() { this.paused = true; }
 
@@ -95,17 +108,18 @@ class WatchDecisionGate {
 
   merge(previous: WatchProjectMetaSnapshot | undefined, incoming: WatchProjectMetaSnapshot) {
     if (incoming.snapshotSeq < Math.max(this.snapshotSeq, this.resumeSeq)) {
-      return previous ?? { ...incoming, snapshotSeq: -1, decisions: EMPTY_DECISIONS };
+      return previous ?? { ...incoming, snapshotSeq: -1, decisions: EMPTY_DECISIONS, decisionRecords: EMPTY_DECISIONS };
     }
     this.snapshotSeq = incoming.snapshotSeq;
     this.paused = false;
-    let decisions = sortActiveDecisions(incoming.decisions);
+    const records = new Map((incoming.decisionRecords ?? incoming.decisions).map(d => [d.id, d]));
     for (const [id, update] of this.updates) {
       // Once covered, the snapshot watermark also protects IDs absent from its active list.
       if (update.seq <= this.snapshotSeq) this.updates.delete(id);
-      else decisions = upsertOpenDecisionList(decisions, update.decision);
+      else records.set(id, update.decision);
     }
-    return replaceEqualDeep(previous, { ...incoming, decisions });
+    const decisionRecords = [...records.values()];
+    return replaceEqualDeep(previous, { ...incoming, decisionRecords, decisions: sortActiveDecisions(decisionRecords) });
   }
 }
 
@@ -158,6 +172,7 @@ export interface WatchProjectMetaSnapshot {
   snapshotSeq: number;
   projects: WatchProjectSummary[];
   decisions: WatchDecisionRecord[];
+  decisionRecords?: WatchDecisionRecord[];
   watchBotId?: string;
 }
 export function captureWatchMutation(hostId: string) {
@@ -172,9 +187,20 @@ export function captureWatchMutation(hostId: string) {
 type StreamBusListener = (event: WatchStreamEvent) => void;
 const streamBusListeners = new Map<string, Set<StreamBusListener>>();
 
+function subscribeWatchStream(hostId: string, listener: StreamBusListener) {
+  const listeners = streamBusListeners.get(hostId) ?? new Set<StreamBusListener>();
+  streamBusListeners.set(hostId, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) streamBusListeners.delete(hostId);
+  };
+}
+
 export function publishWatchStreamEvent(hostId: string | null | undefined, event: WatchStreamEvent): void {
   if (!hostId) return;
   if (!watchCacheGate(hostId).accept(event) && !(event.type === "counts" && event.subscriptionStart)) return;
+  if (event.type === "decision_updated") notifyDecision(hostId, event);
   const set = streamBusListeners.get(hostId);
   if (!set || set.size === 0) return;
   for (const listener of set) {
@@ -184,6 +210,23 @@ export function publishWatchStreamEvent(hostId: string | null | undefined, event
       // Ignore individual listener errors.
     }
   }
+}
+
+// A successful card RPC can precede its stream frame. Share that decision
+// without advancing the cursor of unrelated events on the same host.
+type DecisionUpdate = Extract<WatchStreamEvent, { type: "decision_updated" }>;
+const decisionListeners = new Map<string, Set<(event: DecisionUpdate) => void>>();
+export function subscribeWatchDecisions(hostId: string, listener: (event: DecisionUpdate) => void) {
+  const listeners = decisionListeners.get(hostId) ?? new Set();
+  decisionListeners.set(hostId, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) decisionListeners.delete(hostId);
+  };
+}
+function notifyDecision(hostId: string, event: DecisionUpdate) {
+  decisionListeners.get(hostId)?.forEach(listener => listener(event));
 }
 
 /**
@@ -197,11 +240,6 @@ export function useWatchStreamBusSync(hostId: string): void {
   const liteKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
 
   useEffect(() => {
-    let set = streamBusListeners.get(hostId);
-    if (!set) {
-      set = new Set();
-      streamBusListeners.set(hostId, set);
-    }
     let staleTimer: ReturnType<typeof setTimeout> | null = null;
     const listener: StreamBusListener = (streamEvent) => {
       syncDecisionEvent(queryClient, hostId, streamEvent);
@@ -225,17 +263,13 @@ export function useWatchStreamBusSync(hostId: string): void {
         applyWatchStreamEvent(prev, streamEvent),
       );
     };
-    set.add(listener);
+    const unsubscribe = subscribeWatchStream(hostId, listener);
     return () => {
       if (staleTimer) {
         clearTimeout(staleTimer);
         staleTimer = null;
       }
-      const current = streamBusListeners.get(hostId);
-      if (current) {
-        current.delete(listener);
-        if (current.size === 0) streamBusListeners.delete(hostId);
-      }
+      unsubscribe();
     };
   }, [fullKey, hostId, liteKey, queryClient]);
 }
@@ -274,6 +308,7 @@ export function useWatchStreamSync(hostId: string) {
   const handleStreamEvent = useCallback(
     (streamEvent: WatchStreamEvent) => {
       syncDecisionEvent(queryClient, hostId, streamEvent);
+      if (streamEvent.type === "decision_updated") notifyDecision(hostId, streamEvent);
       if (streamEvent.type === "counts" && streamEvent.seq > Math.max(queryClient.getQueryData<WatchState>(fullKey)?.latestSeq ?? 0,
           queryClient.getQueryData<WatchState>(liteKey)?.latestSeq ?? 0)) {
         void queryClient.invalidateQueries({ queryKey: fullKey });
@@ -358,39 +393,17 @@ export function useWatchStreamSync(hostId: string) {
   return useMemo(() => ({ ...subscription, reconnect }), [subscription, reconnect]);
 }
 
-export function useWatchStore(hostId: string) {
+// Both the attention list and native timeline read this host's single query.
+// The list uses the active subset, while historical rows need the terminal state.
+export function useWatchDecisions(hostId: string) {
   const queryClient = useQueryClient();
-  const queryKey = useMemo(() => watchStateQueryKey(hostId, true), [hostId]);
-  const liteQueryKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
   const projectMetaKey = useMemo(() => watchProjectMetaQueryKey(hostId), [hostId]);
-
-  const getWatchState = useRpc(getWatchStateRpc);
   const getProjectThread = useRpc(getProjectThreadRpc);
-  const replyAgent = useRpc(replyAgentRpc);
-  const resolvePermission = useRpc(resolvePermissionRpc);
-  const dismissEvent = useRpc(dismissEventRpc);
-  const clearHandled = useRpc(clearHandledRpc);
-  const updateBotConfig = useRpc(updateBotConfigRpc);
-  const ensureNativeBot = useRpc(ensureNativeBotRpc);
-  const saveBotPersona = useRpc(saveBotPersonaRpc);
-  const upsertMemory = useRpc(upsertMemoryRpc);
-  const deleteMemory = useRpc(deleteMemoryRpc);
-  const answerDecision = useRpc(answerDecisionRpc);
-  const dismissDecision = useRpc(dismissDecisionRpc);
-  const sendBotReply = useRpc(sendBotReplyRpc);
-
-  const stateQuery = useQuery({
-    queryKey,
-    // WatchQueuePanel never reads state.providers (the Bot modal & Settings screen fetch providers on demand).
-    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: false }), signal),
-    staleTime: 10_000,
-    structuralSharing: watchSnapshotSharing(hostId),
-  });
 
   const projectMetaQuery = useQuery({
     queryKey: projectMetaKey,
     queryFn: async (): Promise<WatchProjectMetaSnapshot> => {
-      const res = await getProjectThread({ limit: 1, offset: 0, includeSystemCards: false });
+      const res = await getProjectThread({ limit: 1, offset: 0, includeSystemCards: false, includeClosedDecisions: true });
       if (!res.ok) {
         throw new Error(res.error ?? "读取项目与决策列表失败");
       }
@@ -412,10 +425,83 @@ export function useWatchStore(hostId: string) {
   });
 
   useEffect(() => {
-    if (projectMetaQuery.data?.projects) {
+    if (projectMetaQuery.data?.projects && getCachedProjects(hostId) !== projectMetaQuery.data.projects) {
       setCachedProjects(hostId, projectMetaQuery.data.projects);
     }
   }, [hostId, projectMetaQuery.data?.projects]);
+
+  useEffect(() => decisionGate(queryClient, hostId)?.observe(() => {
+    const unsubscribe = subscribeWatchDecisions(hostId, event => syncDecisionEvent(queryClient, hostId, event));
+    const stop = subscribeWatchStream(hostId, event => {
+      if (event.type === "counts" && event.subscriptionStart) syncDecisionEvent(queryClient, hostId, event);
+      if (event.type === "snapshot_stale") decisionGate(queryClient, hostId)?.refreshSoon(() =>
+        void queryClient.invalidateQueries({ queryKey: projectMetaKey }, { cancelRefetch: false }));
+    });
+    return () => { unsubscribe(); stop(); };
+  }), [hostId, queryClient, projectMetaKey]);
+
+  return projectMetaQuery;
+}
+
+export function useWatchDecisionActions(hostId: string) {
+  const queryClient = useQueryClient();
+  const answerDecision = useRpc(answerDecisionRpc);
+  const dismissDecision = useRpc(dismissDecisionRpc);
+  const onDecisionSuccess = (
+    result: Awaited<ReturnType<typeof answerDecision>>, _variables: unknown,
+    source: ReturnType<typeof captureWatchMutation> | undefined,
+  ) => {
+    if (!source || !result.ok) return;
+    if (result.decision && result.seq !== undefined) {
+      const event = { type: "decision_updated" as const, decision: result.decision, seq: result.seq };
+      syncDecisionEvent(queryClient, source.hostId, event);
+      notifyDecision(source.hostId, event);
+    }
+    void queryClient.invalidateQueries({ queryKey: source.projectMetaKey });
+    void queryClient.invalidateQueries({ queryKey: source.queryKey });
+    void queryClient.invalidateQueries({ queryKey: source.liteQueryKey });
+  };
+
+  const answerDecisionMutation = useMutation({
+    mutationFn: answerDecision,
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: onDecisionSuccess,
+  });
+  const dismissDecisionMutation = useMutation({
+    mutationFn: dismissDecision,
+    onMutate: () => captureWatchMutation(hostId),
+    onSuccess: onDecisionSuccess,
+  });
+
+  return { answerDecisionMutation, dismissDecisionMutation };
+}
+
+export function useWatchStore(hostId: string) {
+  const queryClient = useQueryClient();
+  const queryKey = useMemo(() => watchStateQueryKey(hostId, true), [hostId]);
+  const liteQueryKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
+
+  const getWatchState = useRpc(getWatchStateRpc);
+  const replyAgent = useRpc(replyAgentRpc);
+  const resolvePermission = useRpc(resolvePermissionRpc);
+  const dismissEvent = useRpc(dismissEventRpc);
+  const clearHandled = useRpc(clearHandledRpc);
+  const updateBotConfig = useRpc(updateBotConfigRpc);
+  const ensureNativeBot = useRpc(ensureNativeBotRpc);
+  const saveBotPersona = useRpc(saveBotPersonaRpc);
+  const upsertMemory = useRpc(upsertMemoryRpc);
+  const deleteMemory = useRpc(deleteMemoryRpc);
+  const sendBotReply = useRpc(sendBotReplyRpc);
+
+  const stateQuery = useQuery({
+    queryKey,
+    // WatchQueuePanel never reads state.providers (the Bot modal & Settings screen fetch providers on demand).
+    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: false }), signal),
+    staleTime: 10_000,
+    structuralSharing: watchSnapshotSharing(hostId),
+  });
+
+  const projectMetaQuery = useWatchDecisions(hostId);
 
   useEffect(() => {
     const botId = stateQuery.data?.botStatus.botAgentId ?? projectMetaQuery.data?.watchBotId;
@@ -579,30 +665,7 @@ export function useWatchStore(hostId: string) {
     },
   });
 
-  const onDecisionSuccess = (
-    result: Awaited<ReturnType<typeof answerDecision>>, _variables: unknown,
-    source: ReturnType<typeof captureWatchMutation> | undefined,
-  ) => {
-    if (!source || !result.ok) return;
-    if (result.decision && result.seq !== undefined) {
-      syncDecisionEvent(queryClient, source.hostId, { type: "decision_updated", decision: result.decision, seq: result.seq });
-    }
-    void queryClient.invalidateQueries({ queryKey: source.projectMetaKey });
-    void queryClient.invalidateQueries({ queryKey: source.queryKey });
-    void queryClient.invalidateQueries({ queryKey: source.liteQueryKey });
-  };
-
-  const answerDecisionMutation = useMutation({
-    mutationFn: answerDecision,
-    onMutate: () => captureWatchMutation(hostId),
-    onSuccess: onDecisionSuccess,
-  });
-  const dismissDecisionMutation = useMutation({
-    mutationFn: dismissDecision,
-    onMutate: () => captureWatchMutation(hostId),
-    onSuccess: onDecisionSuccess,
-  });
-
+  const { answerDecisionMutation, dismissDecisionMutation } = useWatchDecisionActions(hostId);
   const sendBotReplyMutation = useMutation({
     mutationFn: sendBotReply,
     onMutate: () => captureWatchMutation(hostId),

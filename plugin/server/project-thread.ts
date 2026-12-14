@@ -6,7 +6,7 @@ import { type BotMessageIndexEntry, type WatchProjectSummarySchema, type WatchPr
 import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID } from "../shared/quote";
 import {
   isAgentMessageTool, parseWatchForwardMessage, parseWatchReceiptMessage, parseWatchHandoffMessage, parseWatchQuotedReplyMessage,
-  WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_HANDOFF_KIND, WATCH_QUOTED_REPLY_KIND, WATCH_QUOTED_REPLY_VERSION, WATCH_DISPATCH_STATUS_KIND,
+  WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_HANDOFF_KIND, WATCH_QUOTED_REPLY_KIND, WATCH_QUOTED_REPLY_VERSION, WATCH_DISPATCH_STATUS_KIND, WATCH_DECISION_KIND,
 } from "../shared/timelineCards";
 import { guardedRead } from "./network";
 import type { PaseoAgentHandle, PaseoApi } from "./paseo-types";
@@ -20,7 +20,6 @@ const record = (value: unknown): Record<string, unknown> =>
 const optionalString = (value: unknown, max = 256) =>
   typeof value === "string" && value.trim() && value.length <= max ? value : undefined;
 const timestamp = (at: string) => Date.parse(at) || 0;
-const WATCH_DECISION_KIND = "watch-decision";
 const systemCards = new Set([WATCH_DISPATCH_STATUS_KIND, WATCH_RECEIPT_KIND]);
 const actionTools = new Map([
   ["dispatch", "watch_dispatch_new_agent"], ["reply", "watch_reply_agent"], ["permission", "watch_resolve_permission"],
@@ -281,6 +280,8 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
             (!recent.dispatchId || data.dispatchId === recent.dispatchId) &&
             (!recent.keys.size || [...keys].every(key => recent.keys.has(key))) ? recent.group : undefined;
           noteTurn(group ?? link ?? (decision?.sourceTurnId ? "turn:" + decision.sourceTurnId : undefined) ?? correlated, keys);
+          // The project view already renders decisions from the live collection.
+          if (item.kind === WATCH_DECISION_KIND) continue;
         }
         preview = optionalString(data.summary, 48_000) ?? optionalString(data.body, 48_000) ?? optionalString(data.message, 48_000) ??
           (item.kind === WATCH_HANDOFF_KIND ? optionalString(data.userText, 48_000) : undefined) ?? "";
@@ -403,7 +404,7 @@ async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Proj
   }));
 }
 
-export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean }) {
+export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean; includeClosedDecisions?: boolean }) {
   const botId = store.state.botAgentId;
   const listOnly = !input.projectKey && !input.beforeMessageId && !input.offset && input.limit <= 1;
   const key = (id: string) => JSON.stringify([botId, input.projectKey, !!input.includeSystemCards, id]);
@@ -472,5 +473,5 @@ export async function getProjectThread(store: Store, paseo: PaseoApi, input: { p
     nextBeforeMessageId: hasMore ? next : undefined,
     decisions: decisions.filter(item =>
       (!input.projectKey || item.projectKey === input.projectKey) &&
-      (item.status === "open" || item.status === "resolving" || (Boolean(input.projectKey) && item.status === "resolved"))) };
+      (input.includeClosedDecisions || item.status === "open" || item.status === "resolving" || (Boolean(input.projectKey) && item.status === "resolved"))) };
 }

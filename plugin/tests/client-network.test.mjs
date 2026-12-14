@@ -107,6 +107,7 @@ test("a terminal decision survives a late open, duplicate frames and an older RP
   f.frame("sidebar", 40, "old"); f.visible();
   f.frame("sidebar", 42, "old"); f.visible();
   await stale(40, [{ id: "old", status: "open" }]); f.visible();
+  assert.equal(f.client.getQueryData(f.options().queryKey).decisionRecords[0].status, "superseded");
   await f.pendingRead()(42); f.visible();
   await f.pendingRead()(40, [{ id: "old", status: "open" }]); f.visible();
   f.fresh();
@@ -206,6 +207,26 @@ function globalFixture(t, rpc, ready = () => Promise.resolve()){
   const dispose=contribute(client);t.after(dispose);
   return {surface,directory,subscriptions,dispose,client};
 }
+
+test("a late project catalog cannot restore the decision badge after another surface answers", async t => {
+  const old = deferred(), summary = deferred();
+  let reads = 0;
+  const f = globalFixture(t, contract => {
+    if (contract.name !== "watch.get-project-thread") return summary.promise;
+    return ++reads === 1 ? old.promise : Promise.resolve({ ok: true, projects: [], decisions: [], snapshotSeq: 12 });
+  });
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  await tick();
+  f.surface.options.onRefreshProjects();
+  const emit = f.subscriptions[0].onEvent;
+  emit({ type: "decision_updated", seq: 11, decision: { id: "card", status: "resolving" } });
+  emit({ type: "decision_updated", seq: 12, decision: { id: "card", status: "resolved" } });
+  old.resolve({ ok: true, projects: [], decisions: [{ id: "card", status: "open" }], snapshotSeq: 10 });
+  await tick();
+  assert.equal(reads, 2);
+  assert.equal(f.surface.updates.some(x => x.openDecisions === 1), false);
+  assert.equal(f.surface.updates.findLast(x => x.openDecisions !== undefined).openDecisions, 0);
+});
 
 test("auto trim follows the visible Bot only, coalesces notifications and preserves drafts and navigation", async t => {
   const requests = [], screens = [], replies = [deferred(), deferred()];
