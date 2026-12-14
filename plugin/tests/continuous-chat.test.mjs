@@ -56,6 +56,40 @@ test("conversation: multiple rotations keep exact source rows, frozen cursor and
   assert.equal(f.archived.length, 0);
 });
 
+test("conversation: manual handoff stays a user-sourced card through history, without promoting tool echoes", async t => {
+  const { formatWatchHandoffMessage } = await import("../shared/timelineCards.ts");
+  const { projectTimeline } = await import("../server/project-thread.ts");
+  const f = conversationFixture(t);
+  f.populate(24, "回看");
+  const event = { category: "completed", agentId: "worker", agentTitle: "Worker", provider: "codex",
+    workspaceId: "project", workspaceName: "Project", summary: "进度", detail: "进度\n\n最终总结：已完成" };
+  const id = f.store.add(event, 20);
+  const text = formatWatchHandoffMessage({ ...event, id }) + "请概括。";
+  const rows = [
+    f.append({ type: "user_message", text, clientMessageId: "handoff" }),
+    f.append({ type: "reasoning", text: "Thinking" }),
+    f.append({ type: "tool_call", name: "watch_list_attention", detail: { output: text },
+      agentMessage: { event: "message", sender: { id: "review-bot" }, text } }),
+    f.append({ type: "tool_call", name: "watch_dispatch_status", detail: { output: text } }),
+    f.append({ type: "assistant_message", text: "核对完毕。", messageId: "answer" }),
+  ];
+  for (const row of rows) row.turnId = "handoff-turn";
+  const projected = projectTimeline(f.store, "review-bot", rows).timeline;
+  assert.deepEqual(projected.map(row => row.role), ["card", "assistant"]);
+  assert.equal(projected[0].card.data.body, event.detail);
+  assert.match(projected[0].snippetPreview, /最终总结/);
+  assert.deepEqual(projected[1].projectKeys, [f.store.projectKey(null, "project")]);
+  const visible = (await f.read()).entries.slice(-2);
+  assert.deepEqual(visible.map(entry => entry.role), ["card", "assistant"]);
+  assert.equal(visible[0].card.kind, "watch-handoff");
+  assert.equal(visible[0].card.data.body, event.detail);
+  assert.equal(visible[0].card.data.userText, "请概括。");
+  assert.equal(visible[1].text, "核对完毕。");
+  assert.equal((await f.rotate()).status, "rotated");
+  assert.deepEqual((await f.reload()).entries.slice(-2), visible);
+  assert.equal(f.sent.length, 0);
+});
+
 test("conversation: manual reset severs linkage and rejects old drafts and cursors", async t => {
   const f = conversationFixture(t);
   f.populate(40, "旧会话");

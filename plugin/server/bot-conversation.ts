@@ -4,7 +4,7 @@ import { CHAT_PAGE, type ConversationMessage, type readConversationRpc } from ".
 import { WATCH_PLUGIN_ID } from "../shared/contracts";
 import { decodeWatchQuote } from "../shared/quote";
 import {
-  parseWatchForwardMessage, parseWatchHandoffMessage, parseWatchPatrolMessage, parseWatchReceiptMessage,
+  isAgentMessageTool, parseWatchForwardMessage, parseWatchHandoffMessage, parseWatchPatrolMessage, parseWatchReceiptMessage,
   WATCH_DISPATCH_STATUS_KIND, WATCH_FORWARD_KIND, WATCH_HANDOFF_KIND, WATCH_MEMORY_NOTICE_KIND,
   WATCH_PATROL_KIND, WATCH_RECEIPT_KIND,
 } from "../shared/timelineCards";
@@ -53,7 +53,7 @@ function display(store: Store, botId: string, epoch: string, row: Row): Conversa
   let card: ConversationMessage["card"];
   if (item.type === "plugin" && item.pluginId === WATCH_PLUGIN_ID && item.version === 1 && cards.has(item.kind))
     card = { kind: item.kind, data: item.data };
-  if (item.type === "tool_call" && item.agentMessage?.event === "message" &&
+  if (item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message" &&
       item.agentMessage.sender?.id === botId && !store.hostId(item.agentMessage.sender.serverId))
     card = notice(item.agentMessage.text);
   if (card) return { ...base, role: "card", text: "", card };
@@ -83,6 +83,10 @@ function display(store: Store, botId: string, epoch: string, row: Row): Conversa
         const label = "fileName" in a ? a.fileName : "title" in a ? a.title : undefined;
         return typeof label === "string" ? label.split(/[\\/]/).at(-1)!.slice(0, 160) : "附件";
       }) : undefined;
+  if (item.type === "user_message" && !quote && !attachments?.length && text === item.text && text.includes("[处理事件：")) {
+    const handoff = parseWatchHandoffMessage(text);
+    if (handoff?.body && handoff.eventId) return { ...base, role: "card", text: "", card: { kind: WATCH_HANDOFF_KIND, data: handoff } };
+  }
   if (!text.trim() && !attachments?.length) return;
   return { ...base, role: item.type === "user_message" ? "user" : "assistant",
     text, quote: quote && sensitiveHistory(quote) ? "[敏感内容已省略]" : quote, attachments };

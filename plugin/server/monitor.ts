@@ -11,6 +11,7 @@ import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
 import { guardedRead, ReadStillPendingError } from "./network";
 import { permissionAttention } from "./questions";
 import { extractQuestions, formatQuestions, isQuestionRequest, type QuestionRequest } from "../shared/questions";
+import { limitEventBody } from "../shared/timelineCards";
 
 import { BOT_ROLE, BOT_TAG, listActiveAgents, runningConversationIds } from "./activity";
 export { BOT_ROLE, BOT_TAG };
@@ -108,7 +109,7 @@ export function replyAttention(rows: Parameters<typeof extractTimelineReply>[0])
   const last = classificationText.trimEnd().split("\n").at(-1) ?? "";
   const question = askedUser || /[?？][\s*_"”’）)]*$|请(?:你|您)?(?:选择|确认|决定)|等(?:你|您)确认|(?:please (?:choose|confirm|decide)|let me know (?:if|which))/i.test(last);
   return { category: question ? "question" as const : "completed" as const,
-    summary: text.slice(0, 600) || (question ? "等待你的答复" : "回合已完成"), detail: text.slice(0, 48000) || undefined };
+    summary: text.slice(0, 600) || (question ? "等待你的答复" : "回合已完成"), detail: limitEventBody(text, 48_000) || undefined };
 }
 
 export class Monitor {

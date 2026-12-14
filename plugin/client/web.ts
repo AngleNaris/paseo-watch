@@ -4878,7 +4878,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       };
     }
     if (kind === "watch-handoff") {
-      const body = typeof data.userText === "string" ? data.userText : item.snippetPreview;
+      const body = [data.beforeText, data.body, data.userText].filter(part => typeof part === "string" && part).join("\n\n") || item.snippetPreview;
       return {
         tag: "转交",
         title: typeof data.agentTitle === "string" ? data.agentTitle : "转交事件",
@@ -5691,7 +5691,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
               ? cardData.agentId
               : (item.watchBotId ?? threadState.watchBotId),
           eventId: typeof cardData.eventId === "string" ? cardData.eventId : undefined,
-          requireConsent: cardKind === "watch-forward",
+          requireConsent: cardKind === "watch-forward" || cardKind === "watch-handoff",
         };
         const isOpen = threadState.expandedCards.has(item.messageId);
         row.setAttribute("data-expanded", isOpen ? "1" : "0");

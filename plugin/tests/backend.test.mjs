@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 const { Store } = await import("../server/store.ts");
-const { Monitor, BOT_ROLE, BOT_TAG, readableAgentTitle } = await import("../server/monitor.ts");
+const { Monitor, BOT_ROLE, BOT_TAG, readableAgentTitle, replyAttention } = await import("../server/monitor.ts");
 const { Actions } = await import("../server/actions.ts");
 const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
 const { DutyBot } = await import("../server/bot.ts");
@@ -1598,7 +1598,7 @@ test("delivery waits for acknowledgement, throttles, retries with the same messa
 
 const receiptText = message => formatWatchReceiptMessage({ tool: "watch_reply_agent", status: "accepted", message });
 
-test("busy Bot queues callbacks, patrol and automatic events, but appends receipts without another prompt", async t => {
+test("busy Bot queues callbacks, patrol and automatic events, deferring passive receipts until idle", async t => {
   const f = setup(t, { autoForwardToBot: true }), api = f.api(), gate = deferred();
   const active = { turnId: "executing-tool" };
   Object.assign(f.ctx(api).agent, { status: "running", activeTurn: active });
@@ -1628,10 +1628,17 @@ test("busy Bot queues callbacks, patrol and automatic events, but appends receip
   f.store.enqueueReceipt("r2", "bot", receiptText("receipt two"));
   pending.push(f.bot.flushReceipts(api));
   await tick();
-  assert.equal(notices.filter(n => n.kind === "watch-receipt").length, 2);
+  assert.equal(notices.filter(n => n.kind === "watch-receipt").length, 0);
   gate.resolve();
   await Promise.all(pending);
   assert.equal(f.ctx(api).agent.activeTurn, active);
+  assert.equal(notices.length, 3);
+  assert.deepEqual(f.store.state.receiptOutbox.map(r => r.attempts), [0, 0]);
+  f.store.running = false;
+  await f.bot.flushReceipts(api);
+  assert.equal(notices.length, 3, "the native snapshot alone blocks mid-turn appends");
+  Object.assign(f.ctx(api).agent, { status: "idle", activeTurn: null });
+  await f.bot.flushReceipts(api);
   assert.equal(notices.length, 5);
   assert.equal(new Set(notices.map(n => n.id)).size, 5);
   assert.ok(notices.some(n => parseWatchForwardMessage(n.text)?.agentId === "worker"));
@@ -1640,6 +1647,61 @@ test("busy Bot queues callbacks, patrol and automatic events, but appends receip
   assert.ok(notices.some(n => n.text.includes(eventId)));
   assert.deepEqual(notices.find(n => n.id === "watch-receipt:r2"), { text: "receipt two", id: "watch-receipt:r2", kind: "watch-receipt" });
   assert.equal(f.store.state.receiptOutbox.length, 0);
+});
+
+test("passive cards cannot split Thinking, watch tools and the final assistant response", async t => {
+  const f = setup(t), api = f.api(), base = api.agents.ref, rows = [];
+  const agent = f.ctx(api).agent;
+  api.agents.ref = id => ({ ...base(id), send: () => assert.fail("cards cannot start a turn"),
+    timeline: { append: async card => rows.push(card), refetch: async () => ({
+      agentId: id, epoch: "e", hasOlder: false, entries: rows.map((item, seqStart) => ({ item, seqStart, turnId: "live" })),
+    }) } });
+  f.bot.register(f.server, () => {});
+  const tools = await f.tools(api);
+  const end = turnId => f.emit("agent.turn.after", { agent, turnId, outcome: { kind: "completed" } }, api);
+  await f.emit("agent.turn.before", { agent, turnId: "live" }, api);
+  rows.push({ type: "reasoning", text: "Thinking" });
+  f.store.trackBotTarget({ agentId: "a", agentTitle: "A", actionKind: "dispatch" });
+  f.store.updateTarget(null, "a", { phase: "running" }, api);
+  rows.push({ type: "tool_call", name: "watch_list_attention" });
+  f.store.enqueueReceipt("accepted", "bot", receiptText("已受理"));
+  await f.bot.flushReceipts(api);
+  await execute(tools.get("watch_memory_save"), { key: "test", content: "测试" }, f.ctx(api));
+  await end("previous");
+  rows.push({ type: "tool_call", name: "watch_dispatch_status" });
+  await tick();
+  assert.deepEqual(rows.map(item => item.type), ["reasoning", "tool_call", "tool_call"]);
+  assert.equal(f.store.getBotTarget(null, "a").phase, "running");
+  rows.push({ type: "assistant_message", text: "已派发，等回传。" });
+  await end("live");
+  await tick();
+  await f.bot.flushReceipts(api);
+  assert.deepEqual(rows.slice(4).map(item => item.kind), ["watch-receipt", "watch-dispatch-status", "watch-memory-notice"]);
+  assert.equal(f.store.state.receiptOutbox.length, 0);
+});
+
+test("a fresh Bot turn wins a pending card snapshot and the next idle scan drains only once", async t => {
+  const f = setup(t), api = f.api(), base = api.agents.ref, read = deferred(), cards = [];
+  const agent = f.ctx(api).agent;
+  f.bot.register(f.server, () => {});
+  let reads = 0;
+  api.agents.ref = id => ({ ...base(id), refresh: async () => ++reads === 1 ? read.promise : { agent },
+    timeline: { ...base(id).timeline, append: async item => cards.push(item.id) } });
+  const target = f.store.trackBotTarget({ agentId: "worker", agentTitle: "Worker" });
+  f.store.updateTarget(null, "worker", { phase: "running" }, api);
+  f.store.enqueueReceipt("r", "bot", receiptText("已受理"));
+  const pending = f.bot.flushReceipts(api);
+  await tick();
+  assert.equal(reads, 1);
+  await f.emit("agent.turn.before", { agent, turnId: "race" }, api);
+  read.resolve({ agent });
+  await pending;
+  assert.deepEqual(cards, []);
+  assert.equal(f.store.state.receiptOutbox[0].attempts, 0);
+  await f.emit("agent.turn.after", { agent, turnId: "race", outcome: { kind: "canceled", reason: "cancel" } }, api);
+  await Promise.all([f.bot.flushReceipts(api), f.bot.flushReceipts(api)]);
+  await tick();
+  assert.deepEqual(cards.sort(), [target.dispatchId + ":running", "watch-receipt:r"].sort());
 });
 
 test("absent duty bot starts once per backoff and leaves undelivered events pending", async t => {
@@ -2070,7 +2132,8 @@ test("failed send restores prior tracker, records failed dispatch, and leaves th
 
 test("queued turns, permissions, stalls and timeline milestones are observable and deduplicated without waking", async t => {
   const f = setup(t), rows = [], api = f.api();
-  api.agents.ref = () => ({ timeline: { append: async row => rows.push(row) }, send() { assert.fail("milestones must not send"); } });
+  const base = api.agents.ref;
+  api.agents.ref = id => ({ ...base(id), timeline: { append: async row => rows.push(row) }, send() { assert.fail("milestones must not send"); } });
   f.store.trackBotTarget({ agentId: "a", agentTitle: "A", phase: "queued", actionKind: "reply", queuedBehindTurn: true, activeTurnId: "old" });
   f.store.updateTarget(null, "a", {}, api);
   f.store.observeTarget(api, null, agent("a", { activeTurn: { turnId: "old" } }));
@@ -2228,6 +2291,33 @@ test("slow perform exposes accepting and appends a non-waking receipt with stabl
   assert.equal(receipt.dispatchId, dispatchId); assert.equal(receipt.status, "accepted");
   assert.equal(receipt.agentId, "a"); assert.equal(receipt.phase, "accepted");
   assert.equal(receipt.hostLabel, "LocalBox");
+});
+
+test("long local and remote output keeps the final answer through capture, callback and automatic notice budgets", async t => {
+  const f = setup(t, { autoForwardToBot: true }), api = f.api(), notices = [];
+  captureForwards(api, async text => notices.push(parseWatchForwardMessage(text)));
+  const result = replyAttention([
+    { item: { type: "assistant_message", text: "开始检查\n" + "进度".repeat(30_000) } },
+    { item: { type: "reasoning", text: "hidden reasoning" } },
+    { item: { type: "tool_call", name: "watch_list_attention", detail: { output: "hidden tool output" } } },
+    { item: { type: "assistant_message", text: "最终总结：验证成功" } },
+  ]);
+  assert.ok(result.detail.length <= 48_000);
+  assert.match(result.detail, /最终总结：验证成功$/);
+  for (const automatic of [false, true]) {
+    const agentId = automatic ? "remote-project" : "project";
+    const payload = { ...result, agentId, agentTitle: "Project", hostLabel: "Host", serverId: automatic ? "remote" : null,
+      workspaceId: "ws", workspaceName: "Project", provider: "codex" };
+    const eventId = f.store.add(payload, 20);
+    if (!automatic) f.store.trackBotTarget({ agentId, agentTitle: "Project" });
+    await f.bot.forwardReplyToBot(api, { ...payload, eventId, forwardKey: "turn:" + agentId, automatic });
+    const notice = notices.at(-1);
+    assert.equal(notice.eventId, eventId);
+    assert.equal(notice.agentId, agentId);
+    assert.ok(notice.body.length <= 6_000);
+    assert.match(notice.body, /^开始检查[\s\S]*中间内容已省略[\s\S]*最终总结：验证成功$/);
+    assert.doesNotMatch(notice.body, /hidden/);
+  }
 });
 
 test("forward formatter includes dispatch identity and completion remains inspectable after delivery", async t => {

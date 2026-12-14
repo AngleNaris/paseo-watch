@@ -62,6 +62,7 @@ import {
   WatchPatrolTimelineDataSchema,
   WatchQuotedReplyTimelineDataSchema,
   WatchReceiptTimelineDataSchema,
+  isAgentMessageTool,
   parseWatchForwardMessage,
   parseWatchHandoffMessage,
   parseWatchPatrolMessage,
@@ -852,31 +853,34 @@ const WatchHandoffCard = memo(function WatchHandoffCard({
 }: PluginTimelineItemProps<WatchHandoffTimelineData>) {
   const data = item.data;
   const clock = formatClock(timestamp);
-  const cleanUserText = sanitizeTimelineText(data.userText);
+  const body = data.body ?? sanitizeTimelineText(data.userText);
 
   return (
-    <CollapsibleTimelineStrip
-      testID="paseo-watch-handoff-card"
-      icon="Bot"
-      iconColor={theme.colors.accent}
-      tag="转交"
-      title={data.agentTitle}
-      snippet={compactOneLine(cleanUserText)}
-      clock={clock}
-      accessibilityLabel={`转交事件：${data.agentTitle}`}
-      theme={theme}
-      compact={layout.compact}
-    >
-      <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-        {data.agentTitle}
-      </Text>
-      <OriginMetaRow
-        hostLabel={data.hostLabel}
-        agentId={data.agentId}
+    <View>
+      {data.beforeText ? <Markdown>{data.beforeText}</Markdown> : null}
+      <CollapsibleTimelineStrip
+        testID="paseo-watch-handoff-card"
+        icon="Bot"
+        iconColor={theme.colors.accent}
+        tag="转交"
+        title={data.agentTitle}
+        snippet={compactOneLine(body)}
+        clock={clock}
+        accessibilityLabel={`转交事件：${data.agentTitle}`}
         theme={theme}
-      />
-      {cleanUserText ? <Markdown>{cleanUserText}</Markdown> : null}
-    </CollapsibleTimelineStrip>
+        compact={layout.compact}
+      >
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+          {data.agentTitle}
+        </Text>
+        <OriginMetaRow hostLabel={data.hostLabel} agentId={data.agentId} theme={theme} />
+        {body ? (
+          <WatchRichContent content={body} theme={theme} serverId={data.serverId}
+            agentId={data.agentId} eventId={data.eventId} requireConsent />
+        ) : null}
+      </CollapsibleTimelineStrip>
+      {data.body && data.userText ? <Markdown>{data.userText}</Markdown> : null}
+    </View>
   );
 });
 
@@ -1571,7 +1575,8 @@ export function contributeWatchTimelineCards(
   const removeMediaTransformer = client.addTimelineTransformer({
     id: "paseo-watch-media",
     query: { itemType: "assistant_message" },
-    transform: ({ item }) => {
+    transform: ({ item, phase }) => {
+      if (item.type !== "assistant_message" || phase === "streaming") return;
       const text = item.text ?? "";
       if (!text) return undefined;
       if (/\[\[fanframe-viz:/i.test(text)) {
@@ -1612,6 +1617,7 @@ export function contributeWatchTimelineCards(
     if (
       !trimmedStart.startsWith("[") &&
       !trimmedStart.startsWith("【") &&
+      !text.includes("\n[处理事件：") &&
       !text.includes("watch_") &&
       !text.includes("星台")
     ) {
@@ -1721,8 +1727,10 @@ export function contributeWatchTimelineCards(
   const registerUserTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
-    transform: ({ item }) => transformTimelineItem(item.text, item.clientMessageId ?? item.messageId,
-      "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined),
+    transform: ({ item, phase }) => item.type === "user_message" && phase !== "streaming"
+      ? transformTimelineItem(item.text, item.clientMessageId ?? item.messageId,
+        "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined)
+      : undefined,
   });
   let authDisposed = false;
   let verifying = false;
@@ -1795,9 +1803,16 @@ export function contributeWatchTimelineCards(
   const removeAgentTransformer = client.addTimelineTransformer({
     id: "paseo-watch-agent-notices",
     query: { itemType: "tool_call" },
-    transform: ({ item }) => item.agentMessage?.event === "message"
-      ? transformTimelineItem(item.agentMessage.text)
-      : undefined,
+    transform: ({ item, phase }) => {
+      if (item.type !== "tool_call" || phase === "streaming" || !isAgentMessageTool(item) ||
+          item.agentMessage?.event !== "message") return;
+      const sender = item.agentMessage.sender;
+      const hostId = getHostId();
+      const recipient = getWebTimelineConversation()?.agentId ?? getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const senderId = sender?.id ?? (sender && "agentId" in sender ? sender.agentId : undefined);
+      if (!senderId || (recipient && senderId !== recipient) || (sender.serverId && hostId && sender.serverId !== hostId)) return;
+      return transformTimelineItem(item.agentMessage.text);
+    },
   });
   const removeTextRenderer = client.addTimelineRenderer({
     kind: "watch-text-notice", version: 1,

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { DEFAULT_COMPACTIONS, FALLBACK_ROWS, historyCursor, historyRow, HISTORY_PAGE_SIZE, type HistoryRow } from "../shared/bot-history";
 import { CHAT_PAGE } from "../shared/conversation";
 import { WATCH_PLUGIN_ID } from "../shared/contracts";
-import { parseWatchForwardMessage, WatchReceiptTimelineDataSchema, WATCH_RECEIPT_KIND } from "../shared/timelineCards";
+import { isAgentMessageTool, parseWatchForwardMessage, WatchReceiptTimelineDataSchema, WATCH_RECEIPT_KIND } from "../shared/timelineCards";
 import { decodeWatchQuote } from "../shared/quote";
 import { BOT_ROLE, BOT_TAG } from "./activity";
 import { replaceAtomicFile } from "./atomic-file";
@@ -50,7 +50,7 @@ function describe({ item }: Row) {
     const notice = /^\[(?:星台|值班台)(?!项目 )|^(?:星台|值班台)上下文（数据）/.test(text);
     return { role: notice ? "外部回传" as const : "用户" as const, text };
   }
-  if (item.type === "tool_call" && item.agentMessage?.event === "message")
+  if (item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message")
     return { role: "外部回传" as const, text: item.agentMessage.text };
   if (item.type === "plugin") return { role: "系统记录" as const, text: item.kind };
 }
@@ -331,7 +331,7 @@ function conversation(store: Store, botId: string, row: Row) {
     const receipt = WatchReceiptTimelineDataSchema.safeParse(item.data);
     if (receipt.success) return safeNotice(receipt.data.message);
   }
-  if (item.type === "tool_call" && item.agentMessage?.event === "message" &&
+  if (item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message" &&
       item.agentMessage.sender?.id === botId && !store.hostId(item.agentMessage.sender.serverId)) {
     const forward = parseWatchForwardMessage(item.agentMessage.text);
     if (forward) return safeNotice(forward.agentTitle + " · " + forward.body);

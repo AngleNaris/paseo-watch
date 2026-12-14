@@ -5,7 +5,7 @@ import { THREAD_PAGE } from "../shared/history-window";
 import { type BotMessageIndexEntry, type WatchProjectSummarySchema, type WatchProjectThreadItemSchema } from "../shared/contracts";
 import { decodeWatchQuote, isWatchBotQuoteSource, quoteSnippet, WATCH_REPLY_ID } from "../shared/quote";
 import {
-  parseWatchForwardMessage, parseWatchReceiptMessage, parseWatchHandoffMessage, parseWatchQuotedReplyMessage,
+  isAgentMessageTool, parseWatchForwardMessage, parseWatchReceiptMessage, parseWatchHandoffMessage, parseWatchQuotedReplyMessage,
   WATCH_FORWARD_KIND, WATCH_RECEIPT_KIND, WATCH_HANDOFF_KIND, WATCH_QUOTED_REPLY_KIND, WATCH_QUOTED_REPLY_VERSION, WATCH_DISPATCH_STATUS_KIND,
 } from "../shared/timelineCards";
 import { guardedRead } from "./network";
@@ -207,7 +207,7 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
     if (item.type === "tool_call") {
       const notice = item.agentMessage;
       // Current Paseo renders plugin self-sends as agent_message tools, not user messages.
-      if (notice?.sender.id === botId && !store.hostId(notice.sender.serverId) && notice.event === "message") {
+      if (isAgentMessageTool(item) && notice?.sender?.id === botId && !store.hostId(notice.sender.serverId) && notice.event === "message") {
         noteNotice(notice.text, note);
       }
       const tool = rowWatchTool(item);
@@ -242,8 +242,19 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
       if (item.type === "user_message" && envelope === "notice") {
         const { forward, receipt, handoff } = noteNotice(text, note);
         if (forward || receipt || handoff) {
-          preview = forward?.body ?? receipt?.message ?? handoff!.userText;
+          preview = forward?.body ?? receipt?.message ?? handoff?.body ?? handoff!.userText;
           card = { kind: forward ? WATCH_FORWARD_KIND : receipt ? WATCH_RECEIPT_KIND : WATCH_HANDOFF_KIND, version: 1, data: forward ?? receipt ?? handoff };
+        }
+      } else if (item.type === "user_message" && !signed && !envelope && text.includes("[处理事件：")) {
+        // A manually submitted draft has no server-issued notice envelope.
+        // Only a matching retained event can attribute its turn to a project.
+        const handoff = parseWatchHandoffMessage(text);
+        if (handoff?.body && handoff.eventId) {
+          const event = store.state.events.find(e => e.id === handoff.eventId && e.agentId === handoff.agentId &&
+            store.hostId(e.serverId) === store.hostId(handoff.serverId));
+          if (event) note(event);
+          preview = handoff.body;
+          card = { kind: WATCH_HANDOFF_KIND, version: 1, data: handoff };
         }
       }
       if (quote && quoteRef) {
@@ -271,7 +282,8 @@ export function projectTimeline(store: Store, botId: string, rows: TimelineRows,
             (!recent.keys.size || [...keys].every(key => recent.keys.has(key))) ? recent.group : undefined;
           noteTurn(group ?? link ?? (decision?.sourceTurnId ? "turn:" + decision.sourceTurnId : undefined) ?? correlated, keys);
         }
-        preview = optionalString(data.summary, 48_000) ?? optionalString(data.body, 48_000) ?? optionalString(data.message, 48_000) ?? "";
+        preview = optionalString(data.summary, 48_000) ?? optionalString(data.body, 48_000) ?? optionalString(data.message, 48_000) ??
+          (item.kind === WATCH_HANDOFF_KIND ? optionalString(data.userText, 48_000) : undefined) ?? "";
       }
       const decision = item.type === "assistant_message" ? store.state.decisions.find(entry =>
         entry.sourceBotId === botId && entry.sourceMessageId === messageId) : undefined;

@@ -12,7 +12,7 @@ import { BOT_MESSAGE_LIMIT } from "../shared/history-window";
 import { goalVersion, isIdleGoal, memoryActivity, memoryIsProtected, newerGoalVersion, normalizeMemoryScope } from "./memory-context";
 import { attentionKey, isBotDelegatableTurnEvent, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
-import type { PaseoAgent, PaseoApi } from "./paseo-types";
+import type { PaseoAgent, PaseoApi, PaseoTimelineCard } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
   WatchDecisionRecordSchema, BotMessageIndexEntrySchema, watchProjectKey, type WatchDecisionRecord, type BotMessageIndexEntry,
@@ -245,6 +245,7 @@ export class Store {
   readonly pendingDispatches = new Map<string, BotTrackedTarget>();
   private liveWorkspaceNames = new Map<string, { name: string; directoryBase: string }>();
   private milestones = new Map<string, Set<string>>();
+  onBotCard?: (paseo: PaseoApi, botId: string, card: PaseoTimelineCard) => void;
   private targetStalledHandler?: (paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>;
 
   setTargetStalledHandler(handler: ((paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>) | undefined) {
@@ -1150,6 +1151,7 @@ export class Store {
     clearTimeout(this.observationTimer); this.observationTimer = undefined;
     if (this.observationDirty) this.writeDisk(this.value);
     this.disposed = true;
+    this.onBotCard = undefined;
     this.deferredAttention.clear();
     this.milestones.clear();
     this.pendingDispatches.clear();
@@ -1341,16 +1343,14 @@ export class Store {
     if ((next.phase === "completed" || next.phase === "failed") && next.phase !== old.phase) {
       this.rememberFinished(next, next.phase, next.blockedReason);
     }
-    if (publish) void (async () => {
-      try {
-        await paseo!.agents.ref(botId!).timeline?.append?.({ id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
-          kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
-          data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
-            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined, projectKey: next.projectKey,
-            agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
-            summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })) });
-      } catch { /* Observability must never fail or wake a dispatch. */ }
-    })();
+    if (publish && paseo && botId) this.onBotCard?.(paseo, botId, {
+      id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
+      kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
+      data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
+        hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined, projectKey: next.projectKey,
+        agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
+        summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })),
+    });
     if (
       paseo &&
       next.phase === "stalled" &&

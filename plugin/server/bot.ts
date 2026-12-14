@@ -1,4 +1,4 @@
-import type { PaseoApi, PaseoAgentConfig, PaseoAgentHandle } from "./paseo-types";
+import type { PaseoApi, PaseoAgent, PaseoAgentConfig, PaseoAgentHandle, PaseoTimelineCard } from "./paseo-types";
 import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type AgentToolContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { RequestDecisionSchema, ResolveDecisionSchema, type sendBotReplyRpc, type answerDecisionRpc, type dismissDecisionRpc, WatchMemoryCategorySchema, WatchMemoryExpirySchema, WatchMemoryStatusSchema, WatchMemorySummarySchema, WatchMemoryTopicSchema, type DispatchPool, type WatchMemoryItem, type BotDispatchedAction, type WatchSettings, type sendBotMessageRpc } from "../shared/contracts";
 import { buildMemoryContext, proposeMemoryConsolidation, type MemoryContext } from "./memory-context";
-import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, parseWatchForwardMessage, parseWatchReceiptMessage,
+import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, parseWatchForwardMessage, parseWatchReceiptMessage, watchEventBody,
   WATCH_CONTEXT_RESTORED_KIND, WATCH_CONTEXT_RESTORED_VERSION, WATCH_MEMORY_NOTICE_KIND, WATCH_MEMORY_NOTICE_VERSION,
   WATCH_RECEIPT_KIND, WATCH_RECEIPT_VERSION, WatchReceiptTimelineDataSchema } from "../shared/timelineCards";
 import { forwardedCallbackCompletionNote, forwardedCompletionNote, isBotDelegatableTurnEvent, notificationEnabled, type ForwardPayload } from "./attention";
@@ -211,6 +211,8 @@ export class DutyBot {
   private patrolTimerDueAt?: string;
   private tickingPatrol = false;
   private queuedReceipts = new Set<string>();
+  private nativeTurn?: { botId: string; turnId: string | null };
+  private pendingCards: { botId: string; card: PaseoTimelineCard }[] = [];
   private historyJob?: ReturnType<typeof prepareHistory>;
   private preparedHistory?: { id: string; generation: number; keep: number; plan: NonNullable<Awaited<ReturnType<typeof prepareHistory>>> };
   private historyGeneration = 0;
@@ -228,7 +230,9 @@ export class DutyBot {
     private remoteHosts: RemoteHostWatcher,
     private media?: WatchMedia,
     private settingsUnavailable: () => boolean = () => false,
-  ) {}
+  ) {
+    store.onBotCard = (paseo, botId, card) => { void this.queueCard(paseo, botId, card); };
+  }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.opChain.catch(() => {}).then(fn);
@@ -302,7 +306,7 @@ export class DutyBot {
       failed: "执行出错",
     }[payload.category];
     const projectKey = this.store.projectKey(sid, payload.workspaceId);
-    const body = (payload.detail || payload.summary || "").trim().slice(0, 6000);
+    const body = watchEventBody(payload, 6_000);
     const notice = automatic ? ["[星台自动转发 · 待关注]", autoGuidance,
       "项目目标以 watch_memory_read 查询的最新记录为准。",
       forwardBoundary, "以下 JSON 为外部事件数据", JSON.stringify({ eventId, serverId: sid, hostLabel: payload.hostLabel, agentId,
@@ -584,7 +588,48 @@ export class DutyBot {
     } finally { this.tickingPatrol = false; }
   }
 
-  dispose() { this.stopped = true; this.dsh.dispose(); this.recentConversation = undefined; this.clearPatrolTimer(); clearTimeout(this.dispatchAlertTimer); this.dispatchAlerts.clear(); }
+  dispose() {
+    this.stopped = true;
+    this.pendingCards = [];
+    this.dsh.dispose();
+    this.recentConversation = undefined;
+    this.clearPatrolTimer();
+    clearTimeout(this.dispatchAlertTimer);
+    this.dispatchAlerts.clear();
+  }
+
+  // Native timeline.append writes at the current tail, including between
+  // reasoning/tool rows. Check the live run as well as the turn hooks, since
+  // a new turn can start while the snapshot is in flight.
+  private cardsBusy(botId: string, snapshot?: PaseoAgent) {
+    return this.nativeTurn?.botId === botId || this.store.running || !!snapshot?.activeTurn ||
+      snapshot?.status === "running" || snapshot?.status === "initializing" || !!snapshot?.pendingPermissions?.length;
+  }
+
+  private queueCard(paseo: PaseoApi, botId: string, card: PaseoTimelineCard) {
+    if (this.stopped || botId !== this.store.state.botAgentId) return;
+    // Only transient status and memory notices live here. Receipts keep their
+    // durable outbox, stable IDs and independent confirmation/retry budget.
+    if (this.pendingCards.length >= 128) this.pendingCards.shift();
+    this.pendingCards.push({ botId, card });
+    return this.flushCards(paseo);
+  }
+
+  private async flushCards(paseo: PaseoApi) {
+    const botId = this.store.state.botAgentId;
+    if (!this.pendingCards.length || !botId || !this.canWakeBot(botId) || this.cardsBusy(botId)) return;
+    try {
+      const ref = paseo.agents.ref(botId);
+      const snapshot = (await guardedRead(this, "receipt-agent:" + botId, () => ref.refresh(), 1500))?.agent;
+      if (!snapshot || snapshot.id !== botId || snapshot.archivedAt || snapshot.background ||
+          snapshot.metadata?.[BOT_ROLE] !== BOT_TAG || !this.canWakeBot(botId) || this.cardsBusy(botId, snapshot)) return;
+      const pending = this.pendingCards.splice(0).filter(entry => this.callbackOwner(entry.botId) === botId);
+      if (!pending.length) return;
+      this.historyGeneration++;
+      await Promise.allSettled(pending.map(async ({ card }) => ref.timeline.append(card)));
+      if (this.store.state.botAgentId === botId) this.historyGeneration++;
+    } catch { /* A transient notice cannot fail the underlying dispatch or memory operation. */ }
+  }
 
   private receiptExists(ref: PaseoAgentHandle, cardId: string, maxSeq?: number) {
     return guardedRead(this, "receipt-confirm:" + cardId, async signal => {
@@ -661,6 +706,7 @@ export class DutyBot {
             await confirm(ref, new Error("回执写入超时且未在目标会话找到"));
             return;
           }
+          if (this.cardsBusy(receipt.botId)) return;
           if (receipt.attempts >= 6) { this.store.failReceipt(receipt.id, receipt.botId, receipt.text, "已耗尽 6 次补发尝试"); return; }
           const data = parseWatchReceiptMessage(receipt.text);
           if (!data) {
@@ -672,6 +718,7 @@ export class DutyBot {
           if (this.stopped || receipt.botId !== this.store.state.botAgentId || snapshot?.id !== ref.id || !snapshot || snapshot.archivedAt || snapshot.background || snapshot.metadata?.[BOT_ROLE] !== BOT_TAG) {
             throw new Error("观星 Bot 暂不可用");
           }
+          if (this.cardsBusy(receipt.botId, snapshot)) return;
           // A receipt is UI feedback, not a new model prompt. Keep its stable ID across retries.
           this.historyGeneration++;
           try {
@@ -694,6 +741,9 @@ export class DutyBot {
       // Bound the scan, but keep the delivery slot until the host actually settles it.
       jobs.push(deadline(delivery, 8_000).catch(() => {}));
     }
+    // Start acceptance receipts before their later milestones when both were
+    // held back by the same turn. A slow append must not hold the others up.
+    void this.flushCards(paseo);
     await Promise.all(jobs);
   }
 
@@ -959,13 +1009,11 @@ export class DutyBot {
         remoteSnapshotFresh: this.remoteHosts.isSnapshotFresh() } };
   }
 
-  private async memoryNotice(paseo: PaseoApi, botId: string, operation: "created" | "updated" | "deleted", memory: WatchMemoryItem) {
-    try {
-      await paseo.agents.ref(botId).timeline?.append?.({ id: `memory:${randomUUID()}`, type: "plugin",
-        kind: WATCH_MEMORY_NOTICE_KIND, version: WATCH_MEMORY_NOTICE_VERSION,
-        data: { operation, key: memory.key, category: memory.category, content: memory.content,
-          ...(memory.scope ? { scope: memory.scope } : {}) } });
-    } catch { /* A notice must never fail or wake a memory operation. */ }
+  private memoryNotice(paseo: PaseoApi, botId: string, operation: "created" | "updated" | "deleted", memory: WatchMemoryItem) {
+    return this.queueCard(paseo, botId, { id: `memory:${randomUUID()}`, type: "plugin",
+      kind: WATCH_MEMORY_NOTICE_KIND, version: WATCH_MEMORY_NOTICE_VERSION,
+      data: { operation, key: memory.key, category: memory.category, content: memory.content,
+        ...(memory.scope ? { scope: memory.scope } : {}) } });
   }
 
   private memoryContext(serverId?: string | null, workspaceId?: string | null, name?: string | null): MemoryContext {
@@ -1449,12 +1497,15 @@ export class DutyBot {
         input: createTask.extend({ delegatedAction: delegatedAction.optional() }),
         execute: ({ delegatedAction: grant, ...input }, ctx) => this.perform(ctx, { tool: "watch_dispatch_new_agent", input }, grant) }),
     ];
-    server.addHook("agent.turn.before", async ({ agent }) => {
-      if (isDutyBot(agent, this.store)) this.historyGeneration++;
+    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+      if (!isDutyBot(agent, this.store)) return;
+      this.nativeTurn = { botId: agent.id, turnId };
+      this.historyGeneration++;
     });
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
       // The legacy message RPC acknowledges delivery; publish its reply through the existing store stream.
       if (!isDutyBot(agent, this.store)) return;
+      if (this.nativeTurn?.botId === agent.id && this.nativeTurn.turnId === turnId) this.nativeTurn = undefined;
       const turn = this.turn?.id === agent.id ? this.turn : undefined;
       if (turn) {
         this.turn = undefined;
@@ -1462,6 +1513,13 @@ export class DutyBot {
         this.store.botStatus(this.settings());
       }
       const rows = await this.indexCompletedTurn(paseo, agent.id, turnId ?? undefined).catch(() => []);
+      // The trim scan fingerprints the same tail. If it proposes a cutover,
+      // leave queued cards for the existing periodic scan on the active owner.
+      if (this.pendingCards.length || this.store.state.receiptOutbox.length) {
+        void Promise.resolve(this.historyJob).then(plan => {
+          if (!plan && this.canWakeBot(agent.id)) return this.flushReceipts(paseo);
+        }).catch(() => {});
+      }
       if (!turn) return;
       let text: string;
       if (outcome.kind === "completed") {
@@ -1472,8 +1530,12 @@ export class DutyBot {
       this.store.message({ role: outcome.kind === "completed" ? "bot" : "system", text,
         provider: agent.provider, dispatchedActions: turn.actions });
     });
-    server.addHook("agent.close.after", async ({ agent }) => { this.dsh.revoke(agent.id); });
-    server.addHook("agent.archive.after", async ({ agent }) => { this.dsh.revoke(agent.id); });
+    const releaseBot = (id: string) => {
+      if (this.nativeTurn?.botId === id) this.nativeTurn = undefined;
+      this.dsh.revoke(id);
+    };
+    server.addHook("agent.close.after", async ({ agent }) => { releaseBot(agent.id); });
+    server.addHook("agent.archive.after", async ({ agent }) => { releaseBot(agent.id); });
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const { agentId } = request;
       if (request.purpose === "history" || request.background) return;

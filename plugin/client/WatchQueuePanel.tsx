@@ -4,6 +4,7 @@ import {
   useRpc,
 } from "@getpaseo/plugin/client";
 import { appendBotHandoffDraft, stageBotHandoffDraft } from "./BotHandoffDraft";
+import { formatWatchHandoffMessage } from "../shared/timelineCards";
 import {
   Icon,
   Loading,
@@ -1144,9 +1145,7 @@ export function WatchQueuePanel({
       try {
         const { botAgentId: targetBotId } = await confirmNativeBot(ensureNativeBotMutation.mutateAsync);
         if (!isCurrent()) return;
-        const hostPrefix = event.hostLabel ? `${event.hostLabel} / ` : "";
-        const serverPart = event.serverId ? ` | serverId=${event.serverId}` : "";
-        const promptSnippet = `[处理事件：${hostPrefix}${event.agentTitle} | agentId=${event.agentId}${serverPart} | eventId=${event.id}]\n`;
+        const promptSnippet = formatWatchHandoffMessage(event);
         const targetComposer = targetBotId === currentBot.current.botAgentId ? currentBot.current.composer : undefined;
         if (targetComposer) {
           await appendBotHandoffDraft(targetComposer, promptSnippet);

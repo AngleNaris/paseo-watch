@@ -96,7 +96,7 @@ function summarizeCardItem(item: ThreadItem): { tag: string; title: string; body
   }
   if (kind === "watch-handoff") {
     const title = typeof data.agentTitle === "string" ? data.agentTitle : "转交事件";
-    const body = typeof data.userText === "string" ? data.userText : item.snippetPreview;
+    const body = [data.beforeText, data.body, data.userText].filter(part => typeof part === "string" && part).join("\n\n") || item.snippetPreview;
     return { tag: "转交", title, body };
   }
   return {
@@ -1182,7 +1182,7 @@ export function WatchProjectThread({
                               ? ((item.card.data as Record<string, unknown>).eventId as string)
                               : undefined
                           }
-                          requireConsent={item.card?.kind === "watch-forward"}
+                          requireConsent={item.card?.kind === "watch-forward" || item.card?.kind === "watch-handoff"}
                           deferNonImage
                         />
                       </View>
