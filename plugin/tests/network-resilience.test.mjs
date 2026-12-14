@@ -4,7 +4,8 @@ import test from "node:test";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { guardedRead, NetworkBudget } = await import("../server/network.ts");
+const { guardedRead, NetworkBudget, LOCAL_BUSINESS_READ_MS, TARGET_RECOVERY_READ_MS,
+  DISPATCH_CREATE_MS, DISPATCH_MODE_MS, DISPATCH_SEND_MS } = await import("../server/network.ts");
 const { Store } = await import("../server/store.ts");
 const { Monitor } = await import("../server/monitor.ts");
 const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
@@ -12,7 +13,8 @@ const { Actions } = await import("../server/actions.ts");
 const { DutyBot } = await import("../server/bot.ts");
 const { WatchMedia } = await import("../server/media.ts");
 const { WatchSettingsSchema, WatchCountsSchema, WatchStreamEventSchema } = await import("../shared/contracts.ts");
-const { listActiveAgents } = await import("../server/activity.ts");
+const { BOT_ROLE, BOT_TAG, listActiveAgents } = await import("../server/activity.ts");
+const { formatWatchReceiptMessage } = await import("../shared/timelineCards.ts");
 const { retryRead } = await import("../shared/network.ts");
 const {
   WatchCacheGate,
@@ -43,6 +45,122 @@ function fixture(t) {
   return { dir, path, store, settings, monitor, remote, actions, bot };
 }
 const host = serverId => ({ serverId, label: serverId, enabled: true, status: "online" });
+
+test("weak link: one failed directory read incurs one backoff even with overlapping polls", async t => {
+  const { remote } = fixture(t), local = api(), held = deferred();
+  t.mock.timers.enable({apis:["Date","setTimeout"], now:2_000_000});
+  let calls = 0;
+  local.hosts.list = () => { calls++; return held.promise; };
+  const polls = Array.from({ length: 8 }, () => remote.syncAll(local));
+  await tick(); held.reject(Error("offline")); await Promise.all(polls);
+  assert.equal(calls, 1);
+  local.hosts.list = async () => { calls++; return {self:{serverId:"self"}, hosts:[]}; };
+  t.mock.timers.tick(4999); await remote.syncAll(local); assert.equal(calls, 1);
+  t.mock.timers.tick(1); await remote.syncAll(local); assert.equal(calls, 2);
+});
+
+test("weak link: delayed directory from an older origin cannot evict a recovered host", async t => {
+  const { remote } = fixture(t), previous = api(), current = api([], [host("peer")]), held = deferred();
+  previous.hosts.list = () => held.promise;
+  current.hosts.client = async () => api([agent("new", { status:"running" })]);
+  const oldPoll = remote.syncAll(previous); await tick();
+  await remote.syncAll(current);
+  held.resolve({self:{serverId:"self"}, hosts:[]}); await oldPoll;
+  assert.deepEqual(remote.getCachedRemoteActiveAgents().map(a => a.id), ["new"]);
+});
+
+test("weak link: offline then online cancels the old scan before a late permission can reappear", async t => {
+  const { remote, store } = fixture(t), hosts = [host("peer")], local = api([], hosts);
+  const old = api([agent("old", { pendingPermissions:[{id:"stale", name:"tool", title:"old"}] })]);
+  const fresh = api([agent("new", {status:"running"})]), held = deferred();
+  const list = old.agents.list; let opens = 0;
+  old.agents.list = input => input.scope ? held.promise : list(input);
+  local.hosts.client = async () => ++opens === 1 ? old : fresh;
+  const first = remote.syncAll(local); await tick();
+  hosts[0].status = "offline"; await remote.syncAll(local);
+  hosts[0].status = "online"; const recovery = remote.syncAll(local); await tick();
+  const opensBeforeLatePage = opens;
+  held.resolve(await list()); await Promise.all([first, recovery]);
+  assert.equal(opensBeforeLatePage, 2);
+  assert.deepEqual(remote.getCachedRemoteActiveAgents().map(a => a.id), ["new"]);
+  assert.equal(store.state.events.some(e => e.permission?.requestId === "stale"), false);
+});
+
+test("weak link: an incomplete or repeated active cursor cannot publish a partial snapshot", async () => {
+  for (const nextCursor of [undefined, "duplicate"]) {
+    const local = api(); let reads = 0;
+    local.agents.list = async () => ({entries:[], pageInfo:{hasMore:++reads < 4, nextCursor}});
+    await assert.rejects(listActiveAgents(local), /游标/);
+    assert.equal(reads, nextCursor ? 2 : 1);
+  }
+});
+
+test("weak link: a hung remote unsubscribe cannot hold a confirmed approval or block the next lease", async t => {
+  const f = fixture(t), local = api([], [host("peer")]), held = deferred();
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:2_000_000});
+  const pendingPermissions = [{id:"p", name:"tool", title:"approval"}];
+  const peer = api([agent("a", {pendingPermissions})]), ref = peer.agents.ref;
+  let listener, writes = 0, opens = 0;
+  local.hosts.client = async () => { opens++; return peer; };
+  peer.agents.ref = id => ({...ref(id), pendingPermissions,
+    timeline:{subscribe(fn) { listener = fn; return {ready:Promise.resolve(), release:() => held.promise}; }},
+    respondToPermission:async ({requestId,response}) => {
+      writes++; listener({event:{type:"permission_resolved", requestId, resolution:response}});
+    },
+  });
+  const approval = f.actions.resolve(local, {serverId:"peer", agentId:"a", requestId:"p", decision:"allow"});
+  await tick();
+  const queued = f.remote.apiFor(local, "peer"); await tick();
+  t.mock.timers.tick(2000); await tick();
+  const opensBeforeCleanup = opens;
+  held.resolve(); await approval; await (await queued).release();
+  assert.equal(writes, 1); assert.equal(opensBeforeCleanup, 2);
+});
+
+test("weak link: a directory flap cannot bypass a write lease still awaiting its receipt", async t => {
+  const { remote } = fixture(t), hosts = [host("peer")], local = api([], hosts);
+  let opens = 0;
+  local.hosts.client = async () => { opens++; return api(); };
+  const lease = await remote.apiFor(local, "peer");
+  hosts[0].status = "offline"; await remote.syncAll(local);
+  hosts[0].status = "online";
+  const next = remote.apiFor(local, "peer"); await tick();
+  const beforeRelease = opens;
+  await lease.release(); await (await next).release();
+  assert.equal(beforeRelease, 1);
+  assert.equal(opens, 2);
+});
+
+test("weak link: synchronous dispose error on isolated remote client cannot clobber a confirmed approval", async t => {
+  const f = fixture(t), local = api([], [host("peer")]);
+  const pendingPermissions = [{id:"p", name:"tool", title:"approval"}];
+  const peer = api([agent("a", {pendingPermissions})]), ref = peer.agents.ref;
+  let listener, opens = 0;
+  peer.dispose = () => { throw new Error("socket already destroyed"); };
+  local.hosts.client = async () => { opens++; return peer; };
+  peer.agents.ref = id => ({...ref(id), pendingPermissions,
+    timeline:{subscribe(fn) { listener = fn; return {ready:Promise.resolve(), release:async () => {}}; }},
+    respondToPermission:async ({requestId,response}) => {
+      listener({event:{type:"permission_resolved", requestId, resolution:response}});
+    },
+  });
+  await f.actions.resolve(local, {serverId:"peer", agentId:"a", requestId:"p", decision:"allow"});
+  const next = await f.remote.apiFor(local, "peer");
+  await next.release();
+  assert.equal(opens, 2);
+});
+
+test("weak link: a successful response during retry backoff avoids a duplicate RPC", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  t.mock.method(Math, "random", () => 1);
+  const held = deferred(); let reads = 0;
+  const result = retryRead(() => ++reads === 1 ? held.promise : Promise.resolve("duplicate"),
+    new AbortController().signal, { attempts:2, timeoutMs:1000, baseMs:250 });
+  await tick(); t.mock.timers.tick(1000); await tick();
+  held.resolve("original"); await tick(); t.mock.timers.tick(250);
+  assert.equal(await result, "original");
+  assert.equal(reads, 1);
+});
 
 test("registered host survives first RPC failure, backoff, offline and recovery in counts and stream", async t => {
   const f = fixture(t), sid = "srv_remote_host", remote = api([agent("working", { status: "running" })]);
@@ -97,7 +215,7 @@ test("slow host publishes healthy peers before its deadline; timeout aging runs 
   const stalled = deferred(), slow = api(), healthy = api([agent("working", { status: "running" })]);
   slow.agents.list = () => stalled.promise;
   const local = api([], [host("slow"),host("healthy")]); local.hosts.client = async sid => sid === "slow" ? slow : healthy;
-  const target = f.store.trackBotTarget({ serverId: "slow", agentId: "old", agentTitle: "old", phase: "accepted", dispatchedAt: new Date(Date.now()-31_000).toISOString() });
+  const target = f.store.trackBotTarget({ serverId: "slow", agentId: "old", agentTitle: "old", phase: "accepted", dispatchedAt: new Date(Date.now()-46_000).toISOString() });
   const sync = f.remote.syncAll(local); await tick();
   assert.equal(f.remote.getHosts().find(h => h.serverId === "healthy").running, 1);
   healthy.agents.list = async () => ({ entries: [agent("working"),agent("next")].map(agent => ({agent})), pageInfo: {hasMore:false} });
@@ -119,20 +237,72 @@ test("synthetic timeout cannot stack reads and cancels any subsequent pages", as
   assert.equal(calls, 1);
 });
 
-test("business read failure degrades tracked running work on both local and remote hosts",async t=>{
+test("local business reads require two failures, reset on success, and preserve remote failure behavior",async t=>{
   const f=fixture(t),local=api([agent("a",{status:"running"})]);
   f.store.trackBotTarget({agentId:"a",agentTitle:"a",phase:"running"});
+  const wakes = [];
+  f.store.setTargetStalledHandler((paseo, target) => { wakes.push([paseo, target.agentId]); });
   f.store.setLocalLiveCounts(1,1);
-  local.agents.list=async()=>{throw Object.assign(Error("daemon timed out"),{code:"DAEMON_REQUEST_TIMEOUT"});};
+  const healthy = local.agents.list;
+  const timeout = async () => { throw Object.assign(Error("daemon timed out"),{code:"DAEMON_REQUEST_TIMEOUT"}); };
+  local.agents.list=timeout;
+  await f.monitor.reconcile(local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"running");
+  assert.equal(f.store.counts().running,1);
+  assert.deepEqual(wakes, []);
+  local.agents.list=healthy;
+  await f.monitor.activeWithCounts(local); // A successful foreground read also clears the streak.
+  local.agents.list=timeout;
+  await f.monitor.reconcile(local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"running");
+  assert.deepEqual(wakes, []);
   await f.monitor.reconcile(local);assert.equal(f.store.getBotTarget(null,"a").phase,"stalled");
+  assert.deepEqual(wakes, [[local, "a"]]);
   assert.equal(f.store.counts().hosts.find(h=>h.serverId==="self").stale,true);
   assert.equal(f.store.counts().running,0);
-  const peer=api();peer.agents.list=local.agents.list;
+  local.agents.list=healthy;
+  await f.monitor.reconcile(local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"running");
+  assert.notEqual(f.store.counts().hosts.find(h=>h.serverId==="self").stale,true);
+  local.agents.list=timeout;
+  await f.monitor.reconcile(local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"running");
+  assert.deepEqual(wakes, [[local,"a"]]);
+  const peer=api();peer.agents.list=timeout;
   const origin=api([],[host("peer")]);origin.hosts.client=async()=>peer;
   f.store.trackBotTarget({serverId:"peer",agentId:"b",agentTitle:"b",phase:"running"});
   const uncertain=f.store.trackBotTarget({serverId:"peer",agentId:"c",agentTitle:"c",phase:"stalled",blockedReason:"消息确认不明，请核对",messageId:"stable"});
   await f.remote.syncAll(origin);assert.equal(f.store.getBotTarget("peer","b").phase,"stalled");
   assert.equal(f.store.getBotTarget("peer","c").messageId,uncertain.messageId);assert.match(f.store.getBotTarget("peer","c").blockedReason,/确认不明/);
+});
+
+test("a 12-second local timeout counts once even across foreground waiters and polling ticks", async t => {
+  const f=fixture(t), local=api([agent("a",{status:"running"})]), pending=deferred(), wakes=[];
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:2_000_000});
+  f.store.trackBotTarget({agentId:"a",agentTitle:"a",phase:"running"});
+  f.store.setTargetStalledHandler((_,target)=>wakes.push(target.agentId));
+  let reads=0, pollFinished=false;
+  const normalList=local.agents.list;
+  local.agents.list=input=>input.scope==="active" ? (++reads,pending.promise) : normalList(input);
+  const poll=f.monitor.reconcile(local).then(()=>{pollFinished=true;});
+  await tick();
+  const foreground=assert.rejects(f.monitor.activeWithCounts({...local}),/超时/);
+  await tick();
+  t.mock.timers.tick(11_999); await tick();
+  assert.equal(pollFinished,false);
+  assert.equal(reads,1);
+  t.mock.timers.tick(1);
+  await Promise.all([poll,foreground]);
+  await f.monitor.reconcile(local);
+  await f.monitor.reconcile(local);
+  assert.equal(reads,1,"a still-pending physical read is not a second timeout");
+  assert.equal(f.store.getBotTarget(null,"a").phase,"running");
+  assert.deepEqual(wakes,[]);
+  pending.resolve({entries:[],pageInfo:{hasMore:false}}); await tick();
+  local.agents.list=async()=>{throw Object.assign(Error("daemon timed out"),{code:"DAEMON_REQUEST_TIMEOUT"});};
+  await f.monitor.reconcile(local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"stalled");
+  assert.deepEqual(wakes,["a"]);
 });
 
 test("network admission bounds concurrency, queue size, queue deadline and cancellation", async () => {
@@ -347,15 +517,82 @@ test("unknown agent creation acknowledgement keeps the preallocated durable agen
   const tracked=new Store(f.path).getBotTarget(null,request.agentId);assert.equal(tracked.phase,"stalled");assert.equal(tracked.dispatchId,request.requestId);assert.ok(tracked.messageId);
 });
 
-test("receipt outbox persists failures, retries with one message ID and removes only acknowledged receipts", async t => {
+test("read and dispatch budgets match the approved deadlines",()=>{
+  assert.deepEqual([LOCAL_BUSINESS_READ_MS,TARGET_RECOVERY_READ_MS,DISPATCH_CREATE_MS,DISPATCH_MODE_MS,DISPATCH_SEND_MS],
+    [12_000,5_000,45_000,10_000,45_000]);
+});
+
+test("long dispatch handshakes accept a create, mode change and initial send just inside 45s, 10s and 45s", async t=>{
+  const f=fixture(t), local=api(), create=deferred(), mode=deferred(), send=deferred(), steps=[];
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:2_000_000});
+  local.providers={waitForReady:async()=>({entries:[{provider:"codex",enabled:true,status:"ready",models:[{id:"model"}],modes:[{id:"default"}]}]})};
+  local.workspaces.ref=()=>({refresh:async()=>({name:"project"}),agents:{create:async input=>{
+    steps.push("create"); await create.promise;
+    return {id:input.agentId,setMode:()=>{steps.push("mode");return mode.promise;},send:()=>{steps.push("send");return send.promise;}};
+  }}});
+  let finished=false;
+  const result=f.bot.dispatch(local,"bot",{workspaceId:"ws",title:"worker",prompt:"task"})
+    .finally(()=>{finished=true;});
+  void result.catch(()=>{});
+  await tick();
+  assert.deepEqual(steps,["create"]);
+  t.mock.timers.tick(44_999); await tick();
+  assert.equal(finished,false);
+  create.resolve(); await tick();
+  assert.deepEqual(steps,["create","mode"]);
+  t.mock.timers.tick(9_999); await tick();
+  assert.equal(finished,false);
+  mode.resolve(); await tick();
+  assert.deepEqual(steps,["create","mode","send"]);
+  t.mock.timers.tick(44_999); await tick();
+  assert.equal(finished,false);
+  send.resolve();
+  const outcome=await result;
+  assert.equal(f.store.getBotTarget(null,outcome.agentId).phase,"accepted");
+});
+
+test("ordinary replies expire at 45 seconds without replaying an uncertain send", async t=>{
+  const f=fixture(t), local=api([agent("a")]), send=deferred(), base=local.agents.ref;
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:2_000_000});
+  let sends=0, finished=false;
+  local.agents.ref=id=>({...base(id),send:()=>{sends++;return send.promise;}});
+  const result=assert.rejects(f.actions.reply(local,{agentId:"a",message:"once"},"bot"),/确认不明/)
+    .then(()=>{finished=true;});
+  await tick();
+  assert.equal(sends,1);
+  t.mock.timers.tick(44_999); await tick();
+  assert.equal(finished,false);
+  t.mock.timers.tick(1); await result;
+  assert.equal(f.store.getBotTarget(null,"a").phase,"stalled");
+  assert.equal(sends,1);
+  send.resolve();
+});
+
+test("a pending reply acknowledgement is not aged by the shorter idle queue clock",t=>{
+  const f=fixture(t),local=api();
+  t.mock.timers.enable({apis:["Date"],now:2_000_000});
+  const queued=f.store.trackBotTarget({agentId:"a",agentTitle:"A",phase:"queued",
+    queuedBehindTurn:true,queuedIdleSince:new Date(Date.now()).toISOString()});
+  f.store.pendingDispatches.set(queued.dispatchId,queued);
+  t.mock.timers.tick(30_001);
+  f.store.stallTarget(null,"a",local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"queued");
+  f.store.pendingDispatches.delete(queued.dispatchId);
+  f.store.stallTarget(null,"a",local);
+  assert.equal(f.store.getBotTarget(null,"a").phase,"stalled","ordinary queue aging resumes after acknowledgement");
+});
+
+test("receipt outbox persists failures, retries with one card ID and removes only acknowledged receipts", async t => {
   const f=fixture(t), local=api(), ids=[];let fails=true;
-  local.agents.ref=()=>({send:async(_,options)=>{ids.push(options.messageId);if(fails)throw Error("offline");}});
+  local.agents.ref=id=>({id,refresh:async()=>({agent:agent(id,{metadata:{[BOT_ROLE]:BOT_TAG}})}),
+    send:async()=>assert.fail("receipt must not enter the prompt queue"),
+    timeline:{append:async item=>{ids.push(item.id);if(fails)throw Error("offline");}}});
   const id="7f905ff1-16a7-4702-b084-d0bcf67abc26";
-  f.store.enqueueReceipt(id,"bot","receipt");await f.bot.flushReceipts(local);
+  f.store.enqueueReceipt(id,"bot",formatWatchReceiptMessage({tool:"watch_reply_agent",status:"accepted",message:"receipt"}));await f.bot.flushReceipts(local);
   assert.equal(new Store(f.path).state.receiptOutbox[0].attempts,1);
   await f.bot.flushReceipts(local);assert.equal(ids.length,1);
   f.store.updateReceipt(id,{attempts:1,nextAttemptAt:0});fails=false;
-  await f.bot.flushReceipts(local);assert.deepEqual(ids,[id,id]);assert.equal(new Store(f.path).state.receiptOutbox.length,0);
+  await f.bot.flushReceipts(local);assert.deepEqual(ids,[`watch-receipt:${id}`,`watch-receipt:${id}`]);assert.equal(new Store(f.path).state.receiptOutbox.length,0);
 });
 
 test("exhausted receipt retries move to bounded durable failure records and free queue capacity",async t=>{

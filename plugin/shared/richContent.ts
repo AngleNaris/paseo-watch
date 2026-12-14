@@ -80,6 +80,23 @@ export function parseWatchRichContent(text: string, legacyCacheOnly = false): {
   return { segments, hasMedia };
 }
 
+function stripPreviewMarkdownLine(line: string): string {
+  return line
+    // Strip leading blockquote markers, ATX headings, and unordered list bullets (keep numbered list prefixes).
+    .replace(/^(?:\s*>\s*)+/, "")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+(?:\[[ xX]\]\s+)?/, "")
+    // Unwrap inline links, inline code, emphasis, and strikethrough without touching normal punctuation or paths.
+    .replace(/\[([^\]\r\n]+)\]\([^)\r\n]+\)/g, "$1")
+    .replace(/`([^`\r\n]+)`/g, "$1")
+    .replace(/\*\*([^*\r\n]+)\*\*/g, "$1")
+    .replace(/__([^_\r\n]+)__/g, "$1")
+    .replace(/~~([^~\r\n]+)~~/g, "$1")
+    .replace(/(^|[\s([{"'“‘（【])\*([^*\s][^*\r\n]*?[^*\s]|[^*\s])\*(?=$|[\s.,!?;:)\]}"'”’）】])/g, "$1$2")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
 /**
  * Produces a concise tail preview for collapsed event cards so the user immediately sees
  * the final conclusion / question at the bottom of the reply.
@@ -112,7 +129,7 @@ export function buildTailPreview(text: string, maxChars = 190): {
 
   const lines = normalized
     .split("\n")
-    .map((line) => line.trim())
+    .map((line) => stripPreviewMarkdownLine(line.trim()))
     .filter(Boolean);
 
   if (lines.length === 0) return { preview: "", truncated: false };

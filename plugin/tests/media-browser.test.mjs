@@ -85,7 +85,7 @@ test("real React media cards at 390px/1200px: consent, binary RPC, image lightbo
   const mixed = existsSync(fanframeEntry);
   if (process.env.PASEO_FANFRAME_SOURCE) assert.equal(mixed, true, "configured FanFrame source not found");
   const shim = `import React from 'react';
-export const Platform={OS:'web'}, Linking={openURL:async()=>{}};
+export const Platform={OS:'web'}, Linking={openURL:async()=>{}}, Alert={alert(){}};
 function flatten(s){return Array.isArray(s)?Object.assign({},...s.filter(Boolean).map(flatten)):s||{};}
 function nativeStyle(raw){const s={borderWidth:0,...flatten(raw)};if(typeof s.lineHeight==='number')s.lineHeight=s.lineHeight+'px';for(const [key,sides] of Object.entries({paddingHorizontal:['paddingLeft','paddingRight'],paddingVertical:['paddingTop','paddingBottom'],marginHorizontal:['marginLeft','marginRight'],marginVertical:['marginTop','marginBottom']})){if(s[key]!==undefined){for(const side of sides)s[side]=s[key];delete s[key]}}if(Object.keys(s).some(k=>/^border.*Width$/.test(k)&&s[k]>0))s.borderStyle='solid';return s;}
 function node(tag){return React.forwardRef(({children,style,testID,accessibilityLabel,accessibilityRole,onPress,numberOfLines,...p},ref)=>React.createElement(tag,{...p,ref,'data-testid':testID,'aria-label':accessibilityLabel,role:accessibilityRole,onClick:onPress,style:{...(tag==='div'?{display:'flex',flexDirection:'column',minWidth:0}:{}),...(numberOfLines===1?{whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}:{}),...nativeStyle(typeof style==='function'?style({pressed:false}):style)}},children));}
@@ -178,8 +178,8 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
     assert.equal(lbDownload.suggestedFilename(), "picture.png"); await lbDownload.delete();
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.getElementById('paseo-watch-image-lightbox'));
-    // Verify ALL 6 media types (image, video, audio, text, pdf, file) expose visible "下载" buttons with zero focus outline and trigger real downloads.
-    const expectedFiles = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf", "bundle.zip"];
+    // Verify the five preview types expose header download controls with zero focus outline and trigger real downloads.
+    const expectedFiles = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf"];
     const dlButtons = page.locator('[data-testid="paseo-watch-media-download"]');
     assert.equal(await dlButtons.count(), expectedFiles.length);
     for (let i = 0; i < expectedFiles.length; i++) {
@@ -190,7 +190,7 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
       const [dl] = await Promise.all([page.waitForEvent("download"), btn.click()]);
       assert.equal(dl.suggestedFilename(), expectedFiles[i]); await dl.delete();
     }
-    // Verify file card also exposes inline "下载文件" button and consent card exposes one-click download button.
+    // Verify the download-only file card exposes only its inline "下载文件" button and consent card exposes one-click download button.
     const [inlineFileDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "下载此文件" }).click()]);
     assert.equal(inlineFileDl.suggestedFilename(), "bundle.zip"); await inlineFileDl.delete();
     assert.ok((await page.getByRole("button", { name: "加载并下载媒体文件" }).count()) >= 1);

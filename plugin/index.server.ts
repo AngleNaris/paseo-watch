@@ -1,20 +1,25 @@
 /// <reference types="node" />
 import type { PaseoApi } from "./server/paseo-types";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { verifyTimelineRepliesRpc } from "./shared/timeline-reply-origin";
+import { buildWatchQuoteAttachmentItem, quoteSnippet } from "./shared/quote";
 import {
   clearHandledRpc,
   dismissEventRpc,
   ensureNativeBotRpc,
   getBotSettingsRpc,
   getWatchStateRpc,
+  getProjectThreadRpc, sendBotReplyRpc, answerDecisionRpc, dismissDecisionRpc,
   upsertMemoryRpc,
   deleteMemoryRpc,
+  archiveGoalsRpc,
   readMediaRpc,
   replyAgentRpc,
   resetBotSessionRpc,
   resolvePermissionRpc,
   saveBotPersonaRpc,
   saveDispatchPoolRpc,
+  searchQuoteAttachmentsRpc,
   sendBotMessageRpc,
   updateBotConfigRpc,
   watchEventsSubscription,
@@ -26,6 +31,9 @@ import { fetchMediaRpc, inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } fro
 import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
+import { getProjectThread } from "./server/project-thread";
+import { readHistory } from "./server/bot-history";
+import { readBotHistoryRpc, recentConversationRpc, trimBotRpc } from "./shared/bot-history";
 import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
 import { deadline } from "./shared/network";
@@ -134,8 +142,9 @@ export default function contribute(server: PluginServerContext) {
   const ready = () => {
     if (loadedSettings) return Promise.resolve();
     if (settingsRead) return settingsRead;
-    settingsRead = Promise.resolve().then(() => settings.read()).then(state => {
+    settingsRead = guardedRead(settings, "initial-settings", () => settings.read(), 1_500).then(state => {
       if (!loadedSettings) apply(state);
+      if (!loadedSettings) console.warn("[paseo-watch] settings not ready, using defaults");
     }).finally(() => { settingsRead = null; });
     return settingsRead;
   };
@@ -152,7 +161,7 @@ export default function contribute(server: PluginServerContext) {
   const monitor = new Monitor(store, () => values, forwardToBot);
   const actions = new Actions(store, monitor, remoteHosts, () => values);
   const media = new WatchMedia(store, () => values, remoteHosts);
-  const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts, media);
+  const bot = new DutyBot(store, () => values, monitor, actions, remoteHosts, media, () => !loadedSettings);
   botRef = bot;
   store.setTargetStalledHandler((paseo, target) => bot.notifyDispatchStalled(paseo, target));
 
@@ -176,11 +185,14 @@ export default function contribute(server: PluginServerContext) {
 
   const reconcileTimer = setInterval(() => {
     try {
+      store.cleanMemories();
       const live = getLiveSession();
       const patrolApi = live?.paseo ?? dutyApi;
       if (patrolApi) {
         for (const target of Object.values(store.state.botTargets)) store.stallTarget(target.serverId, target.agentId, patrolApi);
         void bot.flushReceipts(patrolApi);
+        bot.retryDispatchFailures(patrolApi);
+        void bot.reconcileDecisionAnswers(patrolApi)?.catch(err => console.warn("[paseo-watch] decision reconciliation failed:", errorText(err)));
       }
       if (patrolApi) void bot.tickPatrol(patrolApi).catch(err => console.warn("[paseo-watch] patrol failed:", errorText(err)));
       if (live) {
@@ -250,13 +262,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getWatchStateRpc, async ({ includeProviders }, { paseo }) => {
     await ready();
     const live = getLiveSession();
-    if (live) {
+    const backgroundApi = live?.paseo ?? dutyApi;
+    if (backgroundApi) {
       // Only trigger background remote refresh when stale; live timers & hooks already maintain state without feedback loops.
       if (!remoteHosts.isSnapshotFresh(15_000)) {
-        void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+        void remoteHosts.syncAll(backgroundApi, live?.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
       }
     } else if (!remoteHosts.isSnapshotFresh()) {
-      // No active subscriber or stale snapshot: await an ephemeral remote sync before this RPC's PaseoApi is disposed.
+      // Only the RPC-scoped API is available. Finish its work before returning.
       const controller = new AbortController();
       // An ephemeral scope must stay alive for relay core reads and optional discovery.
       // Live subscribers keep the usual cached, non-blocking path above.
@@ -281,7 +294,9 @@ export default function contribute(server: PluginServerContext) {
       liveFailed: localSummary.liveFailed,
     });
     const remoteAgents = remoteHosts.getCachedRemoteActiveAgents();
-    const { seq, events, botMessages } = store.state;
+    store.cleanMemories();
+    const { seq, botMessages, memories } = store.state;
+    const events = store.attentionEvents();
     return {
       latestSeq: seq,
       countsRevision: store.counts().countsRevision,
@@ -293,7 +308,7 @@ export default function contribute(server: PluginServerContext) {
       counts: store.counts(),
       events,
       botMessages,
-      memories: store.state.memories,
+      memories,
       botStatus: store.status(values),
       activeAgents: [...localSummary.agents, ...remoteAgents],
       providers: options,
@@ -309,6 +324,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(deleteMemoryRpc, async (input) => {
     await ready();
     try { return { ok: true, deleted: store.deleteMemory(input).deleted }; }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(archiveGoalsRpc, async ({ targets }) => {
+    await ready();
+    try { return { ok: true, archived: store.archiveGoals(targets).map(m => m.key) }; }
     catch (err) { return { ok: false, error: errorText(err) }; }
   });
 
@@ -331,6 +352,119 @@ export default function contribute(server: PluginServerContext) {
     removedCount: store.clearHandled(serverId === undefined ? undefined : await remoteHosts.normalizeHost(paseo, serverId)),
   }));
 
+  server.handle(getProjectThreadRpc, async (input, { paseo }) => {
+    try { await ready(); return await getProjectThread(store, paseo, input); }
+    catch (err) { return { ok: false, error: errorText(err), snapshotSeq: store.state.seq, projects: [], decisions: [], items: [], totalCount: 0, hiddenSystemCardCount: 0, hasMore: false }; }
+  });
+
+  server.handle(verifyTimelineRepliesRpc, async ({ candidates }) => {
+    await ready();
+    const botId = store.state.botAgentId;
+    return { botId: botId ?? undefined, verified: botId ? candidates.flatMap(({ messageId, text }, index) =>
+      (text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) &&
+      store.verifyReply(botId, messageId, text) ? [index] : []) : [] };
+  });
+
+  server.handle(sendBotReplyRpc, async (input, { paseo }) => {
+    try { await ready(); return await bot.sendReply(paseo, input); }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(answerDecisionRpc, async (input, { paseo }) => {
+    try { await ready(); const result = await bot.answerDecision(paseo, input); return { ...result, seq: store.state.seq }; }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(dismissDecisionRpc, async input => {
+    try { await ready(); const result = await bot.dismissDecision(input); return { ...result, seq: store.state.seq }; }
+    catch (err) { return { ok: false, error: errorText(err) }; }
+  });
+
+  server.handle(searchQuoteAttachmentsRpc, async ({ query }, { paseo }) => {
+    await ready();
+    const needle = query.trim().toLowerCase();
+    const items: ReturnType<typeof buildWatchQuoteAttachmentItem>[] = [];
+    const seenIds = new Set<string>();
+    const liveLocalNames = new Map<string, string>();
+    try {
+      const wsPage = await paseo?.workspaces?.list?.({ page: { limit: 100 } });
+      for (const ws of wsPage?.entries ?? []) {
+        if (ws?.id && ws?.name?.trim()) liveLocalNames.set(ws.id, ws.name.trim());
+      }
+    } catch { /* best-effort live workspace name lookup */ }
+    const projectLabelForKey = (key?: string): string | undefined => {
+      if (!key) return undefined;
+      try {
+        const parsed: unknown = JSON.parse(key);
+        if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[1] === "string") {
+          const sid = typeof parsed[0] === "string" ? parsed[0] : null;
+          if (sid === null && liveLocalNames.has(parsed[1])) return liveLocalNames.get(parsed[1]);
+          const live = store.getLiveWorkspaceName(sid, parsed[1]);
+          if (live?.name?.trim()) return live.name.trim();
+        }
+      } catch { /* non-JSON project key */ }
+      const eventMatch = store.state.events.find(e => store.projectKey(e.serverId, e.workspaceId) === key && e.workspaceName?.trim());
+      if (eventMatch?.workspaceName?.trim()) return eventMatch.workspaceName.trim();
+      const targetMatch = Object.values(store.state.botTargets).find(t => (t.projectKey === key || store.projectKey(t.serverId, t.workspaceId) === key) && t.workspaceName?.trim());
+      if (targetMatch?.workspaceName?.trim()) return targetMatch.workspaceName.trim();
+      return undefined;
+    };
+    const pushItem = (item: ReturnType<typeof buildWatchQuoteAttachmentItem>, searchable: string) => {
+      if (!item || seenIds.has(item.id)) return;
+      if (needle && !searchable.toLowerCase().includes(needle)) return;
+      seenIds.add(item.id);
+      items.push(item);
+    };
+
+    const botId = store.state.botAgentId;
+    const recentIndex = store.state.botMessageIndex
+      .filter(entry => !entry.watchPending && (!botId || entry.watchBotId === botId) && entry.snippetPreview.trim())
+      .slice(-80)
+      .reverse();
+    for (const entry of recentIndex) {
+      if (items.length >= 20) break;
+      const pk = entry.projectKeys.length === 1 ? entry.projectKeys[0] : undefined;
+      const projLabel = projectLabelForKey(pk);
+      const item = buildWatchQuoteAttachmentItem(
+        {
+          refId: entry.messageId,
+          role: entry.role,
+          kind: "reply",
+          snippet: quoteSnippet(entry.snippetPreview),
+          ...(pk ? { projectKey: pk } : {}),
+        },
+        { projectLabel: projLabel },
+      );
+      pushItem(item, `${entry.snippetPreview} ${projLabel ?? ""} ${item?.identifier ?? ""}`);
+    }
+
+    if (items.length < 20) {
+      for (const ev of store.state.events.slice(-40).reverse()) {
+        if (items.length >= 20) break;
+        const snippet = quoteSnippet(ev.summary || ev.detail || ev.agentTitle);
+        if (!snippet) continue;
+        const pk = store.projectKey(ev.serverId, ev.workspaceId) ?? undefined;
+        const liveName =
+          (ev.serverId === null && ev.workspaceId ? liveLocalNames.get(ev.workspaceId) : undefined) ||
+          (ev.workspaceId ? store.getLiveWorkspaceName(ev.serverId, ev.workspaceId)?.name : undefined);
+        const projLabel = liveName?.trim() || ev.workspaceName?.trim() || undefined;
+        const item = buildWatchQuoteAttachmentItem(
+          {
+            refId: `event:${ev.id}`,
+            role: "card",
+            kind: "reply",
+            snippet,
+            ...(pk ? { projectKey: pk } : {}),
+          },
+          { projectLabel: projLabel, sourceLabel: ev.agentTitle },
+        );
+        pushItem(item, `${ev.agentTitle} ${snippet} ${projLabel ?? ""} ${ev.hostLabel ?? ""}`);
+      }
+    }
+
+    return { items: items.filter((x): x is NonNullable<typeof x> => x !== null) };
+  });
+
   server.handle(sendBotMessageRpc, async (input, { paseo }) => {
     await ready();
     return bot.send(paseo, input);
@@ -351,10 +485,25 @@ export default function contribute(server: PluginServerContext) {
     catch (err) { return { ok: false, botStatus: { ...store.status(values), error: errorText(err) } }; }
   });
 
-  server.handle(ensureNativeBotRpc, async ({ recreate }, { paseo }) => {
+  server.handle(trimBotRpc, async ({ botAgentId, manual }, { paseo }) => {
     try {
       await ready();
-      const { workspaceId, botAgentId } = await bot.ensureNative(paseo, Boolean(recreate));
+      const result = await bot.trimHistory(paseo, botAgentId, manual);
+      return result.status === "rotated" ? { status: result.status, botAgentId: result.botAgentId } : result;
+    } catch { return { status: "unavailable" as const }; }
+  });
+  server.handle(recentConversationRpc, ({ botAgentId, offset }, { paseo }) => bot.recentPage(paseo, botAgentId, offset));
+
+  server.handle(readBotHistoryRpc, async ({ cursor }, { paseo }) => {
+    try { return await readHistory(store, paseo, cursor); }
+    catch { return { ok: false, entries: [] }; }
+  });
+
+  server.handle(ensureNativeBotRpc, async ({ recreate, openWatchtower }, { paseo }) => {
+    try {
+      await ready().catch(err => console.warn("[paseo-watch] Bot ensure settings fallback:", errorText(err)));
+      const { workspaceId, botAgentId } = openWatchtower && !recreate
+        ? await bot.openWatchtower(paseo) : await bot.ensureNative(paseo, Boolean(recreate));
       return { ok: true, workspaceId, botAgentId, botStatus: store.status(values) };
     } catch (err) {
       return { ok: false, workspaceId: null, botAgentId: null, botStatus: store.status(values), error: errorText(err) };
@@ -405,32 +554,29 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(watchEventsSubscription, ({ sinceSeq }, context) => {
-    const session: LiveSession = { paseo: context.paseo, signal: context.signal };
-    if (!context.signal.aborted) {
-      liveSessions.add(session);
-      rebindHostObserver();
-      context.signal.addEventListener(
-        "abort",
-        () => {
-          liveSessions.delete(session);
-          remoteHosts.invalidateOrigin(context.paseo);
-          if (liveSessions.size === 0) {
-            remoteHosts.markSnapshotStale();
-          }
-          if (observedSession === session) {
-            observedSession = null;
-            // Paseo disposes the shared API then aborts all subscriptions in one shutdown batch.
-            queueMicrotask(rebindHostObserver);
-          }
-        },
-        { once: true },
-      );
-    }
+    if (context.signal.aborted) return Promise.resolve();
+    const lifetime = new AbortController();
+    const session: LiveSession = { paseo: context.paseo, signal: lifetime.signal };
+    liveSessions.add(session);
+    rebindHostObserver();
     void monitor.reconcile(context.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
-    void remoteHosts.syncAll(context.paseo, context.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+    void remoteHosts.syncAll(context.paseo, session.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
     return new Promise<void>((resolve, reject) => {
-      if (context.signal.aborted) { resolve(); return; }
-      store.subscribe(sinceSeq, e => context.push(e), context.signal, error => { if (error) reject(error); else resolve(); });
+      // Store closes on failed pushes and queue overflow as well as SDK abort.
+      const finish = (error?: Error) => {
+        lifetime.abort();
+        liveSessions.delete(session);
+        remoteHosts.releaseAbortedClients();
+        if (!liveSessions.size) remoteHosts.markSnapshotStale();
+        if (observedSession === session) {
+          observedSession = null;
+          // Allow all subscriptions in the same SDK shutdown batch to close first.
+          queueMicrotask(rebindHostObserver);
+        }
+        if (error) reject(error); else resolve();
+      };
+      if (context.signal.aborted) finish();
+      else store.subscribe(sinceSeq, e => context.push(e), context.signal, finish);
     });
   });
 

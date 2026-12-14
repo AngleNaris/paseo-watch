@@ -1,16 +1,21 @@
 /// <reference types="node" />
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { WATCH_REPLY_ID } from "../shared/quote";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolvePaseoHome } from "./paseo-home";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { delegatedAction } from "./delegation";
 import { replaceAtomicFile } from "./atomic-file";
-import { attentionKey, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
+import { historyCursor } from "../shared/bot-history";
+import { BOT_MESSAGE_LIMIT } from "../shared/history-window";
+import { goalVersion, isIdleGoal, memoryActivity, memoryIsProtected, newerGoalVersion, normalizeMemoryScope } from "./memory-context";
+import { attentionKey, isBotDelegatableTurnEvent, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
+  WatchDecisionRecordSchema, BotMessageIndexEntrySchema, watchProjectKey, type WatchDecisionRecord, type BotMessageIndexEntry,
   BotMessageItemSchema, DispatchPoolSchema, type DispatchPool, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
   type ActiveWatchAlertRef, type BotMessageItem, type BotStatus, type HostWatchCounts, type WatchCounts, type WatchEventItem, type WatchSettings, type WatchStreamEvent, type WatchMemoryItem,
 } from "../shared/contracts";
@@ -19,6 +24,11 @@ const configSchema = z.object({
   provider: z.string(), model: z.string(), modeId: z.string(), thinkingOptionId: z.string(),
 });
 export type BotConfig = z.infer<typeof configSchema>;
+const activeDecision = (decision: WatchDecisionRecord) => decision.status === "open" || decision.status === "resolving";
+const dispatchAlertIntentSchema = z.object({
+  botId: z.string(), messageId: z.string(), level: z.number().int().min(1).max(2), kind: z.string(), hostKey: z.string().optional(),
+});
+type DispatchAlertIntent = z.infer<typeof dispatchAlertIntentSchema>;
 const botTargetSchema = z.object({
   serverId: z.string().nullable().default(null),
   hostLabel: z.string().nullable().default(null),
@@ -29,6 +39,7 @@ const botTargetSchema = z.object({
   awaitingFirstTurn: z.boolean().default(true),
   lastForwardedKey: z.string().nullable().default(null),
   ownerBotId: z.string().optional(),
+  delegatedParentId: z.string().optional(),
   delegatedAction: delegatedAction.optional(),
   initialAttention: z.string().nullable().optional(),
   messageId: z.string().optional(),
@@ -47,10 +58,37 @@ const botTargetSchema = z.object({
   workspaceId: z.string().nullable().optional(),
   workspaceName: z.string().nullable().optional(),
   pendingPermissionsCount: z.number().optional(),
+  projectKey: z.string().nullable().default(null).optional(),
+  lastAlertKind: z.string().nullable().default(null).optional(),
+  lastAlertAt: z.string().nullable().default(null).optional(),
+  alertCount: z.number().int().min(0).max(2).default(0).optional(),
+  pendingDispatchAlert: z.boolean().default(false).optional(),
+  alertIntent: dispatchAlertIntentSchema.optional(),
+  hostDegraded: z.boolean().optional(),
+  dismissedAt: z.string().optional(),
+  dismissReason: z.string().optional(),
 });
 export type BotTrackedTarget = z.infer<typeof botTargetSchema>;
+export const isHostDegraded = (target: BotTrackedTarget) => target.hostDegraded === true ||
+  /主机.*(?:离线|不可[达用])/.test(target.blockedReason ?? "");
+function trimDispatchHistory(recent: BotTrackedTarget[]) {
+  const keep = (target: BotTrackedTarget) => (target.alertCount ?? 0) < 2 &&
+    Boolean(target.pendingDispatchAlert || target.alertIntent);
+  const ordinary = new Set(recent.filter(target => !keep(target)).slice(-20));
+  return recent.filter(target => keep(target) || ordinary.has(target));
+}
+
+const rangeSchema = z.strictObject({
+  botId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), epochHash: historyCursor,
+  from: z.number().int().nonnegative(), through: z.number().int().nonnegative(),
+  tailEnd: z.number().int().nonnegative(), count: z.number().int().positive(), fingerprint: historyCursor,
+});
+export type HistoryRange = z.infer<typeof rangeSchema>;
 
 const botHandoffSchema = z.object({
+  ranges: z.array(rangeSchema).optional(),
+  rotationKey: historyCursor.optional(),
+  rotationRequest: configSchema.optional(),
   previousBotId: z.string().nullable().optional(),
   reason: z.string().optional(),
   capturedAt: z.string(),
@@ -66,8 +104,16 @@ const botPatrolSchema = z.object({
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
 const schema = z.object({
+  historyHead: historyCursor.optional(),
+  replySigningKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  dispatchAlertBatches: z.record(z.string(), z.object({ sentDispatchIds: z.array(z.string()), text: z.string() })).default({}),
+  decisions: z.array(WatchDecisionRecordSchema).default([]),
+  dispatchHostAlertAt: z.record(z.string(), z.number()).default({}),
+  botMessageIndex: z.array(BotMessageIndexEntrySchema).default([]),
   failedReceipts: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), failedAt: z.string(), error: z.string() })).default([]),
-  receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number() })).default([]),
+  receiptOutbox: z.array(z.object({ id: z.string(), botId: z.string(), text: z.string(), attempts: z.number(), nextAttemptAt: z.number(),
+    awaitingConfirmation: z.boolean().optional(), confirmationBotId: z.string().optional(),
+    confirmationThrough: z.number().int().nonnegative().optional() })).default([]),
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
     manuallyReopened: z.boolean().optional(),
@@ -76,7 +122,9 @@ const schema = z.object({
   monitorCursors: z.record(z.string(), observationSchema).default({}),
   monitorHosts: z.record(z.string(), z.string()).default({}),
   lastSeenAt: z.string().nullable().default(null),
-  botMessages: z.array(BotMessageItemSchema), botAgentId: z.string().nullable(),
+  botMessages: z.array(BotMessageItemSchema).transform(items => items.slice(-BOT_MESSAGE_LIMIT)), botAgentId: z.string().nullable(),
+  pendingBot: z.object({ id: z.string(), workspaceId: z.string(), config: configSchema, requested: configSchema }).nullable().default(null),
+  archivingBot: z.object({ id: z.string(), handoff: botHandoffSchema.nullable() }).nullable().default(null),
   botWorkspaceId: z.string().nullable().default(null),
   botPersonaOverride: z.string().nullable().default(null),
   botPersonaBase: z.string().optional(),
@@ -85,6 +133,7 @@ const schema = z.object({
   botConfigBase: configSchema.optional(),
   botTargets: z.record(z.string(), botTargetSchema).default({}),
   memories: z.array(WatchMemoryItemSchema).default([]),
+  archivedMemories: z.array(WatchMemoryItemSchema).default([]),
   persistedRecentDispatches: z.array(botTargetSchema).default([]),
   botHandoff: botHandoffSchema.nullable().default(null),
   nextPatrol: botPatrolSchema.nullable().default(null),
@@ -92,7 +141,14 @@ const schema = z.object({
 });
 type State = z.infer<typeof schema>;
 type Change = (draft: State, seq: number) => WatchStreamEvent;
+type DecisionScope = Pick<WatchDecisionRecord, "projectKey" | "serverId" | "workspaceId" | "dedupeKey">;
 export function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
+
+export class PendingNativeQuestionError extends Error {
+  constructor(readonly question: WatchEventItem) {
+    super("目标项目当前已有未回答的原生提问卡。请引导用户在右侧原卡作答，或在用户明确给出答案后代为回复。勿重复挂决策卡。");
+  }
+}
 
 export interface HostLiveSnapshot {
   status?: string;
@@ -126,6 +182,7 @@ function defaultStatePath(): string {
 
 function emptyState(): State {
   return {
+    decisions: [], botMessageIndex: [], dispatchHostAlertAt: {}, dispatchAlertBatches: {},
     failedReceipts: [],
     receiptOutbox: [],
     seq: 0,
@@ -136,6 +193,8 @@ function emptyState(): State {
     lastSeenAt: null,
     botMessages: [],
     botAgentId: null,
+    pendingBot: null,
+    archivingBot: null,
     botWorkspaceId: null,
     botPersonaOverride: null,
     dispatchPool: [],
@@ -143,6 +202,7 @@ function emptyState(): State {
     sessionConfig: null,
     botTargets: {},
     memories: [],
+    archivedMemories: [],
     persistedRecentDispatches: [],
     botHandoff: null,
     nextPatrol: null,
@@ -153,6 +213,8 @@ function emptyState(): State {
 export class Store {
   private value: State;
   private listeners = new Set<(event: WatchStreamEvent) => void>();
+  // Only the in-process delivery owner may defer a row. A restart exposes unconfirmed rows.
+  private deferredAttention = new Set<string>();
   private liveLocalServerId = "";
   private liveLocalHostLabel = "";
   private liveLocalRunning = 0;
@@ -174,6 +236,7 @@ export class Store {
   storageError: string | null = null;
   readonly recentDispatches: BotTrackedTarget[] = [];
   readonly pendingDispatches = new Map<string, BotTrackedTarget>();
+  private liveWorkspaceNames = new Map<string, { name: string; directoryBase: string }>();
   private milestones = new Map<string, Set<string>>();
   private targetStalledHandler?: (paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>;
 
@@ -203,9 +266,181 @@ export class Store {
     }
     // Older trackers predate dispatch IDs. Give their callbacks a durable identity on the next write.
     for (const target of Object.values(this.value.botTargets)) target.dispatchId ??= randomUUID();
-    this.recentDispatches.push(...this.value.persistedRecentDispatches.slice(-20));
+    this.recentDispatches.push(...trimDispatchHistory(this.value.persistedRecentDispatches));
+    // Migrate the old [serverId, reason] cooldown keys into the shared host bucket.
+    const cooldown = new Map<string, number>();
+    for (const [key, at] of Object.entries(this.value.dispatchHostAlertAt)) {
+      let host = key;
+      try { const legacy: unknown = JSON.parse(key); if (Array.isArray(legacy) && typeof legacy[0] === "string") host = legacy[0]; } catch { /* New keys are server IDs. */ }
+      cooldown.set(host, Math.max(at, cooldown.get(host) ?? -Infinity));
+    }
+    this.value.dispatchHostAlertAt = Object.fromEntries(cooldown);
   }
+  projectKey(serverId?: string | null, workspaceId?: string | null) {
+    return workspaceId ? watchProjectKey(this.hostId(serverId), workspaceId) : undefined;
+  }
+
+  assertNoPendingNativeQuestion(input: DecisionScope) {
+    const old = input.dedupeKey ? this.value.decisions.find(item => item.dedupeKey === input.dedupeKey) : undefined;
+    if (old && old.status !== "open") return; // A history update does not open a card.
+    const scope = { ...old, ...input };
+    let key = this.projectKey(scope.serverId, scope.workspaceId);
+    let parts: unknown;
+    if (scope.projectKey) {
+      try { parts = JSON.parse(scope.projectKey); } catch { /* Legacy opaque keys can still use workspace metadata. */ }
+    }
+    if (Array.isArray(parts) && parts.length === 2 && (parts[0] === null || typeof parts[0] === "string") &&
+        typeof parts[1] === "string" && parts[1]) {
+      if ((scope.workspaceId !== undefined && scope.workspaceId !== parts[1]) ||
+          (scope.serverId !== undefined && this.hostId(scope.serverId) !== this.hostId(parts[0]))) {
+        throw new Error("决策的项目标识与目标主机或工作区不一致，请核对后重试");
+      }
+      key = this.projectKey(parts[0], parts[1]);
+    }
+    if (!key) return;
+    const question = this.value.events.find(e => e.category === "question" && !e.handled &&
+      e.permission?.requestId && !e.permission.resolved && this.projectKey(e.serverId, e.workspaceId) === key);
+    if (question) throw new PendingNativeQuestionError(question);
+  }
+
+  requestDecision(input: Omit<WatchDecisionRecord, "id" | "status" | "createdAt" | "resolvedAt" | "resolutionNote" | "options"> & { options?: WatchDecisionRecord["options"] }) {
+    // Recheck synchronously at the write boundary after any async source binding.
+    this.assertNoPendingNativeQuestion(input);
+    const old = input.dedupeKey ? this.value.decisions.find(item => item.dedupeKey === input.dedupeKey) : undefined;
+    if (!old && this.value.decisions.filter(activeDecision).length >= 20) {
+      throw new Error("待决策已满（20 项），请先销项");
+    }
+    if (old?.status === "resolving") throw new Error("用户回复正在确认送达");
+    const decision = WatchDecisionRecordSchema.parse({ ...old, ...input,
+      ...(old?.sourceMessageId || old?.sourceTurnId ? { sourceMessageId: old.sourceMessageId, sourceBotId: old.sourceBotId,
+        sourceTurnId: old.sourceTurnId } : {}), id: old?.id ?? randomUUID(),
+      createdAt: old?.createdAt ?? new Date().toISOString() });
+    if (old && JSON.stringify(old) === JSON.stringify(decision)) return old;
+    const previousRevision = Date.parse(old?.updatedAt ?? old?.createdAt ?? "");
+    const updated = { ...decision, updatedAt: new Date(Math.max(Date.now(), Number.isFinite(previousRevision) ? previousRevision + 1 : 0)).toISOString() };
+    this.writeDecision(updated);
+    return updated;
+  }
+
+  bindDecisionSource(id: string, sourceMessageId: string) {
+    const decision = this.value.decisions.find(item => item.id === id);
+    if (decision && !decision.sourceMessageId) this.writeDecision({ ...decision, sourceMessageId });
+  }
+
+  beginDecisionAnswer(expected: WatchDecisionRecord, optionId: string | undefined,
+    createIntent: (current: WatchDecisionRecord) => NonNullable<WatchDecisionRecord["answerIntent"]>) {
+    const current = this.value.decisions.find(item => item.id === expected.id);
+    if (current?.status !== "open") throw new Error("该决策正在作答或已销项");
+    if (current.updatedAt !== expected.updatedAt ||
+        (optionId && !current.options.some(option => option.id === optionId)))
+      throw new Error("决策已更新，请重新选择作答");
+    const answerIntent = createIntent(current);
+    this.writeDecision(WatchDecisionRecordSchema.parse({ ...current, status: "resolving", answerIntent }));
+    return answerIntent;
+  }
+
+  retryDecisionAnswer(id: string, messageId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status !== "resolving" || current.answerIntent?.messageId !== messageId)
+      throw new Error("决策作答凭据已变更");
+    const intent = { ...current.answerIntent, startedAt: Date.now() };
+    this.writeDecision({ ...current, answerIntent: intent });
+    return intent;
+  }
+
+  reopenDecisionAnswer(id: string, messageId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status === "resolving" && current.answerIntent?.messageId === messageId)
+      this.writeDecision({ ...current, status: "open", answerIntent: undefined });
+  }
+
+  private replyMac(key: string, botId: string, nonce: string, text: string) {
+    return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify([botId, nonce, text])).digest();
+  }
+
+  signReply(botId: string, text: string) {
+    if (!this.value.replySigningKey) this.commit((s, seq) => {
+      s.replySigningKey = randomBytes(32).toString("hex");
+      return { type: "snapshot_stale", seq };
+    }, true);
+    const nonce = randomBytes(16).toString("hex");
+    return `watch-reply-v1.${nonce}.${this.replyMac(this.value.replySigningKey!, botId, nonce, text).toString("hex")}`;
+  }
+
+  verifyReply(botId: string, messageId: string, text: string) {
+    const match = WATCH_REPLY_ID.exec(messageId);
+    const key = this.value.replySigningKey;
+    return Boolean(key && match && timingSafeEqual(
+      this.replyMac(key, botId, match[1]!, text), Buffer.from(match[2]!, "hex")));
+  }
+
+  finishDecisionAnswer(id: string, messageId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current?.status === "resolved" && current.answerIntent?.messageId === messageId) return current;
+    if (current?.status !== "resolving" || current.answerIntent?.messageId !== messageId) throw new Error("决策作答凭据已变更");
+    const decision = WatchDecisionRecordSchema.parse({ ...current, status: "resolved", resolutionNote: current.answerIntent.text,
+      resolvedAt: new Date().toISOString() });
+    this.writeDecision(decision);
+    return decision;
+  }
+
+  closeDecision(id: string, status: Exclude<WatchDecisionRecord["status"], "open" | "resolving">, resolutionNote?: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (!current) throw new Error("找不到决策");
+    if (current.status === status) return current;
+    if (current.status !== "open") throw new Error("决策已销项");
+    const decision = WatchDecisionRecordSchema.parse({ ...current, status, resolutionNote, resolvedAt: new Date().toISOString() });
+    this.writeDecision(decision);
+    return decision;
+  }
+
+  private writeDecision(decision: WatchDecisionRecord) {
+    this.commit((s, seq) => {
+      const records = [...s.decisions.filter(item => item.id !== decision.id), decision];
+      s.decisions = [...records.filter(activeDecision), ...records.filter(item => !activeDecision(item)).slice(-60)];
+      return { type: "decision_updated", seq, decision };
+    }, true);
+  }
+
+  getBotMessage(botId: string, messageId: string) {
+    const entry = this.value.botMessageIndex.find(item => item.messageId === messageId && item.watchBotId === botId && !item.watchPending);
+    if (entry) this.indexBotMessages([entry]);
+    return entry;
+  }
+
+  markBotMessageSent(botId: string, messageId: string) {
+    const entry = this.value.botMessageIndex.find(item => item.messageId === messageId && item.watchBotId === botId);
+    if (entry?.watchPending) this.indexBotMessages([{ ...entry, watchPending: undefined }]);
+  }
+
+  indexBotMessages(entries: readonly BotMessageIndexEntry[], requirePersistence = false, refresh = true) {
+    const previous = this.value.botMessageIndex;
+    const key = (entry: BotMessageIndexEntry) => JSON.stringify([entry.watchBotId, entry.messageId]);
+    const index = new Map(previous.map(entry => [key(entry), entry]));
+    for (const entry of entries) {
+      const id = key(entry);
+      if (!refresh && index.has(id)) { index.set(id, entry); continue; }
+      index.delete(id);
+      index.set(id, entry);
+    }
+    const next = [...index.values()].slice(-600);
+    if (JSON.stringify(previous) !== JSON.stringify(next)) this.commit((s, seq) => {
+      s.botMessageIndex = next;
+      return { type: "snapshot_stale", seq };
+    }, requirePersistence);
+  }
+
   get state(): Readonly<State> { return this.value; }
+  get historyDirectory() { return join(dirname(this.path), "bot-history"); }
+
+  publishHistory(botId: string, previous: string | undefined, head: string) {
+    if (this.disposed || this.value.botAgentId !== botId || this.value.historyHead !== previous) return false;
+    this.commit((s, seq) => {
+      s.historyHead = historyCursor.parse(head);
+      return { type: "snapshot_stale", seq };
+    }, true);
+    return true;
+  }
   get localServerId(): string { return this.liveLocalServerId; }
   rememberSelf(id?: string | null) {
     if (id?.trim()) this.liveLocalServerId = id.trim();
@@ -213,6 +448,19 @@ export class Store {
   hostId(id?: string | null): string | null {
     const value = id?.trim();
     return !value || value === this.liveLocalServerId ? null : value;
+  }
+
+  setLiveWorkspaceName(serverId: string | null, workspaceId: string, current?: { name: string; directoryBase: string }) {
+    const key = watchProjectKey(this.hostId(serverId), workspaceId);
+    this.liveWorkspaceNames.delete(key);
+    if (!current) return;
+    this.liveWorkspaceNames.set(key, current);
+    if (this.liveWorkspaceNames.size > 512) this.liveWorkspaceNames.delete(this.liveWorkspaceNames.keys().next().value!);
+  }
+
+  getLiveWorkspaceName(serverId?: string | null, workspaceId?: string | null) {
+    const key = this.projectKey(serverId, workspaceId);
+    return key ? this.liveWorkspaceNames.get(key) : undefined;
   }
 
   private defaults(settings: WatchSettings): BotConfig {
@@ -244,7 +492,7 @@ export class Store {
     const remoteEventCounts = new Map<string, { question: number; permission: number; failed: number; completed: number }>();
 
     for (const ev of this.value.events) {
-      if (ev.handled) continue;
+      if (ev.handled || this.isAttentionDeferred(ev.id)) continue;
       const sid = this.hostId(ev.serverId);
       if (!sid) {
         if (ev.category === "question") localQuestion++;
@@ -329,6 +577,7 @@ export class Store {
     }
 
     const result = {
+      ...(this.value.decisions.length ? { openDecisions: this.value.decisions.filter(activeDecision).length } : {}),
       running: totalRunning,
       question: totalQuestion,
       permission: totalPermission,
@@ -343,7 +592,7 @@ export class Store {
   }
 
   activeAlertRefs(): ActiveWatchAlertRef[] {
-    return this.value.events.filter(e => !e.handled).map(e => ({
+    return this.attentionEvents().filter(e => !e.handled).map(e => ({
       id: e.id, agentId: e.agentId, category: e.category,
       ...(e.permission?.requestId ? { requestId: e.permission.requestId } : {}),
     }));
@@ -428,7 +677,10 @@ export class Store {
     if (this.disposed) return;
     const old = this.value;
     const draft = { ...old, seq: old.seq + 1 };
-    const event = change(draft, draft.seq);
+    const changed = change(draft, draft.seq);
+    const deferred = (changed.type === "attention" || changed.type === "attention_updated") && this.isAttentionDeferred(changed.event.id);
+    // A reconnect may need a fresh snapshot after an interrupted handoff. Live views see no private transitions.
+    const event: WatchStreamEvent = deferred ? { type: "snapshot_stale", seq: draft.seq } : changed;
     const prevJournal =
       event.type === "snapshot_stale" && old.journal.at(-1)?.type === "snapshot_stale"
         ? old.journal.slice(0, -1)
@@ -436,7 +688,7 @@ export class Store {
     draft.journal = [...prevJournal, event].slice(-512);
     this.writeDisk(draft, requirePersistence);
     this.value = draft;
-    for (const listener of this.listeners) listener(event);
+    if (!deferred) for (const listener of this.listeners) listener(event);
     this.emitCountsIfChanged();
   }
 
@@ -487,13 +739,13 @@ export class Store {
     this.listeners.add(send);
     this.subscriberClosers.add(stop);
     signal.addEventListener("abort", stop, { once: true });
-    send({ type: "counts", seq: this.value.seq, countsRevision: this.counts().countsRevision, counts: this.counts(), activeEvents: this.activeAlertRefs() });
+    send({ type: "counts", subscriptionStart: true, seq: this.value.seq, countsRevision: this.counts().countsRevision, counts: this.counts(), activeEvents: this.activeAlertRefs() });
     if (since === undefined) return;
-    const { journal, events, botMessages, seq } = this.value;
+    const { journal, botMessages, seq } = this.value;
     const first = journal[0]?.seq ?? seq + 1;
     if (since < first - 1) {
       const retained: WatchStreamEvent[] = [];
-      for (const event of events) if (event.seq > since && event.seq < first) {
+      for (const event of this.attentionEvents()) if (event.seq > since && event.seq < first) {
         retained.push({ type: event.handled ? "attention_updated" : "attention", seq: event.seq, event });
       }
       for (const message of botMessages) if (message.seq > since && message.seq < first) {
@@ -537,36 +789,127 @@ export class Store {
     const parsed = botHandoffSchema.parse(handoff);
     this.commit((s, seq) => { s.botHandoff = parsed; return { type: "snapshot_stale", seq }; });
   }
-  listMemories({ query, category, key, limit = 80 }: {
-    query?: string; category?: WatchMemoryItem["category"]; key?: string; limit?: number;
+  cleanMemories(now = Date.now()) {
+    const live: WatchMemoryItem[] = [], archived: WatchMemoryItem[] = [];
+    for (const m of this.value.memories) {
+      const expired = m.expiresAt && Date.parse(m.expiresAt) <= now;
+      if (m.tier === "archive" || (!memoryIsProtected(m) && m.category === "goal" &&
+          (m.status === "resolved" || expired || isIdleGoal(m, now)))) archived.push(m);
+      else if (!expired && m.status !== "resolved") live.push(m);
+    }
+    if (live.length !== this.value.memories.length) this.commit((s, seq) => {
+      s.memories = live;
+      if (archived.length) s.archivedMemories = [...s.archivedMemories, ...archived.map(m => ({ ...m, tier: "archive" as const }))];
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  listMemories({ query, category, key, scope, limit = 80, recall = true, includeArchived = false }: {
+    query?: string; category?: WatchMemoryItem["category"]; key?: string; scope?: string; limit?: number;
+    recall?: boolean; includeArchived?: boolean;
   } = {}) {
+    const now = Date.now();
+    this.cleanMemories(now);
     const needle = query?.trim().toLowerCase();
-    const keyNeedle = key?.trim().toLowerCase();
-    return this.value.memories.filter(m => (!category || m.category === category) &&
-      (!keyNeedle || m.key.toLowerCase().includes(keyNeedle)) &&
-      (!needle || [m.key, m.content, m.scope].some(s => s?.toLowerCase().includes(needle))))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, Math.max(0, Math.min(80, limit)));
+    const entries = includeArchived ? [...this.value.memories, ...this.value.archivedMemories] : this.value.memories;
+    const matches = entries.filter(m => (!category || m.category === category) &&
+      (key === undefined || m.key === key.trim()) &&
+      (scope === undefined || (m.scope ?? "") === scope.trim()) &&
+      (!needle || [m.key, m.content, m.scope, m.summary].some(s => s?.toLowerCase().includes(needle))))
+      .sort((a, b) => Number(a.tier === "archive") - Number(b.tier === "archive") || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, Math.max(0, Math.min(80, limit)));
+    if (!recall || !matches.length) return matches;
+    const at = new Date(now).toISOString();
+    const byId = new Map(matches.filter(m => m.tier !== "archive" && m.lastAccessedAt !== at)
+      .map(m => [m.id, { ...m, lastAccessedAt: at }]));
+    if (byId.size) {
+      this.commit((s, seq) => {
+        s.memories = s.memories.map(m => byId.get(m.id) ?? m);
+        return { type: "snapshot_stale", seq };
+      });
+    }
+    return matches.map(m => byId.get(m.id) ?? m);
   }
   upsertMemory(input: Pick<WatchMemoryItem, "key" | "content"> &
-    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source">>) {
+    Partial<Pick<WatchMemoryItem, "category" | "scope" | "source" | "summary" | "status" | "expiresAt" | "pinned" | "topic">> &
+    { supersedes?: readonly string[] }) {
+    const time = Date.now();
+    this.cleanMemories(time);
     const key = input.key.trim();
     const previous = this.value.memories.find(m => m.key === key);
-    if (!previous && this.value.memories.length >= 80) {
-      throw new Error("持久化记忆已达 80 条上限，请先删除旧记忆后再添加");
-    }
-    const now = new Date().toISOString();
-    const memory = WatchMemoryItemSchema.parse({ ...previous, ...input, key, content: input.content.trim(),
+    const now = new Date(time).toISOString();
+    const content = input.content.trim();
+    const { supersedes, ...fields } = input;
+    const memory = WatchMemoryItemSchema.parse({ ...previous, ...fields, key, content,
+      summary: input.summary ?? (previous?.content === content ? previous.summary : undefined),
       scope: input.scope === undefined ? previous?.scope : input.scope.trim(),
-      id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now });
+      id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now, lastAccessedAt: now });
+    if (memory.status === "resolved" || (memory.expiresAt && Date.parse(memory.expiresAt) <= time)) {
+      if (previous && previous.category === "goal" && !memoryIsProtected(previous)) this.resolveMemory({ key, scope: previous.scope });
+      else if (previous) this.deleteMemory({ id: previous.id });
+      return { created: false, memory, removed: true as const };
+    }
+    const scope = normalizeMemoryScope(memory.scope);
+    const eligible = (m: WatchMemoryItem) => m.key !== memory.key && m.category === "goal" && !m.pinned &&
+      normalizeMemoryScope(m.scope) === scope && !(m.source === "user" && memory.source === "bot");
+    const explicit = new Set(supersedes?.map(target => target.trim()));
+    if (explicit.size && (memory.category !== "goal" ||
+        [...explicit].some(target => !this.value.memories.some(m => m.key === target && eligible(m))))) {
+      throw new Error("只可取代同作用域、未固定且具有写入权限的现有目标");
+    }
+    const version = goalVersion(memory.key);
+    const superseded = new Set(memory.category === "goal" ? this.value.memories.filter(m => eligible(m) &&
+      (explicit.has(m.key) || (memory.topic && m.topic?.toLowerCase() === memory.topic.toLowerCase()) ||
+        (scope && !memory.topic && !m.topic && newerGoalVersion(version, goalVersion(m.key))))).map(m => m.id) : []);
+    const evict = new Set<string>();
+    const needed = this.value.memories.length - superseded.size + Number(!previous) - 80;
+    if (needed > 0) {
+      const candidates = this.value.memories.filter(m => m.id !== previous?.id && !superseded.has(m.id) && !memoryIsProtected(m))
+        .sort((a, b) => memoryActivity(a) - memoryActivity(b) ||
+          a.updatedAt.localeCompare(b.updatedAt));
+      if (candidates.length < needed) throw new Error("持久化记忆已达 80 条上限，全部剩余条目受保护，请手动清理");
+      for (const item of candidates.slice(0, needed)) evict.add(item.id);
+    }
     this.commit((s, seq) => {
+      const archived = s.memories.filter(m => superseded.has(m.id) || evict.has(m.id));
+      s.memories = s.memories.filter(m => !superseded.has(m.id) && !evict.has(m.id));
       s.memories = previous ? s.memories.map(m => m.id === previous.id ? memory : m) : [...s.memories, memory];
+      if (archived.length) s.archivedMemories = [...s.archivedMemories, ...archived.map(m => ({
+        ...m, tier: "archive" as const, status: superseded.has(m.id) ? "resolved" as const : m.status,
+      }))];
       return { type: "snapshot_stale", seq };
     });
     return { created: !previous, memory };
   }
-  deleteMemory({ id, key }: { id?: string; key?: string }) {
+  resolveMemory({ key, scope }: { key: string; scope?: string }) {
+    this.cleanMemories();
+    const existing = this.value.memories.find(m => m.key === key.trim() && (scope === undefined || (m.scope ?? "") === scope.trim()));
+    if (!existing || existing.category !== "goal" || memoryIsProtected(existing)) return this.deleteMemory({ key, scope });
+    const [memory] = this.archiveGoals([existing]);
+    return { deleted: !!memory, memory };
+  }
+
+  archiveGoals(targets: readonly Pick<WatchMemoryItem, "id" | "key" | "updatedAt" | "lastAccessedAt">[]) {
+    if (this.disposed) throw new Error("记忆存储已关闭");
+    const requested = new Map(targets.map(target => [target.id, target]));
+    const candidates = this.value.memories.filter(m => {
+      const target = requested.get(m.id);
+      return target && target.key === m.key && target.updatedAt === m.updatedAt &&
+        target.lastAccessedAt === m.lastAccessedAt && m.category === "goal" && !memoryIsProtected(m);
+    });
+    if (!targets.length || candidates.length !== targets.length) throw new Error("目标已变动、已归档或受保护，本批未写入");
+    const archived = candidates.map(m => ({ ...m, status: "resolved" as const, tier: "archive" as const }));
+    this.commit((s, seq) => {
+      s.memories = s.memories.filter(m => !requested.has(m.id));
+      s.archivedMemories = [...s.archivedMemories, ...archived];
+      return { type: "snapshot_stale", seq };
+    }, true);
+    return archived;
+  }
+  deleteMemory({ id, key, scope }: { id?: string; key?: string; scope?: string }) {
+    this.cleanMemories();
     if (!id && !key?.trim()) throw new Error("请指定记忆 id 或 key");
-    const memory = this.value.memories.find(m => id ? m.id === id : m.key === key?.trim());
+    const memory = this.value.memories.find(m => (id ? m.id === id : m.key === key?.trim()) &&
+      (scope === undefined || (m.scope ?? "") === scope.trim()));
     if (memory) this.commit((s, seq) => {
       s.memories = s.memories.filter(m => m.id !== memory.id);
       return { type: "snapshot_stale", seq };
@@ -574,18 +917,39 @@ export class Store {
     return { deleted: !!memory, memory };
   }
   trim(max: number) {
-    if (this.value.events.length > max) this.commit((s, seq) => {
-      s.events = s.events.slice(0,max); return { type: "snapshot_stale", seq };
+    const retained = this.limitAttention(this.value.events, max);
+    if (retained.length !== this.value.events.length) this.commit((s, seq) => {
+      s.events = retained; return { type: "snapshot_stale", seq };
     });
   }
-  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max: number, forwardDispatchId?: string) {
+  isAttentionDeferred(id: string) { return this.deferredAttention.has(id); }
+  attentionEvents() { return this.value.events.filter(e => !this.isAttentionDeferred(e.id)); }
+  private limitAttention(events: State["events"], max: number) {
+    let visible = 0;
+    return events.filter(e => this.isAttentionDeferred(e.id) || visible++ < max);
+  }
+  add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max = Infinity, forwardDispatchId?: string, deferred = false) {
     const id = randomUUID();
+    if (deferred) this.deferredAttention.add(id);
     this.commit((s, seq) => {
       const event = { ...input, forwardDispatchId, serverId: this.hostId(input.serverId), seq, id, createdAt: new Date().toISOString(), handled: false };
-      s.events = [event, ...s.events].slice(0, max);
+      s.events = this.limitAttention([event, ...s.events], max);
       return { type: "attention", seq, event };
     });
     return id;
+  }
+  publishDeferredAttention(id: string, max: number) {
+    if (!this.deferredAttention.delete(id) || this.disposed) return;
+    const completed = this.value.events.find(e => e.id === id);
+    if (!completed) return;
+    this.commit((s, seq) => {
+      const event = { ...completed, seq };
+      s.events = this.limitAttention(s.events.map(e => e.id === id ? event : e), max);
+      // A burst of other events must not silently discard a completion that now needs a human.
+      if (!event.handled && !s.events.includes(event)) s.events = this.limitAttention([event, ...s.events], max);
+      if (!s.events.includes(event)) return { type: "snapshot_stale", seq };
+      return { type: event.handled ? "attention_updated" : "attention", seq, event };
+    });
   }
   workspaceName(id: string, name: string) {
     const previous = this.value.events.find(e => e.id === id);
@@ -749,7 +1113,7 @@ export class Store {
     }
     this.commit((s, seq) => { s.receiptOutbox = [...s.receiptOutbox, { id, botId, text, attempts: 0, nextAttemptAt: 0 }]; return { type: "snapshot_stale", seq }; });
   }
-  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number }) {
+  updateReceipt(id: string, patch?: { attempts: number; nextAttemptAt: number; awaitingConfirmation?: boolean; confirmationBotId?: string; confirmationThrough?: number }) {
     this.commit((s, seq) => { s.receiptOutbox = s.receiptOutbox.flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []); return { type: "snapshot_stale", seq }; });
   }
   failReceipt(id: string, botId: string, text: string, error: string) {
@@ -759,7 +1123,7 @@ export class Store {
       s.failedReceipts = [...s.failedReceipts.filter(item => item.id !== id), failed].slice(-128);
       const message = { id: randomUUID(), seq, createdAt: failed.failedAt, role: "system" as const,
         text: `回执 ${id} 补发失败：${error}。操作追踪仍保留，请核对派发状态；无需重新派发。` };
-      s.botMessages = [...s.botMessages, message].slice(-100);
+      s.botMessages = [...s.botMessages, message].slice(-BOT_MESSAGE_LIMIT);
       return { type: "bot_message", seq, message };
     });
   }
@@ -768,6 +1132,7 @@ export class Store {
     clearTimeout(this.observationTimer); this.observationTimer = undefined;
     if (this.observationDirty) this.writeDisk(this.value);
     this.disposed = true;
+    this.deferredAttention.clear();
     this.milestones.clear();
     this.pendingDispatches.clear();
     for (const close of this.subscriberClosers) close();
@@ -783,7 +1148,7 @@ export class Store {
     const marker = /\[处理事件：[^\r\n]*?\s\|\seventId=([\w-]+)\]/u.exec(prompt);
     const old = marker && this.value.events.find(e => e.id === marker[1]);
     if (!old || old.forwardDelivered) return;
-    const archive = old.category === "completed" && !old.handled && !old.manuallyReopened;
+    const archive = isBotDelegatableTurnEvent(old) && !old.handled && !old.manuallyReopened;
     this.commit((s, seq) => {
       const event = { ...old, seq, forwardDelivered: true,
         ...(archive && { handled: true, handledAt: new Date().toISOString(), handledNote: manualForwardNote }) };
@@ -809,8 +1174,12 @@ export class Store {
   trackBotTarget(input: Pick<BotTrackedTarget, "agentId" | "agentTitle"> & Partial<BotTrackedTarget> &
     { serverId?: string | null; hostLabel?: string | null }) {
     const key = this.targetKey(input.serverId, input.agentId);
+    const existing = input.dispatchId ? this.dispatches().find(target => target.dispatchId === input.dispatchId) : undefined;
     const entry: BotTrackedTarget = {
       ...input,
+      alertCount: Math.max(existing?.alertCount ?? 0, input.alertCount ?? 0),
+      lastAlertAt: existing?.lastAlertAt ?? input.lastAlertAt, lastAlertKind: existing?.lastAlertKind ?? input.lastAlertKind,
+      alertIntent: existing?.alertIntent ?? input.alertIntent,
       serverId: this.hostId(input.serverId),
       ownerBotId: this.value.botAgentId ?? undefined,
       delegatedAction: input.delegatedAction,
@@ -822,6 +1191,7 @@ export class Store {
       agentTitle: input.agentTitle,
       dispatchedAt: input.dispatchedAt ?? new Date().toISOString(),
       dispatchId: input.dispatchId ?? randomUUID(),
+      projectKey: input.projectKey ?? this.projectKey(input.serverId, input.workspaceId),
       phase: input.phase ?? "accepted",
       phaseUpdatedAt: input.phaseUpdatedAt ?? input.dispatchedAt ?? new Date().toISOString(),
       awaitingFirstTurn: true,
@@ -855,7 +1225,8 @@ export class Store {
         awaitingFirstTurn: false, lastForwardedKey: null });
     }
     return [...entries.values()].map(t => {
-      const end = (t.phase === "completed" || t.phase === "failed") && t.phaseUpdatedAt ? Date.parse(t.phaseUpdatedAt) : Date.now();
+      const stoppedAt = t.dismissedAt ?? ((t.phase === "completed" || t.phase === "failed") ? t.phaseUpdatedAt : undefined);
+      const end = stoppedAt ? Date.parse(stoppedAt) : Date.now();
       return { ...t, phase: t.phase ?? "accepted", elapsedSec: Math.max(0, Math.floor((end - Date.parse(t.dispatchedAt)) / 1000)),
         pendingPermissionsCount: t.pendingPermissionsCount ?? 0 };
     });
@@ -874,15 +1245,58 @@ export class Store {
   rememberFinished(target: BotTrackedTarget, phase: "completed" | "failed", blockedReason?: string) {
     const existing = this.recentDispatches.findIndex(t => target.dispatchId ? t.dispatchId === target.dispatchId :
       this.targetKey(t.serverId, t.agentId) === this.targetKey(target.serverId, target.agentId));
-    if (existing >= 0) this.recentDispatches.splice(existing, 1);
-    this.recentDispatches.push({ ...target, phase, blockedReason: blockedReason ?? target.blockedReason, phaseUpdatedAt:
-      target.phase === phase && target.phaseUpdatedAt ? target.phaseUpdatedAt : new Date().toISOString() });
-    if (this.recentDispatches.length > 20) this.recentDispatches.shift();
+    const previous = existing >= 0 ? this.recentDispatches[existing] : undefined;
+    if (previous?.dismissedAt) return;
+    const alertCount = Math.max(target.alertCount ?? 0, previous?.alertCount ?? 0);
+    const intent = target.alertIntent ?? previous?.alertIntent;
+    const recent = trimDispatchHistory([...this.recentDispatches.filter((_, i) => i !== existing), {
+      ...target, alertCount, alertIntent: intent && intent.level > alertCount ? intent : undefined,
+      pendingDispatchAlert: alertCount < 2 && (target.pendingDispatchAlert || previous?.pendingDispatchAlert),
+      phase, blockedReason: blockedReason ?? target.blockedReason,
+      hostDegraded: blockedReason ? undefined : target.hostDegraded,
+      phaseUpdatedAt: target.phase === phase && target.phaseUpdatedAt ? target.phaseUpdatedAt : new Date().toISOString(),
+    }]);
     if (target.dispatchId) this.milestones.delete(target.dispatchId);
     this.commit((s, seq) => {
-      s.persistedRecentDispatches = [...this.recentDispatches];
+      s.persistedRecentDispatches = recent;
       return { type: "snapshot_stale", seq };
-    });
+    }, Boolean(target.pendingDispatchAlert || previous?.pendingDispatchAlert || intent));
+    this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+  }
+
+  dismissDispatch(input: { dispatchId?: string; agentId?: string; reason?: string }) {
+    if (this.disposed) throw new Error("派发记录存储已关闭");
+    const matches = this.dispatches().filter(target => input.dispatchId !== undefined
+      ? target.dispatchId === input.dispatchId : target.agentId === input.agentId);
+    if (!matches.length) throw new Error("无匹配的派发记录");
+    if (matches.length > 1) throw new Error("此对话有多条派发记录，请指定 dispatchId");
+    const selected = matches[0]!;
+    const sameDispatch = (target: BotTrackedTarget) => selected.dispatchId
+      ? target.dispatchId === selected.dispatchId
+      : !target.dispatchId && this.targetKey(target.serverId, target.agentId) === this.targetKey(selected.serverId, selected.agentId);
+    const live = Object.values(this.value.botTargets).find(sameDispatch);
+    const record = live ?? this.recentDispatches.find(sameDispatch);
+    if (record?.dismissedAt) return record;
+    if (!record || (selected.phase !== "stalled" && selected.phase !== "failed")) {
+      throw new Error("只可销案已核实的异常派发，不能销案仍在处理的派发");
+    }
+    if (live && (live.queuedBehindRunning || (live.pendingPermissionsCount ?? 0) > 0 ||
+        this.observation(live.serverId, live.agentId)?.status === "running" ||
+        (live.phase === "stalled" && live.activeTurnId))) {
+      throw new Error("目标仍有运行中的回合，请先核实");
+    }
+    const dismissed = { ...record, dismissedAt: new Date().toISOString(), dismissReason: input.reason?.trim() || undefined,
+      alertIntent: undefined, pendingDispatchAlert: false, delegatedAction: undefined };
+    const recent = trimDispatchHistory([...this.recentDispatches.filter(target => !sameDispatch(target)), dismissed]);
+    this.commit((s, seq) => {
+      s.botTargets = Object.fromEntries(Object.entries(s.botTargets).filter(([, target]) => !sameDispatch(target)));
+      s.persistedRecentDispatches = recent;
+      this.pruneDispatchAlertBatches(s, recent);
+      return { type: "snapshot_stale", seq };
+    }, true);
+    this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+    this.milestones.delete(record.dispatchId ?? this.targetKey(record.serverId, record.agentId));
+    return dismissed;
   }
 
   updateTarget(serverId: string | null | undefined, agentId: string, patch: Partial<BotTrackedTarget>, paseo?: PaseoApi) {
@@ -890,6 +1304,8 @@ export class Store {
     const old = this.value.botTargets[key];
     if (!old) return;
     const next = { ...old, ...patch };
+    if (!isHostDegraded({ ...next, hostDegraded: undefined }) && patch.blockedReason !== old.blockedReason &&
+        Object.hasOwn(patch, "blockedReason") && patch.hostDegraded === undefined) next.hostDegraded = undefined;
     if (next.phase !== old.phase) next.phaseUpdatedAt = new Date().toISOString();
     const milestone = next.phase && ["running", "queued", "blocked_permission", "stalled"].includes(next.phase);
     const seen = this.milestones.get(next.dispatchId ?? key) ?? new Set<string>(old.lastStatusTimelinePhase ? [old.lastStatusTimelinePhase] : []);
@@ -912,7 +1328,7 @@ export class Store {
         await paseo!.agents.ref(botId!).timeline?.append?.({ id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
           kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
           data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
-            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined,
+            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined, projectKey: next.projectKey,
             agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
             summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })) });
       } catch { /* Observability must never fail or wake a dispatch. */ }
@@ -920,9 +1336,8 @@ export class Store {
     if (
       paseo &&
       next.phase === "stalled" &&
-      old.phase !== "stalled" &&
+      (old.phase !== "stalled" || old.blockedReason !== next.blockedReason) &&
       next.notifyBot !== false &&
-      !next.blockedReason?.includes("确认不明") &&
       this.targetStalledHandler
     ) {
       void Promise.resolve(this.targetStalledHandler(paseo, next)).catch(() => {});
@@ -956,6 +1371,10 @@ export class Store {
       this.updateTarget(serverId, agent.id, { phase: "stalled", pendingPermissionsCount: 0,
         queuedBehindRunning: false, queuedIdleSince: target.queuedIdleSince ?? new Date().toISOString(), blockedReason }, paseo);
       return;
+    } else if (target.phase === "stalled" && isHostDegraded(target) && agent.status === "idle" && !running && !agent.archivedAt) {
+      this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : "accepted",
+        blockedReason: undefined, hostDegraded: undefined, pendingPermissionsCount: 0, queuedBehindRunning: false,
+        queuedIdleSince: target.queuedBehindTurn ? new Date().toISOString() : undefined }, paseo);
     } else if (running || target.phase === "blocked_permission") {
       this.updateTarget(serverId, agent.id, { phase: target.queuedBehindTurn ? "queued" : running ? "running" : "accepted",
         ...(running && !target.queuedBehindTurn ? { startedAt: target.startedAt ?? new Date().toISOString() } : {}),
@@ -972,12 +1391,21 @@ export class Store {
     const target = this.getBotTarget(serverId, agentId);
     if (!target || target.phase === "completed" || target.phase === "failed") return;
     const age = Date.now() - Date.parse(target.phaseUpdatedAt ?? target.dispatchedAt);
+    if (target.phase === "stalled") {
+      if (target.notifyBot !== false && this.targetStalledHandler) {
+        void Promise.resolve(this.targetStalledHandler(paseo, target)).catch(() => {});
+      }
+      if (!offline) return;
+    }
     if (offline) {
-      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用" }, paseo);
+      if (target.blockedReason?.includes("确认不明")) return;
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "目标主机离线或不可用", hostDegraded: true }, paseo);
       return;
     }
-    if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age > 30_000) {
-      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 30 秒，尚未开始回合" }, paseo);
+    // The handshake has its own deadline. Queue aging applies only after acknowledgement.
+    if (target.dispatchId && this.pendingDispatches.has(target.dispatchId)) return;
+    if ((target.phase ?? "accepted") === "accepted" && !target.startedAt && age >= 45_000) {
+      this.updateTarget(serverId, agentId, { phase: "stalled", blockedReason: "受理超过 45 秒，尚未开始回合" }, paseo);
       return;
     }
     if (target.phase === "queued") {
@@ -1003,12 +1431,83 @@ export class Store {
       }
     }
   }
-  degradeTargets(serverId: string | null, reason: string) {
+  degradeTargets(serverId: string | null, reason: string, paseo?: PaseoApi) {
     for (const target of Object.values(this.value.botTargets)) {
       if (this.hostId(target.serverId) !== this.hostId(serverId) || target.phase === "completed" || target.phase === "failed" || target.blockedReason?.includes("确认不明")) continue;
-      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason });
+      this.updateTarget(serverId, target.agentId, { phase: "stalled", blockedReason: reason, hostDegraded: true }, paseo);
     }
   }
+  reserveDispatchAlerts(alerts: { dispatchId: string; intent: DispatchAlertIntent }[]) {
+    const byId = new Map(alerts.map(({ dispatchId, intent }) => [dispatchId, intent]));
+    this.patchDispatchAlerts(target => {
+      const intent = byId.get(target.dispatchId ?? "");
+      return intent && !target.alertIntent && (target.alertCount ?? 0) + 1 === intent.level
+        ? { ...target, alertIntent: intent } : target;
+    });
+  }
+
+  prepareDispatchAlert(messageId: string, sentDispatchIds: string[], text: string, reservedId = messageId) {
+    const sent = new Set(sentDispatchIds);
+    this.patchDispatchAlerts(target => target.alertIntent?.messageId === reservedId
+      ? { ...target, alertIntent: sent.has(target.dispatchId ?? "") ? { ...target.alertIntent, messageId } : undefined } : target,
+    s => { s.dispatchAlertBatches = { ...s.dispatchAlertBatches, [messageId]: { sentDispatchIds, text } }; });
+  }
+
+  releaseUnsentDispatchAlert(messageId: string) {
+    this.patchDispatchAlerts(target => target.alertIntent?.messageId === messageId
+      ? { ...target, alertIntent: undefined, pendingDispatchAlert: target.phase === "failed" || target.pendingDispatchAlert } : target, s => {
+      const { [messageId]: _packet, ...remaining } = s.dispatchAlertBatches;
+      s.dispatchAlertBatches = remaining;
+    });
+  }
+
+  recordDispatchAlerts(alerts: { dispatchId: string; intent: DispatchAlertIntent }[], now: number) {
+    const byId = new Map(alerts.map(alert => [alert.dispatchId, alert]));
+    const patch = (target: BotTrackedTarget) => {
+      const alert = byId.get(target.dispatchId ?? "")?.intent;
+      if (!alert || target.alertIntent?.messageId !== alert.messageId || (target.alertCount ?? 0) >= alert.level) return target;
+      return { ...target, alertCount: alert.level, lastAlertAt: new Date(now).toISOString(), lastAlertKind: alert.kind,
+        pendingDispatchAlert: false, alertIntent: undefined };
+    };
+    this.patchDispatchAlerts(patch, (s) => {
+      const cooldown = new Map(Object.entries(s.dispatchHostAlertAt).filter(([, at]) => now - at < 120_000));
+      for (const { intent: { hostKey } } of alerts) if (hostKey) cooldown.set(hostKey, now);
+      s.dispatchHostAlertAt = Object.fromEntries(cooldown);
+    });
+  }
+
+  private patchDispatchAlerts(patch: (target: BotTrackedTarget) => BotTrackedTarget, extra?: (s: State) => void) {
+    const recent = trimDispatchHistory(this.recentDispatches.map(patch));
+    this.commit((s, seq) => {
+      s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, patch(target)]));
+      s.persistedRecentDispatches = recent;
+      extra?.(s);
+      this.pruneDispatchAlertBatches(s, recent);
+      return { type: "snapshot_stale", seq };
+    }, true);
+    this.recentDispatches.splice(0, this.recentDispatches.length, ...recent);
+  }
+
+  private pruneDispatchAlertBatches(s: State, recent: readonly BotTrackedTarget[]) {
+    const liveIds = new Set([...Object.values(s.botTargets), ...recent].map(target => target.alertIntent?.messageId));
+    s.dispatchAlertBatches = Object.fromEntries(Object.entries(s.dispatchAlertBatches).filter(([id]) => liveIds.has(id)));
+  }
+
+  archiveTarget(serverId: string | null, agentId: string, paseo: PaseoApi) {
+    const target = this.getBotTarget(serverId, agentId);
+    if (target && target.phase !== "completed" && target.phase !== "failed") {
+      const failed = { ...target, phase: "failed" as const, hostDegraded: undefined, pendingDispatchAlert: !!this.value.botAgentId && target.notifyBot !== false && (target.alertCount ?? 0) < 2,
+        phaseUpdatedAt: new Date().toISOString(), blockedReason: "目标对话已归档，派发未完成" };
+      this.rememberFinished(failed, "failed");
+      this.untrackBotTarget(serverId, agentId);
+      if (failed.pendingDispatchAlert && this.targetStalledHandler) {
+        void Promise.resolve(this.targetStalledHandler(paseo, failed)).catch(() => {});
+      }
+      return;
+    }
+    this.untrackBotTarget(serverId, agentId);
+  }
+
   untrackBotTarget(serverId: string | null | undefined, agentId: string) {
     const key = this.targetKey(serverId, agentId);
     const existing = this.value.botTargets[key];
@@ -1027,7 +1526,8 @@ export class Store {
   }
   restoreBotTarget(serverId: string | null | undefined, agentId: string, previous: BotTrackedTarget | undefined) {
     const previousId = previous?.dispatchId;
-    if (previousId && this.recentDispatches.some(t => t.dispatchId === previousId && (t.phase === "failed" || t.phase === "completed"))) previous = undefined;
+    if (previousId && this.recentDispatches.some(t => t.dispatchId === previousId &&
+        (t.dismissedAt || t.phase === "failed" || t.phase === "completed"))) previous = undefined;
     const key = this.targetKey(serverId, agentId);
     if (previous) {
       this.commit((s, seq) => {
@@ -1095,7 +1595,7 @@ export class Store {
     const delivered = this.value.events.filter(e =>
       !e.handled &&
       !e.manuallyReopened &&
-      e.category === "completed" &&
+      isBotDelegatableTurnEvent(e) &&
       (e.forwardDelivered || this.wasForwarded(this.hostId(e.serverId), e.agentId, attentionKey(e))),
     );
     if (!delivered.length) return;
@@ -1118,7 +1618,7 @@ export class Store {
     if (maxAgeMinutes <= 0) return 0;
     const cutoff = Date.now() - maxAgeMinutes * 60_000;
     const staleItems = this.value.events.filter(e => {
-      if (e.handled || e.manuallyReopened || e.category !== "completed") return false;
+      if (e.handled || e.manuallyReopened || e.category !== "completed" || this.isAttentionDeferred(e.id)) return false;
       const ts = Date.parse(e.createdAt);
       return Number.isFinite(ts) && ts < cutoff;
     });
@@ -1140,12 +1640,16 @@ export class Store {
   message(input: Omit<BotMessageItem, "id"|"seq"|"createdAt">) {
     const message = { ...input, seq: this.value.seq + 1, id: randomUUID(), createdAt: new Date().toISOString() };
     this.commit((s,seq) => {
-      s.botMessages = [...s.botMessages, message].slice(-100);
+      s.botMessages = [...s.botMessages, message].slice(-BOT_MESSAGE_LIMIT);
       return { type: "bot_message", seq, message };
     });
     return message;
   }
-  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig">> = {}) {
+  signalHistoryReady(settings: WatchSettings) {
+    this.commit((_, seq) => ({ type: "bot_status", seq, botStatus: { ...this.status(settings), historyReady: true } }));
+  }
+
+  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}) {
     const status = this.status(settings);
     if (patch.botAgentId !== undefined) status.botAgentId = patch.botAgentId;
     if (patch.botWorkspaceId !== undefined) status.botWorkspaceId = patch.botWorkspaceId;
@@ -1154,12 +1658,34 @@ export class Store {
       const c = patch.botConfig;
       Object.assign(status, { provider: c.provider, model: c.model || null, modeId: c.modeId || null, thinkingOptionId: c.thinkingOptionId || null });
     }
+    const from = patch.botHandoff?.reason === "history" && patch.botHandoff.ranges && patch.botHandoff.previousBotId;
+    const to = patch.botAgentId;
+    if (from && (!to || to === from || from !== this.value.botAgentId)) throw new Error("观星 Bot 已变更");
     this.commit((s,seq) => {
+      // Commit the pointer and every callback destination in a single durable snapshot.
+      // Keep the original parent for a bound local grant and the original ACK source.
+      if (from && to) {
+        const fromTailEnd = patch.botHandoff?.ranges?.find(r => r.botId === from)?.tailEnd;
+        const adopt = (target: BotTrackedTarget) => target.ownerBotId && target.ownerBotId !== from ? target : {
+          ...target, ownerBotId: to,
+          ...(target.delegatedAction ? { delegatedParentId: target.delegatedParentId ?? from } : {}),
+        };
+        s.botTargets = Object.fromEntries(Object.entries(s.botTargets).map(([key, target]) => [key, adopt(target)]));
+        s.persistedRecentDispatches = this.recentDispatches.map(adopt);
+        s.receiptOutbox = s.receiptOutbox.map(r => r.botId !== from ? r : {
+          ...r, botId: to, attempts: 0, nextAttemptAt: 0,
+          ...(r.awaitingConfirmation ? {
+            confirmationBotId: r.confirmationBotId ?? from,
+            confirmationThrough: r.confirmationThrough ?? fromTailEnd,
+          } : {}),
+        });
+      }
       Object.assign(s,patch);
       if (patch.botPersonaOverride !== undefined) s.botPersonaBase = settings.botPersona;
       if (patch.botConfig) s.botConfigBase = this.defaults(settings);
-      return { type: "bot_status", seq, botStatus: status };
-    }, patch.botPersonaOverride != null);
+      return { type: "bot_status", seq, botStatus: status, ...(from ? { trimmedFromAgentId: from } : {}) };
+    }, Boolean(from) || patch.botPersonaOverride != null || patch.pendingBot !== undefined || patch.archivingBot !== undefined);
+    if (from) this.recentDispatches.splice(0, this.recentDispatches.length, ...this.value.persistedRecentDispatches);
     return status;
   }
 }

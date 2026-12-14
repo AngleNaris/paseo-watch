@@ -7,9 +7,9 @@ import { attentionKey, offerAttention, recordAttention, type BotForwardCallback 
 import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 export type { BotForwardCallback } from "./attention";
 import { runningConversationIds } from "./activity";
-import { Store, errorText, type HostLiveSnapshot } from "./store";
+import { Store, errorText, isHostDegraded, type HostLiveSnapshot } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
-import { guardedRead, hasExpiredRead, NetworkBudget } from "./network";
+import { guardedRead, hasExpiredRead, LOCAL_BUSINESS_READ_MS, NetworkBudget, TARGET_RECOVERY_READ_MS } from "./network";
 import { backoff } from "../shared/network";
 import { listActiveAgents } from "./activity";
 
@@ -37,6 +37,7 @@ const REMOTE_READ_MS = 30_000;
 const DISCOVERY_READ_MS = 25_000;
 
 export class RemoteHostWatcher {
+  private missingCursors = new Map<string, string>();
   private directory: WatchHost[] = [];
   private discoveries = new Map<string, HostDiscovery>();
   private clients = new Map<string, CachedRemoteClient>();
@@ -48,7 +49,9 @@ export class RemoteHostWatcher {
   private operationGenerations = new Map<string, number>();
   private listBackoff = { failures: 0, nextRetryAtMs: 0 };
 
-  private hostFlights = new Map<string, Promise<void>>();
+  private hostFlights = new Map<string, { controller: AbortController; job: Promise<void> }>();
+  private directoryRequest = 0;
+  private appliedDirectory = 0;
   private syncGen = 0;
   private lastSyncedAtMs = 0;
   private lastLoggedSummary = "";
@@ -60,15 +63,30 @@ export class RemoteHostWatcher {
     if (!budget) { budget = new NetworkBudget(1, 8, 35_000); this.hostBudgets.set(sid, budget); }
     return budget;
   }
+  private safeDispose(api?: PaseoApi) {
+    return api ? readWithTimeout(Promise.resolve().then(() => api.dispose()), 2000).catch(() => {}) : Promise.resolve();
+  }
   private async acquire(sid: string, signal?: AbortSignal) {
-    const releaseHost = await this.hostBudget(sid).acquire(signal);
+    signal?.throwIfAborted();
+    const budget = this.hostBudget(sid);
+    let release: () => void;
+    try {
+      release = await budget.acquire(signal);
+    } catch (error) {
+      if (budget.idle && this.hostBudgets.get(sid) === budget) this.hostBudgets.delete(sid);
+      throw error;
+    }
+    const releaseHost = () => {
+      release();
+      if (budget.idle && this.hostBudgets.get(sid) === budget) this.hostBudgets.delete(sid);
+    };
     try {
       if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) throw new Error("目标主机正在退避，请稍后核对状态");
       const cached = this.clients.get(sid)?.api;
       if (cached && hasExpiredRead(cached, ["active"])) {
         // Retire an unresponsive transport before granting the single half-open probe.
         this.clients.delete(sid);
-        await readWithTimeout(cached.dispose(), 2000);
+        await this.safeDispose(cached);
       }
       const releaseGlobal = await this.budget.acquire(signal);
       return () => { releaseGlobal(); releaseHost(); };
@@ -131,18 +149,14 @@ export class RemoteHostWatcher {
   markSnapshotStale(): void {
     this.lastSyncedAtMs = 0;
   }
-  reportFailure(serverId: string | null, error: unknown) {
-    if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error);
+  reportFailure(serverId: string | null, error: unknown, paseo?: PaseoApi) {
+    if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error, paseo);
   }
 
-  invalidateOrigin(origin: PaseoApi): void {
-    this.syncGen++;
-    this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
+  releaseAbortedClients(): void {
+    // Subscriptions can share a PaseoApi. Retire only the ended owner's clients and keep host backoff.
     for (const [sid, entry] of this.clients.entries()) {
-      if (entry.origin === origin || entry.signal?.aborted) {
-        this.dropClient(sid);
-        this.retries.delete(sid);
-      }
+      if (entry.signal?.aborted) this.dropClient(sid);
     }
   }
 
@@ -151,9 +165,9 @@ export class RemoteHostWatcher {
     this.retries.delete(serverId);
     this.auxiliaryRetries.delete(serverId);
     this.operationGenerations.delete(serverId);
+    this.missingCursors.delete(serverId);
     this.discoveries.delete(serverId);
     this.remoteHostLabels.delete(serverId);
-    this.hostBudgets.delete(serverId);
     const prefix = `${serverId}:`;
     for (const key of Array.from(this.workspaceNames.keys())) {
       if (key.startsWith(prefix)) this.workspaceNames.delete(key);
@@ -195,6 +209,7 @@ export class RemoteHostWatcher {
     }
     const match = dir.hosts.find((h) => h.serverId === serverId && h.enabled && h.status === "online");
     if (!match) {
+      this.store.degradeTargets(serverId, "目标主机离线或不可用", localPaseo);
       throw new Error(`远程主机 ${serverId} 当前离线或不可用`);
     }
     const releaseSlot = await this.acquire(serverId);
@@ -208,8 +223,8 @@ export class RemoteHostWatcher {
         this.markSnapshotStale();
       }
     } catch (error) {
-      this.deferHost(serverId, error);
-      try { await readWithTimeout(api?.dispose() ?? Promise.resolve(), 2000).catch(() => {}); }
+      this.deferHost(serverId, error, localPaseo);
+      try { await this.safeDispose(api); }
       finally { releaseSlot(); }
       throw error;
     }
@@ -223,7 +238,7 @@ export class RemoteHostWatcher {
       serverId,
       hostLabel: label,
       release: async () => {
-        try { await readWithTimeout(api!.dispose(), 2000).catch(() => {}); } finally { releaseSlot(); }
+        try { await this.safeDispose(api); } finally { releaseSlot(); }
       },
     };
   }
@@ -304,20 +319,26 @@ export class RemoteHostWatcher {
       return;
     }
 
+    const request = ++this.directoryRequest;
     let dir;
     try {
-      dir = await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list(), 4000, signal);
+      dir = await guardedRead(localPaseo, "hosts", () => localPaseo.hosts.list(), LOCAL_BUSINESS_READ_MS, signal);
+      if (isStale() || request < this.appliedDirectory) return;
+      this.appliedDirectory = request;
       this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
       this.store.rememberSelf(dir.self.serverId);
     } catch (err) {
-      if (!isStale()) {
+      if (!isStale() && request >= this.appliedDirectory) {
+        this.appliedDirectory = request;
+        // Multiple polls can share one rejected SDK promise. Charge the outage only once.
+        if (Date.now() < this.listBackoff.nextRetryAtMs) return;
+        this.markSnapshotStale();
         const failures = this.listBackoff.failures + 1;
         const delay = 5_000 * 2 ** Math.min(failures - 1, 3);
         this.listBackoff = { failures, nextRetryAtMs: Date.now() + delay };
-        for (const sample of this.samples.values()) {
-          sample.snapshot = { ...sample.snapshot, stale: true };
-          this.store.degradeTargets(sample.snapshot.serverId, "主机目录不可达，运行状态待核对");
-        }
+        for (const sample of this.samples.values()) sample.snapshot = { ...sample.snapshot, stale: true };
+        const affected = new Set(Object.values(this.store.state.botTargets).map(target => this.store.hostId(target.serverId)));
+        for (const sid of affected) if (sid) this.store.degradeTargets(sid, "主机目录不可达，运行状态待核对", localPaseo);
         this.publishSnapshots();
         console.warn("[paseo-watch] hosts.list failed:", errorText(err));
       }
@@ -332,6 +353,14 @@ export class RemoteHostWatcher {
     const registered = new Set(this.directory.filter(h => !h.isLocal).map(h => h.serverId));
     const retained = new Set(dir.hosts.filter(h => h.enabled && (h.status === "online" || h.status === "connecting"))
       .map(h => h.serverId));
+    // Revoke only the affected background read. An offline/online transition must not
+    // rejoin a dead flight, accept its late page, or cancel an isolated write.
+    const online = new Set(dir.hosts.filter(h => h.enabled && h.status === "online").map(h => h.serverId));
+    for (const [sid, flight] of this.hostFlights) {
+      if (online.has(sid)) continue;
+      this.hostFlights.delete(sid);
+      flight.controller.abort();
+    }
     for (const sid of new Set([...this.clients.keys(), ...this.samples.keys(), ...this.discoveries.keys(), ...this.retries.keys(),
       ...this.auxiliaryRetries.keys(), ...this.operationGenerations.keys()])) {
       if (!registered.has(sid)) {
@@ -357,26 +386,26 @@ export class RemoteHostWatcher {
       if (isStale()) return;
       const sid = host.serverId;
       if (!sid || !this.store.hostId(sid) || !host.enabled || host.status !== "online") return;
-      if (this.clients.get(sid)?.signal?.aborted) {
-        this.dropClient(sid);
-        this.retries.delete(sid);
-      }
+      if (this.clients.get(sid)?.signal?.aborted) this.dropClient(sid);
       if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) return;
       const existing = this.hostFlights.get(sid);
-      if (existing) return existing;
+      if (existing) return existing.job;
+      const controller = new AbortController();
+      const hostSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      const hostStale = () => hostSignal.aborted || isStale();
       const job = (async () => {
         const sample = await this.readOnlineHost(localPaseo, sid, host.label,
-          signal, cacheClients, refreshDiscovery, isStale);
-        if (isStale()) return;
+          hostSignal, cacheClients, refreshDiscovery, hostStale);
+        if (hostStale()) return;
         if (sample && !this.retries.has(sid)) {
           this.samples.set(sid, sample);
           this.publishSnapshots();
         }
-      })().finally(() => { if (this.hostFlights.get(sid) === job) this.hostFlights.delete(sid); });
-      this.hostFlights.set(sid, job);
+      })().finally(() => { if (this.hostFlights.get(sid)?.job === job) this.hostFlights.delete(sid); });
+      this.hostFlights.set(sid, { controller, job });
       return job;
     }));
-    if (isStale()) return;
+    if (isStale() || request !== this.appliedDirectory) return;
 
     const hostSnapshots = [...this.samples.values()].map(s => s.snapshot);
     this.publishSnapshots();
@@ -395,13 +424,13 @@ export class RemoteHostWatcher {
     void entry.api.dispose().catch(() => {});
   }
 
-  private deferHost(sid: string, error: unknown, stale = true) {
+  private deferHost(sid: string, error: unknown, paseo?: PaseoApi) {
     const failures = (this.retries.get(sid)?.failures ?? 0) + 1;
     const delay = backoff(failures, 15_000, 60_000);
     this.retries.set(sid, { failures, nextRetryAtMs: Date.now() + delay });
     const sample = this.samples.get(sid);
-    if (sample) sample.snapshot = { ...sample.snapshot, stale, businessHealth: "degraded" };
-    if (stale) this.store.degradeTargets(sid, "目标主机业务不可达，运行状态待核对");
+    if (sample) sample.snapshot = { ...sample.snapshot, stale: true, businessHealth: "degraded" };
+    this.store.degradeTargets(sid, "目标主机业务不可达，运行状态待核对", paseo ?? this.clients.get(sid)?.origin);
     this.publishSnapshots();
     console.warn("[paseo-watch] remote sync deferred:", sid, errorText(error));
   }
@@ -421,7 +450,7 @@ export class RemoteHostWatcher {
         if (!api) {
           api = await this.createClient(localPaseo, sid, signal);
           if (isStale()) {
-            await readWithTimeout(api.dispose(), 2000).catch(() => {});
+            await this.safeDispose(api);
             return null;
           }
           if (cacheClients) this.clients.set(sid, { api, origin: localPaseo, signal });
@@ -441,17 +470,17 @@ export class RemoteHostWatcher {
             continue;
           }
         }
-        this.deferHost(sid, error);
+        this.deferHost(sid, error, localPaseo);
         return null;
       } finally {
         release();
-        if ((!entries || isStale()) && ephemeral) await readWithTimeout(ephemeral.dispose(), 2000).catch(() => {});
+        if ((!entries || isStale()) && ephemeral) await this.safeDispose(ephemeral);
       }
       try {
         const label = directoryLabel?.trim() || this.remoteHostLabels.get(sid)?.label || sid;
         return await this.syncHost(localPaseo, sid, label, api!, entries!, isStale, refreshDiscovery, signal);
       } finally {
-        if (ephemeral) await readWithTimeout(ephemeral.dispose(), 2000).catch(() => {});
+        if (ephemeral) await this.safeDispose(ephemeral);
       }
     }
     return null;
@@ -488,6 +517,32 @@ export class RemoteHostWatcher {
     this.discoveries.set(serverId, discovery);
     discovery.updateActive(entries);
     const operationGeneration = this.operationGenerations.get(serverId);
+    const byId = new Map(entries.map(agent => [agent.id, agent]));
+    const missing = [];
+    for (const target of Object.values(this.store.state.botTargets)) {
+      if (this.store.hostId(target.serverId) !== serverId) continue;
+      const agent = byId.get(target.agentId);
+      if (agent) this.store.observeTarget(localPaseo, serverId, agent);
+      else if (target.phase === "stalled" && isHostDegraded(target)) missing.push(target);
+      else this.store.stallTarget(serverId, target.agentId, localPaseo, false, true);
+    }
+    // Idle tracked agents may have fallen outside the active page. Check a bounded number
+    // without holding up the successful core snapshot or optional discovery.
+    missing.sort((a, b) => a.agentId < b.agentId ? -1 : a.agentId === b.agentId ? 0 : 1);
+    const cursor = this.missingCursors.get(serverId);
+    const next = cursor === undefined ? 0 : missing.findIndex(target => target.agentId > cursor);
+    const start = Math.max(0, next);
+    const probes = [...missing.slice(start), ...missing.slice(0, start)].slice(0, 4);
+    if (probes.length) this.missingCursors.set(serverId, probes.at(-1)!.agentId);
+    else this.missingCursors.delete(serverId);
+    for (const target of probes) {
+      const ref = remoteApi.agents.ref(target.agentId);
+      void guardedRead(remoteApi, `recover-target:${target.agentId}`, () => ref.refresh(), TARGET_RECOVERY_READ_MS, signal).then(result => {
+        const live = this.store.getBotTarget(serverId, target.agentId);
+        if (!isStale() && operationGeneration === this.operationGenerations.get(serverId) && live === target && result?.agent?.id === target.agentId)
+          this.store.observeTarget(localPaseo, serverId, result.agent);
+      }).catch(() => {});
+    }
     const release = await this.auxiliaryBudget.acquire(signal).catch(() => null);
     if (!release) return activeSample;
     try {
@@ -535,13 +590,6 @@ export class RemoteHostWatcher {
     }
     const transportStale = isStale;
     isStale = () => transportStale() || !isCurrent();
-    for (const target of Object.values(this.store.state.botTargets)) {
-      if (this.store.hostId(target.serverId) !== serverId) continue;
-      const agent = entries.find(a => a.id === target.agentId);
-      if (agent) this.store.observeTarget(localPaseo, serverId, agent);
-      else this.store.stallTarget(serverId, target.agentId, localPaseo, false, true);
-    }
-
     const hostLastSeen = this.store.hostLastSeen(serverId);
     const firstSeed = !hostLastSeen;
     const runningIds = runningConversationIds(entries, serverId);
@@ -723,10 +771,13 @@ export class RemoteHostWatcher {
   }
 
   dispose() {
+    for (const flight of this.hostFlights.values()) flight.controller.abort();
+    this.hostFlights.clear();
     this.samples.clear();
     this.retries.clear();
     this.auxiliaryRetries.clear();
     this.operationGenerations.clear();
+    this.missingCursors.clear();
     this.listBackoff = { failures: 0, nextRetryAtMs: 0 };
     this.discoveries.clear();
     this.syncGen++;

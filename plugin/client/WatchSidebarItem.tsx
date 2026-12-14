@@ -33,7 +33,8 @@ export function WatchSidebarItem({
 
   useWatchStreamBusSync(host.id);
 
-  const unreadCount = stateQuery.data?.unreadCount ?? 0;
+  const unreadCount =
+    (stateQuery.data?.unreadCount ?? 0) + (stateQuery.data?.counts.openDecisions ?? 0);
 
   return (
     <SidebarRow

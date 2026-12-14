@@ -3,6 +3,7 @@ import {
   useComposers,
   useRpc,
 } from "@getpaseo/plugin/client";
+import { appendBotHandoffDraft, stageBotHandoffDraft } from "./BotHandoffDraft";
 import {
   Icon,
   Loading,
@@ -10,7 +11,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -29,16 +30,34 @@ const NO_OUTLINE_WEB =
   Platform.OS === "web"
     ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
     : undefined;
+
+const WEB_CURSOR_POINTER =
+  Platform.OS === "web" ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined;
 import {
   getWatchStateRpc,
   type ProviderOption,
+  type WatchDecisionRecord,
   type WatchEventItem,
   type WatchMemoryCategory,
   type WatchMemoryItem,
 } from "../shared/contracts";
+import { confirmNativeBot } from "./confirmNativeBot";
 import { EventCard } from "./EventCard";
+import { WatchActionMenu } from "./WatchActionMenu";
 import { IconTooltipButton } from "./IconTooltipButton";
+import {
+  WatchDecisionCard,
+  type WatchDecisionAnswerPayload,
+} from "./WatchDecisionCard";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import {
+  getPrimaryLoadingVersion,
+  hasOtherPrimaryLoading,
+  isActiveDecisionStatus,
+  requestLocateBotMessage,
+  setPrimaryLoadingActive,
+  subscribePrimaryLoading,
+} from "./watchCollabBus";
 import { useWatchStore } from "./useWatchStore";
 import {
   type ActiveTurnBehavior,
@@ -50,8 +69,15 @@ import {
   formatWatchSubscriptionNotice,
 } from "./watchTypes";
 import {
+  animateWebCollapseHeight,
+  animateWebRevealHeight,
+  prefersReducedMotion,
+  stopWebHeightAnimation,
+} from "./watchMotion";
+import {
   bindWebPasteFiles,
   disableWebScrollAnchoring,
+  ensureWatchCardStyles,
   isWebTopTabsMounted,
   navigateWatchHostSurface,
   notifyAndroidActiveWatchEvents,
@@ -70,6 +96,14 @@ export interface WatchQueuePanelProps extends PluginScreenProps {
   onOpenSettings?: (report: (title: string, err: unknown) => void) => void;
 }
 
+// Mutation results and host services can change identity on every render. Keep
+// memoized card props stable while dispatching to the last committed handlers.
+function useCardAction<Args extends unknown[], Result>(action: (...args: Args) => Result) {
+  const latest = useRef(action);
+  useLayoutEffect(() => { latest.current = action; }, [action]);
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
+
 function formatAttachmentSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}KB`;
@@ -85,6 +119,132 @@ function pickSafeDefaultMode(modes: ReadonlyArray<{ id: string }>): string {
   return nonDangerous?.id ?? modes[0]?.id ?? "";
 }
 
+function AnimatedQueueCardSlot({
+  entering,
+  exiting,
+  children,
+}: {
+  entering: boolean;
+  exiting: boolean;
+  children: ReactNode;
+}) {
+  const slotRef = useRef<unknown>(null);
+  const prevStateRef = useRef<{ entering: boolean; exiting: boolean }>({
+    entering: false,
+    exiting: false,
+  });
+
+  useLayoutEffect(() => {
+    const prev = prevStateRef.current;
+    prevStateRef.current = { entering, exiting };
+    if (Platform.OS !== "web") return;
+    if (exiting && !prev.exiting) {
+      animateWebCollapseHeight(slotRef.current, {
+        duration: 240,
+        layoutOnly: true,
+        translateY: -5,
+        scale: 0.98,
+        fadeStop: 0.42,
+      });
+    } else if (prev.exiting || (entering && !prev.entering)) {
+      animateWebRevealHeight(slotRef.current, {
+        duration: 240,
+        layoutOnly: true,
+      });
+    }
+  }, [entering, exiting]);
+
+  const slotTestId = exiting
+    ? "pw-card-slot-exiting"
+    : entering
+      ? "pw-card-slot-entering"
+      : "pw-card-slot";
+  return (
+    <View ref={slotRef as never} testID={slotTestId}>
+      {children}
+    </View>
+  );
+}
+
+function AnimatedInlineReplySlot({
+  open,
+  closing,
+  onExited,
+  style,
+  children,
+}: {
+  open: boolean;
+  closing: boolean;
+  onExited: () => void;
+  style: ViewStyle;
+  children: ReactNode;
+}) {
+  const panelRef = useRef<unknown>(null);
+  const prevOpenRef = useRef(open);
+  const collapseTokenRef = useRef(0);
+  const onExitedRef = useRef(onExited);
+  onExitedRef.current = onExited;
+
+  useEffect(() => {
+    return () => {
+      collapseTokenRef.current += 1;
+      stopWebHeightAnimation(panelRef.current);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (Platform.OS !== "web") return;
+    if (open) {
+      collapseTokenRef.current += 1;
+      if (!wasOpen) {
+        animateWebRevealHeight(panelRef.current, { duration: 220, translateY: -6 });
+      }
+      return;
+    }
+    if (closing && wasOpen) {
+      const token = ++collapseTokenRef.current;
+      const exit = animateWebCollapseHeight(panelRef.current, {
+        duration: 185,
+        translateY: -4,
+        fadeStop: 0.45,
+      });
+      if (!exit) {
+        stopWebHeightAnimation(panelRef.current);
+        onExitedRef.current();
+      } else {
+        void exit.then((finished) => {
+          if (finished && collapseTokenRef.current === token && !prevOpenRef.current) {
+            onExitedRef.current();
+          }
+        });
+      }
+    } else if (!open && !closing) {
+      stopWebHeightAnimation(panelRef.current);
+    }
+  }, [closing, open]);
+
+  const visible = open || closing;
+  return (
+    <View
+      ref={panelRef as never}
+      testID={
+        open
+          ? "pw-inline-reply-panel"
+          : closing
+            ? "pw-inline-reply-panel-closing"
+            : "pw-inline-reply-panel-closed"
+      }
+      aria-hidden={!open || undefined}
+      pointerEvents={open ? undefined : "none"}
+      style={visible ? style : styles.inlinePanelClosed}
+    >
+      {visible ? children : null}
+    </View>
+  );
+}
+
 export function WatchQueuePanel({
   theme,
   host,
@@ -96,10 +256,12 @@ export function WatchQueuePanel({
 }: WatchQueuePanelProps) {
   const toast = useToast();
   const getWatchState = useRpc(getWatchStateRpc);
+  const getWatchStateRef = useRef(getWatchState);
+  getWatchStateRef.current = getWatchState;
   const {
     state,
+    decisions = [],
     isLoading,
-    isFetching,
     loadError,
     subscription,
     refetch,
@@ -111,17 +273,186 @@ export function WatchQueuePanel({
     saveBotPersonaMutation,
     upsertMemoryMutation,
     deleteMemoryMutation,
+    answerDecisionMutation,
+    dismissDecisionMutation,
   } = useWatchStore(host.id);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const primaryLoadingOwnerId = dockMode ? "watch-queue-dock" : "watch-queue";
+  useSyncExternalStore(
+    subscribePrimaryLoading,
+    getPrimaryLoadingVersion,
+    getPrimaryLoadingVersion,
+  );
+  const otherPrimaryLoading = hasOtherPrimaryLoading(primaryLoadingOwnerId);
 
   const [filter, setFilter] = useState<EventFilterKey>("pending");
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [visibleCount, setVisibleCount] = useState<number>(QUEUE_PAGE_SIZE);
   const [openDropdown, setOpenDropdown] = useState<"status" | "host" | null>(null);
+  const [closingDropdown, setClosingDropdown] = useState<"status" | "host" | null>(null);
+  const [dropdownAnchor, setDropdownAnchor] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    maxHeight: number;
+    align: "left" | "right";
+  } | null>(null);
+  const [hoveredTrigger, setHoveredTrigger] = useState<"status" | "host" | null>(null);
+  const [focusedTrigger, setFocusedTrigger] = useState<"status" | "host" | null>(null);
+  const [hoveredDropdownKey, setHoveredDropdownKey] = useState<string | null>(null);
+  const [kbdDropdownIndex, setKbdDropdownIndex] = useState<number>(-1);
+  const dropdownCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queueRootRef = useRef<unknown>(null);
+  const statusBtnRef = useRef<unknown>(null);
+  const hostBtnRef = useRef<unknown>(null);
   const [inlineReplyEventId, setInlineReplyEventId] = useState<string | null>(null);
+  const [closingInlineReplyEventId, setClosingInlineReplyEventId] = useState<string | null>(null);
+  const inlineReplyIdRef = useRef(inlineReplyEventId);
+  inlineReplyIdRef.current = inlineReplyEventId;
   const [inlineDraft, setInlineDraft] = useState("");
   const [inlineAttachments, setInlineAttachments] = useState<PickedReplyAttachment[]>([]);
   const [inlineBehavior, setInlineBehavior] = useState<ActiveTurnBehavior>("steer");
   const [inlineInputFocused, setInlineInputFocused] = useState(false);
+
+  const measureDropdownAnchor = useCallback(
+    (which: "status" | "host") => {
+      if (Platform.OS !== "web") return null;
+      const rootEl = queueRootRef.current as {
+        getBoundingClientRect?: () => { left: number; top: number; width: number; right: number };
+      } | null;
+      const btnEl = (which === "status" ? statusBtnRef.current : hostBtnRef.current) as {
+        getBoundingClientRect?: () => { left: number; top: number; width: number; right: number; bottom: number };
+      } | null;
+      const rootRect = rootEl?.getBoundingClientRect?.();
+      const btnRect = btnEl?.getBoundingClientRect?.();
+      if (!rootRect || !btnRect || rootRect.width <= 0 || btnRect.width <= 0) return null;
+      const pad = layout.compact ? 10 : 12;
+      const rootW = Math.round(rootRect.width);
+      const btnLeft = Math.round(btnRect.left - rootRect.left);
+      const btnRight = Math.round(btnRect.right - rootRect.left);
+      const btnW = Math.round(btnRect.width);
+      const maxAvail = Math.max(1, rootW - pad * 2);
+      const width = Math.min(maxAvail, Math.max(btnW, 188));
+      const left =
+        which === "host"
+          ? Math.max(pad, Math.min(rootW - pad - width, btnRight - width))
+          : Math.max(pad, Math.min(rootW - pad - width, btnLeft));
+      const vh = (globalThis as unknown as { innerHeight?: number }).innerHeight ?? 768;
+      const below = vh - btnRect.bottom - 12;
+      const above = btnRect.top - 12;
+      const flip = below < 170 && above > below;
+      const maxHeight = Math.max(1, Math.min(360, flip ? above : below));
+      const top = flip ? btnRect.top - rootRect.top - 4 - maxHeight : btnRect.bottom - rootRect.top + 4;
+      return {
+        maxHeight,
+        left,
+        top,
+        width,
+        align: which === "host" ? ("right" as const) : ("left" as const),
+      };
+    },
+    [layout.compact],
+  );
+
+  const openDropdownRef = useRef(openDropdown);
+  openDropdownRef.current = openDropdown;
+  const closeDropdownSmooth = useCallback((immediate = false) => {
+    const current = openDropdownRef.current;
+    if (current && !immediate) ((current === "status" ? statusBtnRef : hostBtnRef).current as { focus?(): void } | null)?.focus?.();
+    if (dropdownCloseTimerRef.current) {
+      clearTimeout(dropdownCloseTimerRef.current);
+      dropdownCloseTimerRef.current = null;
+    }
+    setHoveredDropdownKey(null);
+    setKbdDropdownIndex(-1);
+    setOpenDropdown((prev) => {
+      if (!prev) return null;
+      if (immediate || Platform.OS !== "web" || prefersReducedMotion()) {
+        setClosingDropdown(null);
+      } else {
+        setClosingDropdown(prev);
+        dropdownCloseTimerRef.current = setTimeout(() => {
+          dropdownCloseTimerRef.current = null;
+          setClosingDropdown(null);
+        }, 175);
+      }
+      return null;
+    });
+  }, []);
+
+  const toggleDropdown = useCallback(
+    (which: "status" | "host") => {
+      if (dropdownCloseTimerRef.current) {
+        clearTimeout(dropdownCloseTimerRef.current);
+        dropdownCloseTimerRef.current = null;
+      }
+      setClosingDropdown(null);
+      setHoveredDropdownKey(null);
+      setKbdDropdownIndex(-1);
+      setOpenDropdown((prev) => {
+        if (prev === which) {
+          if (Platform.OS === "web" && !prefersReducedMotion()) {
+            setClosingDropdown(which);
+            dropdownCloseTimerRef.current = setTimeout(() => {
+              dropdownCloseTimerRef.current = null;
+              setClosingDropdown(null);
+            }, 175);
+          }
+          return null;
+        }
+        const anchor = measureDropdownAnchor(which);
+        if (anchor) setDropdownAnchor(anchor);
+        return which;
+      });
+    },
+    [measureDropdownAnchor],
+  );
+
+  const closeInlineReplySmooth = useCallback((closingId: string | null) => {
+    inlineReplyIdRef.current = null;
+    setInlineReplyEventId(null);
+    setClosingInlineReplyEventId(closingId && Platform.OS === "web" && !prefersReducedMotion() ? closingId : null);
+  }, []);
+
+  useEffect(() => {
+    if (!inlineReplyEventId || Platform.OS !== "web") return;
+    type ReplyNode = { closest?(query: string): ReplyNode | null; previousElementSibling?: { querySelector?(query: string): { focus?(): void } | null } };
+    type EscapeEvent = { key?: string; target?: ReplyNode; preventDefault?(): void };
+    const g = globalThis as unknown as {
+      addEventListener(type: string, handler: (event: EscapeEvent) => void): void;
+      removeEventListener(type: string, handler: (event: EscapeEvent) => void): void;
+    };
+    const escape = (event: EscapeEvent) => {
+      if (event.key !== "Escape") return;
+      const panel = event.target?.closest?.('[data-testid="pw-inline-reply-panel"]');
+      if (!panel) return;
+      event.preventDefault?.();
+      panel.previousElementSibling?.querySelector?.('[aria-label^="直接回复"], [data-testid="pw-overflow-trigger"]')?.focus?.();
+      closeInlineReplySmooth(inlineReplyEventId);
+    };
+    g.addEventListener("keydown", escape);
+    return () => g.removeEventListener("keydown", escape);
+  }, [closeInlineReplySmooth, inlineReplyEventId]);
+
+  useEffect(() => {
+    return () => {
+      if (dropdownCloseTimerRef.current) clearTimeout(dropdownCloseTimerRef.current);
+      setPrimaryLoadingActive(primaryLoadingOwnerId, false);
+    };
+  }, [primaryLoadingOwnerId]);
+
+  const showInitialBodyLoading = isLoading && !state && !otherPrimaryLoading;
+  useEffect(() => {
+    setPrimaryLoadingActive(primaryLoadingOwnerId, showInitialBodyLoading);
+  }, [primaryLoadingOwnerId, showInitialBodyLoading]);
+
+  const handleManualRefresh = useCallback(() => {
+    if (manualRefreshing) return;
+    setManualRefreshing(true);
+    void Promise.resolve(refetch()).finally(() => {
+      setManualRefreshing(false);
+    });
+  }, [manualRefreshing, refetch]);
   const scrollRef = useRef<unknown>(null);
   const inlineBoxRef = useRef<unknown>(null);
   const inlineInputRef = useRef<unknown>(null);
@@ -130,7 +461,7 @@ export function WatchQueuePanel({
     eventId: null,
     gen: 0,
   });
-  const pendingBotPromptRef = useRef<{ botAgentId: string; text: string } | null>(null);
+  const botHandoffAttempt = useRef(0);
   const [resolvingMap, setResolvingMap] = useState<Record<string, "allow" | "deny">>({});
   const [dismissingMap, setDismissingMap] = useState<Record<string, boolean>>({});
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
@@ -150,17 +481,19 @@ export function WatchQueuePanel({
     [botAgentId],
   );
   const botComposers = useComposers(botSelector);
+  const currentBot = useRef({ botAgentId, composer: botComposers[0] });
+  const handoffSource = useRef({ mounted: false, generation: 0 });
+  useLayoutEffect(() => {
+    handoffSource.current.mounted = true;
+    return () => {
+      handoffSource.current.mounted = false;
+      handoffSource.current.generation++;
+    };
+  }, [host.id]);
+  useLayoutEffect(() => {
+    currentBot.current = { botAgentId, composer: botComposers[0] };
+  }, [botAgentId, botComposers]);
 
-  useEffect(() => {
-    const pending = pendingBotPromptRef.current;
-    if (!pending || !botAgentId || pending.botAgentId !== botAgentId) return;
-    const composer = botComposers[0];
-    if (!composer) return;
-    pendingBotPromptRef.current = null;
-    composer.insertText(pending.text);
-    void composer.focus().catch(() => {});
-    toast.show("已填入观星 Bot 输入框", { variant: "info" });
-  }, [botAgentId, botComposers, toast]);
 
   useEffect(() => {
     draftSessionRef.current = {
@@ -169,6 +502,7 @@ export function WatchQueuePanel({
       gen: draftSessionRef.current.gen + 1,
     };
     setInlineReplyEventId(null);
+    setClosingInlineReplyEventId(null);
     setInlineDraft("");
     setInlineAttachments([]);
     setCardErrors({});
@@ -202,7 +536,8 @@ export function WatchQueuePanel({
     setModeDraft(state?.botStatus.modeId ?? "");
     let cancelled = false;
     setLoadingProviders(true);
-    void getWatchState({ includeProviders: true })
+    setProviderOptions([]);
+    void getWatchStateRef.current({ includeProviders: true })
       .then((full) => {
         if (cancelled) return;
         setProviderOptions(full.providers);
@@ -219,7 +554,7 @@ export function WatchQueuePanel({
     };
     // Intentionally initialize only when the modal opens so background stream refreshes preserve user draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [getWatchState, personaOpen]);
+  }, [host.id, personaOpen]);
 
   const activeProviderOption = useMemo(
     () => providerOptions.find((p) => p.id === providerDraft) ?? null,
@@ -233,8 +568,9 @@ export function WatchQueuePanel({
   );
 
   useEffect(() => {
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
     disableWebScrollAnchoring(scrollRef.current);
-  }, []);
+  }, [theme.colors]);
 
 
   // Allow pasting screenshots/files directly into the inline card reply composer on web.
@@ -333,6 +669,26 @@ export function WatchQueuePanel({
     () => monitoredHosts.find((h) => h.authoritative)?.serverId ?? host.id,
     [host.id, monitoredHosts],
   );
+  const openDecisions = useMemo(
+    () => decisions.filter((item) => isActiveDecisionStatus(item.status)),
+    [decisions],
+  );
+  const hostScopedDecisions = useMemo(() => {
+    if (hostFilter === "all") return openDecisions;
+    return openDecisions.filter((item) => (item.serverId ?? localServerId) === hostFilter);
+  }, [hostFilter, localServerId, openDecisions]);
+  const visibleDecisions = useMemo(
+    () => (filter === "pending" || filter === "all" ? hostScopedDecisions : []),
+    [filter, hostScopedDecisions],
+  );
+  const totalAttentionCount = unreadCount + openDecisions.length;
+  const hostLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of monitoredHosts) {
+      map.set(h.serverId, h.hostLabel);
+    }
+    return map;
+  }, [monitoredHosts]);
   const hostScopedEvents = useMemo(() => {
     if (hostFilter === "all") return events;
     return events.filter((item) => {
@@ -357,14 +713,280 @@ export function WatchQueuePanel({
     [hostScopedEvents],
   );
 
+  // One-shot enter (for genuinely newly arriving IDs only) & smooth in-place exit convergence
+  // so existing cards stay 100% DOM-stable across polls/refreshes with zero animation replay or flicker.
+  const queueScopeSig = `${host.id}|${filter}|${hostFilter}`;
+  const prevDecisionsRef = useRef<{ scope: string; items: WatchDecisionRecord[]; seeded: boolean }>({
+    scope: queueScopeSig,
+    items: [],
+    seeded: false,
+  });
+  const [exitingDecisions, setExitingDecisions] = useState<
+    Array<{ scope: string; item: WatchDecisionRecord; index: number }>
+  >([]);
+  const [enteringDecisionIds, setEnteringDecisionIds] = useState<Set<string>>(() => new Set());
+  const decisionExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const decisionEnterTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const prevEventsRef = useRef<{ scope: string; items: WatchEventItem[]; seeded: boolean }>({
+    scope: queueScopeSig,
+    items: [],
+    seeded: false,
+  });
+  const [exitingEvents, setExitingEvents] = useState<
+    Array<{ item: WatchEventItem; index: number }>
+  >([]);
+  const [enteringEventIds, setEnteringEventIds] = useState<Set<string>>(() => new Set());
+  const eventExitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const eventEnterTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    const decisionTimers = decisionExitTimersRef.current;
+    const decisionEnterTimers = decisionEnterTimersRef.current;
+    const eventTimers = eventExitTimersRef.current;
+    const eventEnterTimers = eventEnterTimersRef.current;
+    return () => {
+      for (const t of decisionTimers.values()) clearTimeout(t);
+      decisionTimers.clear();
+      for (const t of decisionEnterTimers.values()) clearTimeout(t);
+      decisionEnterTimers.clear();
+      for (const t of eventTimers.values()) clearTimeout(t);
+      eventTimers.clear();
+      for (const t of eventEnterTimers.values()) clearTimeout(t);
+      eventEnterTimers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const prev = prevDecisionsRef.current;
+    const scopeChanged = prev.scope !== queueScopeSig;
+    const wasSeeded = !scopeChanged && prev.seeded;
+    const nowSeeded = wasSeeded || Boolean(state);
+    prevDecisionsRef.current = { scope: queueScopeSig, items: visibleDecisions, seeded: nowSeeded };
+
+    if (scopeChanged || Platform.OS !== "web" || prefersReducedMotion()) {
+      for (const t of decisionExitTimersRef.current.values()) clearTimeout(t);
+      decisionExitTimersRef.current.clear();
+      for (const t of decisionEnterTimersRef.current.values()) clearTimeout(t);
+      decisionEnterTimersRef.current.clear();
+      setExitingDecisions([]);
+      setEnteringDecisionIds((cur) => (cur.size === 0 ? cur : new Set()));
+      return;
+    }
+
+    const prevIds = new Set(prev.items.map((d) => d.id));
+    const currentIds = new Set(visibleDecisions.map((d) => d.id));
+
+    if (wasSeeded) {
+      const newlyArrived = visibleDecisions.filter(
+        (d) => !prevIds.has(d.id) && !decisionEnterTimersRef.current.has(d.id),
+      );
+      if (newlyArrived.length > 0) {
+        setEnteringDecisionIds((cur) => {
+          const next = new Set(cur);
+          for (const d of newlyArrived) next.add(d.id);
+          return next;
+        });
+        for (const d of newlyArrived) {
+          const id = d.id;
+          const timer = setTimeout(() => {
+            decisionEnterTimersRef.current.delete(id);
+            setEnteringDecisionIds((cur) => {
+              if (!cur.has(id)) return cur;
+              const next = new Set(cur);
+              next.delete(id);
+              return next;
+            });
+          }, 250);
+          decisionEnterTimersRef.current.set(id, timer);
+        }
+      }
+    }
+
+    setExitingDecisions((cur) => {
+      const kept = cur.filter((entry) => !currentIds.has(entry.item.id));
+      for (const entry of cur) {
+        if (currentIds.has(entry.item.id)) {
+          const t = decisionExitTimersRef.current.get(entry.item.id);
+          if (t) {
+            clearTimeout(t);
+            decisionExitTimersRef.current.delete(entry.item.id);
+          }
+        }
+      }
+      const added: typeof cur = [];
+      prev.items.forEach((item, index) => {
+        if (!currentIds.has(item.id) && !kept.some((k) => k.item.id === item.id)) {
+          added.push({ scope: queueScopeSig, item, index });
+          const timer = setTimeout(() => {
+            decisionExitTimersRef.current.delete(item.id);
+            setExitingDecisions((list) => list.filter((x) => x.item.id !== item.id));
+          }, 250);
+          decisionExitTimersRef.current.set(item.id, timer);
+        }
+      });
+      if (added.length === 0) return kept.length === cur.length ? cur : kept;
+      return [...kept, ...added];
+    });
+  }, [queueScopeSig, state, visibleDecisions]);
+
+  useEffect(() => {
+    const prev = prevEventsRef.current;
+    const scopeChanged = prev.scope !== queueScopeSig;
+    const wasSeeded = !scopeChanged && prev.seeded;
+    const nowSeeded = wasSeeded || Boolean(state);
+    prevEventsRef.current = { scope: queueScopeSig, items: visibleEvents, seeded: nowSeeded };
+
+    if (scopeChanged || Platform.OS !== "web" || prefersReducedMotion()) {
+      for (const t of eventExitTimersRef.current.values()) clearTimeout(t);
+      eventExitTimersRef.current.clear();
+      for (const t of eventEnterTimersRef.current.values()) clearTimeout(t);
+      eventEnterTimersRef.current.clear();
+      setExitingEvents([]);
+      setEnteringEventIds((cur) => (cur.size === 0 ? cur : new Set()));
+      return;
+    }
+
+    const prevIds = new Set(prev.items.map((e) => e.id));
+    const currentIds = new Set(visibleEvents.map((e) => e.id));
+
+    if (wasSeeded) {
+      const newlyArrived = visibleEvents.filter(
+        (e) => !prevIds.has(e.id) && !eventEnterTimersRef.current.has(e.id),
+      );
+      if (newlyArrived.length > 0) {
+        setEnteringEventIds((cur) => {
+          const next = new Set(cur);
+          for (const e of newlyArrived) next.add(e.id);
+          return next;
+        });
+        for (const e of newlyArrived) {
+          const id = e.id;
+          const timer = setTimeout(() => {
+            eventEnterTimersRef.current.delete(id);
+            setEnteringEventIds((cur) => {
+              if (!cur.has(id)) return cur;
+              const next = new Set(cur);
+              next.delete(id);
+              return next;
+            });
+          }, 250);
+          eventEnterTimersRef.current.set(id, timer);
+        }
+      }
+    }
+
+    setExitingEvents((cur) => {
+      const kept = cur.filter((entry) => !currentIds.has(entry.item.id));
+      for (const entry of cur) {
+        if (currentIds.has(entry.item.id)) {
+          const t = eventExitTimersRef.current.get(entry.item.id);
+          if (t) {
+            clearTimeout(t);
+            eventExitTimersRef.current.delete(entry.item.id);
+          }
+        }
+      }
+      const added: Array<{ item: WatchEventItem; index: number }> = [];
+      prev.items.forEach((item, index) => {
+        if (!currentIds.has(item.id) && !kept.some((k) => k.item.id === item.id)) {
+          added.push({ item, index });
+          const timer = setTimeout(() => {
+            eventExitTimersRef.current.delete(item.id);
+            setExitingEvents((list) => list.filter((x) => x.item.id !== item.id));
+          }, 250);
+          eventExitTimersRef.current.set(item.id, timer);
+        }
+      });
+      if (added.length === 0) return kept.length === cur.length ? cur : kept;
+      return [...kept, ...added];
+    });
+  }, [queueScopeSig, state, visibleEvents]);
+
+  const renderedDecisions = useMemo(() => {
+    if (exitingDecisions.length === 0) {
+      return visibleDecisions.map((item) => ({ item, exiting: false }));
+    }
+    const list = visibleDecisions.map((item) => ({ item, exiting: false }));
+    const sortedExiting = [...exitingDecisions].sort((a, b) => a.index - b.index);
+    for (const entry of sortedExiting) {
+      if (entry.scope !== queueScopeSig) continue;
+      const pos = Math.max(0, Math.min(list.length, entry.index));
+      list.splice(pos, 0, { item: entry.item, exiting: true });
+    }
+    return list;
+  }, [exitingDecisions, queueScopeSig, visibleDecisions]);
+
+  const renderedEvents = useMemo(() => {
+    if (exitingEvents.length === 0) {
+      return visibleEvents.map((item) => ({ item, exiting: false }));
+    }
+    const list = visibleEvents.map((item) => ({ item, exiting: false }));
+    const sortedExiting = [...exitingEvents].sort((a, b) => a.index - b.index);
+    for (const entry of sortedExiting) {
+      const pos = Math.max(0, Math.min(list.length, entry.index));
+      list.splice(pos, 0, { item: entry.item, exiting: true });
+    }
+    return list;
+  }, [exitingEvents, visibleEvents]);
+
   useEffect(() => {
     if (hostFilter !== "all" && monitoredHosts.length > 0 && !monitoredHosts.some((h) => h.serverId === hostFilter)) {
       setHostFilter("all");
     }
   }, [hostFilter, monitoredHosts]);
+
+  // Keep queue dropdown menu anchored flush to its trigger button on resize and handle keyboard arrow/Enter/Escape nav.
+  useEffect(() => {
+    if (Platform.OS !== "web" || !openDropdown) return;
+    const syncAnchor = () => {
+      const anchor = measureDropdownAnchor(openDropdown);
+      if (anchor) setDropdownAnchor(anchor);
+    };
+    syncAnchor();
+    const g = globalThis as unknown as {
+      addEventListener?: (t: string, fn: (ev: { key?: string; preventDefault?: () => void }) => void) => void;
+      removeEventListener?: (t: string, fn: (ev: { key?: string; preventDefault?: () => void }) => void) => void;
+    };
+    const root = queueRootRef.current as { querySelectorAll?(selector: string): ArrayLike<{ focus?(): void; click?(): void; scrollIntoView?(options: { block: string }): void }> } | null;
+    const items = () => Array.from(root?.querySelectorAll?.('[data-testid="pw-queue-dropdown-menu"] [role="option"]') ?? []);
+    const move = (index: number) => {
+      const node = items()[index];
+      setHoveredDropdownKey(null);
+      setKbdDropdownIndex(index);
+      node?.focus?.();
+      node?.scrollIntoView?.({ block: "nearest" });
+    };
+    const itemCount = openDropdown === "status" ? EVENT_FILTER_TABS.length : 1 + monitoredHosts.length;
+    const onKeyDown = (ev: { key?: string; preventDefault?: () => void }) => {
+      const key = ev.key;
+      if (key === "Escape") {
+        ev.preventDefault?.();
+        closeDropdownSmooth();
+        return;
+      }
+      if (itemCount <= 0) return;
+      if (key === "ArrowDown" || key === "ArrowUp" || key === "Home" || key === "End") {
+        ev.preventDefault?.();
+        move(key === "Home" ? 0 : key === "End" ? itemCount - 1 : key === "ArrowDown"
+          ? (kbdDropdownIndex + 1) % itemCount
+          : (kbdDropdownIndex < 0 ? itemCount - 1 : (kbdDropdownIndex - 1 + itemCount) % itemCount));
+      } else if ((key === "Enter" || key === " ") && kbdDropdownIndex >= 0) {
+        ev.preventDefault?.();
+        items()[kbdDropdownIndex]?.click?.();
+      }
+    };
+    g.addEventListener?.("resize", syncAnchor);
+    g.addEventListener?.("keydown", onKeyDown);
+    return () => {
+      g.removeEventListener?.("resize", syncAnchor);
+      g.removeEventListener?.("keydown", onKeyDown);
+    };
+  }, [closeDropdownSmooth, kbdDropdownIndex, measureDropdownAnchor, monitoredHosts, openDropdown]);
+
   const canOpenAgent = Boolean(navigation?.openAgent);
 
-  const handleResolvePermission = useCallback(
+  const handleResolvePermission = useCardAction(
     async (event: WatchEventItem, decision: "allow" | "deny") => {
       if (!event.permission) return;
       setResolvingMap((prev) => ({ ...prev, [event.id]: decision }));
@@ -404,10 +1026,9 @@ export function WatchQueuePanel({
         });
       }
     },
-    [resolvePermissionMutation, toast],
   );
 
-  const handleToggleHandled = useCallback(
+  const handleToggleHandled = useCardAction(
     async (event: WatchEventItem) => {
       setDismissingMap((prev) => ({ ...prev, [event.id]: true }));
       try {
@@ -428,7 +1049,6 @@ export function WatchQueuePanel({
         });
       }
     },
-    [dismissEventMutation],
   );
 
   const handleClearHandled = useCallback(async () => {
@@ -502,7 +1122,7 @@ export function WatchQueuePanel({
         };
         setInlineDraft("");
         setInlineAttachments([]);
-        setInlineReplyEventId(null);
+        closeInlineReplySmooth(event.id);
         toast.show(`已回复 ${event.agentTitle}`, { variant: "success" });
       } catch (err) {
         setCardErrors((prev) => ({
@@ -511,37 +1131,41 @@ export function WatchQueuePanel({
         }));
       }
     },
-    [host.id, inlineAttachments, inlineBehavior, inlineDraft, replyMutation, toast],
+    [closeInlineReplySmooth, host.id, inlineAttachments, inlineBehavior, inlineDraft, replyMutation, toast],
   );
 
-  const handleHandToNativeBot = useCallback(
+  const handleHandToNativeBot = useCardAction(
     async (event: WatchEventItem) => {
+      const attempt = ++botHandoffAttempt.current;
+      const { generation } = handoffSource.current;
+      const isCurrent = () => handoffSource.current.mounted && handoffSource.current.generation === generation &&
+        attempt === botHandoffAttempt.current;
+      let cancelDraft: (() => void) | undefined;
       try {
-        let targetBotId = botAgentId;
-        if (!targetBotId) {
-          const ensured = await ensureNativeBotMutation.mutateAsync({});
-          targetBotId = ensured.botAgentId;
-        }
+        const { botAgentId: targetBotId } = await confirmNativeBot(ensureNativeBotMutation.mutateAsync);
+        if (!isCurrent()) return;
         const hostPrefix = event.hostLabel ? `${event.hostLabel} / ` : "";
         const serverPart = event.serverId ? ` | serverId=${event.serverId}` : "";
         const promptSnippet = `[处理事件：${hostPrefix}${event.agentTitle} | agentId=${event.agentId}${serverPart} | eventId=${event.id}]\n`;
-        const targetComposer = targetBotId && targetBotId === botAgentId ? botComposers[0] : undefined;
+        const targetComposer = targetBotId === currentBot.current.botAgentId ? currentBot.current.composer : undefined;
         if (targetComposer) {
-          targetComposer.insertText(promptSnippet);
-          await targetComposer.focus().catch(() => {});
-          toast.show("已填入观星 Bot 输入框", { variant: "info" });
+          await appendBotHandoffDraft(targetComposer, promptSnippet);
+          if (isCurrent()) toast.show("已填入观星 Bot 输入框", { variant: "info" });
           return;
         }
         if (targetBotId && navigation?.openAgent) {
-          pendingBotPromptRef.current = { botAgentId: targetBotId, text: promptSnippet };
-          navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
-          toast.show("已切换到星台对话", { variant: "info" });
+          cancelDraft = stageBotHandoffDraft(host.id, targetBotId, promptSnippet);
+          await navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
+          if (isCurrent()) toast.show("已切换到星台对话", { variant: "info" });
+        } else {
+          throw new Error("当前客户端不支持直接跳转到原生对话。");
         }
       } catch (err) {
+        cancelDraft?.();
+        if (!isCurrent()) return;
         toast.error(extractErrorMessage(err, "转交观星 Bot 失败"));
       }
     },
-    [botAgentId, botComposers, ensureNativeBotMutation, host.id, navigation, toast],
   );
 
   const handleSavePersona = useCallback(
@@ -566,24 +1190,28 @@ export function WatchQueuePanel({
             : {}),
         });
         if (!res.ok) {
-          toast.error(res.error ?? "保存设定失败");
+          toast.error("设定未能应用，请检查当前配置后重试。");
           return;
         }
         setPersonaOpen(false);
         toast.show(
           recreateBot || providerChanged
-            ? "已保存并重建观星台 Bot 会话"
-            : "Bot 设定已保存（下次重建生效）",
+            ? "已保存，已在新会话中应用"
+            : "Bot 设定已保存，将用于下次新会话",
           { variant: "success" },
         );
-        if ((recreateBot || providerChanged) && res.botAgentId && navigation?.openAgent) {
-          navigation.openAgent({ agentId: res.botAgentId, serverId: host.id, focusHost: true });
+        if ((recreateBot || providerChanged) && navigation?.openAgent) {
+          const { botAgentId: targetBotId } = await confirmNativeBot(ensureNativeBotMutation.mutateAsync);
+          if (draftSessionRef.current.hostId === host.id) {
+            await navigation.openAgent({ agentId: targetBotId, serverId: host.id, focusHost: true });
+          }
         }
       } catch (err) {
-        toast.error(extractErrorMessage(err, "保存设定失败"));
+        toast.error("设定未能保存，草稿已保留。请重试。");
       }
     },
     [
+      ensureNativeBotMutation,
       host.id,
       modeDraft,
       modelDraft,
@@ -620,7 +1248,58 @@ export function WatchQueuePanel({
     [handleHandToNativeBot],
   );
 
-  const handleAnswerQuestion = useCallback(
+  const handleAnswerDecision = useCardAction(
+    async (decision: WatchDecisionRecord, payload: WatchDecisionAnswerPayload) => {
+      if (!answerDecisionMutation?.mutateAsync) {
+        throw new Error("当前环境暂不支持决策回复");
+      }
+      const res = await answerDecisionMutation.mutateAsync({
+        decisionId: decision.id,
+        ...(payload.optionId ? { optionId: payload.optionId } : {}),
+        ...(payload.replyText ? { replyText: payload.replyText } : {}),
+      });
+      if (!res.ok) {
+        throw new Error(res.error ?? "提交决策回复失败，请重试");
+      }
+      toast.show(
+        res.decision?.status === "resolving"
+          ? "已提交回复，等待观星 Bot 确认"
+          : "已回复并关闭决策",
+        { variant: "success" },
+      );
+    },
+  );
+
+  const handleDismissDecision = useCardAction(
+    async (decision: WatchDecisionRecord) => {
+      if (!dismissDecisionMutation?.mutateAsync) {
+        throw new Error("当前环境暂不支持忽略决策");
+      }
+      const res = await dismissDecisionMutation.mutateAsync({
+        decisionId: decision.id,
+      });
+      if (!res.ok) {
+        throw new Error(res.error ?? "关闭决策失败，请重试");
+      }
+      toast.show("已忽略该待决策项", { variant: "info" });
+    },
+  );
+
+  const handleLocateDecisionSource = useCardAction(
+    (decision: WatchDecisionRecord) => {
+      if (!decision.sourceMessageId) return;
+      requestLocateBotMessage({
+        hostId: host.id,
+        messageId: decision.sourceMessageId,
+        projectKey: decision.projectKey,
+      });
+      if (!dockMode && onOpenWatch) {
+        onOpenWatch();
+      }
+    },
+  );
+
+  const handleAnswerQuestion = useCardAction(
     async (item: WatchEventItem, answers: Record<string, string>) => {
       const result = await replyMutation.mutateAsync({
         agentId: item.agentId,
@@ -633,27 +1312,27 @@ export function WatchQueuePanel({
       if (!result.ok) throw new Error(result.error ?? "回答提交失败，请重试");
       toast.show("已回答问题", { variant: "success" });
     },
-    [replyMutation, toast],
   );
 
   const handleReplyTarget = useCallback(
     (item: WatchEventItem) => {
-      setInlineReplyEventId((prev) => {
-        const nextId = prev === item.id ? null : item.id;
-        draftSessionRef.current = {
-          hostId: host.id,
-          eventId: nextId,
-          gen: draftSessionRef.current.gen + 1,
-        };
-        return nextId;
-      });
+      const open = inlineReplyIdRef.current;
+      const next = open === item.id ? null : item.id;
+      draftSessionRef.current = { hostId: host.id, eventId: next, gen: draftSessionRef.current.gen + 1 };
+      if (next) {
+        setClosingInlineReplyEventId(null);
+        inlineReplyIdRef.current = next;
+        setInlineReplyEventId(next);
+      } else {
+        closeInlineReplySmooth(open);
+      }
       setInlineDraft("");
       setInlineAttachments([]);
     },
-    [host.id],
+    [closeInlineReplySmooth, host.id],
   );
 
-  const handleOpenAgent = useCallback(
+  const handleOpenAgent = useCardAction(
     (agentId: string, serverId?: string | null) => {
       navigation?.openAgent({
         agentId,
@@ -661,7 +1340,6 @@ export function WatchQueuePanel({
         focusHost: Boolean(serverId),
       });
     },
-    [navigation],
   );
 
   const handleSaveMemory = useCallback(
@@ -674,15 +1352,15 @@ export function WatchQueuePanel({
       try {
         const res = await upsertMemoryMutation.mutateAsync(input);
         if (!res.ok) {
-          toast.error(res.error ?? "保存记忆失败");
+          toast.error("未能保存记忆，请重试。");
           return false;
         }
-        toast.show(res.created ? "已写入持久化记忆" : "已更新持久化记忆", {
+        toast.show(res.created ? "已写入长期记忆" : "已更新长期记忆", {
           variant: "success",
         });
         return true;
       } catch (err) {
-        toast.error(extractErrorMessage(err, "保存记忆失败"));
+        toast.error("未能保存记忆，请重试。");
         return false;
       }
     },
@@ -695,12 +1373,12 @@ export function WatchQueuePanel({
       try {
         const res = await deleteMemoryMutation.mutateAsync({ id: item.id, key: item.key });
         if (!res.ok) {
-          toast.error(res.error ?? "删除记忆失败");
+          toast.error("未能删除记忆，请重试。");
           return;
         }
-        toast.show(`已移除记忆 ${item.key}`, { variant: "info" });
+        toast.show(`已删除记忆`, { variant: "info" });
       } catch (err) {
-        toast.error(extractErrorMessage(err, "删除记忆失败"));
+        toast.error("未能删除记忆，请重试。");
       } finally {
         setDeletingMemoryId((prev) => (prev === item.id ? null : prev));
       }
@@ -708,54 +1386,60 @@ export function WatchQueuePanel({
     [deleteMemoryMutation, toast],
   );
 
-  const toolbarIconSize = dockMode ? 26 : 28;
+  const [confirmClear, setConfirmClear] = useState<string | null>(null);
+  const toolbarIconSize = dockMode ? 26 : 32;
+  const clearLabel = hostFilter === "all" ? "清理全部已处理事件" : "清理当前主机已处理事件";
   const toolbarActionsEl = (
     <View testID="paseo-watch-dock-actions" style={styles.toolbarActions}>
-      <IconTooltipButton
-        theme={theme}
-        icon="SlidersHorizontal"
-        size={toolbarIconSize}
-        tooltip="观星台 Bot 设定（切换 Provider / 人格）"
-        onPress={() => setPersonaOpen(true)}
-      />
-
-      {onOpenSettings ? (
-        <IconTooltipButton
-          theme={theme}
-          icon="Settings"
-          size={toolbarIconSize}
-          tooltip="观星台设置（自动转发 / 默认模型 / 记忆 / 媒体目录）"
-          onPress={() => onOpenSettings((title, err) => {
-            const reason = extractErrorMessage(err, "");
-            toast.error(reason ? title + "：" + reason : title);
-          })}
-        />
-      ) : null}
-
-      {handledCount > 0 ? (
-        <IconTooltipButton
-          theme={theme}
-          icon="CheckCheck"
-          size={toolbarIconSize}
-          tooltip={hostFilter === "all" ? "清理全部已处理事件" : "清理当前主机已处理事件"}
-          disabled={clearHandledMutation.isPending}
-          loading={clearHandledMutation.isPending}
-          onPress={() => {
-            void handleClearHandled();
-          }}
-        />
-      ) : null}
+      <WatchActionMenu theme={theme} size={toolbarIconSize} label="队列更多操作" onDismiss={() => setConfirmClear(null)}>
+        {(close) => {
+          const confirming = confirmClear === hostFilter;
+          const row = (label: string, icon: string, run: () => void, danger = false, confirmation = false) => (
+            <Pressable accessibilityRole="button" onPress={run}
+              ref={confirmation && !danger ? ((node: unknown) => (node as { focus?(): void } | null)?.focus?.()) as never : undefined}
+              style={[styles.overflowRow, confirmation && styles.confirmationAction, { borderColor: theme.colors.border }]}>
+              <Icon name={icon} size={14} color={danger ? theme.colors.statusDanger : theme.colors.foregroundMuted} />
+              <Text style={{ color: danger ? theme.colors.statusDanger : theme.colors.foreground, fontSize: 12 }}>{label}</Text>
+            </Pressable>
+          );
+          return confirming ? (
+            <View testID="pw-queue-clear-confirm" style={{ gap: 6 }}>
+              <Text accessibilityRole="alert" style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
+                {hostFilter === "all" ? "清理所有主机的已处理事件？" : "清理当前主机的已处理事件？"}
+                此操作无法撤销。
+              </Text>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                {row("取消", "X", () => setConfirmClear(null), false, true)}
+                {row("确认清理", "Trash2", () => {
+                  setConfirmClear(null);
+                  close();
+                  void handleClearHandled();
+                }, true, true)}
+              </View>
+            </View>
+          ) : (
+            <>
+              {row("观星 Bot 设定", "SlidersHorizontal", () => { close(); setPersonaOpen(true); })}
+              {onOpenSettings ? row("观星台设置", "Settings", () => {
+                close();
+                onOpenSettings((title) => toast.error(title));
+              }) : null}
+              {handledCount > 0 && !clearHandledMutation.isPending
+                ? row(clearLabel, "Trash2", () => setConfirmClear(hostFilter), true)
+                : null}
+            </>
+          );
+        }}
+      </WatchActionMenu>
 
       <IconTooltipButton
         theme={theme}
         icon="RefreshCw"
         size={toolbarIconSize}
         tooltip="刷新待关注队列"
-        disabled={isFetching}
-        loading={isFetching}
-        onPress={() => {
-          void refetch();
-        }}
+        disabled={manualRefreshing || (isLoading && !state)}
+        loading={manualRefreshing && Boolean(state) && !clearHandledMutation.isPending && !otherPrimaryLoading}
+        onPress={handleManualRefresh}
       />
     </View>
   );
@@ -764,6 +1448,7 @@ export function WatchQueuePanel({
 
   return (
     <View
+      ref={queueRootRef as never}
       testID={dockMode ? "paseo-watch-queue-dock" : "paseo-watch-queue-root"}
       style={[styles.root, { backgroundColor: theme.colors.surface0 }]}
     >
@@ -783,18 +1468,19 @@ export function WatchQueuePanel({
             <Text style={[styles.dockHeaderTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
               待关注
             </Text>
-            {unreadCount > 0 ? (
+            {totalAttentionCount > 0 ? (
               <View
                 style={[
                   styles.dockCountBadge,
                   {
                     backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.border,
+                    borderColor:
+                      openDecisions.length > 0 ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
               >
                 <Text style={[styles.dockCountText, { color: theme.colors.foreground }]}>
-                  {unreadCount > 99 ? "99+" : String(unreadCount)}
+                  {totalAttentionCount > 99 ? "99+" : String(totalAttentionCount)}
                 </Text>
               </View>
             ) : null}
@@ -848,7 +1534,7 @@ export function WatchQueuePanel({
                   { color: theme.colors.foreground, fontWeight: "600" },
                 ]}
               >
-                {unreadCount > 0 ? `待关注 (${unreadCount})` : "待关注"}
+                {totalAttentionCount > 0 ? `待关注 (${totalAttentionCount})` : "待关注"}
               </Text>
             </View>
           </View>
@@ -869,18 +1555,38 @@ export function WatchQueuePanel({
         <View style={styles.dropdownTriggers}>
           {(() => {
             const activeTab = EVENT_FILTER_TABS.find((t) => t.key === filter) ?? EVENT_FILTER_TABS[0]!;
-            const activeCount = countWatchEventsForFilter(hostScopedEvents, filter).total;
+            const baseCount = countWatchEventsForFilter(hostScopedEvents, filter).total;
+            const activeCount =
+              filter === "pending" || filter === "all"
+                ? baseCount + hostScopedDecisions.length
+                : baseCount;
             const isOpen = openDropdown === "status";
+            const isHovered = hoveredTrigger === "status";
+            const isFocused = focusedTrigger === "status";
             return (
                 <Pressable
+                  ref={statusBtnRef as never}
+                  testID="pw-queue-status-filter"
+              aria-controls={openDropdown === "status" ? "pw-queue-filter-options" : undefined}
                   accessibilityRole="button"
                   accessibilityLabel="筛选状态"
-                  onPress={() => setOpenDropdown((prev) => (prev === "status" ? null : "status"))}
+                  aria-expanded={isOpen}
+                  onHoverIn={() => setHoveredTrigger("status")}
+                  onHoverOut={() => setHoveredTrigger((p) => (p === "status" ? null : p))}
+                  onFocus={() => setFocusedTrigger("status")}
+                  onBlur={() => setFocusedTrigger((p) => (p === "status" ? null : p))}
+                  onPress={() => toggleDropdown("status")}
                   style={[
                     styles.dropdownBtn,
+                    NO_OUTLINE_WEB,
+                    WEB_CURSOR_POINTER,
                     {
-                      backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: isOpen || isHovered ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: isOpen || isFocused
+                        ? theme.colors.accent
+                        : isHovered
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
                     },
                   ]}
                 >
@@ -890,11 +1596,16 @@ export function WatchQueuePanel({
                 >
                   {activeCount > 0 ? `${activeTab.label} ${activeCount}` : activeTab.label}
                 </Text>
-                <Icon
-                  name={isOpen ? "ChevronUp" : "ChevronDown"}
-                  size={12}
-                  color={theme.colors.foregroundMuted}
-                />
+                <View
+                  testID={isOpen ? "pw-chevron-open" : "pw-chevron-closed"}
+                  style={styles.dropdownChevron}
+                >
+                  <Icon
+                    name="ChevronDown"
+                    size={12}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
               </Pressable>
             );
           })()}
@@ -909,17 +1620,33 @@ export function WatchQueuePanel({
                   ? selectedHost.hostLabel
                   : `全部主机 (${monitoredHosts.length})`;
                 const isOpen = openDropdown === "host";
+                const isHovered = hoveredTrigger === "host";
+                const isFocused = focusedTrigger === "host";
                 return (
                     <Pressable
+                      ref={hostBtnRef as never}
+                      testID="pw-queue-host-filter"
+                    aria-controls={openDropdown === "host" ? "pw-queue-filter-options" : undefined}
                       accessibilityRole="button"
                       accessibilityLabel="筛选主机"
-                      onPress={() => setOpenDropdown((prev) => (prev === "host" ? null : "host"))}
+                      aria-expanded={isOpen}
+                      onHoverIn={() => setHoveredTrigger("host")}
+                      onHoverOut={() => setHoveredTrigger((p) => (p === "host" ? null : p))}
+                      onFocus={() => setFocusedTrigger("host")}
+                      onBlur={() => setFocusedTrigger((p) => (p === "host" ? null : p))}
+                      onPress={() => toggleDropdown("host")}
                       style={[
                         styles.dropdownBtn,
                         styles.hostDropdownBtn,
+                        NO_OUTLINE_WEB,
+                        WEB_CURSOR_POINTER,
                         {
-                          backgroundColor: isOpen ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: isOpen || isHovered ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: isOpen || isFocused
+                            ? theme.colors.accent
+                            : isHovered
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
                         },
                       ]}
                     >
@@ -929,11 +1656,16 @@ export function WatchQueuePanel({
                     >
                       {hostBtnLabel}
                     </Text>
-                    <Icon
-                      name={isOpen ? "ChevronUp" : "ChevronDown"}
-                      size={12}
-                      color={theme.colors.foregroundMuted}
-                    />
+                    <View
+                      testID={isOpen ? "pw-chevron-open" : "pw-chevron-closed"}
+                      style={styles.dropdownChevron}
+                    >
+                      <Icon
+                        name="ChevronDown"
+                        size={12}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </View>
                   </Pressable>
                 );
               })()
@@ -943,28 +1675,55 @@ export function WatchQueuePanel({
         {!dockMode && webTopTabsActive ? toolbarActionsEl : null}
       </View>
 
-      {openDropdown ? (
-        <View style={[styles.dropdownOverlay, { top: dropdownTop }]}>
+      {openDropdown || closingDropdown ? (() => {
+        const activeMenu = openDropdown ?? closingDropdown;
+        const isClosing = !openDropdown && Boolean(closingDropdown);
+        const pad = layout.compact ? 10 : 12;
+        const menuPositionStyle = dropdownAnchor
+          ? {
+              top: dropdownAnchor.top,
+              left: dropdownAnchor.left,
+              width: dropdownAnchor.width,
+              maxHeight: dropdownAnchor.maxHeight,
+            }
+          : activeMenu === "host"
+            ? { top: dropdownTop + 4, right: pad, minWidth: 204 }
+            : { top: dropdownTop + 4, left: pad, minWidth: 204 };
+        return (
+        <View style={styles.dropdownOverlay} pointerEvents={isClosing ? "none" : undefined}>
           <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭下拉菜单"
-            onPress={() => setOpenDropdown(null)}
+            accessible={false}
+            focusable={false}
+            aria-hidden
+            onPress={() => closeDropdownSmooth()}
             style={styles.dropdownBackdrop}
           />
           <View
+            key={activeMenu ?? "menu"}
+            nativeID="pw-queue-filter-options"
+            role={"listbox" as never}
+            aria-label={activeMenu === "host" ? "主机筛选" : "状态筛选"}
+            aria-hidden={isClosing || undefined}
+            testID={isClosing ? "pw-queue-dropdown-menu-closing" : "pw-queue-dropdown-menu"}
             style={[
               styles.dropdownMenu,
+              menuPositionStyle,
               {
-                left: layout.compact ? 10 : 12,
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.border,
               },
             ]}
           >
-            {openDropdown === "status"
+            {activeMenu === "status"
               ? EVENT_FILTER_TABS.map((tab, idx) => {
                   const active = filter === tab.key;
-                  const { total, pending } = countWatchEventsForFilter(hostScopedEvents, tab.key);
+                  const itemKey = `status:${tab.key}`;
+                  const highlighted = hoveredDropdownKey === itemKey || kbdDropdownIndex === idx;
+                  const raw = countWatchEventsForFilter(hostScopedEvents, tab.key);
+                  const decisionDelta =
+                    tab.key === "pending" || tab.key === "all" ? hostScopedDecisions.length : 0;
+                  const total = raw.total + decisionDelta;
+                  const pending = raw.pending + decisionDelta;
                   const countText =
                     tab.key === "pending" || tab.key === "all"
                       ? String(total)
@@ -976,15 +1735,35 @@ export function WatchQueuePanel({
                   return (
                     <Pressable
                       key={tab.key}
-                      accessibilityRole="button"
+                      testID={`pw-queue-dropdown-item-status-${tab.key}`}
+                      role="option"
+                      aria-selected={active}
+                      aria-current={highlighted ? "true" : undefined}
+                      onHoverIn={() => {
+                        setKbdDropdownIndex(-1);
+                        setHoveredDropdownKey(itemKey);
+                      }}
+                      onHoverOut={() =>
+                        setHoveredDropdownKey((p) => (p === itemKey ? null : p))
+                      }
+                      onFocus={() => setKbdDropdownIndex(idx)}
+                      onBlur={() => setKbdDropdownIndex((p) => (p === idx ? -1 : p))}
                       onPress={() => {
                         setFilter(tab.key);
-                        setOpenDropdown(null);
+                        closeDropdownSmooth();
                       }}
                       style={[
                         styles.dropdownItem,
+                        NO_OUTLINE_WEB,
+                        WEB_CURSOR_POINTER,
                         idx > 0 ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : null,
-                        { backgroundColor: active ? theme.colors.surface2 : "transparent" },
+                        {
+                          backgroundColor: highlighted
+                            ? theme.colors.surface2
+                            : active
+                              ? theme.colors.surface0
+                              : "transparent",
+                        },
                       ]}
                     >
                       <View style={styles.dropdownItemLeft}>
@@ -997,8 +1776,11 @@ export function WatchQueuePanel({
                           style={[
                             styles.dropdownItemLabel,
                             {
-                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                              fontWeight: active ? "600" : "400",
+                              color:
+                                active || highlighted
+                                  ? theme.colors.foreground
+                                  : theme.colors.foregroundMuted,
+                              fontWeight: active ? "600" : highlighted ? "500" : "400",
                             },
                           ]}
                         >
@@ -1026,42 +1808,76 @@ export function WatchQueuePanel({
                 })
               : (
                   <>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setHostFilter("all");
-                        setOpenDropdown(null);
-                      }}
-                      style={[
-                        styles.dropdownItem,
-                        { backgroundColor: hostFilter === "all" ? theme.colors.surface2 : "transparent" },
-                      ]}
-                    >
-                      <View style={styles.dropdownItemLeft}>
-                        <View style={styles.dropdownCheckSlot}>
-                          {hostFilter === "all" ? (
-                            <Icon name="Check" size={13} color={theme.colors.accent} />
-                          ) : null}
-                        </View>
-                        <Text
+                    {(() => {
+                      const active = hostFilter === "all";
+                      const itemKey = "host:all";
+                      const highlighted = hoveredDropdownKey === itemKey || kbdDropdownIndex === 0;
+                      return (
+                        <Pressable
+                          testID="pw-queue-dropdown-item-host-all"
+                          role="option"
+                          aria-selected={active}
+                          aria-current={highlighted ? "true" : undefined}
+                          onHoverIn={() => {
+                            setKbdDropdownIndex(-1);
+                            setHoveredDropdownKey(itemKey);
+                          }}
+                          onHoverOut={() =>
+                            setHoveredDropdownKey((p) => (p === itemKey ? null : p))
+                          }
+                          onFocus={() => setKbdDropdownIndex(0)}
+                          onBlur={() => setKbdDropdownIndex((p) => (p === 0 ? -1 : p))}
+                          onPress={() => {
+                            setHostFilter("all");
+                            closeDropdownSmooth();
+                          }}
                           style={[
-                            styles.dropdownItemLabel,
+                            styles.dropdownItem,
+                            NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
-                              color:
-                                hostFilter === "all"
-                                  ? theme.colors.foreground
-                                  : theme.colors.foregroundMuted,
-                              fontWeight: hostFilter === "all" ? "600" : "400",
+                              backgroundColor: highlighted
+                                ? theme.colors.surface2
+                                : active
+                                  ? theme.colors.surface0
+                                  : "transparent",
                             },
                           ]}
                         >
-                          {`全部主机 (${monitoredHosts.length})`}
-                        </Text>
-                      </View>
-                    </Pressable>
-                    {monitoredHosts.map((h) => {
+                          <View style={styles.dropdownItemLeft}>
+                            <View style={styles.dropdownCheckSlot}>
+                              {active ? (
+                                <Icon name="Check" size={13} color={theme.colors.accent} />
+                              ) : null}
+                            </View>
+                            <Text
+                              style={[
+                                styles.dropdownItemLabel,
+                                {
+                                  color:
+                                    active || highlighted
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  fontWeight: active ? "600" : highlighted ? "500" : "400",
+                                },
+                              ]}
+                            >
+                              {`全部主机 (${monitoredHosts.length})`}
+                            </Text>
+                          </View>
+                        </Pressable>
+                      );
+                    })()}
+                    {monitoredHosts.map((h, hIdx) => {
                       const active = hostFilter === h.serverId;
-                      const pending = h.question + h.permission + h.failed + h.completed;
+                      const itemKey = `host:${h.serverId}`;
+                      const kbdIdx = hIdx + 1;
+                      const highlighted = hoveredDropdownKey === itemKey || kbdDropdownIndex === kbdIdx;
+                      const hostDecisionCount = openDecisions.filter(
+                        (d) => (d.serverId ?? localServerId) === h.serverId,
+                      ).length;
+                      const pending =
+                        h.question + h.permission + h.failed + h.completed + hostDecisionCount;
                       const metaParts: string[] = [];
                       if (h.running > 0) metaParts.push(`运行 ${h.running}`);
                       if (pending > 0) metaParts.push(`待处理 ${pending}`);
@@ -1069,17 +1885,35 @@ export function WatchQueuePanel({
                       return (
                         <Pressable
                           key={h.serverId}
-                          accessibilityRole="button"
+                          testID={`pw-queue-dropdown-item-host-${h.serverId}`}
+                          role="option"
+                          aria-selected={active}
+                          aria-current={highlighted ? "true" : undefined}
+                          onHoverIn={() => {
+                            setKbdDropdownIndex(-1);
+                            setHoveredDropdownKey(itemKey);
+                          }}
+                          onHoverOut={() =>
+                            setHoveredDropdownKey((p) => (p === itemKey ? null : p))
+                          }
+                          onFocus={() => setKbdDropdownIndex(kbdIdx)}
+                          onBlur={() => setKbdDropdownIndex((p) => (p === kbdIdx ? -1 : p))}
                           onPress={() => {
                             setHostFilter(h.serverId);
-                            setOpenDropdown(null);
+                            closeDropdownSmooth();
                           }}
                           style={[
                             styles.dropdownItem,
+                            NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
                               borderTopWidth: 1,
                               borderTopColor: theme.colors.border,
-                              backgroundColor: active ? theme.colors.surface2 : "transparent",
+                              backgroundColor: highlighted
+                                ? theme.colors.surface2
+                                : active
+                                  ? theme.colors.surface0
+                                  : "transparent",
                             },
                           ]}
                         >
@@ -1094,8 +1928,11 @@ export function WatchQueuePanel({
                               style={[
                                 styles.dropdownItemLabel,
                                 {
-                                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                                  fontWeight: active ? "600" : "400",
+                                  color:
+                                    active || highlighted
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  fontWeight: active ? "600" : highlighted ? "500" : "400",
                                 },
                               ]}
                             >
@@ -1122,18 +1959,19 @@ export function WatchQueuePanel({
                 )}
           </View>
         </View>
-      ) : null}
+        );
+      })() : null}
 
       {loadError && state ? (
         <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
           <Text style={[styles.noticeText, { color: theme.colors.statusDanger }]}>
-            {extractErrorMessage(loadError, "读取失败")}
+            暂时无法刷新，仍显示上次读取的记录。
           </Text>
         </View>
       ) : state?.storageError ? (
         <View style={[styles.noticeBar, { borderBottomColor: theme.colors.border }]}>
           <Text style={[styles.noticeText, { color: theme.colors.statusWarning }]}>
-            {state.storageError}
+            暂时无法读取部分记录。请刷新后重试。
           </Text>
         </View>
       ) : formatWatchSubscriptionNotice(subscription.status, subscription.status === "error" ? subscription.error : null) ? (
@@ -1152,14 +1990,16 @@ export function WatchQueuePanel({
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
       >
-        {isLoading && !state ? <Loading /> : loadError && !state ? (
+        {isLoading && !state ? (
+          showInitialBodyLoading ? <Loading /> : null
+        ) : loadError && !state ? (
           <View style={styles.emptyState}>
             <Icon name="AlertTriangle" size={20} color={theme.colors.statusDanger} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
               无法加载观星台数据
             </Text>
             <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
-              {extractErrorMessage(loadError, "请检查主机连接后重试")}
+              请检查主机连接后重试。
             </Text>
             <Pressable
               accessibilityRole="button"
@@ -1181,22 +2021,90 @@ export function WatchQueuePanel({
               </Text>
             </Pressable>
           </View>
-        ) : filteredEvents.length === 0 ? (
+        ) : renderedEvents.length === 0 && renderedDecisions.length === 0 ? (
           <View style={styles.emptyState}>
             <Icon name="Inbox" size={20} color={theme.colors.foregroundMuted} />
             <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
               {filter === "pending" ? "当前没有待处理事件" : "当前筛选下暂无记录"}
             </Text>
             <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
-              已转交 Bot、已查看或已在原对话回复的完成通知会自动收敛到「全部 / 完成」，审批、提问与出错仍会留在待处理。
+              已转交、已查看或已回复的完成通知可在「全部」或「完成」查看。审批、提问和错误仍列在「待处理」。
             </Text>
           </View>
         ) : (
           <>
-            {visibleEvents.map((event) => {
-              const replyOpen = inlineReplyEventId === event.id;
+            {renderedDecisions.length > 0 ? (
+              <View
+                testID="pw-decision-section"
+                style={[
+                  styles.decisionSection,
+                  {
+                    borderBottomColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.decisionSectionHeader,
+                    {
+                      paddingHorizontal: layout.compact ? 10 : 12,
+                      borderBottomColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="Bot" size={12} color={theme.colors.accent} />
+                  <Text style={[styles.decisionSectionTitle, { color: theme.colors.accent }]}>
+                    {`待决策 · ${visibleDecisions.length}`}
+                  </Text>
+                </View>
+                <View
+                  style={[
+                    styles.decisionList,
+                    {
+                      paddingHorizontal: layout.compact ? 10 : 12,
+                    },
+                  ]}
+                >
+                  {renderedDecisions.map(({ item: decision, exiting }) => {
+                    const entering = !exiting && enteringDecisionIds.has(decision.id);
+                    return (
+                      <AnimatedQueueCardSlot
+                        key={decision.id}
+                        entering={entering}
+                        exiting={exiting}
+                      >
+                        <WatchDecisionCard
+                          decision={decision}
+                          hostId={host.id}
+                          hostLabel={
+                            decision.serverId && decision.serverId !== localServerId
+                              ? hostLabelMap.get(decision.serverId) ?? decision.serverId
+                              : null
+                          }
+                          theme={theme}
+                          compact={layout.compact}
+                          exiting={exiting}
+                          onAnswer={handleAnswerDecision}
+                          onDismiss={handleDismissDecision}
+                          onLocateSource={handleLocateDecisionSource}
+                        />
+                      </AnimatedQueueCardSlot>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+            {renderedEvents.map(({ item: event, exiting }) => {
+              const replyOpen = !exiting && inlineReplyEventId === event.id;
+              const replyClosing = !exiting && !replyOpen && closingInlineReplyEventId === event.id;
+              const entering = !exiting && enteringEventIds.has(event.id);
               return (
-                <View key={event.id}>
+                <AnimatedQueueCardSlot
+                  key={event.id}
+                  entering={entering}
+                  exiting={exiting}
+                >
                   <EventCard
                     event={event}
                     defaultHostLabel={state?.localHostLabel ?? null}
@@ -1207,6 +2115,7 @@ export function WatchQueuePanel({
                     canOpenAgent={canOpenAgent}
                     resolvingDecision={resolvingMap[event.id] ?? null}
                     dismissing={Boolean(dismissingMap[event.id])}
+                    exiting={exiting}
                     actionError={cardErrors[event.id] ?? null}
                     onAnswerQuestion={handleAnswerQuestion}
                     onResolvePermission={handleResolvePermissionSync}
@@ -1216,9 +2125,17 @@ export function WatchQueuePanel({
                     onOpenAgent={canOpenAgent ? handleOpenAgent : undefined}
                   />
 
-                {replyOpen ? (
+                <AnimatedInlineReplySlot
+                  open={replyOpen}
+                  closing={replyClosing}
+                  onExited={() => setClosingInlineReplyEventId((id) => id === event.id ? null : id)}
+                  style={styles.inlinePanelOuter}
+                >
+                  {replyOpen || replyClosing ? (
+                  <View testID="pw-inline-reply-panel-inner" style={styles.inlinePanelInner}>
                   <View
                     ref={inlineBoxRef as never}
+                    testID="pw-inline-reply-box"
                     style={[
                       styles.inlineReplyBox,
                       {
@@ -1239,6 +2156,7 @@ export function WatchQueuePanel({
                       textAlignVertical="top"
                       style={[
                         styles.inlineInput,
+                        NO_OUTLINE_WEB,
                         {
                           color: theme.colors.foreground,
                           backgroundColor: theme.colors.surface0,
@@ -1278,23 +2196,17 @@ export function WatchQueuePanel({
                             <Text style={[styles.attachmentSize, { color: theme.colors.foregroundMuted }]}>
                               {formatAttachmentSize(att.size)}
                             </Text>
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={`移除附件 ${att.name}`}
-                              onPress={() =>
+                            <IconTooltipButton theme={theme} icon="X" tooltip={`移除附件 ${att.name}`}
+                              size={26} placement="top" onPress={() =>
                                 setInlineAttachments((prev) => prev.filter((x) => x.id !== att.id))
-                              }
-                              style={styles.attachmentRemove}
-                            >
-                              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-                            </Pressable>
+                              } />
                           </View>
                         ))}
                       </View>
                     ) : null}
 
-                    <View style={styles.inlineFooter}>
-                      <View style={styles.inlineBehaviors}>
+                    <View testID="pw-inline-reply-footer" style={styles.inlineFooter}>
+                      <View testID="pw-inline-reply-behaviors" style={styles.inlineBehaviors}>
                         {Platform.OS === "web" ? (
                           <IconTooltipButton
                             theme={theme}
@@ -1309,22 +2221,40 @@ export function WatchQueuePanel({
                             }}
                           />
                         ) : null}
-                        {(["steer", "interrupt"] as const).map((b) => {
-                          const active = inlineBehavior === b;
+                        {(() => {
+                          const isInterrupt = inlineBehavior === "interrupt";
                           return (
                             <Pressable
-                              key={b}
-                              accessibilityRole="button"
-                              onPress={() => setInlineBehavior(b)}
-                              style={[
-                                styles.behaviorChip,
+                              testID="pw-inline-reply-mode-toggle"
+                              accessibilityRole="switch"
+                              accessibilityState={{ checked: isInterrupt }}
+                              aria-checked={isInterrupt}
+                              accessibilityLabel={
+                                isInterrupt
+                                  ? "发送模式：打断当前回合，点击切换为排队"
+                                  : "发送模式：排队补充消息，点击切换为打断"
+                              }
+                              onPress={() =>
+                                setInlineBehavior((prev) => (prev === "interrupt" ? "steer" : "interrupt"))
+                              }
+                              style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
+                                styles.modeToggleBtn,
+                                NO_OUTLINE_WEB,
+                                WEB_CURSOR_POINTER,
                                 {
-                                  backgroundColor: active
-                                    ? theme.colors.surface2
-                                    : theme.colors.surface0,
-                                  borderColor: active
-                                    ? theme.colors.accent
-                                    : theme.colors.border,
+                                  backgroundColor:
+                                    hovered || focused
+                                      ? theme.colors.surface2
+                                      : isInterrupt
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface0,
+                                  borderColor:
+                                    focused || isInterrupt
+                                      ? theme.colors.accent
+                                      : hovered
+                                        ? theme.colors.foregroundMuted
+                                        : theme.colors.border,
+                                  opacity: pressed ? 0.8 : 1,
                                 },
                               ]}
                             >
@@ -1332,20 +2262,64 @@ export function WatchQueuePanel({
                                 style={[
                                   styles.behaviorText,
                                   {
-                                    color: active
+                                    color: !isInterrupt
                                       ? theme.colors.foreground
                                       : theme.colors.foregroundMuted,
+                                    fontWeight: !isInterrupt ? "600" : "500",
+                                  },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                排队
+                              </Text>
+                              <View
+                                style={[
+                                  styles.modeToggleTrack,
+                                  {
+                                    backgroundColor: isInterrupt
+                                      ? theme.colors.accent
+                                      : theme.colors.surface1,
+                                    borderColor: isInterrupt
+                                      ? theme.colors.accent
+                                      : theme.colors.border,
                                   },
                                 ]}
                               >
-                                {b === "steer" ? "插话" : "打断"}
+                                <View
+                                  testID="pw-inline-reply-mode-thumb"
+                                  style={[
+                                    styles.modeToggleThumb,
+                                    {
+                                      backgroundColor: isInterrupt
+                                        ? theme.colors.accentForeground
+                                        : theme.colors.foregroundMuted,
+                                    },
+                                    Platform.OS === "web"
+                                      ? ({ transform: isInterrupt ? "translateX(10px)" : "translateX(0px)" } as unknown as ViewStyle)
+                                      : { transform: [{ translateX: isInterrupt ? 10 : 0 }] },
+                                  ]}
+                                />
+                              </View>
+                              <Text
+                                style={[
+                                  styles.behaviorText,
+                                  {
+                                    color: isInterrupt
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                    fontWeight: isInterrupt ? "600" : "500",
+                                  },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                打断
                               </Text>
                             </Pressable>
                           );
-                        })}
+                        })()}
                       </View>
 
-                      <View style={styles.inlineBtns}>
+                      <View testID="pw-inline-reply-actions" style={styles.inlineBtns}>
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => {
@@ -1354,15 +2328,25 @@ export function WatchQueuePanel({
                               eventId: null,
                               gen: draftSessionRef.current.gen + 1,
                             };
-                            setInlineReplyEventId(null);
+                            closeInlineReplySmooth(event.id);
                             setInlineAttachments([]);
                           }}
-                          style={[
+                          style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
                             styles.inlineBtn,
-                            { borderColor: theme.colors.border },
+                            NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
+                            {
+                              backgroundColor: hovered || focused ? theme.colors.surface2 : theme.colors.surface0,
+                              borderColor: focused
+                                ? theme.colors.accent
+                                : hovered
+                                  ? theme.colors.foregroundMuted
+                                  : theme.colors.border,
+                              opacity: pressed ? 0.8 : 1,
+                            },
                           ]}
                         >
-                          <Text style={[styles.inlineBtnText, { color: theme.colors.foregroundMuted }]}>
+                          <Text style={[styles.inlineBtnText, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                             取消
                           </Text>
                         </Pressable>
@@ -1375,8 +2359,10 @@ export function WatchQueuePanel({
                           onPress={() => {
                             void handleInlineReplySubmit(event);
                           }}
-                          style={[
+                          style={({ pressed }: { pressed: boolean }) => [
                             styles.inlineBtn,
+                            NO_OUTLINE_WEB,
+                            WEB_CURSOR_POINTER,
                             {
                               backgroundColor:
                                 inlineDraft.trim() || inlineAttachments.length > 0
@@ -1390,14 +2376,24 @@ export function WatchQueuePanel({
                                 (!inlineDraft.trim() && inlineAttachments.length === 0) ||
                                 replyMutation.isPending
                                   ? 0.55
-                                  : 1,
+                                  : pressed
+                                    ? 0.84
+                                    : 1,
                             },
                           ]}
                         >
                           {replyMutation.isPending ? (
                             <ActivityIndicator size="small" color={theme.colors.accentForeground} />
                           ) : (
-                            <Icon name="Send" size={12} color={theme.colors.accentForeground} />
+                            <Icon
+                              name="Send"
+                              size={12}
+                              color={
+                                inlineDraft.trim() || inlineAttachments.length > 0
+                                  ? theme.colors.accentForeground
+                                  : theme.colors.foregroundMuted
+                              }
+                            />
                           )}
                           <Text
                             style={[
@@ -1409,6 +2405,7 @@ export function WatchQueuePanel({
                                     : theme.colors.foregroundMuted,
                               },
                             ]}
+                            numberOfLines={1}
                           >
                             发送
                           </Text>
@@ -1416,8 +2413,10 @@ export function WatchQueuePanel({
                       </View>
                     </View>
                   </View>
-                ) : null}
-              </View>
+                  </View>
+                  ) : null}
+                </AnimatedInlineReplySlot>
+              </AnimatedQueueCardSlot>
             );
           })}
           {remainingCount > 0 ? (
@@ -1452,7 +2451,7 @@ export function WatchQueuePanel({
         onOpenChange={setPersonaOpen}
       >
         <Modal.Content>
-          <View style={styles.modalBody}>
+          <View testID="pw-queue-persona" style={styles.modalBody}>
             {monitoredHosts.length > 1 ? (
               <>
                 <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
@@ -1469,7 +2468,7 @@ export function WatchQueuePanel({
                           if (isCurrent) return;
                           void navigateWatchHostSurface(h.serverId, "watchtower").then(
                             () => setPersonaOpen(false),
-                            err => toast.error("无法切换到 " + h.hostLabel + "：" + extractErrorMessage(err, "跳转失败")),
+                            () => toast.error("无法切换主机，请检查连接后重试。"),
                           );
                         }}
                         style={[
@@ -1499,7 +2498,7 @@ export function WatchQueuePanel({
             ) : null}
 
             <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
-              Provider（切换后将重建 Bot 会话）
+              模型服务（更改后将开启新的 Bot 会话）
             </Text>
             {loadingProviders && providerOptions.length === 0 ? (
               <ActivityIndicator size="small" color={theme.colors.accent} />
@@ -1672,7 +2671,7 @@ export function WatchQueuePanel({
             </View>
 
             <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground, marginTop: 6 }]}>
-              持久化记忆（重建 Bot 自动带入）
+              长期记忆
             </Text>
             <WatchMemoryPanel
               theme={theme}
@@ -1691,6 +2690,7 @@ export function WatchQueuePanel({
 
 const styles = StyleSheet.create({
   root: {
+    position: "relative",
     flex: 1,
     minWidth: 0,
   },
@@ -1743,6 +2743,8 @@ const styles = StyleSheet.create({
   },
   viewTab: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -1775,6 +2777,8 @@ const styles = StyleSheet.create({
   filterPillText: {
     fontSize: 12,
   },
+  confirmationAction: { flex: 1, minWidth: 0, justifyContent: "center" },
+  overflowRow: { flexGrow: 1, minHeight: 30, borderWidth: 1, flexDirection: "row", alignItems: "center", paddingHorizontal: 7, gap: 6 },
   toolbarActions: {
     flexDirection: "row",
     alignItems: "center",
@@ -1782,8 +2786,12 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   iconAction: {
+    display: "flex",
+    flexDirection: "row",
     width: 28,
     height: 28,
+    padding: 0,
+    margin: 0,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
@@ -1830,6 +2838,21 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 14,
   },
+  inlinePanelOuter: {
+    width: "100%",
+    minWidth: 0,
+  },
+  inlinePanelClosed: {
+    display: "none",
+    width: "100%",
+    minWidth: 0,
+  },
+  inlinePanelInner: {
+    overflow: "hidden",
+    minHeight: 0,
+    minWidth: 0,
+    width: "100%",
+  },
   inlineReplyBox: {
     paddingHorizontal: 14,
     paddingVertical: 10,
@@ -1872,45 +2895,67 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   attachmentRemove: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
     padding: 2,
   },
   inlineFooter: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
+    gap: 6,
     width: "100%",
+    minWidth: 0,
   },
   inlineBehaviors: {
     flexDirection: "row",
     alignItems: "center",
+    flexShrink: 0,
     gap: 6,
   },
-  behaviorChip: {
+  modeToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 28,
     borderWidth: 1,
     paddingHorizontal: 8,
-    paddingVertical: 5,
+    gap: 6,
+  },
+  modeToggleTrack: {
+    width: 24,
+    height: 12,
+    borderWidth: 1,
+    padding: 1,
+    justifyContent: "center",
+  },
+  modeToggleThumb: {
+    width: 10,
+    height: 8,
   },
   behaviorText: {
     fontSize: 11.5,
   },
   inlineBtns: {
     flex: 1,
-    minWidth: 160,
+    flexBasis: 148,
+    minWidth: 148,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 6,
   },
   inlineBtn: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 5,
     borderWidth: 1,
-    height: 32,
-    paddingHorizontal: 12,
+    height: 28,
+    paddingHorizontal: 10,
   },
   inlineBtnText: {
     fontSize: 12,
@@ -1954,6 +2999,8 @@ const styles = StyleSheet.create({
   },
   modalBtn: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -1976,6 +3023,7 @@ const styles = StyleSheet.create({
   },
   dropdownBtn: {
     flex: 1,
+    flexBasis: 0,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
@@ -1985,8 +3033,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     borderWidth: 1,
   },
+  dropdownChevron: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   hostDropdownBtn: {
     flex: 1,
+    flexBasis: 0,
     minWidth: 0,
   },
   dropdownBtnText: {
@@ -1996,7 +3050,7 @@ const styles = StyleSheet.create({
   },
   dropdownOverlay: {
     position: "absolute",
-    top: 41,
+    top: 0,
     left: 0,
     right: 0,
     bottom: 0,
@@ -2011,9 +3065,6 @@ const styles = StyleSheet.create({
   },
   dropdownMenu: {
     position: "absolute",
-    top: 4,
-    minWidth: 204,
-    maxWidth: 280,
     borderWidth: 1,
   },
   dropdownItem: {
@@ -2061,5 +3112,24 @@ const styles = StyleSheet.create({
   loadMoreText: {
     fontSize: 12,
     fontWeight: "500",
+  },
+  decisionSection: {
+    borderBottomWidth: 1,
+  },
+  decisionSectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 30,
+    borderBottomWidth: 1,
+  },
+  decisionSectionTitle: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    lineHeight: 16,
+  },
+  decisionList: {
+    paddingVertical: 9,
+    gap: 8,
   },
 });

@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -30,6 +30,7 @@ import {
   toggleProviderRule,
   toggleThinkingRule,
 } from "./dispatchPoolModel";
+import { IconTooltipButton } from "./IconTooltipButton";
 import { ensureWatchCardStyles } from "./web";
 
 const NO_OUTLINE_WEB =
@@ -41,7 +42,7 @@ const MODE_ITEMS: readonly { key: DispatchPoolMode; label: string; hint: string 
   { key: "auto", label: "自主决定", hint: "沿用默认派发" },
   { key: "all", label: "全局全选", hint: "放开全部可用" },
   { key: "single", label: "锁定单个", hint: "固定单一组合" },
-  { key: "multi", label: "多选白名单", hint: "限定可选范围" },
+  { key: "multi", label: "自定义范围", hint: "限定可选范围" },
 ];
 
 export interface DispatchPoolHostChoice {
@@ -126,8 +127,8 @@ export function DispatchPoolEditor({
   const [toggleHover, setToggleHover] = useState(false);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
-  }, []);
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+  }, [theme.colors]);
 
   const availableProviders = useMemo(
     () => providers.filter((p) => p.available),
@@ -155,13 +156,37 @@ export function DispatchPoolEditor({
   // Every Provider accordion defaults to collapsed so expanding the pool stays calm and scannable.
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
+  const hostTrigger = useRef<{ focus?(): void; contains?(node: unknown): boolean } | null>(null);
+  const hostPanel = useRef<{ contains?(node: unknown): boolean } | null>(null);
+  useEffect(() => {
+    if (!hostMenuOpen || Platform.OS !== "web") return;
+    type Event = { key?: string; target?: unknown; preventDefault?(): void };
+    const g = globalThis as unknown as {
+      addEventListener(type: string, handler: (event: Event) => void): void;
+      removeEventListener(type: string, handler: (event: Event) => void): void;
+    };
+    const inside = (target: unknown) => hostPanel.current?.contains?.(target) || hostTrigger.current?.contains?.(target);
+    const pointer = (event: Event) => { if (!inside(event.target)) setHostMenuOpen(false); };
+    const key = (event: Event) => {
+      if (event.key !== "Escape" || !inside(event.target)) return;
+      event.preventDefault?.();
+      setHostMenuOpen(false);
+      hostTrigger.current?.focus?.();
+    };
+    g.addEventListener("pointerdown", pointer);
+    g.addEventListener("keydown", key);
+    return () => { g.removeEventListener("pointerdown", pointer); g.removeEventListener("keydown", key); };
+  }, [hostMenuOpen]);
+  const [hoveredHostChoice, setHoveredHostChoice] = useState<string | null>(null);
 
   const unavailableRules = useMemo(
     () => (Array.isArray(pool) ? findUnavailableRules(pool, providers) : []),
     [pool, providers],
   );
 
-  const summaryText = useMemo(() => describeDispatchPool(pool, providers), [pool, providers]);
+  const summaryText = explicitMode && explicitMode !== derivedMode && rules.length === 0
+    ? "尚未选择模型"
+    : describeDispatchPool(pool, providers);
 
   const handleSelectMode = (nextMode: DispatchPoolMode) => {
     setExplicitMode(nextMode);
@@ -369,6 +394,9 @@ export function DispatchPoolEditor({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="切换查看模型目录的主机"
+                  ref={hostTrigger as never}
+                  aria-expanded={hostMenuOpen}
+                  aria-controls="pw-pool-host-options"
                   onPress={() => setHostMenuOpen((prev) => !prev)}
                   style={[
                     styles.catalogBtn,
@@ -394,32 +422,16 @@ export function DispatchPoolEditor({
                 </Pressable>
               ) : null}
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="刷新可用模型目录"
-                disabled={loadingCatalog}
-                onPress={onRefreshCatalog}
-                style={[
-                  styles.iconOnlyBtn,
-                  NO_OUTLINE_WEB,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                    opacity: loadingCatalog ? 0.55 : 1,
-                  },
-                ]}
-              >
-                {loadingCatalog ? (
-                  <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-                ) : (
-                  <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
-                )}
-              </Pressable>
+              <IconTooltipButton theme={theme} icon="RefreshCw" tooltip="刷新可用模型目录"
+                size={28} disabled={loadingCatalog} loading={loadingCatalog && availableProviders.length > 0}
+                onPress={onRefreshCatalog} />
             </View>
           </View>
 
           {hostMenuOpen && hostChoices && hostChoices.length > 1 && onChangeCatalogServerId ? (
             <View
+              ref={hostPanel as never}
+              nativeID="pw-pool-host-options"
               style={[
                 styles.hostPickerRow,
                 {
@@ -433,21 +445,31 @@ export function DispatchPoolEditor({
               </Text>
               <View style={styles.pillWrap}>
                 {hostChoices.map((choice) => {
+                  const choiceKey = choice.serverId ?? "__local__";
                   const active = choice.serverId === catalogServerId;
+                  const hovered = hoveredHostChoice === choiceKey;
                   return (
                     <Pressable
-                      key={choice.serverId ?? "__local__"}
+                      key={choiceKey}
                       accessibilityRole="button"
+                      onHoverIn={() => setHoveredHostChoice(choiceKey)}
+                      onHoverOut={() => setHoveredHostChoice((prev) => (prev === choiceKey ? null : prev))}
                       onPress={() => {
                         onChangeCatalogServerId(choice.serverId);
                         setHostMenuOpen(false);
+                        hostTrigger.current?.focus?.();
                       }}
                       style={[
                         styles.pill,
                         NO_OUTLINE_WEB,
+                        Platform.OS === "web" ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined,
                         {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active || hovered ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active
+                            ? theme.colors.accent
+                            : hovered
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
                         },
                       ]}
                     >
@@ -455,8 +477,8 @@ export function DispatchPoolEditor({
                         style={[
                           styles.pillText,
                           {
-                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                            fontWeight: active ? "600" : "400",
+                            color: active || hovered ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontWeight: active ? "600" : hovered ? "500" : "400",
                           },
                         ]}
                       >
@@ -482,18 +504,18 @@ export function DispatchPoolEditor({
                 <View style={styles.loadingRow}>
                   <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
                   <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-                    正在加载可用 Provider 与模型目录…
+                    正在读取可用模型…
                   </Text>
                 </View>
               ) : availableProviders.length === 0 ? (
                 <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-                  当前主机暂无可用的 Provider，点击右上角刷新重试。
+                  此主机暂无可用模型服务。可刷新后重试。
                 </Text>
               ) : (
                 <>
                   <View style={styles.fieldGroup}>
                     <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
-                      Provider
+                      模型服务
                     </Text>
                     <View style={styles.pillWrap}>
                       {availableProviders.map((p) => {
@@ -722,12 +744,12 @@ export function DispatchPoolEditor({
                 <View style={styles.loadingRow}>
                   <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
                   <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-                    正在加载可用 Provider 与模型目录…
+                    正在读取可用模型…
                   </Text>
                 </View>
               ) : availableProviders.length === 0 ? (
                 <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-                  当前主机暂无可用的 Provider，点击右上角刷新重试。
+                  此主机暂无可用模型服务。可刷新后重试。
                 </Text>
               ) : (
                 <View style={styles.providerList}>
@@ -756,7 +778,7 @@ export function DispatchPoolEditor({
                         <View style={styles.providerHeader}>
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={`全选或取消 Provider ${provider.label}`}
+                            accessibilityLabel={`全选或取消 ${provider.label} 的模型`}
                             onPress={() =>
                               onChangePool(toggleProviderRule(rules, provider.id, availableProviders))
                             }
@@ -795,11 +817,16 @@ export function DispatchPoolEditor({
                             >
                               {statusLabel}
                             </Text>
-                            <Icon
-                              name={isExpanded ? "ChevronUp" : "ChevronDown"}
-                              size={14}
-                              color={theme.colors.foregroundMuted}
-                            />
+                            <View
+                              testID={isExpanded ? "pw-chevron-open" : "pw-chevron-closed"}
+                              style={styles.chevronWrap}
+                            >
+                              <Icon
+                                name="ChevronDown"
+                                size={14}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            </View>
                           </Pressable>
                         </View>
 
@@ -812,7 +839,7 @@ export function DispatchPoolEditor({
                           >
                             {provider.models.length === 0 ? (
                               <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-                                该 Provider 未列出细分模型，可勾选上方 Provider 整组允许。
+                                此服务未列出具体模型，可选择该服务提供的全部模型。
                               </Text>
                             ) : (
                               provider.models.map((model) => {
@@ -978,14 +1005,8 @@ export function DispatchPoolEditor({
                     <Text style={[styles.pillText, { color: theme.colors.foreground }]}>
                       {formatRuleLabel(rule, providers)}
                     </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`移除保留条目 ${formatRuleLabel(rule, providers)}`}
-                      onPress={() => removeRule(rule)}
-                      style={[styles.removePillBtn, NO_OUTLINE_WEB]}
-                    >
-                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                    </Pressable>
+                    <IconTooltipButton theme={theme} icon="X" tooltip={`移除保留条目 ${formatRuleLabel(rule, providers)}`}
+                      size={26} onPress={() => removeRule(rule)} />
                   </View>
                 ))}
               </View>
@@ -1004,30 +1025,28 @@ export function DispatchPoolEditor({
 
           {/* Tier 1 + Tier 2 footer */}
           <View style={styles.actionFooter}>
-            {isDirty ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="撤销模型池修改"
-                disabled={saving}
-                onPress={() => {
-                  setExplicitMode(null);
-                  onDiscard();
-                }}
-                style={[
-                  styles.secondaryBtn,
-                  NO_OUTLINE_WEB,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                    opacity: saving ? 0.55 : 1,
-                  },
-                ]}
-              >
-                <Text style={[styles.btnText, { color: theme.colors.foregroundMuted }]}>
-                  撤销修改
-                </Text>
-              </Pressable>
-            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="撤销模型池修改"
+              disabled={saving || (!isDirty && explicitMode === null)}
+              onPress={() => {
+                setExplicitMode(null);
+                onDiscard();
+              }}
+              style={[
+                styles.secondaryBtn,
+                NO_OUTLINE_WEB,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: saving || (!isDirty && explicitMode === null) ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.btnText, { color: theme.colors.foregroundMuted }]}>
+                撤销修改
+              </Text>
+            </Pressable>
 
             <Pressable
               accessibilityRole="button"
@@ -1202,11 +1221,16 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   iconOnlyBtn: {
+    display: "flex",
+    flexDirection: "row",
     width: 28,
     height: 28,
+    padding: 0,
+    margin: 0,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    ...(Platform.OS === "web" ? ({ boxSizing: "border-box", lineHeight: 0 } as unknown as ViewStyle) : {}),
   },
   hostPickerRow: {
     borderWidth: 1,
@@ -1377,10 +1401,14 @@ const styles = StyleSheet.create({
   actionFooter: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "flex-end",
+    width: "100%",
+    minWidth: 0,
     gap: 8,
   },
   secondaryBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     borderWidth: 1,
     minHeight: 34,
     paddingHorizontal: 12,
@@ -1389,13 +1417,16 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   primaryBtn: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
     borderWidth: 1,
     minHeight: 34,
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 6,
   },
   btnText: {

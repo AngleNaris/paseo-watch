@@ -1,4 +1,16 @@
 import { z } from "zod";
+import { decodeWatchQuote, QuoteRefSchema } from "./quote";
+
+export const WATCH_QUOTED_REPLY_KIND = "watch-quoted-reply";
+export const WATCH_QUOTED_REPLY_VERSION = 1;
+export const WatchQuotedReplyTimelineDataSchema = z.object({
+  quoteRef: QuoteRefSchema, replyText: z.string().min(1), rawText: z.string(),
+});
+export type WatchQuotedReplyTimelineData = z.infer<typeof WatchQuotedReplyTimelineDataSchema>;
+export function parseWatchQuotedReplyMessage(rawText: string): WatchQuotedReplyTimelineData | null {
+  const quote = decodeWatchQuote(rawText);
+  return quote ? { ...quote, rawText } : null;
+}
 
 export const WATCH_RECEIPT_KIND = "watch-receipt";
 export const WATCH_RECEIPT_VERSION = 1;
@@ -57,6 +69,7 @@ export const WatchReceiptTimelineDataSchema = z.object({
   serverId: z.string().optional(),
   hostLabel: z.string().optional(),
   workspaceId: z.string().optional(),
+  projectKey: z.string().optional(),
   workspaceName: z.string().optional(),
   agentId: z.string().optional(),
   agentTitle: z.string().optional(),
@@ -74,6 +87,7 @@ export const WatchForwardTimelineDataSchema = z.object({
   serverId: z.string().optional(),
   hostLabel: z.string().optional(),
   workspaceId: z.string().optional(),
+  projectKey: z.string().optional(),
   workspaceName: z.string().optional(),
   agentId: z.string().optional(),
   agentTitle: z.string(),
@@ -89,6 +103,7 @@ export const WatchDispatchStatusTimelineDataSchema = z.object({
   serverId: z.string().optional(),
   hostLabel: z.string().optional(),
   workspaceId: z.string().optional(),
+  projectKey: z.string().optional(),
   workspaceName: z.string().optional(),
   agentId: z.string(),
   agentTitle: z.string(),
@@ -243,6 +258,7 @@ function parseAutoForwardMessage(text: string): WatchForwardTimelineData | null 
   const serverId = normalizeOptionalText(payload.serverId);
   const hostLabel = normalizeOptionalText(payload.hostLabel);
   const workspaceId = normalizeOptionalText(payload.workspaceId);
+  const projectKey = normalizeOptionalText(payload.projectKey);
   const workspaceName = normalizeOptionalText(payload.workspaceName);
   const agentId = normalizeOptionalText(payload.agentId);
   const agentTitle = normalizeOptionalText(payload.agentTitle) ?? "目标对话";
@@ -254,6 +270,7 @@ function parseAutoForwardMessage(text: string): WatchForwardTimelineData | null 
     categoryLabel,
     sourceKind: "auto_forward",
     ...(eventId ? { eventId } : {}),
+    ...(projectKey ? { projectKey } : {}),
     ...(serverId ? { serverId } : {}),
     ...(hostLabel ? { hostLabel } : {}),
     ...(workspaceId ? { workspaceId } : {}),
@@ -315,6 +332,8 @@ export function formatWatchReceiptMessage(input: {
   serverId?: string | null;
   hostLabel?: string | null;
   workspaceName?: string | null;
+  workspaceId?: string | null;
+  projectKey?: string | null;
   agentId?: string | null;
   agentTitle?: string | null;
   dispatchId?: string | null;
@@ -342,6 +361,8 @@ export function formatWatchReceiptMessage(input: {
   if (input.dispatchId) {
     lines.push(`派发ID：${input.dispatchId}`);
   }
+  if (input.workspaceId) lines.push(`工作区ID：${JSON.stringify(input.workspaceId)}`);
+  if (input.projectKey) lines.push(`项目键：${JSON.stringify(input.projectKey)}`);
   lines.push(`结果：${input.message.trim() || "已完成"}`);
   return lines.join("\n");
 }
@@ -384,7 +405,7 @@ export function parseWatchReceiptMessage(rawText: string): WatchReceiptTimelineD
 
   const lines = rest.split(/\r?\n/);
   const hasStructuredLines = lines.some(
-    (l) => /^(?:状态|目标|工作区|派发ID|结果)：/.test(l.trim()),
+    (l) => /^(?:状态|目标|工作区|工作区ID|项目键|派发ID|结果)：/.test(l.trim()),
   );
   if (!hasStructuredLines) {
     // Legacy single-line format: "[值班操作回执 · watch_reply_agent] 已向目标对话发送消息..."
@@ -412,6 +433,8 @@ export function parseWatchReceiptMessage(rawText: string): WatchReceiptTimelineD
   let agentId: string | undefined;
   let agentTitle: string | undefined;
   let dispatchId: string | undefined;
+  let workspaceId: string | undefined;
+  let projectKey: string | undefined;
   const resultLines: string[] = [];
   let inResult = false;
 
@@ -437,6 +460,10 @@ export function parseWatchReceiptMessage(rawText: string): WatchReceiptTimelineD
       serverId = meta.serverId;
     } else if (line.startsWith("工作区：")) {
       workspaceName = line.slice("工作区：".length).trim() || undefined;
+    } else if (line.startsWith("工作区ID：") || line.startsWith("项目键：")) {
+      const value = readMetadata(line);
+      if (line.startsWith("工作区ID：")) workspaceId = value;
+      else projectKey = value;
     } else if (line.startsWith("派发ID：")) {
       dispatchId = line.slice("派发ID：".length).trim() || undefined;
     } else if (line.startsWith("结果：")) {
@@ -458,12 +485,21 @@ export function parseWatchReceiptMessage(rawText: string): WatchReceiptTimelineD
     ...(agentId ? { agentId } : {}),
     ...(agentTitle ? { agentTitle } : {}),
     ...(dispatchId ? { dispatchId } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(projectKey ? { projectKey } : {}),
     message: resultLines.join("\n").trim() || rest,
     rawText: text,
   };
 }
 
+function readMetadata(line: string) {
+  try { return normalizeOptionalText(JSON.parse(line.slice(line.indexOf("：") + 1))); } catch { return undefined; }
+}
+
 export function formatWatchForwardMessage(input: {
+  workspaceId?: string | null;
+  workspaceName?: string | null;
+  projectKey?: string | null;
   serverId?: string | null;
   hostLabel?: string | null;
   agentId: string;
@@ -484,6 +520,9 @@ export function formatWatchForwardMessage(input: {
   if (input.dispatchId) {
     lines.push(`派发ID：${input.dispatchId}`);
   }
+  if (input.workspaceId) lines.push(`工作区ID：${JSON.stringify(input.workspaceId)}`);
+  if (input.projectKey) lines.push(`项目键：${JSON.stringify(input.projectKey)}`);
+  if (input.workspaceName) lines.push(`工作区名：${JSON.stringify(input.workspaceName)}`);
   if (input.questionRequestId) lines.push(`提问请求ID：${input.questionRequestId}`,
     `提问数据：${JSON.stringify({ questionRequestId: input.questionRequestId, questions: input.questions })}`);
   lines.push(
@@ -511,6 +550,9 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
   let category: WatchForwardTimelineData["category"] = "completed";
   let categoryLabel = "回合完成";
   let dispatchId: string | undefined;
+  let workspaceId: string | undefined;
+  let projectKey: string | undefined;
+  let workspaceName: string | undefined;
   let bodyStart = 1;
 
   for (let i = 1; i < lines.length; i += 1) {
@@ -530,6 +572,14 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
     } else if (line.startsWith("状态：")) {
       categoryLabel = line.slice("状态：".length).trim() || categoryLabel;
       category = FORWARD_LABEL_TO_CATEGORY.get(categoryLabel) ?? "completed";
+      bodyStart = i + 1;
+    } else if (line.startsWith("工作区ID：") || line.startsWith("项目键：")) {
+      const value = readMetadata(line);
+      if (line.startsWith("工作区ID：")) workspaceId = value;
+      else projectKey = value;
+      bodyStart = i + 1;
+    } else if (line.startsWith("工作区名：")) {
+      workspaceName = readMetadata(line);
       bodyStart = i + 1;
     } else if (line.startsWith("派发ID：")) {
       dispatchId = line.slice("派发ID：".length).trim() || undefined;
@@ -573,6 +623,9 @@ export function parseWatchForwardMessage(rawText: string): WatchForwardTimelineD
     ...(agentId ? { agentId } : {}),
     agentTitle,
     ...(dispatchId ? { dispatchId } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(projectKey ? { projectKey } : {}),
+    ...(workspaceName ? { workspaceName } : {}),
     body: bodyLines.join("\n").trim() || "(无文本输出)",
     rawText: text,
   };

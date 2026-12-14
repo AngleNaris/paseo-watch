@@ -1,12 +1,17 @@
 // Minimal hook boundary for deterministic cache/mutation races; production hook code runs unchanged.
+import { QueryClient } from "@tanstack/react-query";
+export { replaceEqualDeep } from "@tanstack/react-query";
 export let runtime;
 export function createRuntime() {
-  const state={slots:[],cursor:0,effects:[],mutations:[],queries:[],invalidated:[],data:new Map(),status:"live",rpc:new Map(),subscription:null};
-  const key=value=>JSON.stringify(value);
-  state.queryClient={getQueryData:k=>state.data.get(key(k)),setQueryData:(k,update)=>{const before=state.data.get(key(k));const after=typeof update==="function"?update(before):update;if(after!==undefined)state.data.set(key(k),after);},
-    invalidateQueries:({queryKey})=>{state.invalidated.push(queryKey);return Promise.resolve();}};
+  const state={slots:[],cursor:0,effects:[],mutations:[],queries:[],invalidated:[],status:"live",rpc:new Map(),subscription:null};
+  state.queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const invalidate = state.queryClient.invalidateQueries.bind(state.queryClient);
+  state.queryClient.invalidateQueries = (filters, options) => {
+    state.invalidated.push(filters.queryKey);
+    return invalidate(filters, options);
+  };
   state.render=fn=>{runtime=state;state.lastRender=fn??state.lastRender;state.cursor=0;state.queries=[];state.mutations=[];state.result=state.lastRender();for(const effect of state.effects.splice(0))effect();return state.result;};
-  state.dispose=()=>{for(const slot of state.slots)slot?.cleanup?.();};
+  state.dispose=()=>{for(const slot of state.slots)slot?.cleanup?.();state.queryClient.clear();};
   return state;
 }
 function slot(create) { const index=runtime.cursor++; return runtime.slots[index]??=create(); }

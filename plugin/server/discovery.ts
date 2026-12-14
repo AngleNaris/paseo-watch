@@ -36,6 +36,16 @@ export class HostReadError extends Error {
   }
 }
 
+export function sendFailureKind(error: unknown): "not-sent" | "uncertain" | "other" {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = String((error as { code?: unknown } | null)?.code ?? "").toLowerCase();
+  if (["host_offline", "transport_closed", "enotconn"].includes(code) ||
+      /before (?:the )?message could be sent|transport (?:is )?not connected|^(?:Paseo API|Daemon client) is disposed$|^值班 Bot 暂不可用$/i.test(message) ||
+      (!code && /^(?:transport (?:is )?closed|(?:daemon |host )?(?:is )?(?:offline|unavailable))(?:$|[ (.:])/i.test(message))) return "not-sent";
+  // The SDK also labels a disconnected in-flight request DAEMON_CONNECTION_LOST.
+  return new HostReadError(error).kind === "other" ? "other" : "uncertain";
+}
+
 // Keep discovery separate from attention processing: no timeline reads or per-session RPCs.
 export class HostDiscovery {
   workspaces: DiscoveredWorkspace[] = [];

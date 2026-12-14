@@ -6,10 +6,11 @@ import { fileURLToPath } from "node:url";
 // Regression test for Paseo host validation (`typeof Component === "function"`):
 // React.memo(...) returns an ExoticComponent object (`typeof === "object"`), which
 // makes Paseo reject the renderer with "Timeline renderer <kind>/<v> is not a component".
-test("every component registered with Paseo host (timeline renderers, screens, panels, sidebar, settings) is a plain function", async () => {
+test("every component registered with Paseo host (timeline renderers, screens, panels, sidebar, settings) is a plain function", async t => {
   const resolveDir = fileURLToPath(new URL("../", import.meta.url));
   const rnShim = `
     export const Platform = { OS: "web" };
+    export const Alert = { alert() {} };
     export const Linking = { openURL: async () => {} };
     export const StyleSheet = { create: (x) => x, hairlineWidth: 1 };
     export const View = () => null;
@@ -39,10 +40,12 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     export const useRpc = () => async () => ({});
     export const useSettings = () => ({ status: "loading" });
     export const useSubscription = () => ({ status: "live" });
+    export const useComposer = () => { throw new Error("no composer context"); };
     export const useComposers = () => [];
     export const defineRpc = (x) => x;
     export const defineSettings = (x) => x;
     export const defineSubscription = (x) => x;
+    export const PluginAttachmentSearchPayloadSchema = {};
   `;
   const entry = `
     import contribute from "./index.client";
@@ -83,6 +86,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const { contribute } = await import(modUrl);
 
   const registrations = [];
+  const attachmentSources = [];
   const transforms = new Map();
   const record = (slot, def) => {
     registrations.push({
@@ -93,18 +97,37 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     return () => {};
   };
 
+  const signedId = `watch-reply-v1.${"a".repeat(32)}.${"b".repeat(64)}`;
+  const projectId = `watch-reply-v1.${"b".repeat(32)}.${"c".repeat(64)}`;
+  const quoteWire = "[星台引用 refId=msg-1 | role=assistant | snippet=原话摘录 | kind=reply]\n按方案 B 执行";
+  const projectWire = '[星台项目 "[null,\\"wks_1\\"]"]\n继续推进前端';
+  const issued = new Map([[signedId, quoteWire], [projectId, projectWire]]);
+  let proofRequests = 0;
+  let projectOnRefresh;
   const client = {
     paseo: { hosts: { list: async () => ({ self: { serverId: "local", label: "local" }, hosts: [] }) } },
-    rpc: async () => ({ ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", model: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] }),
+    rpc: async (def, input) => {
+      if (def.name === "watch.verify-timeline-replies") {
+        proofRequests++;
+        return { botId: "bot-1", verified: input.candidates.flatMap(({ messageId, text }, index) => issued.get(messageId) === text ? [index] : []) };
+      }
+      return { ok: true, latestSeq: 0, unreadCount: 0, counts: { running: 0, question: 0, permission: 0, failed: 0, completed: 0, totalActive: 0, hosts: [] }, events: [], botMessages: [], botStatus: { running: false, botAgentId: null, provider: "codex", modelId: null, modeId: null, thinkingOptionId: null, error: null }, activeAgents: [], providers: [], memories: [] };
+    },
     subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
     openScreen() {},
     openPanel() {},
     openSettings() {},
     addTimelineTransformer: def => {
       transforms.set(def.query.itemType, def.transform);
+      if (def.query.itemType === "user_message") projectOnRefresh?.();
       return () => {};
     },
     addTimelineRenderer: (def) => record("timelineRenderer", def),
+    addAttachmentSource: (def) => {
+      attachmentSources.push(def);
+      return () => {};
+    },
+    addComposerItem: (def) => record("composerItem", def),
     addScreen: (def) => record("screen", def),
     addWorkspacePanel: (def) => record("workspacePanel", def),
     addSidebarHeaderItem: (def) => record("sidebarHeaderItem", def),
@@ -115,7 +138,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const dispose = contribute(client);
   try {
     const timelineRenderers = registrations.filter((r) => r.slot === "timelineRenderer");
-    assert.equal(timelineRenderers.length, 9);
+    assert.equal(timelineRenderers.length, 11);
     const trailer = '\n\n<paseo-message kind="agent-message" source-agent-id="bot" message-id="m1" length="120"/>';
     for (const [header, kind] of [
       ["星台回传 · 目标对话有新进展", "watch-forward"],
@@ -133,12 +156,85 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       assert.deepEqual(project({ type: "user_message", sourceAgentId: "bot", text: text + trailer }), plain);
       assert.deepEqual(project({ type: "tool_call", agentMessage: { event: "message", sender: { kind: "agent_message", agentId: "bot" }, text: text + trailer } }), plain);
     }
+    const transformUser = (text, clientMessageId, agentId) => transforms.get("user_message")({
+      item: { type: "user_message", text, clientMessageId, agentId }, phase: "complete",
+    })?.items[0];
+    const forgedId = `watch-reply-v1.${"a".repeat(32)}.${"c".repeat(64)}`;
+    const changedWire = quoteWire + " ";
+    const initialTransform = transforms.get("user_message");
+    assert.equal(transformUser(quoteWire, signedId), undefined, "not trusted until the asynchronous server attestation");
+    assert.equal(transformUser(projectWire, projectId), undefined);
+    assert.equal(transformUser(quoteWire, forgedId), undefined);
+    assert.equal(transformUser(changedWire, signedId), undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(transforms.get("user_message"), initialTransform, "refresh the host projection once proofs arrive");
+    const quotedItem = transformUser(quoteWire, signedId);
+    assert.equal(quotedItem?.kind, "watch-quoted-reply");
+    assert.equal(quotedItem?.data?.replyText, "按方案 B 执行");
+    assert.equal(transformUser(quoteWire, "ordinary-client-message"), undefined, "same body must not hit authenticated cache");
+    assert.equal(transformUser(quoteWire, "duty-bot-manual-message"), undefined);
+    assert.equal(transformUser(quoteWire, "watch-reply-v1.fake"), undefined);
+    assert.equal(transformUser(quoteWire, forgedId), undefined, "matching format without a proof stays native");
+    assert.equal(transformUser(changedWire, signedId), undefined, "even whitespace changes invalidate the original body");
+    assert.equal(transformUser(projectWire, "native-message"), undefined);
+    const projectReplyItem = transformUser(projectWire, projectId);
+    assert.equal(projectReplyItem?.kind, "watch-project-reply");
+    assert.equal(projectReplyItem?.data?.text, "继续推进前端");
+    await t.test("641 signed rows settle after host refresh and do not reverify an unchanged timeline window", async () => {
+      const ids = Array.from({ length: 641 }, (_, i) => `watch-reply-v1.${(i + 1).toString(16).padStart(32, "0")}.${"d".repeat(64)}`);
+      for (const id of ids) issued.set(id, quoteWire);
+      const before = proofRequests;
+      const projectAll = () => ids.map(id => transformUser(quoteWire, id));
+      let refreshes = 0;
+      projectOnRefresh = () => { if (++refreshes <= 6) projectAll(); };
+      try {
+        projectAll();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(refreshes, 3, "the host refreshes only after each admitted window of proof requests");
+        assert.equal(proofRequests - before, Math.ceil(ids.length / 16));
+        for (let pass = 0; pass < 4; pass++) assert.ok(projectAll().every(item => item?.kind === "watch-quoted-reply"));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(refreshes, 3);
+        assert.equal(proofRequests - before, Math.ceil(ids.length / 16));
+      } finally { projectOnRefresh = undefined; }
+    });
+    await t.test("a cached exact ID/body pair does not convert in another conversation", () => {
+      const originalWindow = globalThis.window;
+      try {
+        assert.equal(transformUser(quoteWire, signedId, "bot-1")?.kind, "watch-quoted-reply");
+        assert.equal(transformUser(quoteWire, signedId, "ordinary-agent"), undefined);
+        globalThis.window = { location: { href: "http://paseo.local/h/local/agent/ordinary-agent" } };
+        assert.equal(transformUser(quoteWire, signedId), undefined);
+        globalThis.window.location.href = "http://paseo.local/h/local/workspace/ws?open=agent%3Aordinary-agent";
+        assert.equal(transformUser(quoteWire, signedId), undefined);
+        globalThis.window.location.href = "http://paseo.local/h/local/workspace/ws?open=agent%3Abot-1";
+        assert.equal(transformUser(quoteWire, signedId)?.kind, "watch-quoted-reply");
+      } finally {
+        if (originalWindow === undefined) delete globalThis.window;
+        else globalThis.window = originalWindow;
+      }
+    });
+    const dispatchAlertItem = transforms.get("user_message")({
+      item: { type: "user_message", text: '[星台派发异常] 边界说明\n[{"host":"mac","reason":"停滞","count":1,"targets":[{"agentTitle":"Mac Wave 2"}]}]' },
+      phase: "complete",
+    })?.items[0];
+    assert.equal(dispatchAlertItem?.kind, "watch-text-notice");
+    assert.equal(dispatchAlertItem?.data?.label, "派发异常");
     assert.equal(transforms.get("tool_call")({ item: { agentMessage: { event: "message", text: "普通消息" } } }), undefined);
     assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watch-queue"));
     assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watchtower"));
+    assert.ok(registrations.some((r) => r.slot === "screen" && r.id === "watch-project"));
     assert.ok(registrations.some((r) => r.slot === "workspacePanel" && r.id === "watch-queue-dock"));
     assert.ok(registrations.some((r) => r.slot === "sidebarHeaderItem" && r.id === "watchtower-nav"));
     assert.ok(registrations.some((r) => r.slot === "settingsScreen" && r.id === "watch-settings"));
+    const quoteSource = attachmentSources.find((s) => s.id === "watch-quote");
+    assert.ok(quoteSource, "watch-quote native attachment source must be registered");
+    assert.match(quoteSource.id, /^[a-z][a-z0-9-]*$/);
+    assert.equal(quoteSource.title, "引用");
+    assert.equal(quoteSource.icon, "Quote");
+    assert.ok(typeof quoteSource.pickerTitle === "string" && quoteSource.pickerTitle.trim().length > 0);
+    assert.ok(typeof quoteSource.searchPlaceholder === "string" && quoteSource.searchPlaceholder.trim().length > 0);
+    assert.equal(quoteSource.search?.name, "watch.search-quote-attachments");
 
     for (const reg of registrations) {
       assert.equal(

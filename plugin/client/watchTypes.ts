@@ -1,4 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import { BOT_MESSAGE_LIMIT } from "../shared/history-window";
 import type {
   AttentionCategory,
   BotDispatchedAction,
@@ -245,7 +246,7 @@ export function applyWatchStreamEvent(
       return {
         ...prev,
         latestSeq,
-        botMessages,
+        botMessages: botMessages.slice(-BOT_MESSAGE_LIMIT),
       };
     }
     case "bot_status": {
@@ -265,6 +266,12 @@ export function applyWatchStreamEvent(
         latestSeq: prev.latestSeq,
         counts: streamEvent.counts,
         countsRevision: incomingRevision,
+      };
+    }
+    case "decision_updated": {
+      return {
+        ...prev,
+        latestSeq,
       };
     }
     case "snapshot_stale": {

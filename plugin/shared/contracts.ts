@@ -1,5 +1,12 @@
-import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { QuoteRefSchema, QuoteRoleSchema } from "./quote";
+import {
+  defineRpc,
+  defineSettings,
+  defineSubscription,
+  PluginAttachmentSearchPayloadSchema,
+} from "@getpaseo/plugin";
 import { z } from "zod";
+import { DEFAULT_COMPACTIONS, MAX_COMPACTIONS } from "./bot-history";
 import { QuestionAnswersSchema, WatchQuestionSchema } from "./questions";
 
 export const WATCH_PLUGIN_ID = "paseo-watch";
@@ -129,6 +136,7 @@ export const saveDispatchPoolRpc = defineRpc({
 });
 
 export const BotStatusSchema = z.object({
+  historyReady: z.boolean().optional(),
   running: z.boolean(),
   botAgentId: z.string().nullable(),
   botWorkspaceId: z.string().nullable().optional(),
@@ -150,6 +158,7 @@ export const DispatchPermissionModeSchema = z.enum([
 export type DispatchPermissionMode = z.infer<typeof DispatchPermissionModeSchema>;
 
 export const WatchSettingsSchema = z.object({
+  botKeepCompactions: z.number().int().min(1).max(MAX_COMPACTIONS).default(DEFAULT_COMPACTIONS),
   botProvider: z.string().default("codex"),
   botModel: z.string().default(""),
   botModeId: z.string().default("full-access"),
@@ -199,6 +208,7 @@ export const HostWatchCountsSchema = z.object({
 export type HostWatchCounts = z.infer<typeof HostWatchCountsSchema>;
 
 export const WatchCountsSchema = z.object({
+  openDecisions: z.number().int().nonnegative().optional(),
   countsRevision: z.number().int().nonnegative().optional(),
   running: z.number().int().nonnegative(),
   question: z.number().int().nonnegative(),
@@ -220,6 +230,48 @@ export const WatchMemoryCategorySchema = z.enum([
 ]);
 export type WatchMemoryCategory = z.infer<typeof WatchMemoryCategorySchema>;
 
+export const WatchMemoryStatusSchema = z.enum(["active", "resolved"]);
+export const WatchMemoryExpirySchema = z.string().datetime({ offset: true });
+export const WatchMemorySummarySchema = z.string().trim().min(1).max(80);
+
+export function memorySingleLine(text: string) {
+  return text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
+}
+
+const memoryLocator = /https?:\/\/[^\s，。！？；、）)】\]]+|(?:[a-z]:[\\/]|\/(?:home|Users|mnt)\/)[^\s，。！？；、）)】\]]+|(?:wks|srv)_[\w-]+/giu;
+const memoryDate = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?/gu;
+const metadataBlock = /[（(]([^（）()]*)(?:[）)]|$)/gu;
+const metadataWords = /(?:[a-z]:[\\/]|\/(?:home|Users|mnt)\/|(?:wks|srv)_|https?:\/\/|本机|对侧|远端|主机|工作区|^\d{4}-\d{2}-\d{2})/iu;
+
+export function cleanMemoryText(text: string) {
+  return memorySingleLine(memorySingleLine(text)
+    .replace(metadataBlock, (whole, inner: string) => metadataWords.test(inner) ? " " : whole)
+    .replace(/^(?:(?:本机|对侧|远端)?主机|hostname|host)\s*[:：]?\s*[a-z0-9][a-z0-9.-]*(?:\s*[:：,，|—-]\s*|\s+|$)/iu, "")
+    .replace(/^[A-Z][A-Z0-9-]{3,}\s*[:：]\s*/u, "")
+    .replace(memoryLocator, " ").replace(memoryDate, " ")
+    .replace(/(?:(?:本机|对侧|远端)\s*(?:主机)?|工作区(?:\s*id)?)\s*[:：]?\s*(?=[，,|）):：…]|$)/giu, "")
+    .replace(/^[\s:：,，|/\\\-—…]+/u, "")
+    .replace(/[\s:：,，|/\\\-—]+$/u, ""));
+}
+
+export function clipMemoryText(text: string, max: number) {
+  return text.length <= max ? text : text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() + "…";
+}
+
+function memorySummary(content: string, supplied?: string) {
+  const rawSummary = memorySingleLine(supplied ?? "");
+  const body = cleanMemoryText(content);
+  const summary = cleanMemoryText(rawSummary);
+  // Older automatic summaries often ended mid-metadata. Prefer the source sentence in that case.
+  if (summary && (summary === rawSummary || !rawSummary.endsWith("…"))) return summary;
+  const first = body.match(/^.+?[。！？!?](?=.|$)|^.+?\.(?= |$)/u)?.[0];
+  if (!body) return "请按 key 查看正文";
+  if (body !== memorySingleLine(content) || (first && first !== body)) return clipMemoryText(first ?? body, 60);
+  // A legacy memory without summary should not accidentally inject its entire body.
+  return body.length > 12 ? clipMemoryText(body, Math.min(60, Math.ceil(body.length * 0.65) + 1)) : "短记忆，按 key 查看正文";
+}
+
+export const WatchMemoryTopicSchema = z.string().trim().min(1).max(80);
 export const WatchMemoryItemSchema = z.object({
   id: z.string(),
   key: z.string().min(1).max(80),
@@ -229,7 +281,17 @@ export const WatchMemoryItemSchema = z.object({
   source: z.enum(["bot", "user"]).default("bot"),
   createdAt: z.string(),
   updatedAt: z.string(),
-});
+  summary: WatchMemorySummarySchema.optional(),
+  status: WatchMemoryStatusSchema.default("active"),
+  expiresAt: WatchMemoryExpirySchema.optional(),
+  lastAccessedAt: WatchMemoryExpirySchema.optional(),
+  pinned: z.boolean().optional(),
+  topic: WatchMemoryTopicSchema.optional(),
+  tier: z.enum(["active", "archive"]).optional(),
+}).transform(memory => ({
+  ...memory,
+  summary: memorySummary(memory.content, memory.summary === memory.key.trim() ? undefined : memory.summary),
+}));
 export type WatchMemoryItem = z.infer<typeof WatchMemoryItemSchema>;
 
 export const WatchStateSchema = z.object({
@@ -379,6 +441,7 @@ export const ensureNativeBotRpc = defineRpc({
   name: "watch.ensure-native-bot",
   input: z.object({
     recreate: z.boolean().optional(),
+    openWatchtower: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -456,6 +519,17 @@ export const deleteMemoryRpc = defineRpc({
   }),
 });
 
+export const archiveGoalsRpc = defineRpc({
+  name: "watch.archive-goals",
+  input: z.object({ targets: z.array(z.object({
+    id: z.string().min(1),
+    key: z.string().min(1).max(80),
+    updatedAt: z.string().min(1),
+    lastAccessedAt: WatchMemoryExpirySchema.optional(),
+  }).strict()).min(1).max(80) }).strict(),
+  output: z.object({ ok: z.boolean(), archived: z.array(z.string()).optional(), error: z.string().optional() }),
+});
+
 export const ActiveWatchAlertRefSchema = z.object({
   id: z.string(),
   agentId: z.string(),
@@ -464,7 +538,98 @@ export const ActiveWatchAlertRefSchema = z.object({
 });
 export type ActiveWatchAlertRef = z.infer<typeof ActiveWatchAlertRefSchema>;
 
+export function watchProjectKey(serverId: string | null | undefined, workspaceId: string): string {
+  return JSON.stringify([serverId || null, workspaceId]);
+}
+
+export const WatchDecisionOptionSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  label: z.string().trim().min(1).max(160),
+  recommended: z.boolean().optional(),
+});
+const options = z.array(WatchDecisionOptionSchema).max(4)
+  .refine(list => new Set(list.map(option => option.id)).size === list.length, "选项 ID 必须唯一")
+  .refine(list => list.filter(option => option.recommended).length <= 1, "最多一项推荐");
+const projectKey = z.string().trim().min(1).max(512);
+const identifier = z.string().trim().min(1).max(256);
+const decisionFields = {
+  title: z.string().trim().min(1).max(80),
+  prompt: z.string().trim().min(1).max(1200),
+  serverId: identifier.optional(),
+  workspaceId: identifier.optional(),
+  workspaceName: identifier.optional(),
+  projectKey: projectKey.optional(),
+  sourceMessageId: identifier.optional(),
+  dedupeKey: identifier.optional(),
+};
+export const WatchDecisionRecordSchema = z.object({
+  ...decisionFields, id: identifier, options: options.default([]),
+  status: z.enum(["open", "resolving", "resolved", "superseded", "dismissed"]).default("open"),
+  sourceBotId: identifier.optional(), sourceTurnId: identifier.optional(),
+  answerIntent: z.object({ botId: identifier, messageId: identifier, optionId: identifier.optional(),
+    replyText: z.string().optional(), text: z.string(), quoteRef: QuoteRefSchema, startedAt: z.number().optional() }).optional(),
+  createdAt: z.string(), updatedAt: z.string().optional(), resolvedAt: z.string().optional(), resolutionNote: z.string().max(1200).optional(),
+});
+export type WatchDecisionRecord = z.infer<typeof WatchDecisionRecordSchema>;
+
+export const RequestDecisionSchema = z.strictObject({
+  ...decisionFields, options: options.refine(list => list.length >= 2).optional(),
+});
+export const ResolveDecisionSchema = z.strictObject({
+  decisionId: identifier, status: z.enum(["resolved", "superseded", "dismissed"]),
+  resolutionNote: z.string().trim().max(1200).optional(),
+});
+export const BotMessageIndexEntrySchema = z.object({
+  watchBotId: identifier.optional(), watchEnvelope: z.enum(["project", "quote", "notice"]).optional(), watchPending: z.boolean().optional(),
+  messageId: identifier, turnId: identifier.optional(), role: QuoteRoleSchema,
+  projectKeys: z.array(projectKey).default([]), quoteRef: QuoteRefSchema.optional(),
+  decisionId: identifier.optional(), snippetPreview: z.string().max(640).default(""), createdAt: z.string(),
+});
+export type BotMessageIndexEntry = z.infer<typeof BotMessageIndexEntrySchema>;
+export const WatchProjectThreadItemSchema = BotMessageIndexEntrySchema.extend({
+  text: z.string(), card: z.object({ kind: z.string(), version: z.number(), data: z.unknown() }).optional(),
+});
+export const WatchProjectSummarySchema = z.object({
+  projectKey, workspaceName: z.string().optional(), workspaceId: z.string().optional(),
+  serverId: z.string().optional(), lastActivityAt: z.string(),
+  pendingCount: z.number().int().nonnegative(), openDecisions: z.number().int().nonnegative(),
+});
+export const getProjectThreadRpc = defineRpc({
+  name: "watch.get-project-thread",
+  input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0), includeSystemCards: z.boolean().optional() }),
+  output: z.object({ ok: z.boolean(), error: z.string().optional(), snapshotSeq: z.number().int().nonnegative(),
+    projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
+    items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(), hiddenSystemCardCount: z.number().int().nonnegative(),
+    hasMore: z.boolean(), nextOffset: z.number().int().nonnegative().optional(), nextBeforeMessageId: identifier.optional(),
+    partial: z.boolean().optional(), partialReason: z.string().optional(), watchBotId: identifier.optional(), windowed: z.boolean().optional() }),
+});
+export const sendBotReplyRpc = defineRpc({
+  name: "watch.send-bot-reply",
+  input: z.strictObject({ replyText: z.string().trim().min(1).max(48000), quoteRef: QuoteRefSchema.optional(), projectKey: projectKey.optional() }),
+  output: z.object({ ok: z.boolean(), error: z.string().optional(), messageId: identifier.optional() }),
+});
+const decisionOutput = z.object({ ok: z.boolean(), error: z.string().optional(), decision: WatchDecisionRecordSchema.optional(),
+  seq: z.number().int().nonnegative().optional() });
+export const answerDecisionRpc = defineRpc({
+  name: "watch.answer-decision",
+  input: z.strictObject({ decisionId: identifier, optionId: identifier.optional(), replyText: z.string().trim().min(1).max(1000).optional() })
+    .refine(input => Boolean(input.optionId || input.replyText), "请选择选项或填写回复"),
+  output: decisionOutput,
+});
+export const dismissDecisionRpc = defineRpc({
+  name: "watch.dismiss-decision",
+  input: ResolveDecisionSchema.omit({ status: true }),
+  output: decisionOutput,
+});
+
+export const searchQuoteAttachmentsRpc = defineRpc({
+  name: "watch.search-quote-attachments",
+  input: z.object({ query: z.string().default("") }),
+  output: PluginAttachmentSearchPayloadSchema,
+});
+
 export const WatchStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("decision_updated"), seq: z.number(), decision: WatchDecisionRecordSchema }),
   z.object({
     type: z.literal("attention"),
     seq: z.number().int().nonnegative(),
@@ -483,10 +648,12 @@ export const WatchStreamEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("bot_status"),
     seq: z.number().int().nonnegative(),
+    trimmedFromAgentId: z.string().optional(),
     botStatus: BotStatusSchema,
   }),
   z.object({
     type: z.literal("counts"),
+    subscriptionStart: z.literal(true).optional(),
     countsRevision: z.number().int().nonnegative().optional(),
     seq: z.number().int().nonnegative(),
     counts: WatchCountsSchema,

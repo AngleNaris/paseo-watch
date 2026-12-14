@@ -8,7 +8,7 @@ import { WatchSettingsSchema, type WatchSettings, type replyAgentRpc, type resol
 import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
 import type { RemoteHostWatcher } from "./remote-hosts";
 import { Store } from "./store";
-import { guardedRead } from "./network";
+import { DISPATCH_SEND_MS, guardedRead } from "./network";
 import { HostReadError } from "./discovery";
 import { deadline } from "../shared/network";
 import { extractQuestions, isQuestionRequest, mapQuestionAnswers } from "../shared/questions";
@@ -50,6 +50,12 @@ async function pruneOldUploads(uploadDir: string) {
   }
 }
 
+async function releaseTimeline(subscription?: { release(): Promise<void> }) {
+  if (!subscription) return;
+  // Cleanup cannot change a confirmed decision or hold the per-host lease indefinitely.
+  try { await deadline(subscription.release(), 2000); } catch { /* The isolated client is disposed next. */ }
+}
+
 export class Actions {
   private replyQueues = new Map<string, { tail: Promise<unknown>; count: number }>();
   constructor(
@@ -68,7 +74,7 @@ export class Actions {
     return { ref, agent: found.agent };
   }
 
-  async reply(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string) {
+  async reply(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     const sid = await this.remoteHosts.eventHost(paseo, input.serverId, event);
     const key = this.store.targetKey(sid, input.agentId);
@@ -83,7 +89,7 @@ export class Actions {
       if (target?.phase === "stalled" && target.blockedReason?.includes("确认不明")) {
         throw new Error(`前次消息 ${target.messageId ?? target.dispatchId} 确认不明，请先核对原对话，勿重复派发`);
       }
-      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId);
+      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId, resolveOwner);
     };
     const result = (previous ? previous.catch(() => {}).then(run) : run()).finally(() => {
       if (--currentQueue.count === 0 && this.replyQueues.get(key) === currentQueue) this.replyQueues.delete(key);
@@ -92,7 +98,7 @@ export class Actions {
     return result;
   }
 
-  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string) {
+  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
       if (!event) throw new Error("指定事件不存在或已清理");
@@ -258,29 +264,43 @@ export class Actions {
       }
       const trackedAfterSend = this.store.getBotTarget(serverId, input.agentId);
 
+      const effectiveSource = sourceAgentId ? (resolveOwner?.(sourceAgentId) ?? sourceAgentId) : undefined;
       try {
         // Cross-host send doesn't pass local sourceAgentId if target is on a remote host (daemon validates sourceAgentId locally).
         await deadline(ref.send(effectiveText, {
           messageId,
-          sourceAgentId: remote ? undefined : sourceAgentId,
+          sourceAgentId: remote ? undefined : effectiveSource,
           activeTurnBehavior: input.activeTurnBehavior,
           ...(sendImages ? { images: sendImages } : {}),
           ...(sendAttachments.length > 0 ? { attachments: sendAttachments } : {}),
-        }), 15_000);
+        }), DISPATCH_SEND_MS);
       } catch (sendErr) {
         const failed = this.store.getBotTarget(serverId, input.agentId);
         const uncertain = new HostReadError(sendErr).kind !== "other";
         if (uncertain) {
-          this.remoteHosts.reportFailure(serverId, sendErr);
+          this.remoteHosts.reportFailure(serverId, sendErr, paseo);
           if (failed?.dispatchId === trackedAfterSend?.dispatchId && failed) {
-            this.store.updateTarget(serverId, input.agentId, { phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
+            this.store.updateTarget(serverId, input.agentId, { phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" }, paseo);
           } else if (!sourceAgentId) this.store.trackBotTarget({ serverId, hostLabel, agentId: input.agentId,
             agentTitle: agent.title || input.agentId, messageId, dispatchId, notifyBot: false, actionKind: "reply", phase: "stalled", blockedReason: "消息确认不明，请核对原对话，勿重复派发" });
           throw Object.assign(new Error(`消息确认不明（${messageId}），请核对原对话，勿重复派发`), { code: "ACK_UNCERTAIN" });
         }
-        if (trackedAfterSend) this.store.rememberFinished(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend, "failed", String(sendErr));
+        const adopt = <T extends NonNullable<typeof previousTarget>>(target: T): T => {
+          if (!resolveOwner || !target.ownerBotId) return target;
+          const owner = resolveOwner(target.ownerBotId);
+          if (owner === target.ownerBotId) return target;
+          return {
+            ...target,
+            ownerBotId: owner,
+            ...(target.delegatedAction ? { delegatedParentId: target.delegatedParentId ?? target.ownerBotId } : {}),
+          };
+        };
+        if (trackedAfterSend) this.store.rememberFinished({
+          ...adopt(failed && failed.dispatchId === trackedAfterSend.dispatchId ? failed : trackedAfterSend),
+          pendingDispatchAlert: Boolean(sourceAgentId),
+        }, "failed", String(sendErr));
         if (this.store.getBotTarget(serverId, input.agentId)?.dispatchId === trackedAfterSend?.dispatchId) {
-          this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
+          this.store.restoreBotTarget(serverId, input.agentId, previousTarget ? adopt(previousTarget) : undefined);
         }
         throw sendErr;
       }
@@ -314,7 +334,7 @@ export class Actions {
       const answers = mapQuestionAnswers(questions, input.answers, input.message);
       if (resolved.serverId) {
         const sub = ref.timeline.subscribe(({ event: update }) => {
-          if (update.type === "permission_resolved" && update.requestId === requestId) {
+          if (subscription && update.type === "permission_resolved" && update.requestId === requestId) {
             this.monitor.noteResolution(resolved.serverId, input.agentId, requestId, update.resolution.behavior);
           }
         });
@@ -335,7 +355,10 @@ export class Actions {
       if (decision !== "allow") throw new Error("问题已由其他客户端取消");
       return this.monitor.permission(input.agentId, requestId, resolved.serverId);
     } finally {
-      try { await subscription?.release(); } finally { await resolved.release(); }
+      const closing = subscription;
+      subscription = undefined;
+      await releaseTimeline(closing);
+      await resolved.release();
     }
   }
 
@@ -371,7 +394,7 @@ export class Actions {
       if (!pending) throw new Error("权限请求已失效");
       if (isQuestionRequest(pending)) throw new Error("这是提问请求，请填写答案后提交回答");
       if (fromBot) {
-        // Bot and delegated subagent calls can only queue proposals; final approval always stays on the human queue action.
+        // Only a human queue action can resolve a request, including those not yet indexed by the monitor.
         const id = event?.id ?? this.monitor.permission(input.agentId, input.requestId, serverId)?.id ??
           this.store.add({ serverId, hostLabel: resolved.hostLabel, agentId: input.agentId, agentTitle: agent.title || input.agentId,
             workspaceId: agent.workspaceId ?? null, workspaceName: null, provider: agent.provider, category: "permission",
@@ -383,7 +406,7 @@ export class Actions {
       if (serverId) {
         // The SDK send only acknowledges a frame. Listen before sending to confirm the daemon decision.
         const sub = ref.timeline.subscribe(({ event: update }) => {
-          if (update.type === "permission_resolved" && update.requestId === input.requestId) {
+          if (subscription && update.type === "permission_resolved" && update.requestId === input.requestId) {
             this.monitor.noteResolution(serverId, input.agentId, input.requestId, update.resolution.behavior);
           }
         });
@@ -398,10 +421,13 @@ export class Actions {
       if (decision !== input.decision) throw new Error("权限已由其他客户端处理，实际决定为 " + decision);
       return this.monitor.permission(input.agentId, input.requestId, serverId);
     } catch (err) {
-      this.remoteHosts.reportFailure(serverId, err);
+      this.remoteHosts.reportFailure(serverId, err, paseo);
       throw err;
     } finally {
-      try { await subscription?.release(); } finally { await resolved.release(); }
+      const closing = subscription;
+      subscription = undefined;
+      await releaseTimeline(closing);
+      await resolved.release();
     }
   }
 }

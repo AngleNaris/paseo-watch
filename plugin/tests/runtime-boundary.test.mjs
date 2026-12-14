@@ -510,6 +510,13 @@ test("peer-rpc completes Paseo host-route handshake and handles JSON + binary pl
   const bytes = await channel.invoke("media.chunk", { path: "/tmp/a.png", offset: 0, length: 4 });
   assert.ok(bytes instanceof Uint8Array);
   assert.deepEqual([...bytes], [9, 8, 7, 6]);
+  // A routed socket can stay OPEN after a response frame has been lost.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const missing = channel.invoke("media.lost", {}).catch(error => error);
+  t.mock.timers.tick(10_000);
+  const error = await Promise.race([missing, new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(error?.code, "DAEMON_REQUEST_TIMEOUT");
+  await assert.rejects(channel.invoke("media.inspect", {}), /断开/);
   await channel.close();
-  assert.ok(sent.some(s => s.message?.type === "hosts.route.close.request" && s.message?.routeId === routeId));
+  assert.equal(sent.filter(s => s.message?.type === "hosts.route.close.request" && s.message?.routeId === routeId).length, 1);
 });

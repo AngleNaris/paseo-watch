@@ -22,13 +22,14 @@
 - **注册视图**：
   - `watch-queue`（全屏待关注页）与 `watch-queue-dock`（工作区 `explorer` 侧栏 Dock，共用 `WatchQueuePanel` 组件，通过 `dockMode` 区分紧凑样式与下拉定位）。
   - `watchtower`（观星台原生跳转页，自动确保本机观星 Bot 工作区就绪并路由至原生 Bot 会话）。
+  - 项目对话在 Web 和 React Native 每页取 64 条，最多保留 128 条消息。向前翻页按消息 ID 去重并裁掉较新端，点「回到最新记录」重新加载尾页。待决卡独立保留。项目记录稀疏时每次最多扫描 4 页原生时间线，结果为空但仍有历史时继续显示翻页入口。
   - `watch-settings`（设置 -> 插件 -> 观星台）。
   - 侧栏入口 `watchtower-nav`（`WatchSidebarItem`）与全局命令面板 `open-watchtower`、`open-watch-queue`。
 - **流订阅与抗抖动刷新**：`index.client.tsx` 维持单条 `watch.events` 订阅（断线指数退避 `500ms..15s`，上限 6 次后待摘要成功自愈）、15 秒低频摘要兜底轮询、单飞 `pendingSummaryRpc` 复用与 `countsRevision` 单调版本比较，避免旧响应倒灌计数。
 
 ## 36px 桌面顶栏与分栏检测（`plugin/client/web.ts`、`WatchQueuePanel.tsx`）
 
-- **共享跨主机顶栏管理器**：维持 `SHARED_MANAGER_VERSION = 12` 以兼容旧版远端主机共享实例不互相销毁，使用只增版本号 `SHARED_MANAGER_REVISION = 17` 进行前向无缝升级。
+- **共享跨主机顶栏管理器**：维持 `SHARED_MANAGER_VERSION = 12` 以兼容旧版远端主机共享实例不互相销毁，使用只增版本号 `SHARED_MANAGER_REVISION = 39` 进行前向无缝升级。
 - **36px 顶栏统一对齐（`v0.1.9` 加固）**：
   - 桌面端统一通过 CSS 变量 `--pw-desktop-header-height: 36px` 锁定以下三处高度与底边结构线，消除 Windows 非最大化窗口及侧栏展开/收起时的错位与重叠：
     1. 宿主主顶栏（`[data-testid="composer-dock-header"] [data-paseo-watch-header="1"]`）；
@@ -58,6 +59,7 @@
    - 支持多主机目录切换（`catalogServerId` 传给 `watch.get-bot-settings({ includeProviders: true, serverId })`），仅切换浏览目录，保存始终落盘到当前观星台；通过 `findUnavailableRules()` 识别并**无损保留**当前主机目录中不存在或已离线的已保存远端规则，编辑其他条目时不误删它们。
    - 提交前经 `normalizeDispatchPool()` 清洗非法片段与冗余子规则并调用 `watch.save-dispatch-pool`，失败时保留草稿。
 3. **持久化记忆管理（`WatchMemoryPanel.tsx`）**：
+   - 同区的「对话档案」由 `WatchHistoryPanel.tsx` 独立按需读取，只展示当前页纯文本。收起时释放当前页，丢弃迟到的响应，不提供写入记忆或执行操作的入口。
    - 支持按 6 类（偏好 / 项目 / 任务目标 / 主机 / 规则 / 备忘）新建、行内编辑与删除记忆，调用 `watch.upsert-memory` / `watch.delete-memory` 并失效相关缓存；长文支持垂直拉伸多行文本框。
 4. **宿主基础配置区**：
    - 观星 Bot 自身 Provider / Model / Mode / `thinkingOptionId`（变更后联动 `watch.update-bot-config` 重建 Bot）、默认派发权限模式（`default` / `accept-edits` / `plan` / `full-access`）、事件订阅与完成自动归档分钟数（`0..1440`）、最大保留条数（`20..500`）、自动转发与代审批开关、媒体全路径开关与额外允许目录列表。

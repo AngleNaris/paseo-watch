@@ -331,12 +331,12 @@ export function describeDispatchPool(
     return "全局全选：允许 Bot 使用目标主机全部可用 Provider、模型与思考等级。";
   }
   if (pool.length === 0) {
-    return "自主决定：未限制范围，沿用默认派发回退策略。";
+    return "自主决定：未限制范围，沿用默认派发默认选择规则。";
   }
   if (pool.length === 1) {
     return `单选锁定：${formatRuleLabel(pool[0]!, providers)}`;
   }
   const preview = pool.slice(0, 2).map((r) => formatRuleLabel(r, providers)).join("、");
   const extra = pool.length > 2 ? ` 等 ${pool.length} 项` : "";
-  return `多选白名单（${pool.length} 项）：${preview}${extra}`;
+  return `自定义范围（${pool.length} 项）：${preview}${extra}`;
 }

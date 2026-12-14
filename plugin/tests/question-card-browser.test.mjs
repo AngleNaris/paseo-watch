@@ -105,7 +105,7 @@ createRoot(document.getElementById('root')).render(<App/>);`;
         const rects = await page.locator('section').evaluateAll(es => es.map(e => ({ x: e.getBoundingClientRect().x, y: e.getBoundingClientRect().y })));
         assert.equal(width === 1200 ? rects[0].y === rects[1].y : rects[0].x === rects[1].x, true);
         await page.screenshot({ path: join(artifacts, `${width}-${mode}.png`), fullPage: true });
-        await card.getByRole("button", { name: "提交问题回答" }).click(); await card.getByText("模拟网络失败，请重试").waitFor();
+        await card.getByRole("button", { name: "提交问题回答" }).click(); await card.getByText("回答未能提交，请重试。").waitFor();
         assert.equal(await input.inputValue(), "测试渠道"); assert.equal(await card.getByRole('button', { name: '提交问题回答' }).isEnabled(), true);
         fail = false; const start = requests.length;
         await card.getByRole("button", { name: "提交问题回答" }).dblclick();

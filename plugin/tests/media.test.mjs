@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { get } from "node:http";
 import { pathToFileURL } from "node:url";
 const { WatchMedia, assertPublicPath, normalizeMediaPath, parseRange, sanitizeDownloadFileName, buildContentDisposition, localMediaEndpoint, CHUNK_BYTES } = await import("../server/media.ts");
-const { parseWatchRichContent } = await import("../shared/richContent.ts");
+const { parseWatchRichContent, buildTailPreview } = await import("../shared/richContent.ts");
 const { parseMediaReferences } = await import("../shared/media.ts");
 const { WatchSettingsSchema } = await import("../shared/contracts.ts");
 const { Store } = await import("../server/store.ts");
@@ -39,6 +39,24 @@ test("FanFrame and dsh blocks preserve prose, optional host metadata, Windows/PO
   }
   assert.equal(parseWatchRichContent('```dsh-media\n{broken}\n```').hasMedia, false);
   assert.equal(parseWatchRichContent('```fanframe-media\nnull\n```').hasMedia, false);
+});
+
+test("buildTailPreview strips inline markdown syntax while preserving readable text", () => {
+  const sample = [
+    "### 检查摘要",
+    "- **进度**：全部检查通过",
+    "- **收尾**：临时构建目录已清理，临时编译进程已退出，工作树干净。未修改源码或执行 `git push`。查看 [报告](https://example.com/r) 与 __细节__ / ~~旧项~~。",
+  ].join("\n");
+  const { preview } = buildTailPreview(sample, 190);
+  assert.ok(preview.includes("收尾：临时构建目录已清理"), preview);
+  assert.ok(preview.includes("执行 git push。"), preview);
+  assert.ok(preview.includes("查看 报告 与 细节 / 旧项。"), preview);
+  assert.ok(!preview.includes("**"), preview);
+  assert.ok(!preview.includes("`"), preview);
+  assert.ok(!preview.includes("__"), preview);
+  assert.ok(!preview.includes("~~"), preview);
+  assert.ok(!preview.includes("###"), preview);
+  assert.ok(!/(?:^|\n)-\s/.test(preview), preview);
 });
 
 test("credential/hidden private paths stay forbidden regardless of workspace/all-path settings", async t => {
