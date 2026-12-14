@@ -159,6 +159,7 @@ export const DispatchPermissionModeSchema = z.enum([
 export type DispatchPermissionMode = z.infer<typeof DispatchPermissionModeSchema>;
 
 export const WatchSettingsSchema = z.object({
+  botAutoTrim: z.boolean().default(true),
   botKeepCompactions: z.number().int().min(1).max(MAX_COMPACTIONS).default(DEFAULT_COMPACTIONS),
   botProvider: z.string().default("codex"),
   botModel: z.string().default(""),

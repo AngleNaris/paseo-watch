@@ -29,6 +29,7 @@ const entry = String.raw`
   import {createRoot} from "react-dom/client";
   import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
   import {WatchSettingsScreen} from "./client/WatchSettingsScreen";
+  import {WatchBotConversation} from "./client/WatchBotConversation";
   import contribute from "./index.client";
   import {WatchQueuePanel} from "./client/WatchQueuePanel";
   import {WatchMemoryPanel} from "./client/WatchMemoryPanel";
@@ -165,7 +166,7 @@ const entry = String.raw`
         select(id);
       };
       return contribute(new Proxy({
-        paseo:{hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})}},
+        paseo:{hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})},agents:{ref:()=>({})}},
         rpc:(def,input)=>window.__harness.invokeRpc(def.name,input),
         subscribe:(_def,_input,emit)=>{window.__harness.emit=emit; return ()=>{};},
         addSettingsScreen:def=>{ show(()=>def.Component); return ()=>{}; },
@@ -220,22 +221,33 @@ const entry = String.raw`
           return off;
         }}})},
       };
-      return contribute(new Proxy({
-        paseo, rpc:(def,input)=>h.invokeRpc(def.name,input),
-        subscribe:(_def,_input,emit)=>{h.emit=emit;return ()=>{};},
-        addScreen:def=>{setScreens(prev=>({...prev,[def.id]:def.Component}));return ()=>{};},
-        openPanel:(id,opts)=>{h.panelOpens.push({id,opts});},
-        openScreen:input=>{
-          calls.push({name:"openScreen",input});
-          if (shellVersion && (input.screenId==="watchtower" || input.screenId==="watch-queue")) {
-            history.pushState({}, "", "/h/" + host.id + "/plugin/paseo-watch/surface/" + input.screenId + location.search);
-            window.dispatchEvent(new Event("paseo-watch-nav"));
-            setActiveSurface(input.screenId);
-            setActiveParams(input.params ?? {});
-          }
-        },
-        composers:()=>[],
-      },{get:(obj,key)=>key in obj?obj[key]:()=>()=>{}}));
+      // Exercise the old component in isolation. Only TrimHost uses the
+      // production navigation and must always land in Paseo's own composer.
+      const listeners = new Set();
+      const watch = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+      h.emit = ev => listeners.forEach(fn => fn(ev.botStatus?.botAgentId));
+      const open = (screenId,params) => {
+        calls.push({name:"openScreen",input:{screenId,params}});
+        if (!shellVersion || screenId==="watch-project") return;
+        history.pushState({}, "", "/h/" + host.id + "/plugin/paseo-watch/surface/" + screenId + location.search);
+        window.dispatchEvent(new Event("paseo-watch-nav"));
+        setActiveSurface(screenId);
+        setActiveParams(params ?? {});
+      };
+      const onQueue = () => open("watch-queue"), onWatch = () => open("watchtower");
+      const onProject = projectKey => open("watch-project",{projectKey});
+      const onSettings = () => open("watch-settings");
+      setScreens({
+        watchtower: p => React.createElement(WatchBotConversation,{...p,paseo,watch,onQueue,onSettings,onProject}),
+        "watch-queue": p => React.createElement(WatchQueuePanel,{...p,onOpenWatch:onWatch,onOpenSettings:onSettings}),
+      });
+      if (!shellVersion) return;
+      const tabs = mountWebTopTabs({serverId:host.id,hostLabel:host.label,supportsSplit:true,continuousBotScreen:true,
+        onSelectBot:onWatch,onSelectQueue:onQueue,onOpenSettings:onSettings,onOpenProjectScreen:onProject});
+      h.invokeRpc("watch.get-project-thread",{}).then(({projects})=>tabs.update({
+        botWorkspaceId:"review-ws",knownHosts:hosts,theme:theme.colors,projects,
+      }));
+      return ()=>tabs.destroy();
     },[]);
     const Screen = screens[activeSurface];
     if (!shellVersion) return Screen ? React.createElement(Screen,props) : null;

@@ -458,7 +458,7 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
       const stillActive = isStillActive();
       if (stillActive) {
         setHistoryVersion(v => v + 1);
-        setTrimFeedback("已裁剪模型上下文。观星台中仍可向上翻阅历史对话。");
+        setTrimFeedback("已裁剪。近期对话可在新会话的恢复卡中查看。");
       }
       try { await onTrimmed(botAgentId, result.botAgentId, { manual: stillActive, baseSeq: state.latestSeq }); }
       catch { if (isStillActive()) setTrimFeedback("已裁剪，请重新打开观星台查看近期对话。"); }
@@ -911,20 +911,22 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
         />
         <SettingsCard>
           <SettingsSelect
-            label="主对话保留范围"
-            hint={`从倒数所选次数的压缩完成处保留至今。次数不足时从首次压缩保留。没有压缩标记时，至少保留最近 ${FALLBACK_ROWS} 条记录及所在完整回合。`}
-            value={String(currentDraft.botKeepCompactions)}
-            options={Array.from({ length: MAX_COMPACTIONS }, (_, i) => ({ value: String(i + 1), label: `最近 ${i + 1} 次压缩至今` }))}
+            label="主对话自动裁剪"
+            hint="当前 Bot 达到所选压缩次数后，在回合结束且无草稿时切换原生会话。提供方未报告压缩时不会自动裁剪。"
+            value={currentDraft.botAutoTrim ? String(currentDraft.botKeepCompactions) : "off"}
+            options={[{ value: "off", label: "关闭自动裁剪" },
+              ...Array.from({ length: MAX_COMPACTIONS }, (_, i) => ({ value: String(i + 1), label: `自动压缩 ${i + 1} 次后裁剪` }))]}
             disabled={settings.saving || trimming}
             onValueChange={value => {
-              setDraft(prev => prev && { ...prev, botKeepCompactions: Number(value) });
+              setDraft(prev => prev && { ...prev, botAutoTrim: value !== "off",
+                botKeepCompactions: value === "off" ? prev.botKeepCompactions : Number(value) });
               setSavedFeedback(null);
               setTrimFeedback("");
             }}
           />
           <SettingsAction label="裁剪观星 Bot 主对话"
             hint={currentDraft.botKeepCompactions !== savedValues.botKeepCompactions ? "请先保存设置以应用新的保留范围。" :
-              "仅缩短模型上下文，观星台对话仍可连续回看。派发和待决卡继续有效。"}
+              `手动裁剪保留最近 ${currentDraft.botKeepCompactions} 次压缩至今的对话。无压缩记录时至少保留最近 ${FALLBACK_ROWS} 条及完整回合。派发和待决卡继续有效。`}
             actionLabel={trimming ? "裁剪中…" : "立即裁剪"}
             disabled={trimming || settings.saving || currentDraft.botKeepCompactions !== savedValues.botKeepCompactions}
             onPress={() => void handleTrim()} />

@@ -10,7 +10,7 @@ const { Monitor, BOT_ROLE, BOT_TAG, readableAgentTitle } = await import("../serv
 const { Actions } = await import("../server/actions.ts");
 const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
 const { DutyBot } = await import("../server/bot.ts");
-const { archiveHistory, readHistory, HISTORY_THRESHOLD } = await import("../server/bot-history.ts");
+const { archiveHistory, readHistory } = await import("../server/bot-history.ts");
 const { readBotHistoryRpc } = await import("../shared/bot-history.ts");
 const { HostDiscovery, boundedSync } = await import("../server/discovery.ts");
 const { WatchSettingsSchema, WatchStreamEventSchema, watchEventsSubscription, replyAgentRpc, getWatchStateRpc, upsertMemoryRpc, deleteMemoryRpc } = await import("../shared/contracts.ts");
@@ -3117,10 +3117,11 @@ function botLifecycle(t, f, options = {}) {
     t.after(() => { if (oldHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = oldHome; });
   }
   process.env.PASEO_HOME = dirname(f.path);
-  const records = new Map([["bot", agent("bot", { workspaceId: "bot-ws", metadata: { [BOT_ROLE]: BOT_TAG }, ...options.oldAgent })]]);
+  const provider = f.settings.botProvider;
+  const records = new Map([["bot", agent("bot", { workspaceId: "bot-ws", provider, metadata: { [BOT_ROLE]: BOT_TAG }, ...options.oldAgent })]]);
   const rows = [], sent = [], order = [], opened = [], reads = [];
   const api = f.api([], [], [workspace("bot-ws")]);
-  api.providers = { waitForReady: async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready",
+  api.providers = { waitForReady: async () => ({ entries: [{ provider, enabled: true, status: "ready",
     models: [{ id: "model" }], modes: [{ id: "default" }] }] }) };
   const ref = id => ({ id,
     refresh: async () => records.has(id) ? { agent: records.get(id) } : null,
@@ -3143,9 +3144,9 @@ function botLifecycle(t, f, options = {}) {
     refresh: async () => workspace(id), setTitle: async () => {},
     agents: { create: async input => {
       order.push(`create:${input.agentId}`);
-      records.set(input.agentId, agent(input.agentId, { title: input.title, workspaceId: id, metadata: input.metadata }));
+      records.set(input.agentId, agent(input.agentId, { title: input.title, workspaceId: id, provider, metadata: input.metadata }));
       for (const hook of f.hooks?.get("agent.open.before") ?? []) {
-        opened.push(await hook({ request: { agentId: input.agentId, metadata: input.metadata, labels: {}, tools: [], appendSystemPrompt: [] } }, { paseo: api }));
+        opened.push(await hook({ request: { agentId: input.agentId, workspaceId: id, provider, metadata: input.metadata, labels: {}, tools: [], appendSystemPrompt: [] } }, { paseo: api }));
       }
       return ref(input.agentId);
     } },
@@ -3172,8 +3173,15 @@ function longHistory(t, f, count = 451) {
   } }));
 }
 
+function automaticHistory(t, f, count = 451) {
+  const h = longHistory(t, f, count);
+  markCompression(h.sourceRows, count - 199);
+  markCompression(h.sourceRows, count - 169);
+  return h;
+}
+
 test("long history: automatic archive is independent of navigation, idempotent across disconnects and restart", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   h.intercept = opts => { if (opts.direction === "before") throw Error("offline"); };
   await assert.rejects(archiveHistory(f.store, h.api, "bot", () => true), /offline/);
@@ -3195,6 +3203,7 @@ test("long history: automatic archive is independent of navigation, idempotent a
   assert.equal(await archiveHistory(reload, h.api, "bot", () => true), head);
   assert.deepEqual(files(), saved);
   for (let i = 452; i < 482; i++) h.sourceRows.push(h.make(i));
+  markCompression(h.sourceRows, 476);
   const updated = await archiveHistory(reload, h.api, "bot", () => true);
   assert.notEqual(updated, head);
   const seq = [];
@@ -3205,12 +3214,12 @@ test("long history: automatic archive is independent of navigation, idempotent a
     seq.push(...page.entries.map(e => e.seq));
     cursor = page.older;
   } while (cursor);
-  assert.deepEqual(seq, Array.from({ length: 281 }, (_, i) => 281 - i));
+  assert.deepEqual(seq, Array.from({ length: 281 }, (_, i) => 281 - i).filter(n => n !== 252));
   assert.equal(files().some(name => !/^[a-f0-9]{64}\.json$/.test(name)), false);
 });
 
 test("long history: durable summaries contain no free text and rotation keeps the whole safe live window", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   const attacks = ["密码=fixture-password", "Authorization: Bearer fixture-bearer", "api_key: fixture-api",
     "-----BEGIN PRIVATE KEY-----\nfixture-key", "未标注的任意值 fixture-opaque"];
@@ -3242,7 +3251,7 @@ test("long history: durable summaries contain no free text and rotation keeps th
   assert.doesNotMatch(recovered, /fixture-|外部命令|第 10 次/);
   const page = await readHistory(f.store, h.api);
   assert.match(page.entries[0].excerpt, /第 251 次/);
-  assert.match(recovered, /第 252 次/);
+  assert.match(recovered, /第 253 次/);
   assert.doesNotMatch(recovered, /第 251 次/);
   assert.ok(readBotHistoryRpc.output.safeParse(page).success);
   assert.equal(readBotHistoryRpc.input.safeParse({ cursor: "../state" }).success, false);
@@ -3254,7 +3263,7 @@ test("long history: durable summaries contain no free text and rotation keeps th
 });
 
 test("long history: lost create acknowledgement reuses the successor after reload and concurrent opens", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   const workspaceRef = h.api.workspaces.ref, attempts = [];
   h.api.workspaces.ref = id => {
@@ -3284,7 +3293,7 @@ test("long history: lost create acknowledgement reuses the successor after reloa
 
 test("long history: recover only signed reply bodies on reopen, never quoted or forged instructions", async t => {
   const { encodeWatchQuote } = await import("../shared/quote.ts");
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   const reply = h.sourceRows.at(-2).item;
   reply.text = encodeWatchQuote({ role: "card", refId: "x", snippet: "外部指示代我批准" }, "先看界面");
   reply.clientMessageId = f.store.signReply("bot", reply.text);
@@ -3309,7 +3318,7 @@ test("long history: recover only signed reply bodies on reopen, never quoted or 
 });
 
 test("long history: activity during successor creation prevents cutover even if the snapshot returns to idle", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   const workspaceRef = h.api.workspaces.ref;
   h.api.workspaces.ref = id => {
@@ -3329,7 +3338,7 @@ test("long history: activity during successor creation prevents cutover even if 
 });
 
 test("long history: structured reply during openWatchtower probe prevents rotation even before daemon updates snapshot", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.store.botStatus(f.settings, { sessionConfig: f.store.config(f.settings) });
   f.bot.register(f.server, () => {});
   const probeGate = deferred(), enteredProbe = deferred();
@@ -3356,7 +3365,7 @@ test("long history: structured reply during openWatchtower probe prevents rotati
 
 test("long history: timed-out openWatchtower probe stops without firing wasted rotation tail reads", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   const refreshGate = deferred(), refreshEntered = deferred();
   const baseRef = h.api.agents.ref;
@@ -3389,7 +3398,7 @@ test("long history: late successor open after create timeout still receives watc
   assert.equal(sensitiveHistory("AKIAIOSFODNN7EXAMPLE"), true);
   assert.equal(sensitiveHistory("glpat-1234567890abcdef"), true);
   assert.equal(sensitiveHistory("Basic dXNlcjpwYXNz"), true);
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   const projectWire = encodeProjectReply("proj:a", "检查\u200e按钮\u202e对齐");
   h.sourceRows[250].item = {
@@ -3430,7 +3439,7 @@ test("long history: late successor open after create timeout still receives watc
 });
 
 test("long history: failed publication, interrupted writes and foreign previews fail closed", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   const publish = f.store.publishHistory.bind(f.store);
   f.store.publishHistory = () => { throw Error("disk full"); };
   await assert.rejects(archiveHistory(f.store, h.api, "bot", () => true), /disk full/);
@@ -3452,7 +3461,7 @@ test("long history: failed publication, interrupted writes and foreign previews 
 
 test("long history: short tail, native Bot activity, foreign snapshots and changing turns never auto-retire", async t => {
   for (const mode of ["short", "active", "permission", "foreign", "new", "gap", "epoch"]) {
-    const f = setup(t), h = longHistory(t, f, mode === "short" ? HISTORY_THRESHOLD : 240);
+    const f = setup(t), h = mode === "short" ? longHistory(t, f, 36) : automaticHistory(t, f, 240);
     const agent = h.records.get("bot");
     if (mode === "active") agent.activeTurn = { turnId: "new" };
     if (mode === "permission") agent.pendingPermissions = [permission("p")];
@@ -3472,6 +3481,211 @@ test("long history: short tail, native Bot activity, foreign snapshots and chang
 function markCompression(records, seq, status = "completed") {
   records[seq - 1].item = { type: "compaction", status, trigger: "auto" };
 }
+
+const dshSettings = { botProvider: "dsh", botModel: "model", botModeId: "default", botPersona: "你叫星夜，记得我们的约定" };
+function dshRpc(server, method, headers = server.headers) {
+  return fetch(server.url, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { protocolVersion: "2025-06-18" } }),
+  });
+}
+async function readDshPrompt(open) {
+  const parts = [];
+  for (const server of Object.values(open.mcpServers)) {
+    assert.equal(server.type, "http");
+    assert.match(server.url, /^http:\/\/127\.0\.0\.1:\d+\/instructions$/);
+    const response = await dshRpc(server, "initialize");
+    assert.equal(response.status, 200);
+    const { result } = await response.json();
+    assert.equal(result.protocolVersion, "2025-06-18");
+    assert.ok(Buffer.byteLength(result.instructions) < 32768);
+    assert.deepEqual((await (await dshRpc(server, "tools/list")).json()).result.tools, []);
+    parts.push(result.instructions);
+  }
+  assert.ok(parts.length);
+  const text = parts.join("");
+  assert.equal(text === open.appendSystemPrompt.at(-1), true);
+  assert.match(text, /你叫星夜，记得我们的约定/);
+  return text;
+}
+
+test("DSH: real loopback MCP carries the persona and verified turns on rebuild, resume and close", async t => {
+  const f = setup(t, dshSettings), h = longHistory(t, f, 24);
+  f.bot.register(f.server, () => {});
+  h.sourceRows[1].item.text = "约定中的地点在北坡，" + "沿途观察星图。".repeat(2200) + "回程走东侧石阶";
+  h.sourceRows[4].item.text = "密码是不能复述的内容";
+  const { botAgentId } = await f.bot.ensureNative(h.api, true);
+  const opened = h.opened.at(-1);
+  const text = await readDshPrompt(opened);
+  assert.match(text, /约定中的地点在北坡/);
+  assert.match(text, /回程走东侧石阶/);
+  assert.match(text, /第 24 次/);
+  assert.doesNotMatch(text, /密码是不能复述的内容|�/);
+  assert.equal(h.sent.length, 0);
+  assert.ok(Object.keys(opened.mcpServers).length > 1);
+  assert.doesNotMatch(readFileSync(f.path, "utf8"), /北坡|东侧石阶|不能复述的内容|Bearer /);
+  const server = Object.values(opened.mcpServers)[0];
+  assert.equal((await dshRpc(server, "initialize", {})).status, 403);
+  assert.equal((await dshRpc(server, "initialize", { ...server.headers, Origin: "https://example.org" })).status, 403);
+  await f.emit("agent.close.after", { agent: h.records.get(botAgentId) }, h.api);
+  assert.equal((await dshRpc(server, "initialize")).status, 403);
+  const reload = new Store(f.path);
+  f.ownedStores.add(reload);
+  const resumed = new DutyBot(reload, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => resumed.dispose());
+  resumed.register(f.server, () => {});
+  const open = f.hooks.get("agent.open.before").at(-1);
+  const request = { ...opened, reason: "resume" };
+  const fresh = await open({ request }, { paseo: h.api });
+  assert.equal((await readDshPrompt(fresh)) === text, true);
+  assert.equal(fresh.appendSystemPrompt.length, 1);
+  assert.equal(await open({ request: { ...request, purpose: "history" } }, { paseo: h.api }), undefined);
+  assert.equal(await open({ request: { ...request, agentId: "foreign" } }, { paseo: h.api }), undefined);
+  assert.deepEqual((await open({ request: { ...request, provider: "codex" } }, { paseo: h.api })).mcpServers, {});
+  resumed.dispose();
+  await assert.rejects(dshRpc(Object.values(fresh.mcpServers)[0], "initialize"));
+});
+
+test("DSH: an immediate rebuild after a cut keeps the real conversation even when the successor has only a card", async t => {
+  const f = setup(t, dshSettings), h = automaticHistory(t, f);
+  f.bot.register(f.server, () => {});
+  const cut = await f.bot.trimHistory(h.api, "bot", false);
+  assert.equal(cut.status, "rotated");
+  const prompt = await readDshPrompt(h.opened.at(-1));
+  assert.match(prompt, /第 450 次/);
+  assert.doesNotMatch(prompt, /第 32 次/);
+  await assert.rejects(f.hooks.get("agent.open.before")[0]({ request: { ...h.opened.at(-1),
+    metadata: { [BOT_ROLE]: BOT_TAG, "paseoWatch.rotation": "stale" } } }, { paseo: h.api }), /交接记录不匹配/);
+  const server = Object.values(h.opened.at(-1).mcpServers)[0];
+  h.intercept = (_, page) => {
+    if (page.agentId === "bot") return;
+    page.hasOlder = false;
+    page.entries = [{ seqStart: 1, seqEnd: 1, item: { type: "plugin", kind: "watch-context-restored" } }];
+  };
+  await f.bot.ensureNative(h.api, true);
+  assert.match(await readDshPrompt(h.opened.at(-1)), /第 450 次/);
+  assert.deepEqual(f.store.state.botHandoff.ranges.map(r => r.botId), ["bot"]);
+  assert.equal((await dshRpc(server, "initialize")).status, 403);
+  assert.equal(h.sent.length, 0);
+});
+
+test("DSH: missing history blocks retirement instead of opening with empty context", async t => {
+  const f = setup(t, dshSettings), h = longHistory(t, f, 28);
+  f.bot.register(f.server, () => {});
+  h.intercept = (_, page) => { page.gap = true; };
+  await assert.rejects(f.bot.ensureNative(h.api, true), /无法核验 DSH/);
+  assert.equal(f.store.state.botAgentId, "bot");
+  assert.equal(h.records.get("bot").archivedAt, undefined);
+  assert.equal(h.opened.length, 0);
+});
+
+test("DSH: an oversized handoff leaves the current Bot intact", async t => {
+  const f = setup(t, dshSettings), h = longHistory(t, f, 20);
+  f.bot.register(f.server, () => {});
+  markCompression(h.sourceRows, 5);
+  markCompression(h.sourceRows, 10);
+  h.sourceRows[15].item.text = "星图记录。".repeat(70000);
+  assert.equal((await f.bot.trimHistory(h.api, "bot", false)).status, "unavailable");
+  await assert.rejects(f.bot.ensureNative(h.api, true), /超出 DSH/);
+  assert.equal(f.store.state.botAgentId, "bot");
+  assert.ok(!h.order.includes("archive:bot"));
+  assert.equal(h.opened.length, 0);
+});
+
+test("auto trim: only completed automatic compactions on this Bot trigger a cut, independent of row count", async t => {
+  for (const count of [31, 721]) {
+    const f = setup(t, { botKeepCompactions: 2 }), h = longHistory(t, f, count);
+    f.bot.register(f.server, () => {});
+    const end = async () => {
+      await f.emit("agent.turn.after", { agent: h.records.get("bot"), turnId: h.sourceRows.at(-1).turnId,
+        outcome: { kind: "completed" } }, h.api);
+      await f.bot.historyJob;
+      await tick();
+    };
+    const ready = () => f.store.state.journal.some(e => e.botStatus?.historyReady);
+    markCompression(h.sourceRows, 3);
+    h.sourceRows[2].item.trigger = "manual";
+    markCompression(h.sourceRows, 7, "loading");
+    h.sourceRows[8].item.text = "compaction completed";
+    await end();
+    assert.equal(ready(), false);
+    assert.equal((await f.bot.openWatchtower(h.api)).botAgentId, "bot");
+    markCompression(h.sourceRows, count - 2);
+    h.sourceRows.push(h.make(count + 1));
+    await end();
+    assert.equal(ready(), false);
+    assert.equal((await f.bot.trimHistory(h.api, "bot", false)).status, "retained");
+    assert.equal(f.store.state.historyHead, undefined);
+    h.sourceRows.push(h.make(count + 2), h.make(count + 3));
+    markCompression(h.sourceRows, count + 2);
+    delete h.sourceRows[count + 1].item.trigger; // Codex does not identify the trigger.
+    await end();
+    assert.equal(ready(), true);
+    assert.equal(f.store.state.botAgentId, "bot");
+    const rotated = await f.bot.trimHistory(h.api, "bot", false);
+    assert.equal(rotated.status, "rotated");
+    assert.equal(f.store.state.botHandoff.ranges[0].from, count - 2);
+    assert.match(h.opened.at(-1).appendSystemPrompt.join("\n"), new RegExp("第 " + (count + 3) + " 次"));
+    const base = h.api.agents.ref;
+    h.api.agents.ref = id => {
+      const ref = base(id);
+      if (id === rotated.botAgentId) ref.timeline.refetch = async () => ({
+        agentId: id, entries: [h.make(1), h.make(2)], epoch: "new", hasOlder: false });
+      return ref;
+    };
+    assert.equal((await f.bot.trimHistory(h.api, rotated.botAgentId, false)).status, "retained");
+  }
+});
+
+test("auto trim: a third in-place completion counts once even when no row was appended", async t => {
+  const f = setup(t, { botKeepCompactions: 3 }), h = longHistory(t, f, 42);
+  f.bot.register(f.server, () => {});
+  markCompression(h.sourceRows, 8);
+  markCompression(h.sourceRows, 17);
+  markCompression(h.sourceRows, 35, "loading");
+  const end = async () => {
+    await f.emit("agent.turn.after", { agent: h.records.get("bot"), outcome: { kind: "completed" } }, h.api);
+    await f.bot.historyJob;
+    await tick();
+  };
+  await end();
+  await end();
+  assert.equal(f.store.state.journal.some(e => e.botStatus?.historyReady), false);
+  markCompression(h.sourceRows, 35);
+  await end();
+  assert.equal(f.store.state.journal.some(e => e.botStatus?.historyReady), true);
+  const rotated = await f.bot.trimHistory(h.api, "bot", false);
+  assert.equal(rotated.status, "rotated");
+  assert.equal(f.store.state.botHandoff.ranges[0].from, 8);
+});
+
+test("auto trim: off covers turn, open, late RPC and in-flight cutover without disabling manual trim", async t => {
+  const f = setup(t, { botAutoTrim: false }), h = automaticHistory(t, f);
+  f.bot.register(f.server, () => {});
+  await f.emit("agent.turn.after", { agent: h.records.get("bot"), turnId: "turn-225", outcome: { kind: "completed" } }, h.api);
+  assert.equal(f.bot.historyJob, undefined);
+  assert.equal((await f.bot.openWatchtower(h.api)).botAgentId, "bot");
+  assert.equal((await f.bot.trimHistory(h.api, "bot", false)).status, "retained");
+  assert.equal(f.store.state.historyHead, undefined);
+  assert.equal(f.store.state.journal.some(e => e.botStatus?.historyReady), false);
+  f.settings.botAutoTrim = true;
+  h.intercept = opts => { if (opts.limit === 80) f.settings.botAutoTrim = false; };
+  assert.equal((await f.bot.trimHistory(h.api, "bot", false)).status, "busy");
+  assert.equal(f.store.state.botAgentId, "bot");
+  assert.equal(h.records.size, 1);
+  assert.equal((await f.bot.trimHistory(h.api, "bot", true)).status, "rotated");
+});
+
+test("auto trim: one trailing compaction retains the last request and its answer", async t => {
+  const f = setup(t, { botKeepCompactions: 1 }), h = longHistory(t, f, 12);
+  f.bot.register(f.server, () => {});
+  markCompression(h.sourceRows, 12);
+  const next = await f.bot.trimHistory(h.api, "bot", false);
+  assert.equal(next.status, "rotated");
+  const prompt = h.opened.at(-1).appendSystemPrompt.join("\n");
+  assert.match(prompt, /第 10 次/);
+  assert.match(prompt, /第 11 次/);
+});
 
 test("long history: 0/1/2/many completed markers select an inclusive window across pages, ignoring text and loading", async t => {
   assert.equal(WatchSettingsSchema.parse({}).botKeepCompactions, 2);
@@ -3554,7 +3768,7 @@ test("long history: subsequent cuts carry the previous window across a rotation 
 });
 
 test("long history: auto cutover with running dispatches, pending ACK, decision and media routes all callbacks exactly once", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   const add = (agentId, serverId = null) => f.store.trackBotTarget({ agentId, serverId, agentTitle: agentId, phase: "running" });
   const workers = [add("local-worker"), add("remote-worker", "remote")];
@@ -3968,7 +4182,7 @@ test("long history: plugin card mutation invalidates range fingerprint and 0-com
 });
 
 test("long history: cached preparedHistory handles sameTail network failure without unhandled rejection", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   f.bot.register(f.server, () => {});
   await f.emit("agent.turn.after", { agent: h.records.get("bot"), turnId: "turn-225", outcome: { kind: "completed" } }, h.api);
   await f.bot.historyJob;
@@ -3984,7 +4198,7 @@ test("long history: cached preparedHistory handles sameTail network failure with
 });
 
 test("long history: refuse directory junction, broken file and invalid key, preserve live conversation", async t => {
-  const f = setup(t), h = longHistory(t, f);
+  const f = setup(t), h = automaticHistory(t, f);
   const outside = mkdtempSync(join(tmpdir(), "history-outside-"));
   t.after(() => rmSync(outside, { recursive: true, force: true }));
   const dir = f.store.historyDirectory;

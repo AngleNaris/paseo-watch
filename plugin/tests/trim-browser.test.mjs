@@ -90,15 +90,22 @@ test("Chromium: manual and automatic trims replace the live Bot, route replies a
       ? window.trimFixture(name, input, window.__settings.get().values.botKeepCompactions) : rpc(name, input);
   });
   for (const [markers, keep, start, manual = true] of [[[], 2, 42], [[61], 2, 61], [[40, 160], 2, 40],
-    [[12, 52, 118, 203], 3, 52], [[], 2, 42, false]]) {
+    [[12, 52, 118, 203], 3, 52], [[40, 160], 2, 40, false]]) {
     run = isolatedBot(t, markers);
     run.manual = manual;
     await page.goto(fixture.url + (manual ? "?scene=trim" : "h/review-host/agent/review-bot?scene=trim&auto"));
     await connect();
     if (manual) {
-      const select = page.getByLabel("主对话保留范围");
+      const select = page.getByLabel("主对话自动裁剪");
       assert.equal(await select.inputValue(), "2");
       const trim = page.getByRole("button", { name: "立即裁剪" });
+      if (!markers.length) {
+        await select.selectOption("off");
+        await page.getByRole("button", { name: "保存观星台设置" }).click();
+        await page.waitForFunction(() => window.__settings.get().values.botAutoTrim === false);
+        assert.equal(await select.inputValue(), "off");
+        assert.equal(await page.evaluate(() => window.__settings.get().values.botKeepCompactions), 2);
+      }
       if (keep !== 2) {
         await select.selectOption(String(keep));
         assert.ok(await trim.isDisabled());
@@ -116,6 +123,8 @@ test("Chromium: manual and automatic trims replace the live Bot, route replies a
     }
     const timeline = page.getByTestId("current-timeline");
     await timeline.waitFor();
+    assert.equal(await page.getByTestId("pw-chat-root").count(), 0);
+    assert.equal(await page.getByLabel("发送消息").count(), 1);
     const id = run.store.state.botAgentId;
     assert.notEqual(id, "review-bot");
     assert.equal(run.store.state.botHandoff.ranges[0].from, start);

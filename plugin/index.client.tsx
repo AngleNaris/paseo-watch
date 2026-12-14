@@ -22,7 +22,6 @@ import { trimBotRpc } from "./shared/bot-history";
 import { WatchSettingsScreen } from "./client/WatchSettingsScreen";
 import { WatchSidebarItem } from "./client/WatchSidebarItem";
 import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
-import { WatchBotConversation } from "./client/WatchBotConversation";
 import { WatchtowerScreen } from "./client/WatchtowerScreen";
 import {
   clearActiveQuoteDraft,
@@ -156,20 +155,11 @@ export default function contribute(client: PluginClientContext) {
     catch (err) { reportWatchNavigationError("无法打开待关注队列", err); }
   };
 
-  const continuous = typeof client.paseo?.agents?.ref === "function";
-  type ConversationListener = (agentId?: string | null) => void;
-  const conversationListeners = new Set<ConversationListener>();
-  const watchConversation = (listener: ConversationListener) => {
-    conversationListeners.add(listener);
-    return () => { conversationListeners.delete(listener); };
-  };
-  const refreshConversation = (id?: string | null) => conversationListeners.forEach(listener => listener(id));
-
   const openWatchWorkspace = (openScreen = (input: Parameters<typeof client.openScreen>[0]) => client.openScreen(input), keepSession = false) => {
     try {
       if (activeBotAgentId && client.composers?.({ agentId: activeBotAgentId }).some(c => c.prompt || c.attachments?.length)) keepSession = true;
     } catch { keepSession = true; }
-    try { return openScreen({ screenId: "watchtower", params: { ...(continuous ? { continuous: "1" } : { openNative: "1" }), nonce: String(++openNonce), ...(keepSession ? { keepSession: "1" } : {}) } }); }
+    try { return openScreen({ screenId: "watchtower", params: { openNative: "1", nonce: String(++openNonce), ...(keepSession ? { keepSession: "1" } : {}) } }); }
     catch (err) { reportWatchNavigationError("无法打开观星台", err); }
   };
 
@@ -299,12 +289,7 @@ export default function contribute(client: PluginClientContext) {
             toastMessage: "已附加引用到观星 Bot",
           }),
         openWatchWorkspace: () => {
-          // A staged native quote attachment can only be consumed by Paseo's
-          // composer. Keep this explicit action separate from normal navigation.
-          if (continuous) client.openScreen({ screenId: "watchtower", params: {
-            nativeQuote: "1", keepSession: "1", nonce: String(++openNonce),
-          } });
-          else void openWatchWorkspace(undefined, true);
+          void openWatchWorkspace(undefined, true);
         },
         notify: (message, variant) => {
           if (isWebPlatform()) {
@@ -569,19 +554,19 @@ export default function contribute(client: PluginClientContext) {
 
   const visibleBot = (id: string) => {
     const route = getWebTimelineConversation();
-    if (disposed || !selfServerId || route?.hostId !== selfServerId) return false;
+    if (disposed || !selfServerId || (isWebPlatform() && route?.hostId !== selfServerId)) return false;
     let composers: readonly PluginComposer[];
     try {
       if (typeof client.composers !== "function") return false;
       composers = client.composers({ agentId: id }) ?? [];
     } catch { return false; }
-    if (composers.some(c => c.agent && c.agent.metadata?.["paseoWatch.role"] !== "duty-bot")) return false;
-    const focused = !route.agentId && route.workspaceId === activeWorkspaceId &&
+    if (!composers.length || !composers.every(isTrustedBotComposer)) return false;
+    const focused = !route?.agentId && (!isWebPlatform() || route?.workspaceId === activeWorkspaceId) &&
       (() => {
         try { return (client.composers({ focused: true }) ?? []).some(c => composers.includes(c)); }
         catch { return false; }
       })();
-    return (route.agentId === id || focused) && !composers.some(c => c.prompt || c.attachments?.length);
+    return (route?.agentId === id || focused) && !composers.some(c => c.prompt || c.attachments?.length);
   };
 
   // The durable status frame and RPC can arrive in either order. Settings surfaces
@@ -598,12 +583,6 @@ export default function contribute(client: PluginClientContext) {
     activeBotAgentId = next;
     setWatchBotAgentId(selfServerId, next);
     syncNonWebComposerPill();
-    // The logical screen owns its composer and scroll anchor. Neither the RPC
-    // result nor a second status notification should focus an agent tab.
-    if (continuous) {
-      refreshConversation();
-      return;
-    }
     if (pendingTrimFollow?.agentId === next) {
       if (manual) pendingTrimFollow.manual = true;
       return await pendingTrimFollow.promise;
@@ -647,7 +626,7 @@ export default function contribute(client: PluginClientContext) {
   const trimVisibleBot = async (id: string) => {
     if (autoTrimming || disposed) return;
     try {
-      if (continuous ? !conversationListeners.size : !isWebPlatform() || !visibleBot(id)) return;
+      if (!visibleBot(id)) return;
       autoTrimming = true;
       const result = await deadline(client.rpc(trimBotRpc, { botAgentId: id, manual: false }), 20_000, lifetime.signal);
       if (result.status === "rotated" && result.botAgentId) await followTrim(id, result.botAgentId);
@@ -674,7 +653,6 @@ export default function contribute(client: PluginClientContext) {
       activeBotAgentId = ev.botStatus.botAgentId ?? activeBotAgentId;
       if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
       syncWorkspaceSwitchers(ev.botStatus.botWorkspaceId);
-      refreshConversation(ev.botStatus.botAgentId);
       if (live && ev.trimmedFromAgentId && ev.botStatus.botAgentId) {
         void followTrim(ev.trimmedFromAgentId, ev.botStatus.botAgentId).catch(err =>
           reportWatchNavigationError("无法打开观星台", err));
@@ -817,9 +795,6 @@ export default function contribute(client: PluginClientContext) {
     useEffect(() => {
       updateWebTopTabsTheme(props.theme.colors);
     }, [props.theme.colors]);
-    if (continuous && !props.params.nativeQuote) return <WatchBotConversation key={props.host.id} {...props} paseo={client.paseo}
-      watch={watchConversation} onQueue={openQueueScreen} onSettings={openWatchSettings}
-      onProject={() => openProjectScreen()} />;
     return <WatchtowerScreen {...props} onOpenQueuePanel={undefined} />;
   }
 
@@ -933,11 +908,9 @@ export default function contribute(client: PluginClientContext) {
   try {
     webTopTabs = mountWebTopTabs({
       supportsSplit: true,
-      continuousBotScreen: continuous,
       onSelectBot: () => openWatchWorkspace(),
       onSelectQueue: openQueueScreen,
       onOpenSettings: openWatchSettings,
-      onOpenProjectScreen: (projectKey) => openProjectScreen(projectKey),
       onSelectProject: (projectKey) => {
         setActiveProjectFilter(selfServerId, projectKey);
       },

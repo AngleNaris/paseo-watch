@@ -14,7 +14,7 @@ const { WatchMedia } = await import("../server/media.ts");
 const sharedBrowser = createSharedSafeBrowser({ executablePath: chrome, prefix: "watch-chat-chrome-" });
 const shotDir = fileURLToPath(new URL("../../docs/review-shots/continuous-chat-scheme-c/", import.meta.url));
 
-test("Chromium: logical screen survives auto and repeated manual cuts, live replies, draft, attachment, scroll and reconnect", { timeout: 90000 }, async t => {
+test("Chromium: isolated legacy component survives cuts, live replies, draft, attachment, scroll and reconnect", { timeout: 90000 }, async t => {
   const f = conversationFixture(t);
   f.populate(110, "冬季星图");
   f.pair("今晚在北坡观星，先看哪一片天空？", "先朝东方找猎户座。腰带上的三颗星几乎排成一条直线，最容易认出来。");
@@ -44,12 +44,7 @@ test("Chromium: logical screen survives auto and repeated manual cuts, live repl
     if (name === "watch.ensure-native-bot") return { ok: true, botAgentId: f.active().agent.id, botStatus: f.store.status(f.settings) };
     if (name === "watch.read-bot-conversation") return readConversationRpc.output.parse(await f.read(readConversationRpc.input.parse(input).before));
     if (name === "watch.send-conversation") return sendConversationRpc.output.parse(await f.bot.sendConversation(f.api, sendConversationRpc.input.parse(input)));
-    assert.equal(name, "watch.trim-bot");
-    assert.equal(input.manual, false);
-    const cut = await f.rotate(false);
-    assert.equal(cut.status, "rotated");
-    await rotated();
-    return cut;
+    throw Error("unexpected RPC: " + name);
   });
   await page.goto(fixture.url + "h/review-host/plugin/paseo-watch/surface/watchtower?scene=conversation");
   const input = page.getByTestId("pw-chat-input");
@@ -80,8 +75,8 @@ test("Chromium: logical screen survives auto and repeated manual cuts, live repl
   assert.ok(y > 0);
   await page.evaluate(() => window.__originalInput = document.querySelector('[data-testid="pw-chat-input"]'));
   const before = await scroll.innerText();
-  for (let i = 0; i < 4; i++) f.store.signalHistoryReady(f.settings);
-  await event(f.store.state.journal.at(-1));
+  assert.equal((await f.rotate(false)).status, "rotated");
+  await rotated();
   await page.waitForFunction(() => !window.__harness.observers.has("review-bot") && window.__harness.observers.size === 1);
   await observing();
   assert.equal(f.store.conversation().revision, 1);
@@ -181,7 +176,7 @@ test("Chromium: logical screen survives auto and repeated manual cuts, live repl
   assert.deepEqual(errors, []);
 });
 
-test("Chromium: Paseo 0.20 / 0.21 topbars coexist with continuous conversation, wide queue switching, project routing, focus cues and real WatchMedia loading", { timeout: 90000 }, async t => {
+test("Chromium: isolated legacy component with 0.20 / 0.21 topbars, wide queue switching, project routing, focus cues and real WatchMedia loading", { timeout: 90000 }, async t => {
   const f = conversationFixture(t);
   const mediaRoot = mkdtempSync(join(tmpdir(), "watch-chat-media-"));
   t.after(() => rmSync(mediaRoot, { recursive: true, force: true }));

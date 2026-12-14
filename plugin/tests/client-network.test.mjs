@@ -199,7 +199,7 @@ test("final structural sharing rejects a snapshot which resolves after a newer s
 function globalFixture(t, rpc, ready = () => Promise.resolve()){
   const surface=createSurface(),directory=deferred(),subscriptions=[];
   const noop=()=>()=>{};
-  const client=new Proxy({paseo:{hosts:{list:()=>directory.promise}},rpc,subscribe:(contract,input,onEvent,options)=>{
+  const client=new Proxy({paseo:{hosts:{list:()=>directory.promise},agents:{ref:()=>({})}},rpc,subscribe:(contract,input,onEvent,options)=>{
     const sub={input,onEvent,options,releases:0};
     const handle=()=>{sub.releases++;};handle.ready=ready();subscriptions.push(sub);return handle;
   }},{get:(obj,key)=>key in obj?obj[key]:noop});
@@ -637,7 +637,7 @@ test("native entries register before optional startup and command opens immediat
   const surface = createSurface(), order = [], commands = new Map(), screens = [], contributedScreens = new Map();
   surface.onMount = () => { order.push("mount"); throw Error("unsupported DOM"); };
   const client = new Proxy({
-    paseo: { hosts: { list() { throw Error("directory unavailable"); } } },
+    paseo: { hosts: { list() { throw Error("directory unavailable"); } }, agents: { ref: () => ({}) } },
     subscribe() { order.push("subscribe"); throw Error("stream unavailable"); },
     rpc(contract) { assert.equal(contract.name, "watch.get-state"); return new Promise(() => {}); },
     openScreen(input) { screens.push(input); },
@@ -653,6 +653,8 @@ test("native entries register before optional startup and command opens immediat
   assert.ok(order.indexOf("subscribe") > order.indexOf("mount"));
   commands.get("open-watchtower").onSelect();
   assert.equal(screens[0].screenId, "watchtower");
+  assert.equal(screens[0].params.openNative, "1");
+  assert.equal(screens[0].params.continuous, undefined);
   assert.ok(!screens[0].params.agentId, "initialization belongs to the destination screen");
   contributedScreens.get("watch-queue").Component({}).props.onOpenWatch();
   assert.equal(screens[1].screenId, "watchtower");
