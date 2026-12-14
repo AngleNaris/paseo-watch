@@ -50,6 +50,121 @@ async function pruneOldUploads(uploadDir: string) {
   }
 }
 
+export function validateAttachments(
+  rawImages: NonNullable<RpcInput<typeof replyAgentRpc>["images"]>,
+  rawFiles: NonNullable<RpcInput<typeof replyAgentRpc>["files"]>,
+  remote: boolean,
+) {
+  // Pre-validate all attachments and total size BEFORE decoding or writing any file to disk.
+  let totalBytes = 0;
+  for (const img of rawImages) {
+    const est = estimateBase64Bytes(img.data);
+    if (est <= 0 || est > MAX_IMAGE_BYTES) {
+      throw new Error(`图片「${img.name || "image"}」大小无效或超过 10 MB 限制`);
+    }
+    totalBytes += est;
+  }
+  const preparedFiles: Array<
+    | { kind: "text"; fileName: string; textContent: string }
+    | { kind: "binary"; fileName: string; mimeType: string; buf: Buffer }
+  > = [];
+  for (const file of rawFiles) {
+    if (typeof file.textContent === "string") {
+      const byteLen = Buffer.byteLength(file.textContent, "utf8");
+      if (byteLen > MAX_TEXT_FILE_BYTES) {
+        throw new Error(`文本文件「${file.fileName}」超过 512 KB 限制`);
+      }
+      totalBytes += byteLen;
+      if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        throw new Error("本次附件总大小超过 25 MB 限制");
+      }
+      preparedFiles.push({ kind: "text", fileName: file.fileName, textContent: file.textContent });
+      continue;
+    }
+    if (file.dataBase64) {
+      if (remote) {
+        throw new Error(
+          `远程主机暂不支持直传二进制附件「${file.fileName}」（图片与文本/代码文件可直接发送），请点「打开原对话」上传`,
+        );
+      }
+      const est = estimateBase64Bytes(file.dataBase64);
+      if (est <= 0 || est > MAX_BINARY_UPLOAD_BYTES) {
+        throw new Error(`文件「${file.fileName}」大小无效或超过 15 MB 限制`);
+      }
+      if (totalBytes + est > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        throw new Error("本次附件总大小超过 25 MB 限制");
+      }
+      const buf = Buffer.from(file.dataBase64, "base64");
+      if (buf.length > MAX_BINARY_UPLOAD_BYTES) {
+        throw new Error(`文件「${file.fileName}」超过 15 MB 限制`);
+      }
+      totalBytes += buf.length;
+      if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        throw new Error("本次附件总大小超过 25 MB 限制");
+      }
+      preparedFiles.push({
+        kind: "binary",
+        fileName: file.fileName,
+        mimeType: file.mimeType || "application/octet-stream",
+        buf,
+      });
+      continue;
+    }
+    throw new Error(`附件「${file.fileName}」缺少有效内容`);
+  }
+  if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+    throw new Error("本次附件总大小超过 25 MB 限制");
+  }
+
+  return { rawImages, preparedFiles };
+}
+
+export async function prepareAttachments(
+  { rawImages, preparedFiles }: ReturnType<typeof validateAttachments>, createdFiles: string[],
+) {
+  const sendImages = rawImages.length
+    ? rawImages.map(img => ({ data: img.data, mimeType: img.mimeType }))
+    : undefined;
+
+  const sendAttachments: NonNullable<PaseoAgentSendOptions["attachments"]> = [];
+  if (preparedFiles.length > 0) {
+    const paseoHome = resolvePaseoHome();
+    const uploadDir = join(paseoHome, "paseo-watch-uploads");
+    let pruned = false;
+    for (const item of preparedFiles) {
+      if (item.kind === "text") {
+        sendAttachments.push({
+          type: "text",
+          mimeType: "text/plain",
+          title: item.fileName,
+          text: item.textContent,
+        });
+        continue;
+      }
+      if (!pruned) {
+        await mkdir(uploadDir, { recursive: true, mode: 0o700 });
+        await pruneOldUploads(uploadDir);
+        pruned = true;
+      }
+      const id = randomUUID();
+      const safeName = sanitizeUploadFileName(item.fileName);
+      const savedPath = join(uploadDir, `${id}-${safeName}`);
+      await writeFile(savedPath, item.buf, { mode: 0o600, flag: "wx" });
+      createdFiles.push(savedPath);
+      sendAttachments.push({
+        type: "uploaded_file",
+        id,
+        fileName: item.fileName,
+        mimeType: item.mimeType,
+        size: item.buf.length,
+        path: savedPath,
+      });
+    }
+  }
+
+  return { images: sendImages, attachments: sendAttachments };
+}
+
 async function releaseTimeline(subscription?: { release(): Promise<void> }) {
   if (!subscription) return;
   // Cleanup cannot change a confirmed decision or hold the per-host lease indefinitely.
@@ -128,109 +243,9 @@ export class Actions {
         throw new Error("远程主机暂不支持排队模式，请改用「插话」或「打断」");
       }
 
-      // Pre-validate all attachments and total size BEFORE decoding or writing any file to disk.
-      let totalBytes = 0;
-      for (const img of rawImages) {
-        const est = estimateBase64Bytes(img.data);
-        if (est <= 0 || est > MAX_IMAGE_BYTES) {
-          throw new Error(`图片「${img.name || "image"}」大小无效或超过 10 MB 限制`);
-        }
-        totalBytes += est;
-      }
-      const preparedFiles: Array<
-        | { kind: "text"; fileName: string; textContent: string }
-        | { kind: "binary"; fileName: string; mimeType: string; buf: Buffer }
-      > = [];
-      for (const file of rawFiles) {
-        if (typeof file.textContent === "string") {
-          const byteLen = Buffer.byteLength(file.textContent, "utf8");
-          if (byteLen > MAX_TEXT_FILE_BYTES) {
-            throw new Error(`文本文件「${file.fileName}」超过 512 KB 限制`);
-          }
-          totalBytes += byteLen;
-          if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
-            throw new Error("本次附件总大小超过 25 MB 限制");
-          }
-          preparedFiles.push({ kind: "text", fileName: file.fileName, textContent: file.textContent });
-          continue;
-        }
-        if (file.dataBase64) {
-          if (remote) {
-            throw new Error(
-              `远程主机暂不支持直传二进制附件「${file.fileName}」（图片与文本/代码文件可直接发送），请点「打开原对话」上传`,
-            );
-          }
-          const est = estimateBase64Bytes(file.dataBase64);
-          if (est <= 0 || est > MAX_BINARY_UPLOAD_BYTES) {
-            throw new Error(`文件「${file.fileName}」大小无效或超过 15 MB 限制`);
-          }
-          if (totalBytes + est > MAX_TOTAL_ATTACHMENTS_BYTES) {
-            throw new Error("本次附件总大小超过 25 MB 限制");
-          }
-          const buf = Buffer.from(file.dataBase64, "base64");
-          if (buf.length > MAX_BINARY_UPLOAD_BYTES) {
-            throw new Error(`文件「${file.fileName}」超过 15 MB 限制`);
-          }
-          totalBytes += buf.length;
-          if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
-            throw new Error("本次附件总大小超过 25 MB 限制");
-          }
-          preparedFiles.push({
-            kind: "binary",
-            fileName: file.fileName,
-            mimeType: file.mimeType || "application/octet-stream",
-            buf,
-          });
-          continue;
-        }
-        throw new Error(`附件「${file.fileName}」缺少有效内容`);
-      }
-      if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
-        throw new Error("本次附件总大小超过 25 MB 限制");
-      }
-
+      const checked = validateAttachments(rawImages, rawFiles, remote);
       const { ref, agent } = await this.target(api, input.agentId);
-
-      const sendImages = rawImages.length
-        ? rawImages.map(img => ({ data: img.data, mimeType: img.mimeType }))
-        : undefined;
-
-      const sendAttachments: NonNullable<PaseoAgentSendOptions["attachments"]> = [];
-      if (preparedFiles.length > 0) {
-        const paseoHome = resolvePaseoHome();
-        const uploadDir = join(paseoHome, "paseo-watch-uploads");
-        let pruned = false;
-        for (const item of preparedFiles) {
-          if (item.kind === "text") {
-            sendAttachments.push({
-              type: "text",
-              mimeType: "text/plain",
-              title: item.fileName,
-              text: item.textContent,
-            });
-            continue;
-          }
-          if (!pruned) {
-            await mkdir(uploadDir, { recursive: true, mode: 0o700 });
-            await pruneOldUploads(uploadDir);
-            pruned = true;
-          }
-          const id = randomUUID();
-          const safeName = sanitizeUploadFileName(item.fileName);
-          const savedPath = join(uploadDir, `${id}-${safeName}`);
-          await writeFile(savedPath, item.buf, { mode: 0o600, flag: "wx" });
-          createdFiles.push(savedPath);
-          sendAttachments.push({
-            type: "uploaded_file",
-            id,
-            fileName: item.fileName,
-            mimeType: item.mimeType,
-            size: item.buf.length,
-            path: savedPath,
-          });
-        }
-      }
-
+      const { images: sendImages, attachments: sendAttachments } = await prepareAttachments(checked, createdFiles);
       const effectiveText =
         trimmedMessage ||
         (sendImages && sendAttachments.length === 0 ? "请查看图片" : "请查看附件");

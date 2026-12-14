@@ -32,6 +32,8 @@ import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
 import { getProjectThread } from "./server/project-thread";
+import { readConversation } from "./server/bot-conversation";
+import { readConversationRpc, sendConversationRpc } from "./shared/conversation";
 import { readHistory } from "./server/bot-history";
 import { readBotHistoryRpc, recentConversationRpc, trimBotRpc } from "./shared/bot-history";
 import { DutyBot } from "./server/bot";
@@ -483,6 +485,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(resetBotSessionRpc, async (_, { paseo }) => {
     try { return { ok: true, botStatus: await bot.reset(paseo) }; }
     catch (err) { return { ok: false, botStatus: { ...store.status(values), error: errorText(err) } }; }
+  });
+
+  server.handle(readConversationRpc, ({ before }, { paseo }) => readConversation(store, paseo, before));
+  server.handle(sendConversationRpc, async (input, { paseo }) => {
+    await ready();
+    return bot.sendConversation(paseo, input);
   });
 
   server.handle(trimBotRpc, async ({ botAgentId, manual }, { paseo }) => {

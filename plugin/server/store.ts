@@ -103,7 +103,14 @@ const botPatrolSchema = z.object({
 });
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
+const conversationSchema = z.object({
+  id: z.string().min(1), activeBotId: z.string().min(1), revision: z.number().int().nonnegative(),
+  segments: z.array(rangeSchema), legacySummaries: z.boolean().optional(),
+});
+type Conversation = z.infer<typeof conversationSchema>;
+
 const schema = z.object({
+  conversation: conversationSchema.optional(),
   historyHead: historyCursor.optional(),
   replySigningKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   dispatchAlertBatches: z.record(z.string(), z.object({ sentDispatchIds: z.array(z.string()), text: z.string() })).default({}),
@@ -476,9 +483,20 @@ export class Store {
   persona(settings: WatchSettings): string {
     return this.value.botPersonaOverride ?? settings.botPersona;
   }
+  // Older states only have the retained model ranges. Never infer ancestry from
+  // titles, directory listings or the presence of an unrelated archive.
+  conversation(): Conversation | undefined {
+    const { botAgentId, botHandoff, conversation } = this.value;
+    if (!botAgentId) return;
+    if (conversation?.activeBotId === botAgentId) return conversation;
+    const segments = botHandoff?.reason === "history" ? botHandoff.ranges ?? [] : [];
+    return { id: botAgentId, activeBotId: botAgentId, revision: 0, segments,
+      legacySummaries: botHandoff?.reason === "history" && !!this.value.historyHead };
+  }
+
   status(settings: WatchSettings): BotStatus {
     const c = this.config(settings);
-    return { running: this.running, botAgentId: this.value.botAgentId, botWorkspaceId: this.value.botWorkspaceId,
+    return { running: this.running, conversationId: this.conversation()?.id, botAgentId: this.value.botAgentId, botWorkspaceId: this.value.botWorkspaceId,
       provider: c.provider, model: c.model || null, modeId: c.modeId || null,
       thinkingOptionId: c.thinkingOptionId || null, persona: this.persona(settings), error: this.error };
   }
@@ -1649,7 +1667,7 @@ export class Store {
     this.commit((_, seq) => ({ type: "bot_status", seq, botStatus: { ...this.status(settings), historyReady: true } }));
   }
 
-  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}) {
+  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}, display?: HistoryRange[]) {
     const status = this.status(settings);
     if (patch.botAgentId !== undefined) status.botAgentId = patch.botAgentId;
     if (patch.botWorkspaceId !== undefined) status.botWorkspaceId = patch.botWorkspaceId;
@@ -1661,7 +1679,14 @@ export class Store {
     const from = patch.botHandoff?.reason === "history" && patch.botHandoff.ranges && patch.botHandoff.previousBotId;
     const to = patch.botAgentId;
     if (from && (!to || to === from || from !== this.value.botAgentId)) throw new Error("观星 Bot 已变更");
+    const chain = this.conversation();
+    const next = from && to && chain && display ? {
+      id: chain.id, activeBotId: to, revision: chain.revision + 1,
+      segments: [...chain.segments, ...display], legacySummaries: chain.legacySummaries,
+    } : undefined;
+    if (to !== undefined) status.conversationId = next?.id ?? to ?? undefined;
     this.commit((s,seq) => {
+      if (to !== undefined && to !== s.botAgentId) s.conversation = next;
       // Commit the pointer and every callback destination in a single durable snapshot.
       // Keep the original parent for a bound local grant and the original ACK source.
       if (from && to) {
