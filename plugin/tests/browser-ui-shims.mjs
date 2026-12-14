@@ -132,7 +132,18 @@ export const PASEO_SHIM = `
       "aria-hidden": true, style: { display: "block", flexShrink: 0, pointerEvents: "none" },
       dangerouslySetInnerHTML: { __html: ICONS[name] || '<circle cx="12" cy="12" r="8"/>' },
     });
-  export const Markdown = ({ children }) => React.createElement("div", { style: { fontSize: 13, lineHeight: "20px", whiteSpace: "pre-wrap" } }, children);
+  export const Markdown = ({ children }) => {
+    const text = typeof children === "string" ? children : String(children ?? "");
+    const parts = [];
+    let last = 0;
+    for (const m of text.matchAll(/\\[([^\\]\\r\\n]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g)) {
+      if (m.index > last) parts.push(text.slice(last, m.index));
+      parts.push(React.createElement("a", { key: m.index, href: m[2], target: "_blank", rel: "noopener noreferrer" }, m[1]));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parts.push(text.slice(last));
+    return React.createElement("div", { style: { fontSize: 13, lineHeight: "20px", whiteSpace: "pre-wrap" } }, parts.length ? parts : children);
+  };
   export const Loading = () => React.createElement("span", { "data-testid": "paseo-loading" }, "加载中…");
   export const Modal = Object.assign(() => null, { Content: () => null });
   export const ScrollView = React.forwardRef(({ children, style, contentContainerStyle, ...rest }, ref) =>

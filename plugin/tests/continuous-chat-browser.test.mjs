@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -7,6 +8,8 @@ import { chromium } from "playwright";
 import { startKflFixture } from "./kfl-consolidation-fixture.mjs";
 import { conversationFixture } from "./conversation-fixture.mjs";
 const { readConversationRpc, sendConversationRpc } = await import("../shared/conversation.ts");
+const { inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } = await import("../shared/media.ts");
+const { WatchMedia } = await import("../server/media.ts");
 
 const chrome = process.env.CHROME_BIN || [
   join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
@@ -95,6 +98,7 @@ test("Chromium: logical screen survives auto and repeated manual cuts, live repl
   await unique();
 
   await input.press("Enter");
+  await page.waitForFunction(() => !document.querySelector('[data-testid="pw-chat-input"]')?.disabled);
   await page.getByText(draft, { exact: true }).waitFor();
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].id, f.active().agent.id);
@@ -179,4 +183,177 @@ test("Chromium: logical screen survives auto and repeated manual cuts, live repl
   assert.equal(await page.evaluate(() => window.__harness.observers.size), 0);
   assert.equal(f.sent.length, 1);
   assert.deepEqual(errors, []);
+});
+
+test("Chromium: Paseo 0.20 / 0.21 topbars coexist with continuous conversation, wide queue switching, project routing, focus cues and real WatchMedia loading", { timeout: 90000 }, async t => {
+  const f = conversationFixture(t);
+  const mediaRoot = mkdtempSync(join(tmpdir(), "watch-chat-media-"));
+  t.after(() => rmSync(mediaRoot, { recursive: true, force: true }));
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+  const chartPath = join(mediaRoot, "north-slope-star-map.png");
+  writeFileSync(chartPath, pngBytes);
+  f.active().agent.cwd = mediaRoot;
+  const media = new WatchMedia(
+    f.store,
+    () => ({ ...f.settings, mediaAllowAllPaths: false, mediaExtraAllowedDirs: [] }),
+    { normalizeHost: async (_api, sid) => sid ?? null, apiFor: async () => ({ api: f.api, release: async () => {} }) },
+    join(mediaRoot, "cache"),
+    null,
+  );
+  t.after(() => media.dispose?.());
+
+  f.populate(34, "顶栏会师");
+  f.pair(
+    "请附上北坡星图与参考文档链接。",
+    `这是今晚的观测参考 [星图手册](https://example.com/stargaze) 与实拍星图：\n\n\`\`\`watch-media\n${JSON.stringify({ path: chartPath, title: "北坡实拍星图.png" })}\n\`\`\``,
+  );
+  // Rotate once so the media message belongs to a historical sourceBotId!
+  const rotatedRes = await f.rotate(true);
+  assert.equal(rotatedRes.status, "rotated");
+  f.agents.get(rotatedRes.botAgentId).agent.cwd = mediaRoot;
+  f.pair("轮换后还能直接预览上一轮的星图吗？", "可以，点击卡片上的加载按钮即可按需读取原工作区星图。");
+
+  const fixture = await startKflFixture();
+  t.after(() => fixture.close());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  t.after(() => browser.close());
+
+  const shot = async (page, name) => {
+    if (process.env.WATCH_CHAT_SHOTS !== "1") return;
+    mkdirSync(shotDir, { recursive: true });
+    await page.screenshot({ path: join(shotDir, name + ".png"), animations: "disabled", caret: "hide" });
+  };
+
+  for (const [version, theme] of [["0.21", "dark"], ["0.20", "light"]]) {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2, timezoneId: "Asia/Shanghai" });
+    page.setDefaultTimeout(7500);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const mediaInspectCalls = [];
+    await page.exposeFunction("chatFixture", async (name, input) => {
+      if (name === "watch.ensure-native-bot") return { ok: true, botAgentId: f.active().agent.id, botStatus: f.store.status(f.settings) };
+      if (name === "watch.read-bot-conversation") return readConversationRpc.output.parse(await f.read(readConversationRpc.input.parse(input).before));
+      if (name === "watch.send-conversation") return sendConversationRpc.output.parse(await f.bot.sendConversation(f.api, sendConversationRpc.input.parse(input)));
+      if (name === "watch.media.inspect") {
+        const parsed = inspectMediaRpc.input.parse(input);
+        mediaInspectCalls.push(parsed);
+        return inspectMediaRpc.output.parse(await media.inspect(parsed, f.api));
+      }
+      if (name === "watch.media.chunk") {
+        const parsed = readMediaChunkRpc.input.parse(input);
+        return Array.from(await media.chunk(parsed, f.api));
+      }
+      if (name === "watch.media.cancel") return cancelMediaRpc.output.parse(media.cancel(cancelMediaRpc.input.parse(input).transferId));
+      throw new Error("unexpected RPC: " + name);
+    });
+
+    await page.goto(`${fixture.url}h/review-host/plugin/paseo-watch/surface/watchtower?scene=conversation&paseo=${version}&projects=1&theme=${theme}`);
+    const bar = page.locator("#paseo-watch-web-top-tabs");
+    const input = page.getByTestId("pw-chat-input");
+    await bar.waitFor();
+    await input.waitFor();
+
+    // 1. Wide desktop (1280px): top tabs stay visible (no dead dock toggle, no duplicate Queue button in subheader, window-controls clearance preserved, zero openPanel spam).
+    const topState = await page.evaluate(() => {
+      const barEl = document.getElementById("paseo-watch-web-top-tabs");
+      const tablist = barEl.querySelector('[role="tablist"]');
+      const dockToggle = barEl.querySelector('[data-testid="paseo-watch-dock-toggle"]');
+      const winControls = document.querySelector('[data-testid="desktop-window-controls"]').getBoundingClientRect();
+      const barRect = barEl.getBoundingClientRect();
+      const subHeaderQueueBtns = [...document.querySelectorAll('[data-testid="pw-chat-root"] [aria-label="待关注"]')];
+      const asideMarks = document.querySelectorAll("aside [data-paseo-watch-header], aside [data-paseo-watch-header-part], aside [data-paseo-watch-hidden-tabbar]").length;
+      return {
+        tablistDisplay: getComputedStyle(tablist).display,
+        dockToggleHidden: dockToggle.hasAttribute("hidden") || getComputedStyle(dockToggle).display === "none",
+        clearancePx: Math.round(winControls.left - barRect.right),
+        subHeaderQueueCount: subHeaderQueueBtns.length,
+        asideMarks,
+        panelOpens: window.__harness.panelOpens.length,
+        wideAttr: document.documentElement.getAttribute("data-paseo-watch-wide"),
+        splitAttr: document.documentElement.getAttribute("data-paseo-watch-split"),
+      };
+    });
+    assert.equal(topState.tablistDisplay, "flex", JSON.stringify(topState));
+    assert.equal(topState.dockToggleHidden, true, JSON.stringify(topState));
+    assert.ok(topState.clearancePx >= 8, `top tabs overlapped window controls: ${JSON.stringify(topState)}`);
+    assert.equal(topState.subHeaderQueueCount, 0, "duplicate Queue button should hide while top tabs are mounted");
+    assert.equal(topState.asideMarks, 0, "sidebar must never be tagged by topbar manager");
+    assert.equal(topState.panelOpens, 0, "plugin surface must not spam workspace explorer openPanel");
+    assert.equal(topState.wideAttr, null);
+    assert.equal(topState.splitAttr, null);
+
+    // 2. Title skeleton unmount/remount on Paseo 0.20 / 0.21 must never hijack sidebar-search or sidebar-global-new-workspace.
+    await page.evaluate(() => window.__harness.setTitleMounted(false));
+    await page.waitForFunction(() => !document.getElementById("paseo-watch-web-top-tabs"));
+    await page.getByTestId("sidebar-search").click();
+    await page.getByTestId("sidebar-global-new-workspace").click();
+    // While topbar is unmounted, WatchBotConversation's fallback Queue button reappears automatically.
+    assert.equal(await page.locator('[data-testid="pw-chat-root"] [aria-label="待关注"]').count(), 1);
+    await page.evaluate(() => window.__harness.setTitleMounted(true));
+    await bar.waitFor();
+    assert.equal(await page.locator('[data-testid="pw-chat-root"] [aria-label="待关注"]').count(), 0);
+
+    // 3. Zero focus outline & zero box-shadow ring across Markdown links, header buttons and composer, with visible palette focus cue.
+    const link = page.getByRole("link", { name: "星图手册" });
+    await link.waitFor();
+    await link.focus();
+    assert.deepEqual(await link.evaluate(el => ({ outline: getComputedStyle(el).outlineStyle, shadow: getComputedStyle(el).boxShadow })),
+      { outline: "none", shadow: "none" });
+    const settingsBtn = page.getByRole("button", { name: "观星台设置" });
+    await settingsBtn.focus();
+    assert.deepEqual(await settingsBtn.evaluate(el => ({ outline: getComputedStyle(el).outlineStyle, shadow: getComputedStyle(el).boxShadow })),
+      { outline: "none", shadow: "none" });
+    await input.focus();
+    const inputFocus = await input.evaluate(el => ({
+      outline: getComputedStyle(el).outlineStyle,
+      shadow: getComputedStyle(el).boxShadow,
+      composerBorder: getComputedStyle(el.parentElement).borderColor,
+    }));
+    assert.equal(inputFocus.outline, "none");
+    assert.equal(inputFocus.shadow, "none");
+
+    // 4. Real WatchMedia consent click loads historical rotated Bot image without "事件不存在" error.
+    await page.getByRole("button", { name: "加载此媒体文件" }).click();
+    const previewBtn = page.getByTestId("pw-image-preview-trigger");
+    await previewBtn.waitFor();
+    assert.equal(mediaInspectCalls.length, 1);
+    assert.equal(mediaInspectCalls[0].agentId, "review-bot");
+    assert.equal(mediaInspectCalls[0].eventId, undefined);
+    assert.equal(mediaInspectCalls[0].serverId, null);
+    assert.equal(await previewBtn.locator("img").evaluate(img => img.complete && img.naturalWidth === 1), true);
+
+    if (version === "0.21") await shot(page, "04-paseo-0.21-wide-dark");
+    else await shot(page, "06-paseo-0.20-light-media-loaded");
+
+    // 5. Project filter dropdown in topbar routes cleanly to watch-project screen without mounting a composer-covering fixed overlay.
+    const projFilter = bar.getByTestId("paseo-watch-project-filter");
+    await projFilter.waitFor();
+    await projFilter.click();
+    await page.locator('#paseo-watch-project-dropdown [role="option"]').filter({ hasText: "星图观测工程" }).click();
+    assert.equal(await page.locator("#paseo-watch-project-thread").count(), 0);
+    const projectNav = await page.evaluate(() => window.__harness.calls.findLast(c => c.name === "openScreen"));
+    assert.equal(projectNav?.input?.screenId, "watch-project");
+    assert.equal(projectNav?.input?.params?.projectKey, JSON.stringify(["review-host", "proj-ws"]));
+
+    // 6. Switching to 待关注 on 1280px wide desktop opens WatchQueuePanel and stays there (zero bounce-redirect back to watchtower), then switches back.
+    await bar.getByRole("tab", { name: /切换到待关注|待关注/ }).click();
+    await page.getByTestId("paseo-watch-queue-root").waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => location.pathname.endsWith("/watch-queue")), true);
+    assert.equal(await page.getByTestId("paseo-watch-queue-root").isVisible(), true);
+    if (version === "0.21") await shot(page, "05-paseo-0.21-wide-queue-switch");
+    await bar.getByRole("tab", { name: /切换到星台对话|星台对话/ }).click();
+    await page.getByTestId("pw-chat-root").waitFor();
+
+    // 7. Mobile 390x844 responsive check with floating-header topbar.
+    if (version === "0.21") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForFunction(() => getComputedStyle(document.getElementById("paseo-watch-web-top-tabs")).flexWrap === "wrap");
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await shot(page, "07-mobile-390-topbar");
+    }
+
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 });

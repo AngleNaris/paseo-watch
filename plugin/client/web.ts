@@ -309,9 +309,11 @@ interface HostTabRegistration {
   projects: WebTopTabsProject[];
   activeProjectKey: string | null;
   supportsSplit: boolean;
+  continuousBotScreen?: boolean;
   onSelectBot: () => void;
   onSelectQueue: () => void;
   onOpenSettings?: () => void;
+  onOpenProjectScreen?: (projectKey: string) => void;
   onSplitModeChange?: (ctx: WebSplitModeContext) => void;
   onSelectProject?: (projectKey: string | null) => void;
   onRefreshProjects?: () => void;
@@ -369,7 +371,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 43;
+const SHARED_MANAGER_REVISION = 44;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -431,7 +433,7 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "16";
+const CARD_STYLE_REV = "18";
 const WATCH_SURFACES = `:is([data-testid="pw-settings-root"], [data-testid="pw-settings-error"], [data-testid="pw-dispatch-pool"], [data-testid="pw-mem-root"], [data-testid="pw-queue-persona"], [data-testid="pw-watchtower-error"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"], [data-testid="paseo-watch-queue-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="pw-project-thread-root"], [data-testid^="paseo-watch-"][data-testid$="-card"], [data-testid^="paseo-watch-"][data-testid$="-bar"])`;
 const WATCH_CONTROLS = `:is(button, input:not([type="hidden"]), textarea, select, [role="button"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [role="menuitem"])`;
 
@@ -469,12 +471,17 @@ export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
       [data-testid="pw-event-card"]:is(:hover, :focus-within) [data-testid="pw-event-time"] { opacity: 0; }
     }`,
     `${WATCH_SURFACES} { accent-color: var(--pw-ui-accent, var(--pw-accent, auto)); }`,
-    `${WATCH_SURFACES} :is(*, textarea), #${HOST_MENU_ID}, #${PROJECT_MENU_ID} [data-pw-pm-list] { scrollbar-width: thin; scrollbar-color: var(--pw-ui-muted, var(--pw-muted, auto)) transparent; }`,
-    `${WATCH_SURFACES} ${WATCH_CONTROLS} { outline: none !important; box-shadow: none !important; }`,
-    `${WATCH_SURFACES} ${WATCH_CONTROLS}:not(:disabled):not([aria-disabled="true"]):not(input):not(textarea):not(select) { cursor: pointer; }`,
-    `${WATCH_SURFACES} ${WATCH_CONTROLS}:focus-visible { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg)) !important; border-color: var(--pw-ui-accent, var(--pw-accent)) !important; color: var(--pw-ui-fg, var(--pw-fg)) !important; }`,
-    `${WATCH_SURFACES} ${WATCH_CONTROLS}:focus-visible :is(span, svg) { color: var(--pw-ui-fg, var(--pw-fg)) !important; } ${WATCH_SURFACES} ${WATCH_CONTROLS}:focus-visible svg[stroke]:not([stroke="none"]) { stroke: currentColor; }`,
-    `@media (prefers-reduced-motion: reduce) { ${WATCH_SURFACES} ${WATCH_CONTROLS}, #${LIGHTBOX_ID} * , .pw-pt-row { transition: none !important; }`,
+    `${WATCH_SURFACES} :is(*, textarea), [data-testid="pw-chat-root"] :is(*, textarea), #${HOST_MENU_ID}, #${PROJECT_MENU_ID} [data-pw-pm-list] { scrollbar-width: thin; scrollbar-color: var(--pw-ui-muted, var(--pw-muted, auto)) transparent; }`,
+    `${WATCH_SURFACES} :is(${WATCH_CONTROLS}, a, video, audio, [tabindex]), [data-testid="pw-chat-root"] :is(${WATCH_CONTROLS}, a, video, audio, [tabindex]) { outline: none !important; box-shadow: none !important; }`,
+    `${WATCH_SURFACES} ${WATCH_CONTROLS}:not(:disabled):not([aria-disabled="true"]):not(input):not(textarea):not(select), [data-testid="pw-chat-root"] :is(button, [role="button"]):not(:disabled):not([aria-disabled="true"]) { cursor: pointer; }`,
+    `${WATCH_SURFACES} :is(${WATCH_CONTROLS}, a):focus-visible { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg)) !important; border-color: var(--pw-ui-accent, var(--pw-accent)) !important; color: var(--pw-ui-fg, var(--pw-fg)) !important; }`,
+    `${WATCH_SURFACES} :is(${WATCH_CONTROLS}, a):focus-visible :is(span, svg) { color: var(--pw-ui-fg, var(--pw-fg)) !important; } ${WATCH_SURFACES} :is(${WATCH_CONTROLS}, a):focus-visible svg[stroke]:not([stroke="none"]) { stroke: currentColor; }`,
+    `[data-testid="pw-chat-root"] a { color: var(--pw-ui-accent, var(--pw-accent)); }`,
+    `[data-testid="pw-chat-root"] :is(button, [role="button"]):not([aria-label="发送"]):not(:disabled):not([aria-disabled="true"]):is(:hover, :focus-visible), [data-testid="pw-chat-root"] a:focus-visible { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg)) !important; color: var(--pw-ui-fg, var(--pw-fg)) !important; }`,
+    `[data-testid="pw-chat-root"] :is(button, [role="button"]):not([aria-label="发送"]):not(:disabled):not([aria-disabled="true"]):is(:hover, :focus-visible) :is(span, div, svg) { color: var(--pw-ui-fg, var(--pw-fg)) !important; }`,
+    `[data-testid="pw-chat-root"] [aria-label="发送"]:not(:disabled):not([aria-disabled="true"]):is(:hover, :focus-visible) { opacity: 0.88; }`,
+    `[data-testid="pw-chat-root"] :is(p, li, code, pre) { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; } [data-testid="pw-chat-root"] pre { white-space: pre-wrap; overflow-x: auto; }`,
+    `@media (prefers-reduced-motion: reduce) { ${WATCH_SURFACES} ${WATCH_CONTROLS}, [data-testid="pw-chat-root"] ${WATCH_CONTROLS}, #${LIGHTBOX_ID} * , .pw-pt-row { transition: none !important; }`,
     `}`,
     `@keyframes pwCollapseFadeIn { from { opacity: 0; transform: translate3d(0, -4px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
     `@keyframes pwPanelReveal { from { opacity: 0; transform: translate3d(0, -5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }`,
@@ -4896,6 +4903,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     closeProjectMenu();
     if (!activeEntry) return;
     const normalized = projectKey?.trim() || null;
+    const onWatchtowerNow = /\/plugin\/paseo-watch\/surface\/watchtower\/?$/.test(window.location.pathname || "");
+    if (onWatchtowerNow && activeEntry.onOpenProjectScreen) {
+      activeEntry.activeProjectKey = null;
+      activeEntry.onSelectProject?.(null);
+      if (normalized) activeEntry.onOpenProjectScreen(normalized);
+      renderNow();
+      return;
+    }
     const prevKey = activeEntry.activeProjectKey;
     if (prevKey === normalized) return;
     if (prevKey === null && normalized !== null) {
@@ -7353,6 +7368,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       activeMode = mode;
       const onBot = mode === "bot";
       const onQueue = mode === "queue";
+      const onWatchtower = /\/plugin\/paseo-watch\/surface\/watchtower\/?$/.test(path);
       if (rootEl) setAttrIfChanged(rootEl, ATTR_MODE, mode);
 
       const splitInfo = measureSplitContainer();
@@ -7374,7 +7390,11 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (desktopSidebarExpanded) setAttrIfChanged(menuBtn, "hidden", "");
       else removeAttrIfPresent(menuBtn, "hidden");
 
+      const surfaceHasNoSplitDock =
+        (onWatchtower && !hasDockMounted) ||
+        (onQueue && Boolean(entry.continuousBotScreen));
       const splitCapable =
+        !surfaceHasNoSplitDock &&
         Boolean(entry.supportsSplit && entry.botWorkspaceId) &&
         splitInfo.width >= WATCH_SPLIT_MIN_WIDTH;
       const splitActive = splitCapable && !dockCollapsed;
@@ -7473,10 +7493,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (queueBtn.textContent !== queueLabel) queueBtn.textContent = queueLabel;
       setAttrIfChanged(queueBtn, "aria-selected", onQueue ? "true" : "false");
 
-      const showProjectFilter = onBot && (entry.projects.length > 0 || Boolean(entry.activeProjectKey));
+      const showProjectFilter = onBot && (entry.projects.length > 0 || (!onWatchtower && Boolean(entry.activeProjectKey)));
       if (showProjectFilter) {
         removeAttrIfPresent(projectFilterWrap, "hidden");
-        const hasProject = Boolean(entry.activeProjectKey);
+        const hasProject = !onWatchtower && Boolean(entry.activeProjectKey);
         const projText = hasProject
           ? resolveProjectLabelFromList(entry.activeProjectKey, entry.projects)
           : "全部项目";
@@ -7513,8 +7533,9 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
       if (onBot) {
         syncHiddenNativeTabBars(headerRow);
-        syncProjectThread();
-        syncComposerAttachmentMotion(true);
+        if (!onWatchtower) syncProjectThread();
+        else unmountProjectThread();
+        syncComposerAttachmentMotion(!onWatchtower);
       } else {
         clearHiddenNativeTabBars();
         hideSelQuote();
@@ -7904,9 +7925,11 @@ export function mountWebTopTabs(options: {
   serverId?: string | null;
   hostLabel?: string | null;
   supportsSplit?: boolean;
+  continuousBotScreen?: boolean;
   onSelectBot: () => void;
   onSelectQueue: () => void;
   onOpenSettings?: () => void;
+  onOpenProjectScreen?: (projectKey: string) => void;
   onSplitModeChange?: (ctx: WebSplitModeContext) => void;
   onSelectProject?: (projectKey: string | null) => void;
   onRefreshProjects?: () => void;
@@ -7948,9 +7971,11 @@ export function mountWebTopTabs(options: {
     projects: [],
     activeProjectKey: null,
     supportsSplit: Boolean(options.supportsSplit ?? (options.onSplitModeChange || options.onOpenSettings)),
+    continuousBotScreen: Boolean(options.continuousBotScreen),
     onSelectBot: options.onSelectBot,
     onSelectQueue: options.onSelectQueue,
     onOpenSettings: options.onOpenSettings,
+    onOpenProjectScreen: options.onOpenProjectScreen,
     onSplitModeChange: options.onSplitModeChange,
     onSelectProject: options.onSelectProject,
     onRefreshProjects: options.onRefreshProjects,

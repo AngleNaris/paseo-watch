@@ -69,8 +69,12 @@ const entry = String.raw`
   const calls=[];
   window.__harness={toasts:[],calls, personaFails:true,async invokeRpc(name,input){
     calls.push({name,input});
-    if(scene==="conversation" && ["watch.ensure-native-bot","watch.read-bot-conversation","watch.send-conversation","watch.trim-bot"].includes(name))
-      return window.chatFixture(name,input);
+    if(scene==="conversation" && ["watch.ensure-native-bot","watch.read-bot-conversation","watch.send-conversation","watch.trim-bot","watch.media.inspect","watch.media.chunk","watch.media.cancel","watch.media.fetch"].includes(name))
+      return name==="watch.media.chunk" ? window.chatFixture(name,input).then(out=>Array.isArray(out)?new Uint8Array(out):out) : window.chatFixture(name,input);
+    if(name==="watch.get-project-thread" && params.get("projects")==="1") return {
+      ok:true,snapshotSeq:3,watchBotId:"review-bot",items:[],decisions:[],totalCount:1,hasMore:false,
+      projects:[{projectKey:JSON.stringify([host.id,"proj-ws"]),serverId:host.id,workspaceId:"proj-ws",workspaceName:"星图观测工程",lastActivityAt:now,pendingCount:1,openDecisions:0}],
+    };
     if(name==="watch.get-state") return {latestSeq:3,unreadCount:2,localHostLabel:host.label,counts,events,botMessages:[],botStatus:status(),activeAgents:[],providers,memories};
     if(name==="watch.get-bot-settings") return {pool:[],persona,providers};
     if(name==="watch.save-bot-persona") {
@@ -188,13 +192,27 @@ const entry = String.raw`
         </div>;
   }
   function ConversationHost() {
-    const [screen, show] = React.useState(null);
+    const shellVersion = params.get("paseo");
+    const [ screens, setScreens ] = React.useState({});
+    const [ activeSurface, setActiveSurface ] = React.useState(() =>
+      location.pathname.endsWith("/watch-queue") ? "watch-queue" : "watchtower");
+    const [ activeParams, setActiveParams ] = React.useState({});
+    const [ titleMounted, setTitleMounted ] = React.useState(true);
+    const [ vw, setVw ] = React.useState(() => innerWidth);
+    React.useEffect(()=>{
+      if (!shellVersion) return;
+      const onResize = () => setVw(innerWidth);
+      window.addEventListener("resize", onResize);
+      return () => window.removeEventListener("resize", onResize);
+    }, [shellVersion]);
     React.useEffect(()=>{
       const h = window.__harness;
       h.observers = new Map();
+      h.panelOpens = [];
+      h.setTitleMounted = setTitleMounted;
       h.stream = (agentId,type="timeline") => h.observers.get(agentId)?.({agentId,event:{type}});
       const paseo = {
-        hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})},
+        hosts:{list:async()=>({self:{serverId:host.id,label:host.label},hosts:[]})},
         agents:{ref: agentId => ({timeline:{subscribe(fn){
           h.observers.set(agentId,fn);
           const off = () => { if (h.observers.get(agentId)===fn) h.observers.delete(agentId); };
@@ -205,12 +223,53 @@ const entry = String.raw`
       return contribute(new Proxy({
         paseo, rpc:(def,input)=>h.invokeRpc(def.name,input),
         subscribe:(_def,_input,emit)=>{h.emit=emit;return ()=>{};},
-        addScreen:def=>{if(def.id==="watchtower") show(()=>def.Component);return ()=>{};},
-        openScreen:input=>calls.push({name:"openScreen",input}),
+        addScreen:def=>{setScreens(prev=>({...prev,[def.id]:def.Component}));return ()=>{};},
+        openPanel:(id,opts)=>{h.panelOpens.push({id,opts});},
+        openScreen:input=>{
+          calls.push({name:"openScreen",input});
+          if (shellVersion && (input.screenId==="watchtower" || input.screenId==="watch-queue")) {
+            history.pushState({}, "", "/h/" + host.id + "/plugin/paseo-watch/surface/" + input.screenId + location.search);
+            window.dispatchEvent(new Event("paseo-watch-nav"));
+            setActiveSurface(input.screenId);
+            setActiveParams(input.params ?? {});
+          }
+        },
         composers:()=>[],
       },{get:(obj,key)=>key in obj?obj[key]:()=>()=>{}}));
     },[]);
-    return screen && React.createElement(screen,props);
+    const Screen = screens[activeSurface];
+    if (!shellVersion) return Screen ? React.createElement(Screen,props) : null;
+    const compact = vw < 640;
+    const body = Screen ? React.createElement(Screen,{...props,layout:{compact,platform:"web"},params:activeParams}) : null;
+    const legacy = shellVersion === "0.20";
+    const titleText = activeSurface === "watch-queue" ? "待关注" : "观星台";
+    return React.createElement("div",{style:{display:"flex",width:"100%",height:"100vh",overflow:"hidden",background:theme.colors.surface0,color:theme.colors.foreground}},
+      !compact && React.createElement("aside",legacy ? {"data-testid":"desktop-sidebar",style:{width:240,flexShrink:0,background:theme.colors.surface1,borderRight:"1px solid " + theme.colors.border,display:"flex",flexDirection:"column"}} :
+        {id:"agent-list-gesture-host-desktop",style:{width:240,flexShrink:0,background:theme.colors.surface1,borderRight:"1px solid " + theme.colors.border,display:"flex",flexDirection:"column"}},
+        !legacy && React.createElement("div",{style:{height:36,padding:"0 12px",borderBottom:"1px solid " + theme.colors.border,display:"flex",alignItems:"center",justifyContent:"space-between"}},
+          React.createElement("button",{type:"button","data-testid":"menu-button","aria-label":"侧栏菜单",style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4,cursor:"pointer"}},"≡"),
+          React.createElement("div",{style:{display:"flex",gap:6}},
+            React.createElement("button",{type:"button","data-testid":"sidebar-search","aria-label":"搜索",onClick:()=>calls.push({name:"sidebar-search"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4,cursor:"pointer"}},"⌕"),
+            React.createElement("button",{type:"button","data-testid":"sidebar-global-new-workspace","aria-label":"新建工作区",onClick:()=>calls.push({name:"sidebar-new"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4,cursor:"pointer"}},"+"))),
+        React.createElement("div",{"data-testid":"sidebar-nav-scroll",style:{padding:"10px 12px",display:"flex",flexDirection:"column",gap:6}},
+          legacy && React.createElement("div",{style:{display:"flex",gap:8}},
+            React.createElement("button",{type:"button","data-testid":"sidebar-search",onClick:()=>calls.push({name:"sidebar-search"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,cursor:"pointer"}},"搜索"),
+            React.createElement("button",{type:"button","data-testid":"sidebar-global-new-workspace",onClick:()=>calls.push({name:"sidebar-new"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,cursor:"pointer"}},"新建工作区")),
+          React.createElement("div",{style:{fontSize:12,fontWeight:600,color:theme.colors.accent,padding:"6px 8px",background:theme.colors.surface2}},"观星台"),
+          React.createElement("div",{style:{fontSize:12,color:theme.colors.foregroundMuted,padding:"6px 8px"}},"星图观测工程"))),
+      React.createElement("main",{"data-testid":"workspace-pane-main",style:{flex:1,minWidth:0,height:"100%",display:"flex",flexDirection:"column"}},
+        compact
+          ? React.createElement("div",{"data-testid":"floating-header"},
+              React.createElement("div",{style:{display:"flex",flexDirection:"row",alignItems:"center",justifyContent:"space-between",minHeight:44,padding:"0 10px",background:theme.colors.surface1,borderBottom:"1px solid " + theme.colors.border}},
+                React.createElement("button",{type:"button","data-testid":"menu-button","aria-label":"菜单",style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:6}},"≡"),
+                titleMounted && React.createElement("span",{"data-testid":"plugin-surface-title"},titleText)))
+          : React.createElement("header",{"data-testid":"composer-dock-header"},
+              React.createElement("div",{style:{display:"flex",flexDirection:"row",alignItems:"center",justifyContent:"space-between",height:36,padding:"0 12px",background:theme.colors.surface1,borderBottom:"1px solid " + theme.colors.border}},
+                React.createElement("button",{type:"button","data-testid":"menu-button","aria-label":"菜单",style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4}},"≡"),
+                titleMounted && React.createElement("span",{"data-testid":"plugin-surface-title"},titleText),
+                React.createElement("div",null))),
+        React.createElement("div",{style:{flex:1,minHeight:0,display:"flex",flexDirection:"column"}},body)),
+      !compact && React.createElement("div",{"data-testid":"desktop-window-controls",style:{position:"fixed",top:0,right:0,width:132,height:35,display:"flex",alignItems:"center",justifyContent:"space-around",color:theme.colors.foregroundMuted,fontSize:12,pointerEvents:"none"}},"−","□","×"));
   }
   const content=scene==="conversation" ? React.createElement(ConversationHost)
     : scene==="trim" ? React.createElement(TrimHost)

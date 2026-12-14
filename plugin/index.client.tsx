@@ -933,9 +933,11 @@ export default function contribute(client: PluginClientContext) {
   try {
     webTopTabs = mountWebTopTabs({
       supportsSplit: true,
+      continuousBotScreen: continuous,
       onSelectBot: () => openWatchWorkspace(),
       onSelectQueue: openQueueScreen,
       onOpenSettings: openWatchSettings,
+      onOpenProjectScreen: (projectKey) => openProjectScreen(projectKey),
       onSelectProject: (projectKey) => {
         setActiveProjectFilter(selfServerId, projectKey);
       },

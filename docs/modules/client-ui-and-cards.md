@@ -24,7 +24,7 @@
   - `watchtower` 默认挂载 `WatchBotConversation`。页面按主机隔离，输入框按逻辑对话 ID 挂载。轮换后仅重绑原生时间线订阅，状态通知与裁剪 RPC 无论谁先返回，都不会跳转或抢焦点。缺少时间线订阅的旧客户端和显式原生引用交接仍使用 `WatchtowerScreen` 进入原生会话。
   - `useConversation` 串行读取尾页与更早的消息，每页最多 48 条。订阅就绪、流式变更和重连触发合并刷新，15 秒轮询兜底。用原会话、时间线版本与起始序号定位消息，替换正在生成的同一行。回执按稳定投递 ID 去重，同文问答保留独立气泡。
   - Web 同时渲染至多 144 条。上翻补页前记录第一条可见消息及纵坐标，插入后校正位置。回到底部后恢复跟随。正文复用 Markdown、媒体和插件卡片，历史媒体按需加载。普通重置会结束当前逻辑对话，旧草稿不能跨重置提交。
-  - 浏览器回归用 `tests/continuous-chat-browser.test.mjs`。设置 `WATCH_CHAT_SHOTS=1` 可在 `docs/review-shots/continuous-chat-scheme-c/` 生成三张高清截图。使用独立 Chromium、模拟的 Paseo 宿主与测试消息，执行实际页面、服务端裁剪、持久化和发送逻辑。
+  - 浏览器回归用 `tests/continuous-chat-browser.test.mjs`。设置 `WATCH_CHAT_SHOTS=1` 可在 `docs/review-shots/continuous-chat-scheme-c/` 生成连续轮换、双版本（0.20 / 0.21）顶栏会师、宽屏队列切换、按需媒体加载与移动端高清截图。使用独立 Chromium、模拟的 Paseo 宿主与测试消息，执行实际页面、服务端裁剪、媒体鉴权分片、持久化和发送逻辑。
   - 项目对话在 Web 和 React Native 每页取 64 条，最多保留 128 条消息。向前翻页按消息 ID 去重并裁掉较新端，点「回到最新记录」重新加载尾页。待决卡独立保留。项目记录稀疏时每次最多扫描 4 页原生时间线，结果为空但仍有历史时继续显示翻页入口。
   - `watch-settings`（设置 -> 插件 -> 观星台）。
   - 侧栏入口 `watchtower-nav`（`WatchSidebarItem`）与全局命令面板 `open-watchtower`、`open-watch-queue`。
@@ -35,7 +35,7 @@
 - **跨主机共享**　保持 `SHARED_MANAGER_VERSION = 12` 兼容旧主机，通过递增 `SHARED_MANAGER_REVISION` 升级共享实例。
 - **桌面挂载**　视口宽度达到 640px 时，须在主标题行找到 `workspace-header-title` 或 `plugin-surface-title`。标题暂缺时等待恢复，禁止仅凭 `menu-button` 定位。侧栏和带有 `sidebar-search` 或 `sidebar-global-new-workspace` 的独立操作栏均受保护。
 - **尺寸与可见性**　桌面端仅隐藏由页签条替代的标题与导航部分。保留宿主标题行及外层容器的高度、内外边距与边框。分栏时仅调整观星台自己的 `paseo-watch-dock-header`，使按钮与主标题行居中对齐。
-- **宽屏分栏与移动端适配**：桌面宽屏在观星 Bot 会话下支持右侧 `watch-queue-dock` 分栏并持久化折叠偏好（`paseo-watch:dock-collapsed`）；移动端（`layout.compact`）收拢为单栏并由顶栏双标签（「星台」/「待关注」）与主机状态下拉菜单快速切换。
+- **宽屏分栏与移动端适配**：原生工作区路由（`/workspace/<botWorkspaceId>`）下桌面宽屏支持右侧 `watch-queue-dock` 分栏并持久化折叠偏好（`paseo-watch:dock-collapsed`）；独立连续对话插件页（`watchtower`）及启用连续对话时的待关注页保持顶栏双页签（「星台对话」/「待关注」）常显，不误隐页签或将独立待关注页循环重定向，顶栏项目筛选直达独立 `watch-project` 页面；移动端（`layout.compact`）收拢为单栏双行紧凑顶栏。
 
 ## 待关注队列与交互卡片（`WatchQueuePanel.tsx`、`EventCard.tsx`）
 

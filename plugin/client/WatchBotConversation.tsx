@@ -1,6 +1,6 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import {
   Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
   type NativeScrollEvent, type NativeSyntheticEvent, type ViewStyle,
@@ -11,8 +11,8 @@ import { WatchRichContent } from "./WatchMediaBlock";
 import { WatchConversationCard } from "./WatchTimelineCards";
 import { anchor, bindSend, webScroller } from "./conversationViewport";
 import { useConversation, type ConversationSource } from "./useConversation";
-import { bindWebPasteFiles, ensureWatchCardStyles, pickWebReplyAttachments, processWebFilesToReplyAttachments,
-  type PickedReplyAttachment } from "./web";
+import { bindWebPasteFiles, ensureWatchCardStyles, isWebTopTabsMounted, pickWebReplyAttachments,
+  processWebFilesToReplyAttachments, subscribeWebTopTabs, type PickedReplyAttachment } from "./web";
 
 type Props = PluginScreenProps & ConversationSource & {
   onQueue(): void; onSettings(): void; onProject(): void;
@@ -49,7 +49,7 @@ const Bubble = memo(function Bubble({ row, theme, host, layout }: Surface & { ro
           <View style={user ? [styles.userBubble, { backgroundColor: c.surface2 }] : styles.answer}>
             {row.quote && <Text selectable style={[styles.quote, { borderLeftColor: c.border, color: c.foregroundMuted }]}>{row.quote}</Text>}
             {user && !/(?:^|\n)\s*(?:```|~~~)/.test(row.text) ? <Text selectable style={[styles.body, wrap, { color: c.foreground }]}>{row.text}</Text> :
-              <WatchRichContent content={row.text} theme={theme} requireConsent serverId={host.id} agentId={row.sourceBotId} eventId={row.id} />}
+              <WatchRichContent content={row.text} theme={theme} requireConsent agentId={row.sourceBotId} />}
             {row.attachments?.map((name, i) => <View key={i} style={styles.byline}>
               <Icon name="FileText" size={13} color={c.foregroundMuted} />
               <Text style={[styles.caption, { color: c.foregroundMuted }]}>{name}</Text>
@@ -116,7 +116,7 @@ function Composer({ conversationId, theme, blocked, onSent }: Pick<Surface, "the
   useEffect(() => bindSend(input.current, () => void submitRef.current()), []);
   return <View style={styles.footer}>
     {error && <Text accessibilityLiveRegion="polite" style={[styles.caption, { color: c.statusDanger }]}>{error}</Text>}
-    <View style={[styles.composer, { borderColor: c.border, backgroundColor: focus ? c.surface1 : c.surface0 }]}>
+    <View style={[styles.composer, { borderColor: focus ? c.accent : c.border, backgroundColor: focus ? c.surface1 : c.surface0 }]}>
       {!!files.length && <View style={styles.files}>{files.map(file =>
         <Pressable key={file.id} disabled={busy} accessibilityRole="button" accessibilityLabel={"移除 " + file.name}
           style={[styles.file, clean, { backgroundColor: c.surface2 }]} onPress={() => setFiles(prev => prev.filter(a => a !== file))}>
@@ -153,6 +153,7 @@ export function WatchBotConversation(props: Props) {
   const restore = useRef<(() => void) | undefined>(undefined);
   const [endKey, setEndKey] = useState<string>();
   const [away, setAway] = useState(false);
+  const webTopTabsActive = useSyncExternalStore(subscribeWebTopTabs, isWebTopTabsMounted, () => false);
   const saveAnchor = () => { if (!follow.current) restore.current = anchor(scroll.current); };
   const { page, failure, reset, loadingOlder, actions } = useConversation(props, !!params.keepSession, saveAnchor);
   const rows = page?.entries ?? [];
@@ -171,7 +172,7 @@ export function WatchBotConversation(props: Props) {
     setEndKey(undefined);
     bottom();
   }
-  useEffect(() => { if (web) ensureWatchCardStyles(); }, []);
+  useEffect(() => { if (web) ensureWatchCardStyles(c); }, [c]);
   useLayoutEffect(() => { latest(); }, [conversation]);
   useLayoutEffect(() => {
     if (follow.current) bottom();
@@ -223,7 +224,7 @@ export function WatchBotConversation(props: Props) {
       <Text style={[styles.title, { color: c.foreground }]}>观星 Bot</Text>
       <View style={styles.flex} />
       {button("Folder", "项目", props.onProject, !layout.compact)}
-      {button("Inbox", "待关注", props.onQueue, !layout.compact)}
+      {!webTopTabsActive && button("Inbox", "待关注", props.onQueue, !layout.compact)}
       {page && navigation?.openAgent && button("ExternalLink", "打开原生会话", native)}
       {button("Settings", "观星台设置", props.onSettings)}
     </View>
