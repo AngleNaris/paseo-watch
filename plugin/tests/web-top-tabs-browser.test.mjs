@@ -1,20 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { test } from "node:test";
 import ts from "typescript";
-import { chromium } from "playwright";
 import { queuePanelFixture } from "./queue-panel-fixture.mjs";
+import { CHROME_BIN as chrome, createSharedSafeBrowser } from "./safe-chromium.mjs";
 
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-  "/usr/bin/chromium", "/usr/bin/google-chrome",
-].find(existsSync);
+const sharedBrowser = createSharedSafeBrowser({ executablePath: chrome, prefix: "watch-tabs-chrome-" });
 
 // Deliberately mirrors SplitContainer's deep RetainedPanel/WindowChromeRegion/group
 // wrappers. The former four-ancestor lookup measured the shrinking main column.
@@ -53,40 +46,16 @@ window.tabs=watchApi.mountWebTopTabs({serverId:'local',hostLabel:'验收主机',
 tabs.update({botWorkspaceId:'bot',unreadCount:3});
 </script>`;
 
-async function processTree() {
-  if (process.platform !== "win32") return [];
-  const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command",
-    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"],
-  { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 });
-  return JSON.parse(stdout);
-}
-
 async function launchTabsBrowser(t, html) {
-  let server, browserServer, browser, browserProfile;
-  const ownedPids = new Set();
+  let server;
   const ports = [];
-  const captureTree = async () => {
-    if (!browserServer) return;
-    ownedPids.add(browserServer.process().pid);
-    const ps = await processTree();
-    for (let old = -1; old !== ownedPids.size;) {
-      old = ownedPids.size;
-      for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-    }
-  };
   t.after(async () => {
     const cleanupErrors = [];
     const clean = async fn => { try { await fn(); } catch (error) { cleanupErrors.push(error.message); } };
-    await clean(captureTree);
-    await clean(() => browser?.close());
-    await clean(() => browserServer?.close());
     await clean(async () => { if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } });
     for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-    await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-    await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false, "Chromium profile survived"); });
-    await clean(async () => assert.deepEqual((await processTree()).filter(p => ownedPids.has(p.ProcessId)), [], "owned Chromium process survived"));
     assert.deepEqual(cleanupErrors, []);
-    t.diagnostic(`Cleanup verified: PIDs ${[...ownedPids].join(",")}; ports ${ports.join(",")} released`);
+    t.diagnostic(`Cleanup verified: ports ${ports.join(",")} released`);
   });
   const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
@@ -94,12 +63,8 @@ async function launchTabsBrowser(t, html) {
   server = createServer((req, res) => res.writeHead(200, { "content-type": req.url === "/web.js" ? "application/javascript" : "text/html; charset=utf-8" }).end(req.url === "/web.js" ? js : html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   ports.push(server.address().port);
-  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-  browserProfile = browserServer.process().spawnargs.find(arg => arg.startsWith("--user-data-dir="))?.slice("--user-data-dir=".length);
-  ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-  t.diagnostic(`Owned Chromium PID ${browserServer.process().pid}; Node PID ${process.pid}; ${new Date().toISOString()}; command ${chrome} --headless; fixture/automation ports ${ports.join(",")}`);
-  browser = await chromium.connect(browserServer.wsEndpoint());
-  await captureTree();
+  const { browser, ownedPids } = await sharedBrowser.acquire(t);
+  t.diagnostic(`Owned Chromium PIDs ${[...ownedPids.keys()].join(",")}; Node PID ${process.pid}; ${new Date().toISOString()}; command ${chrome} --headless; fixture ports ${ports.join(",")}`);
   return { browser, url: `http://127.0.0.1:${ports[0]}/h/local/workspace/bot` };
 }
 
@@ -454,31 +419,15 @@ test("real frames: deep host layout never oscillates; streaming and host style r
 test("macOS floating workspace-explorer-toggle and Windows window controls keep dock actions and top tabs overlap-free", {
   skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 120000,
 }, async t => {
-  let server, browserServer, browser, browserProfile;
-  const ownedPids = new Set();
+  let server;
   const ports = [];
-  const captureTree = async () => {
-    if (!browserServer) return;
-    ownedPids.add(browserServer.process().pid);
-    const ps = await processTree();
-    for (let old = -1; old !== ownedPids.size;) {
-      old = ownedPids.size;
-      for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-    }
-  };
   t.after(async () => {
     const cleanupErrors = [];
     const clean = async fn => { try { await fn(); } catch (error) { cleanupErrors.push(error.message); } };
-    await clean(captureTree);
-    await clean(() => browser?.close());
-    await clean(() => browserServer?.close());
     await clean(async () => { if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } });
     for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-    await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-    await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false, "Chromium profile survived"); });
-    await clean(async () => assert.deepEqual((await processTree()).filter(p => ownedPids.has(p.ProcessId)), [], "owned Chromium process survived"));
     assert.deepEqual(cleanupErrors, []);
-    t.diagnostic(`Cleanup verified: PIDs ${[...ownedPids].join(",")}; ports ${ports.join(",")} released`);
+    t.diagnostic(`Cleanup verified: ports ${ports.join(",")} released`);
   });
 
   const macosFixture = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -516,11 +465,7 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
   server = createServer((req, res) => res.writeHead(200, { "content-type": req.url === "/web.js" ? "application/javascript" : "text/html; charset=utf-8" }).end(req.url === "/web.js" ? js : macosFixture));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   ports.push(server.address().port);
-  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-  browserProfile = browserServer.process().spawnargs.find(arg => arg.startsWith("--user-data-dir="))?.slice("--user-data-dir=".length);
-  ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-  browser = await chromium.connect(browserServer.wsEndpoint());
-  await captureTree();
+  const { browser } = await sharedBrowser.acquire(t);
 
   const page = await browser.newPage({ viewport: { width: 1440, height: 844 }, deviceScaleFactor: 2 });
   const errors = [];

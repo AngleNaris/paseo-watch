@@ -1,22 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import ts from "typescript";
 import { runInNewContext } from "node:vm";
-
-// Run in Chromium so CSS serialization, flex geometry and mutation delivery are real.
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/usr/bin/chromium", "/usr/bin/google-chrome",
-].find(existsSync);
+import { CHROME_BIN as chrome, createSafeProfileDir, removeSafeProfileDir } from "./safe-chromium.mjs";
 
 async function exerciseTabs(api) {
   const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -324,8 +314,8 @@ test("desktop top tabs remain stable across host updates, safe-area changes and 
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/plugin/paseo-watch/surface/watch-queue`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -785,8 +775,8 @@ test("mobile CompactHeader hides native chrome cleanly and styles full-width tab
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-mobile-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-mobile-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -816,8 +806,8 @@ test("wide desktop activates side-by-side split, hides tabs, keeps settings reac
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-split-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-split-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -1041,8 +1031,8 @@ test("non-maximized and maximized Windows desktop windows keep dock actions clea
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-nonmax-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-nonmax-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -1195,8 +1185,8 @@ test("macOS native layout fills inner explorer sidebar, hides duplicate explorer
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-mac-layout-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-mac-layout-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",

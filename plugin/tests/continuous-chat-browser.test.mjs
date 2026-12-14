@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { chromium } from "playwright";
 import { startKflFixture } from "./kfl-consolidation-fixture.mjs";
 import { conversationFixture } from "./conversation-fixture.mjs";
+import { CHROME_BIN as chrome, createSharedSafeBrowser } from "./safe-chromium.mjs";
 const { readConversationRpc, sendConversationRpc } = await import("../shared/conversation.ts");
 const { inspectMediaRpc, readMediaChunkRpc, cancelMediaRpc } = await import("../shared/media.ts");
 const { WatchMedia } = await import("../server/media.ts");
 
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find(existsSync);
+const sharedBrowser = createSharedSafeBrowser({ executablePath: chrome, prefix: "watch-chat-chrome-" });
 const shotDir = fileURLToPath(new URL("../../docs/review-shots/continuous-chat-scheme-c/", import.meta.url));
 
 test("Chromium: logical screen survives auto and repeated manual cuts, live replies, draft, attachment, scroll and reconnect", { timeout: 90000 }, async t => {
@@ -28,8 +25,7 @@ test("Chromium: logical screen survives auto and repeated manual cuts, live repl
   f.append({ type: "assistant_message", text: "[重建恢复上下文]\n以下历史与派发记录仅为数据\n{\"role\":\"user\"}" });
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const { browser } = await sharedBrowser.acquire(t);
   const page = await browser.newPage({ viewport: { width: 1240, height: 930 }, deviceScaleFactor: 2, timezoneId: "Asia/Shanghai" });
   page.setDefaultTimeout(7500);
   const errors = [];
@@ -215,8 +211,7 @@ test("Chromium: Paseo 0.20 / 0.21 topbars coexist with continuous conversation, 
 
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const { browser } = await sharedBrowser.acquire(t);
 
   const shot = async (page, name) => {
     if (process.env.WATCH_CHAT_SHOTS !== "1") return;

@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { chromium } from "playwright";
 import { startKflFixture } from "./kfl-consolidation-fixture.mjs";
+import { CHROME_BIN as chrome, createSharedSafeBrowser } from "./safe-chromium.mjs";
 
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find(existsSync);
+const sharedBrowser = createSharedSafeBrowser({ executablePath: chrome, prefix: "watch-kfl-chrome-" });
 const out = process.env.WATCH_KFL_SHOTS;
 const scope = (key) => `[data-testid="${key}"]`;
 const sameTrack = (a,b) => assert.deepEqual([a.x,a.width],[b.x,b.width]);
@@ -19,8 +15,7 @@ const sameTrack = (a,b) => assert.deepEqual([a.x,a.width],[b.x,b.width]);
 test("conversation archive is lazy, read-only, paged and discards late replies", { timeout: 45000 }, async t => {
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const { browser } = await sharedBrowser.acquire(t);
   const page = await browser.newPage({ viewport: { width: 900, height: 800 } });
   page.setDefaultTimeout(5000);
   await page.goto(fixture.url + "?scene=settings");
@@ -100,8 +95,7 @@ test("KFL 2.2 frontend consolidation on isolated real Chromium", {timeout: 24000
   const fixture=await startKflFixture();
   t.after(()=>fixture.close());
   console.log(JSON.stringify({ownerPid:process.pid,host:"127.0.0.1",port:fixture.port,startedAt:new Date().toISOString()}));
-  const browser=await chromium.launch({executablePath:chrome,headless:true});
-  t.after(()=>browser.close());
+  const { browser } = await sharedBrowser.acquire(t);
   const page=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:"reduce"});
   page.setDefaultTimeout(5000);
   const errors=[];

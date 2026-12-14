@@ -1,17 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { build, stop } from "esbuild";
-import { chromium } from "playwright";
-
-const chrome = process.env.CHROME_BIN || [join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"), "/usr/bin/chromium"].find(existsSync);
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 
 // Host adapter only: render the production card and its form. The daemon is never contacted.
 const shim = `import React,{useState} from 'react';
@@ -30,31 +24,15 @@ export const buildTailPreview=text=>({preview:text,truncated:false}),parseWatchR
 export const blurActiveWebElement=()=>{},ensureWatchCardStyles=()=>{},stabilizeCardToggleScroll=()=>{};`;
 
 test("question cards at 390px and desktop dual columns: answers, validation, retry, receipt and no outline", { skip: !chrome && "Chromium required", timeout: 90000 }, async t => {
-  let http, browserServer, browser;
-  const ports = [], owned = new Set(), requests = [];
-  const processes = async () => {
-    if (process.platform !== "win32") return [];
-    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command",
-      "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 22 });
-    return JSON.parse(stdout);
-  };
-  const capture = async () => {
-    if (!browserServer) return;
-    owned.add(browserServer.process().pid);
-    for (const snapshot = await processes();;) {
-      const size = owned.size;
-      for (const p of snapshot) if (owned.has(p.ParentProcessId)) owned.add(p.ProcessId);
-      if (size === owned.size) break;
-    }
-  };
+  let http, browserHandle;
+  const ports = [], requests = [];
   t.after(async () => {
     const errors = [], clean = async fn => { try { await fn(); } catch (e) { errors.push(e.message); } };
-    await clean(capture); await clean(() => browser?.close()); await clean(() => browserServer?.close());
+    await clean(() => browserHandle?.close());
     await clean(async () => { if (http) { http.closeAllConnections(); await new Promise(ok => http.close(ok)); } });
     await clean(() => stop());
     for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-    await clean(async () => assert.deepEqual((await processes()).filter(p => owned.has(p.ProcessId)), [], "owned browser survived"));
-    assert.deepEqual(errors, []); t.diagnostic(`Cleanup verified: owned Chromium PIDs ${[...owned]}; ports ${ports}`);
+    assert.deepEqual(errors, []); t.diagnostic(`Cleanup verified: owned Chromium PIDs ${[...(browserHandle?.ownedPids.keys() ?? [])]}; ports ${ports}`);
   });
   const entry = `import React,{useState}from'react';import{createRoot}from'react-dom/client';import{EventCard}from'./client/EventCard';
 const theme={colors:location.search.includes('light')?{surface0:'#ffffff',surface1:'#f5f5f6',surface2:'#e9e9ed',border:'#ccccd2',foreground:'#202027',foregroundMuted:'#60606b',accent:'#775395',accentForeground:'#ffffff',statusDanger:'#ad3242',statusSuccess:'#32815b',statusWarning:'#8d672a'}:{surface0:'#121518',surface1:'#191d22',surface2:'#252b33',border:'#303740',foreground:'#e6e9ef',foregroundMuted:'#a0a9b7',accent:'#bb98e8',accentForeground:'#19131e',statusDanger:'#e87980',statusSuccess:'#83b896',statusWarning:'#e6b96f'}};
@@ -77,9 +55,9 @@ createRoot(document.getElementById('root')).render(<App/>);`;
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;font:14px system-ui}main{display:grid;grid-template-columns:minmax(0,1fr);min-height:100vh;padding:12px;gap:20px}section{min-width:0}button,textarea{font:inherit}textarea{resize:vertical;width:100%}@media(min-width:900px){main{grid-template-columns:minmax(0,1fr) minmax(0,1fr);padding:24px}}</style><div id="root"></div><script src="/app.js"></script>');
   });
   await new Promise(ok => http.listen(0, "127.0.0.1", ok)); ports.push(http.address().port);
-  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true }); ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-  t.diagnostic(`Owned browser PID ${browserServer.process().pid}, Node ${process.pid}, command ${chrome} --headless, start ${new Date().toISOString()}, ports ${ports}`);
-  browser = await chromium.connect(browserServer.wsEndpoint()); await capture();
+  browserHandle = await launchSafeBrowser({ executablePath: chrome, prefix: "watch-question-chrome-" });
+  const { browser } = browserHandle;
+  t.diagnostic(`Owned browser PIDs ${[...browserHandle.ownedPids.keys()].join(",")}, Node ${process.pid}, command ${chrome} --headless, start ${new Date().toISOString()}, ports ${ports}`);
   const artifacts = await mkdtemp(fileURLToPath(new URL("./.question-card-evidence-", import.meta.url)));
   t.after(() => rm(artifacts, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   for (const width of [390, 1200]) {

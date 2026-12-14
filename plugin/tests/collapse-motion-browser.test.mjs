@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, stop } from "esbuild";
-import { chromium } from "playwright";
 import { PASEO_SHIM, RN_SHIM } from "./browser-ui-shims.mjs";
-
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-  "/usr/bin/chromium",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find(existsSync);
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 
 const SHOTS_DIR = process.env.WATCH_COLLAPSE_SHOTS || "";
 
@@ -363,8 +355,9 @@ function assertMonotonicCollapse(label, heights) {
 test("collapsible cards play exactly 1 monotonic collapse animation with zero replay", { timeout: 120000 }, async (t) => {
   const fixture = await startFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const browserHandle = await launchSafeBrowser({ executablePath: chrome, prefix: "watch-collapse-chrome-" });
+  t.after(() => browserHandle.close());
+  const { browser } = browserHandle;
   const page = await browser.newPage({
     viewport: { width: 1000, height: 1100 },
     reducedMotion: "no-preference",

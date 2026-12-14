@@ -7,15 +7,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn, execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { build } from "esbuild";
-import { chromium } from "playwright";
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 const { WatchMedia } = await import("../server/media.ts");
 const { Store } = await import("../server/store.ts");
 const { WatchSettingsSchema } = await import("../shared/contracts.ts");
-const chrome = process.env.CHROME_BIN || [join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe")].find(existsSync);
 const ffmpeg = process.env.FFMPEG_BIN || join(process.env.USERPROFILE || "", "AppData/Local/hermes/bin/ffmpeg.exe");
 
 test("real React media cards at 390px/1200px: consent, binary RPC, image lightbox, playback/seek, PDF and escaped text", {
@@ -23,36 +20,16 @@ test("real React media cards at 390px/1200px: consent, binary RPC, image lightbo
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "watch-render-test-"));
   const root = join(dir, "workspace"); await mkdir(root);
-  let browserServer, browser, http, media;
+  let browserHandle, http, media;
   const ports = [];
-  const ownedBrowserPids = new Map();
-  const processSnapshot = async () => {
-    if (process.platform !== "win32") return [];
-    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{Name='CreatedMs';Expression={([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}} | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 });
-    return JSON.parse(stdout);
-  };
-  const captureOwnedTree = async () => {
-    if (!browserServer) return;
-    const processes = await processSnapshot();
-    const root = processes.find(p => p.ProcessId === browserServer.process().pid);
-    if (root && !ownedBrowserPids.has(root.ProcessId)) ownedBrowserPids.set(root.ProcessId, root.CreatedMs);
-    for (let previous = -1; previous !== ownedBrowserPids.size;) {
-      previous = ownedBrowserPids.size;
-      for (const p of processes) if (ownedBrowserPids.has(p.ParentProcessId) && p.CreatedMs >= ownedBrowserPids.get(p.ParentProcessId)) ownedBrowserPids.set(p.ProcessId, p.CreatedMs);
-    }
-  };
   t.after(async () => {
     const cleanupErrors = [];
     const clean = async fn => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-    await clean(captureOwnedTree);
-    await clean(() => browser?.close()); await clean(() => browserServer?.close());
+    await clean(() => browserHandle?.close());
     await clean(async () => { if (http) { http.closeAllConnections(); await new Promise(ok => http.close(ok)); } });
     await clean(() => media?.dispose());
     await clean(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-    for (const port of ports) await assert.rejects(fetch(`http://127.0.0.1:${port}`));
-    if (browserServer) assert.notEqual(browserServer.process().exitCode, null, "Chromium still running");
-    const survivors = (await processSnapshot()).filter(p => ownedBrowserPids.get(p.ProcessId) === p.CreatedMs);
-    assert.deepEqual(survivors, [], "owned Chromium descendant survived teardown");
+    for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
     assert.deepEqual(cleanupErrors, []);
     t.diagnostic("Test HTTP listener released; Chromium/FFmpeg exited; samples/cache/profile removed");
   });
@@ -150,9 +127,13 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
     } catch (err) { res.writeHead(403).end(err.message); }
   });
   await new Promise(ok => http.listen(0, "127.0.0.1", ok)); ports.push(http.address().port);
-  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true, args: ["--autoplay-policy=no-user-gesture-required"] });
-  t.diagnostic(`Chromium PID ${browserServer.process().pid}; HTTP PID ${process.pid}, port ${ports[0]}, started ${new Date().toISOString()}`);
-  browser = await chromium.connect(browserServer.wsEndpoint());
+  browserHandle = await launchSafeBrowser({
+    executablePath: chrome,
+    args: ["--autoplay-policy=no-user-gesture-required"],
+    prefix: "watch-media-chrome-",
+  });
+  t.diagnostic(`Chromium PIDs ${[...browserHandle.ownedPids.keys()].join(",")}; HTTP PID ${process.pid}, port ${ports[0]}, started ${new Date().toISOString()}`);
+  const { browser } = browserHandle;
   for (const width of [390, 1200]) {
     const context = await browser.newContext({ viewport: { width, height: 900 }, ...(width === 390 ? { isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/145.0.0.0 Mobile Safari/537.36" } : {}) });
     const page = await context.newPage(); const errors = []; page.on("pageerror", e => errors.push(e.message));
@@ -219,7 +200,7 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
     await page.locator('img[src$="/external.png"]').scrollIntoViewIfNeeded();
     await page.waitForFunction(() => [...document.images].some(img => img.src.endsWith('/external.png') && img.complete && img.naturalWidth > 0));
     assert.ok(requests.slice(before).some(r => r.external));
-    await captureOwnedTree();
+    await browserHandle.captureOwnedPids();
     if (process.env.WATCH_MEDIA_QA_DIR) { await mkdir(process.env.WATCH_MEDIA_QA_DIR, { recursive: true }); await page.screenshot({ path: join(process.env.WATCH_MEDIA_QA_DIR, `media-${width}.png`), fullPage: true }); }
     t.diagnostic(`${width}px (${width === 390 ? "Android WebView viewport emulation" : "desktop"}): no overflow, image/Escape, video+audio play/seek, PDF Blob, plain text and explicit consent passed`);
     await context.close();

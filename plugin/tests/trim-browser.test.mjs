@@ -1,20 +1,15 @@
 import "./backend-loader.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { chromium } from "playwright";
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 import { startKflFixture } from "./kfl-consolidation-fixture.mjs";
 const { Store } = await import("../server/store.ts");
 const { DutyBot } = await import("../server/bot.ts");
 const { WatchSettingsSchema } = await import("../shared/contracts.ts");
 const { BOT_ROLE, BOT_TAG } = await import("../server/activity.ts");
-
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find(existsSync);
 
 // Only Paseo itself is simulated. Browser actions use the real range scan,
 // archive files, cutover, receipt routing and paged recovery implementation.
@@ -69,8 +64,9 @@ function isolatedBot(t, markers) {
 test("Chromium: manual and automatic trims replace the live Bot, route replies and page retained dialogue without reload", { timeout: 60000 }, async t => {
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const browserHandle = await launchSafeBrowser({ executablePath: chrome, prefix: "watch-trim-chrome-" });
+  t.after(() => browserHandle.close());
+  const { browser } = browserHandle;
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
   let run;
