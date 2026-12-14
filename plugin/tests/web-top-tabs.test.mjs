@@ -930,19 +930,28 @@ async function exerciseNonMaximizedWindowsControls(api) {
   const gapNonMax = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
   check(gapNonMax >= 10, `non-maximized dock buttons overlapped window controls: gap=${gapNonMax}`);
 
-  // Verify left desktop CompactHeader and right dockHeader align flush at top=0, bottom=36px, full pane width (no 8px top gap or 12px floating sides).
+  // Preserve CompactHeader's 8px safe area and 56px row. Only the plugin dock follows it.
   const compactShell = headerSlot.querySelector(".compact-ws-shell");
+  const compactRoot = headerSlot.querySelector(".compact-ws-root");
+  const compactRow = headerSlot.querySelector(".compact-ws-row");
   const leftRectNonMax = compactShell.getBoundingClientRect();
   const dockRectNonMax = dockHeader.getBoundingClientRect();
   const paneRectNonMax = mainPane.getBoundingClientRect();
   check(Math.round(leftRectNonMax.top) === 0 && Math.round(dockRectNonMax.top) === 0,
     `top edge misaligned in non-maximized compact split: left=${leftRectNonMax.top}, right=${dockRectNonMax.top}`);
-  check(Math.round(leftRectNonMax.bottom) === 36 && Math.round(dockRectNonMax.bottom) === 36,
+  check(Math.round(leftRectNonMax.bottom) === 64 && Math.round(dockRectNonMax.bottom) === 64,
     `bottom divider misaligned in non-maximized compact split: left=${leftRectNonMax.bottom}, right=${dockRectNonMax.bottom}`);
   check(Math.round(leftRectNonMax.left) === Math.round(paneRectNonMax.left) && Math.round(leftRectNonMax.right) === Math.round(paneRectNonMax.right),
     `compact desktop header left/right floating gap detected: header=${leftRectNonMax.left}..${leftRectNonMax.right} vs pane=${paneRectNonMax.left}..${paneRectNonMax.right}`);
-  check(getComputedStyle(compactShell).borderBottomWidth === "1px",
-    `expected 1px bottom divider on desktop compact header, got ${getComputedStyle(compactShell).borderBottomWidth}`);
+  check(getComputedStyle(compactShell).borderBottomWidth === "0px" && getComputedStyle(compactRoot).padding === "8px 12px 0px",
+    "plugin changed the host's border or safe-area padding");
+  check(!headerSlot.querySelector("[data-paseo-watch-compact-root],[data-paseo-watch-compact-shell]"),
+    "plugin marked a compact header ancestor");
+  check(compactRow.getBoundingClientRect().height === 56 && bar.getBoundingClientRect().left === paneRectNonMax.left + 12,
+    "plugin changed the compact header height or horizontal inset");
+  const midY = el => el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2;
+  check(Math.abs(midY(bar.querySelector('[data-testid="paseo-watch-split-settings"]')) - midY(lastDockBtn)) <= 0.5,
+    "compact split actions are not centered on the same line");
 
   // Case 1b: Non-maximized 960px window with left sidebar COLLAPSED (≡ visible) -> split active (960 >= 900) with narrowed center CompactHeader.
   const leftSidebar = shell.querySelector("#agent-list-gesture-host-desktop");
@@ -953,7 +962,7 @@ async function exerciseNonMaximizedWindowsControls(api) {
   check(api.isWebSplitMode(), "expected split active at 960px when left sidebar collapsed");
   const leftRectCollapsed = headerSlot.querySelector(".compact-ws-shell").getBoundingClientRect();
   const dockRectCollapsed = dockHeader.getBoundingClientRect();
-  check(Math.round(leftRectCollapsed.top) === Math.round(dockRectCollapsed.top) && Math.round(leftRectCollapsed.bottom) === Math.round(dockRectCollapsed.bottom) && Math.round(dockRectCollapsed.height) === 36,
+  check(Math.round(leftRectCollapsed.top) === Math.round(dockRectCollapsed.top) && Math.round(leftRectCollapsed.bottom) === Math.round(dockRectCollapsed.bottom) && Math.round(dockRectCollapsed.height) === 64,
     `collapsed-sidebar non-maximized headers misaligned: left=${leftRectCollapsed.top}..${leftRectCollapsed.bottom}, right=${dockRectCollapsed.top}..${dockRectCollapsed.bottom}`);
   const gapCollapsed = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
   check(gapCollapsed >= 10, `collapsed-sidebar dock buttons overlapped window controls: gap=${gapCollapsed}`);

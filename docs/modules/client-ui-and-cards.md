@@ -1,5 +1,5 @@
 <!-- starcode:context-document
-{"schemaVersion":1,"id":"client-ui-and-cards","title":"前端面板、设置页重构、36px 顶栏与 7 类卡片渲染契约","applicability":{"modules":["client","settings-ui","timeline-cards","web-top-tabs","android-companion"],"paths":["plugin/index.client.tsx","plugin/client/**","plugin/shared/timelineCards.ts","android/CONTRACT.md"]},"dependsOn":["paseo-watch-overview","bot-dispatch-and-pool","cross-host-media-and-security"],"sections":[{"id":"ui-invariants","title":"前端架构与 KFL 强制视觉交互约束","global":true},{"id":"screens-and-topbar","title":"视图注册、桌面分栏与 36px 顶栏对齐机制","global":false},{"id":"settings-and-pool-ui","title":"设置页重构：多行人格编辑器、模型池选择器与记忆面板","global":false},{"id":"timeline-cards-and-android","title":"7 类 32px 默认收起卡片与 Android 伴侣衔接","global":false}]}
+{"schemaVersion":1,"id":"client-ui-and-cards","title":"前端面板、设置页重构、桌面顶栏与 7 类卡片渲染契约","applicability":{"modules":["client","settings-ui","timeline-cards","web-top-tabs","android-companion"],"paths":["plugin/index.client.tsx","plugin/client/**","plugin/shared/timelineCards.ts","android/CONTRACT.md"]},"dependsOn":["paseo-watch-overview","bot-dispatch-and-pool","cross-host-media-and-security"],"sections":[{"id":"ui-invariants","title":"前端架构与 KFL 强制视觉交互约束","global":true},{"id":"screens-and-topbar","title":"视图注册、桌面分栏与顶栏对齐机制","global":false},{"id":"settings-and-pool-ui","title":"设置页重构：多行人格编辑器、模型池选择器与记忆面板","global":false},{"id":"timeline-cards-and-android","title":"7 类 32px 默认收起卡片与 Android 伴侣衔接","global":false}]}
 -->
 <!-- starcode:section ui-invariants -->
 # 前端架构与 KFL 强制视觉交互约束
@@ -15,7 +15,7 @@
    - 任何受异步 RPC 驱动的编辑器（设置页人格/模型池、队列页 Bot 设定弹窗）在后台流事件或 React Query 刷新时严禁覆盖用户正在编辑的脏草稿；所有保存失败必须保留草稿并展示真实错误。
 
 <!-- starcode:section screens-and-topbar -->
-# 视图注册、桌面分栏与 36px 顶栏对齐机制
+# 视图注册、桌面分栏与顶栏对齐机制
 
 ## 入口与状态同步（`plugin/index.client.tsx`、`plugin/client/useWatchStore.ts`）
 
@@ -27,14 +27,11 @@
   - 侧栏入口 `watchtower-nav`（`WatchSidebarItem`）与全局命令面板 `open-watchtower`、`open-watch-queue`。
 - **流订阅与抗抖动刷新**：`index.client.tsx` 维持单条 `watch.events` 订阅（断线指数退避 `500ms..15s`，上限 6 次后待摘要成功自愈）、15 秒低频摘要兜底轮询、单飞 `pendingSummaryRpc` 复用与 `countsRevision` 单调版本比较，避免旧响应倒灌计数。
 
-## 36px 桌面顶栏与分栏检测（`plugin/client/web.ts`、`WatchQueuePanel.tsx`）
+## 桌面顶栏与分栏检测（`plugin/client/web.ts`、`WatchQueuePanel.tsx`）
 
-- **共享跨主机顶栏管理器**：维持 `SHARED_MANAGER_VERSION = 12` 以兼容旧版远端主机共享实例不互相销毁，使用只增版本号 `SHARED_MANAGER_REVISION = 39` 进行前向无缝升级。
-- **36px 顶栏统一对齐（`v0.1.9` 加固）**：
-  - 桌面端统一通过 CSS 变量 `--pw-desktop-header-height: 36px` 锁定以下三处高度与底边结构线，消除 Windows 非最大化窗口及侧栏展开/收起时的错位与重叠：
-    1. 宿主主顶栏（`[data-testid="composer-dock-header"] [data-paseo-watch-header="1"]`）；
-    2. 窄窗/侧栏切换出现的内联紧凑顶栏外层容器（动态标记 `ATTR_COMPACT_ROOT` 与 `ATTR_COMPACT_SHELL`，保留 `-webkit-app-region: drag` 窗口拖拽区）；
-    3. 右侧分栏待关注 Dock 顶栏（`[data-testid="paseo-watch-dock-header"]` 及 `WatchQueuePanel.tsx` 内 `styles.header` `height: 36`，工具栏图标 `26px`、下拉菜单 `dropdownTop: 75`）。
+- **跨主机共享**　保持 `SHARED_MANAGER_VERSION = 12` 兼容旧主机，通过递增 `SHARED_MANAGER_REVISION` 升级共享实例。
+- **桌面挂载**　视口宽度达到 640px 时，须在主标题行找到 `workspace-header-title` 或 `plugin-surface-title`。标题暂缺时等待恢复，禁止仅凭 `menu-button` 定位。侧栏和带有 `sidebar-search` 或 `sidebar-global-new-workspace` 的独立操作栏均受保护。
+- **尺寸与可见性**　桌面端仅隐藏由页签条替代的标题与导航部分。保留宿主标题行及外层容器的高度、内外边距与边框。分栏时仅调整观星台自己的 `paseo-watch-dock-header`，使按钮与主标题行居中对齐。
 - **宽屏分栏与移动端适配**：桌面宽屏在观星 Bot 会话下支持右侧 `watch-queue-dock` 分栏并持久化折叠偏好（`paseo-watch:dock-collapsed`）；移动端（`layout.compact`）收拢为单栏并由顶栏双标签（「星台」/「待关注」）与主机状态下拉菜单快速切换。
 
 ## 待关注队列与交互卡片（`WatchQueuePanel.tsx`、`EventCard.tsx`）

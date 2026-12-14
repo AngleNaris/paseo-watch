@@ -61,9 +61,7 @@ async function processTree() {
   return JSON.parse(stdout);
 }
 
-test("real frames: deep host layout never oscillates; streaming and host style resets cause zero plugin header writes", {
-  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 180000,
-}, async t => {
+async function launchTabsBrowser(t, html) {
   let server, browserServer, browser, browserProfile;
   const ownedPids = new Set();
   const ports = [];
@@ -93,7 +91,7 @@ test("real frames: deep host layout never oscillates; streaming and host style r
   const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
   const js = `const exports={},require=()=>({Platform:{OS:'web'}});${outputText};window.watchApi=exports;`;
-  server = createServer((req, res) => res.writeHead(200, { "content-type": req.url === "/web.js" ? "application/javascript" : "text/html; charset=utf-8" }).end(req.url === "/web.js" ? js : fixture));
+  server = createServer((req, res) => res.writeHead(200, { "content-type": req.url === "/web.js" ? "application/javascript" : "text/html; charset=utf-8" }).end(req.url === "/web.js" ? js : html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   ports.push(server.address().port);
   browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
@@ -102,11 +100,150 @@ test("real frames: deep host layout never oscillates; streaming and host style r
   t.diagnostic(`Owned Chromium PID ${browserServer.process().pid}; Node PID ${process.pid}; ${new Date().toISOString()}; command ${chrome} --headless; fixture/automation ports ${ports.join(",")}`);
   browser = await chromium.connect(browserServer.wsEndpoint());
   await captureTree();
+  return { browser, url: `http://127.0.0.1:${ports[0]}/h/local/workspace/bot` };
+}
+
+// Paseo 0.20 keeps its actions in SidebarNavRows. 0.21 puts them beside a
+// second menu-button in a drag surface outside the workspace header.
+function desktopHeaderFixture(version) {
+  const legacy = version === "0.20";
+  const menu = '<button data-testid="menu-button" aria-label="菜单"><svg><path d="M3 5h14M3 10h14M3 15h14"/></svg></button>';
+  const search = '<button data-testid="sidebar-search" aria-label="搜索"><svg><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>' + (legacy ? '搜索' : '') + '</button>';
+  const create = '<button data-testid="sidebar-global-new-workspace" aria-label="新建工作区"><svg><path d="M3 10h14M10 3v14"/></svg>' + (legacy ? '新建工作区' : '') + '</button>';
+  return `<!doctype html><meta charset="utf-8"><style>
+    *{box-sizing:border-box}body{display:flex;margin:0;background:#121518;color:#edf0f5;font:13px "Segoe UI","Microsoft YaHei",sans-serif}
+    aside{width:264px;background:#181c20;border-right:1px solid #30363d;height:100vh}main{flex:1;min-width:0}
+    aside button, .row, #tools, #tools>div{display:flex;align-items:center;gap:8px}
+    button{font:inherit;background:none;color:inherit;border:0;padding:6px;cursor:pointer}svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.6}
+    #tools,.row{height:36px;padding:0 12px;border-bottom:1px solid #30363d;justify-content:space-between}
+    #nav,p{padding:10px 12px;margin:0}p{color:#9ca6b1}#slot>div{padding:0 12px}#slot>div .row{padding:0}
+    #slot{background:#181c20}
+  </style>
+  <aside ${legacy ? 'data-testid="desktop-sidebar"' : 'id="agent-list-gesture-host-desktop"'}>
+    <div id="tools">${legacy ? "" : menu + "<div>" + search + create + "</div>"}</div>
+    <div id="nav" data-testid="sidebar-nav-scroll">${legacy ? create + search : ""}<p>工作区</p><button>paseo-watch</button></div>
+  </aside>
+  <main data-testid="workspace-pane-main"><div id="slot">
+    ${legacy ? '<header data-testid="composer-dock-header"><div><div>' : "<div><div>"}
+    <div class="row">${menu}<div><span data-testid="workspace-header-title">观星台</span></div><div></div></div>
+    ${legacy ? "</div></div></header>" : "</div></div>"}
+  </div><p data-testid="agent-chat-scroll">星台对话</p></main>
+  <script src="/web.js"></script><script>
+    window.clicks = [];
+    document.querySelector("aside").onclick = e => clicks.push(e.target.closest("button")?.dataset.testid);
+    window.tabs = watchApi.mountWebTopTabs({serverId:"local",onSelectBot(){},onSelectQueue(){}});
+    tabs.update({botWorkspaceId:"bot",unreadCount:3});
+  </script>`;
+}
+
+for (const version of ["0.20", "0.21"]) {
+  test(`Paseo ${version} desktop: only the main title owns the tabs, including during remount`, {
+    skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 45000,
+  }, async t => {
+    const { browser, url } = await launchTabsBrowser(t, desktopHeaderFixture(version));
+    const page = await browser.newPage({ viewport: { width: 1024, height: 480 }, deviceScaleFactor: 2 });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const shot = async state => {
+      if (!process.env.WATCH_TABS_QA_DIR) return;
+      await mkdir(process.env.WATCH_TABS_QA_DIR, { recursive: true });
+      await page.screenshot({ path: join(process.env.WATCH_TABS_QA_DIR, `paseo-${version}-${state}.png`), clip: { x: 0, y: 0, width: 1024, height: 188 } });
+    };
+    const bar = page.locator("#paseo-watch-web-top-tabs");
+    const marks = "[data-paseo-watch-header],[data-paseo-watch-header-part],[data-paseo-watch-compact-root],[data-paseo-watch-compact-shell],[data-paseo-watch-hidden-tabbar]";
+    const checkNative = async () => {
+      assert.equal(await page.locator("aside").locator(marks).count(), 0);
+      for (const id of ["sidebar-search", "sidebar-global-new-workspace"]) {
+        await page.getByTestId(id).click({ timeout: 2000 });
+      }
+      assert.deepEqual(await page.evaluate(() => clicks.splice(0)), ["sidebar-search", "sidebar-global-new-workspace"]);
+    };
+    await page.goto(url);
+    await settle();
+    await shot("mounted");
+    await page.locator("#slot .row").evaluate(row => row.style.height = "44px");
+    await settle();
+    await shot("tall");
+    await page.evaluate(() => {
+      window.saved = document.querySelector("#slot").firstElementChild;
+      saved.remove();
+    });
+    await settle();
+    await shot("missing");
+    assert.equal(await bar.count(), 0, "missing title must not redirect the tabs to a sidebar menu");
+    await checkNative();
+    await page.evaluate(() => document.querySelector("#slot").append(saved));
+    await settle();
+    assert.equal(await page.locator("#slot .row > #paseo-watch-web-top-tabs").count(), 1);
+    await page.locator("#slot .row").evaluate(row => row.insertAdjacentHTML("beforeend", '<button id="extra">Host</button>'));
+    for (const height of [32, 44]) {
+      await page.locator("#slot .row").evaluate((row, h) => row.style.height = h + "px", height);
+      await settle();
+      const row = await page.locator("#slot .row").boundingBox();
+      const tabs = await bar.getByRole("tablist").boundingBox();
+      assert.equal(row.height, height);
+      assert.equal(await page.locator("#extra").isVisible(), true);
+      assert.ok(Math.abs(tabs.y + tabs.height / 2 - row.y - height / 2) <= 0.5);
+      assert.ok(tabs.y >= row.y && tabs.y + tabs.height <= row.y + height && tabs.x >= row.x && tabs.x + tabs.width <= row.x + row.width);
+    }
+    await checkNative();
+    // A retained row can lose its title without losing its menu, or gain
+    // sidebar actions before the next frame. Neither row is a safe target.
+    await page.evaluate(() => {
+      window.mainTitle = document.querySelector('[data-testid="workspace-header-title"]');
+      mainTitle.remove();
+      document.querySelector("#tools").insertAdjacentHTML("beforeend", '<span data-testid="workspace-header-title">Side</span>');
+    });
+    await settle();
+    assert.equal(await bar.count(), 0);
+    await checkNative();
+    await page.evaluate(() => {
+      document.querySelector("#tools span").remove();
+      document.querySelector("#slot .row div").append(mainTitle);
+    });
+    await settle();
+    assert.equal(await bar.count(), 1);
+    const restored = await page.evaluate(async () => {
+      const search = document.querySelector('[data-testid="sidebar-search"]');
+      mainTitle.parentElement.append(search);
+      await Promise.resolve();
+      return search.getBoundingClientRect().width > 0;
+    });
+    assert.ok(restored, "recycled title group must release search before paint");
+    await settle();
+    assert.equal(await bar.count(), 0);
+    // Without a sidebar wrapper or menu, a '+' action must not be treated as an agent tab strip.
+    await page.evaluate(() => {
+      const tools = document.createElement("div");
+      tools.id = "standalone";
+      tools.append(document.querySelector('[data-testid="sidebar-search"]'), document.querySelector('[data-testid="sidebar-global-new-workspace"]'));
+      document.querySelector("#slot").prepend(tools);
+    });
+    await settle();
+    assert.equal(await bar.count(), 1);
+    assert.equal(await page.getByTestId("sidebar-global-new-workspace").isVisible(), true);
+    assert.equal(await page.getByTestId("sidebar-search").isVisible(), true);
+    await page.evaluate(() => {
+      history.pushState({}, "", "/h/local/plugin/paseo-watch/surface/watch-queue");
+      saved.remove();
+      document.querySelector("#standalone").insertAdjacentHTML("afterbegin", '<button data-testid="menu-button">Menu</button>');
+      document.querySelector("#standalone").className = "row";
+    });
+    await settle();
+    assert.equal(await bar.count(), 0, "queue must also ignore a standalone menu");
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("real frames: deep host layout never oscillates; streaming and host style resets cause zero plugin header writes", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 180000,
+}, async t => {
+  const { browser, url } = await launchTabsBrowser(t, fixture);
   const page = await browser.newPage({ viewport: { width: 920, height: 844 } });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", msg => { if (msg.type() === "error") errors.push(msg.text()); });
-  const url = `http://127.0.0.1:${ports[0]}/h/local/workspace/bot`;
   const settle = () => page.evaluate(() => new Promise(resolve => {
     let n=0; const tick=()=>++n===8?resolve():requestAnimationFrame(tick); requestAnimationFrame(tick);
   }));
@@ -194,6 +331,16 @@ test("real frames: deep host layout never oscillates; streaming and host style r
   });
   assert.deepEqual(reactResult,{rebuilt:0,attributes:0,menu:1,settings:1,outline:"none",clearance:true,overflow:false});
   t.diagnostic(`Production WatchQueuePanel, 24 loading/data updates: ${JSON.stringify(reactResult)}`);
+  // Verify actual hit targets. Padding alone cannot guarantee the dock's
+  // stacking context leaves the window controls clickable.
+  const toggle = page.getByTestId("paseo-watch-dock-toggle");
+  for (const split of [true, false]) {
+    assert.equal(await page.evaluate(() => watchApi.isWebSplitMode()), split);
+    await page.getByTestId("desktop-window-controls").click({ timeout: 3000 });
+    await page.locator(".native-actions").click({ timeout: 3000 });
+    await toggle.click();
+    await settle();
+  }
   const handoffPage = await browser.newPage({ viewport: { width: 920, height: 844 } });
   handoffPage.on("pageerror", error => errors.push(error.message));
   await handoffPage.setContent('<div data-testid="workspace-explorer-sidebar"></div>');

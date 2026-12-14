@@ -369,7 +369,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 42;
+const SHARED_MANAGER_REVISION = 43;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -1861,8 +1861,7 @@ const ATTR_SPLIT = "data-paseo-watch-split";
 const ATTR_WIDE = "data-paseo-watch-wide";
 const ATTR_DOCK_HIDDEN = "data-paseo-watch-dock-hidden";
 const ATTR_HEADER = "data-paseo-watch-header";
-const ATTR_COMPACT_ROOT = "data-paseo-watch-compact-root";
-const ATTR_COMPACT_SHELL = "data-paseo-watch-compact-shell";
+const ATTR_HEADER_PART = "data-paseo-watch-header-part";
 const ATTR_HIDDEN_WS = "data-paseo-watch-hidden-ws";
 const ATTR_HIDDEN_TABBAR = "data-paseo-watch-hidden-tabbar";
 const ATTR_DOCK_PATH = "data-paseo-watch-dock-path";
@@ -2203,7 +2202,22 @@ function findHeaderRowFromAnchor(anchor: DomElement, vw: number): DomElement | n
   return best;
 }
 
-function findVisibleHeaderRow(mode: "bot" | "queue"): DomElement | null {
+const HEADER_TITLE = '[data-testid="workspace-header-title"],[data-testid="plugin-surface-title"]';
+const HEADER_PARTS = `${HEADER_TITLE},[data-testid="menu-button"],[data-testid="header-back-button"],[data-testid="workspace-explorer-toggle"]`;
+// Check the 0.21 action rail even when the surrounding sidebar has no stable ID.
+const SIDEBAR_CHROME = [
+  '[data-testid="desktop-sidebar"]', '[id^="agent-list-gesture-host-"]',
+  '[data-testid="sidebar-nav-scroll"]', '[data-testid="sidebar-footer"]', '[data-testid="left-sidebar-resize-handle"]',
+  '[data-testid="sidebar-search"]', '[data-testid="sidebar-global-new-workspace"]', '#sidebar-search', '#sidebar-global-new-workspace',
+].join(",");
+
+function canMountHeader(row: DomElement, sidebar: DomElement | null): boolean {
+  if (isInsideInactiveRoute(row) || sidebar?.contains?.(row) || row.closest?.(SIDEBAR_CHROME) || row.querySelector?.(SIDEBAR_CHROME)) return false;
+  // A skeleton or a generic menu is not enough evidence to take over a desktop row.
+  return (window.innerWidth || 1024) < 640 || Boolean(row.querySelector?.(HEADER_TITLE));
+}
+
+function findVisibleHeaderRow(mode: "bot" | "queue", sidebar: DomElement | null): DomElement | null {
   const vw = window.innerWidth || 1024;
 
   // 1. Desktop ScreenHeader (both workspace & plugin screen) roots at [data-testid="composer-dock-header"].
@@ -2212,7 +2226,7 @@ function findVisibleHeaderRow(mode: "bot" | "queue"): DomElement | null {
     const shell = headers[i];
     if (!shell || isInsideInactiveRoute(shell) || !isVisibleOnScreen(shell)) continue;
     const row = findRowInsideHeaderShell(shell);
-    if (row) return row;
+    if (row && canMountHeader(row, sidebar)) return row;
   }
 
   // 2. Mobile / CompactHeader (no composer-dock-header!):
@@ -2225,10 +2239,16 @@ function findVisibleHeaderRow(mode: "bot" | "queue"): DomElement | null {
       const el = list[i];
       if (!el || isInsideInactiveRoute(el)) continue;
       const row = findHeaderRowFromAnchor(el, vw);
-      if (row) return row;
+      if (row && canMountHeader(row, sidebar)) return row;
     }
     return null;
   };
+
+  if (vw >= 640) {
+    return mode === "queue"
+      ? findFromSelector('[data-testid="plugin-surface-title"]')
+      : findFromSelector('[data-testid="workspace-header-title"]') ?? findFromSelector('[data-testid="plugin-surface-title"]');
+  }
 
   if (mode === "queue") {
     return (
@@ -2443,7 +2463,7 @@ function hideBotWorkspacesFromSidebar(workspaceKeys: Set<string>): void {
 }
 
 const PROTECTED_TABBAR_CONTENT_SELECTOR =
-  `#${BAR_ID},#${PROJECT_THREAD_ID},[data-testid="composer-dock-header"],[data-testid="agent-chat-scroll"],[data-testid="message-input-root"],[data-testid="menu-button"],[data-testid="workspace-header-title"],[data-testid="plugin-surface-title"],[data-message-id],[data-testid="assistant-message"],[data-testid="user-message"],textarea,[contenteditable="true"]`;
+  `#${BAR_ID},#${PROJECT_THREAD_ID},${SIDEBAR_CHROME},${HEADER_PARTS},[data-testid="composer-dock-header"],[data-testid="agent-chat-scroll"],[data-testid="message-input-root"],[data-message-id],[data-testid="assistant-message"],[data-testid="user-message"],textarea,[contenteditable="true"]`;
 
 function isProtectedFromTabBarHide(el: DomElement): boolean {
   if (el.id === BAR_ID || el.id === PROJECT_THREAD_ID) return true;
@@ -2494,6 +2514,10 @@ function clearHiddenNativeTabBars(): void {
 }
 
 function syncHiddenNativeTabBars(headerRow: DomElement | null): void {
+  if (!headerRow) {
+    clearHiddenNativeTabBars();
+    return;
+  }
   const mainPanes = document.querySelectorAll('[data-testid="workspace-pane-main"]');
   let mainPane: DomElement | null = null;
   for (let i = mainPanes.length - 1; i >= 0; i -= 1) {
@@ -2816,9 +2840,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Hide the internal Duty Bot workspace & paseo-watch-bot project rows from Paseo's left sidebar list.
     `[${ATTR_HIDDEN_WS}="1"] { display: none !important; }`,
     `html[${ATTR_MODE}="bot"] [${ATTR_HIDDEN_TABBAR}="1"] { display: none !important; }`,
-    // Replace the entire headerRow content uniformly on BOTH Duty Bot & Watch Queue pages so switching tabs causes zero visual shift.
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > :not(#${BAR_ID}) { display: none !important; }`,
-    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; position: relative; }`,
+    `html[${ATTR_MODE}] [${ATTR_HEADER}="1"] > [${ATTR_HEADER_PART}="1"] { display: none !important; }`,
     `html[${ATTR_MODE}] #${BAR_ID}, html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { position: relative; user-select: none; }`,
     `#${BAR_ID} button, [data-testid="paseo-watch-dock-header"] button, [data-testid="paseo-watch-dock-header"] [role="button"], #${HOST_MENU_ID} button, #${PROJECT_MENU_ID} button { -webkit-app-region: no-drag; app-region: no-drag; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
@@ -2834,7 +2856,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [aria-haspopup="menu"] [data-pw-host-icon="1"] { display: none; flex: 0 0 auto; align-items: center; justify-content: center; width: 13px; height: 13px; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} [aria-haspopup="menu"] [data-pw-host-label="1"] { flex: 1 1 0%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }`,
     `#${BAR_ID} [aria-haspopup="menu"][hidden] { display: none !important; }`,
-    // Project filter control inside 36px top bar (bot mode only; wraps into a dedicated 30px slim strip on <640px mobile)
+    // Project filter wraps into a dedicated 30px strip on <640px mobile.
     `#${BAR_ID} [data-testid="paseo-watch-project-wrap"] { flex: 0 0 var(--pw-project-width); width: var(--pw-project-width); min-width: var(--pw-project-width); max-width: var(--pw-project-width); display: flex; align-items: center; overflow: hidden; }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-wrap"][hidden] { display: none !important; }`,
     `#${BAR_ID} [data-testid="paseo-watch-project-filter"] { flex: 1 1 0%; width: auto; min-width: 0; max-width: none; height: var(--pw-control-height) !important; padding: 0 7px; margin: 0; display: flex; align-items: center; justify-content: flex-start; gap: 5px; overflow: hidden; border: 1px solid var(--pw-border); background-color: var(--pw-surface); color: var(--pw-fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; }`,
@@ -2847,7 +2869,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Mobile (<640px): keep Row 1 crisp with [≡] [星台对话 | 待关注 N] [ServerIcon ▾] (zero ellipsis on tabs/host) and place Project Filter on a slim full-width Row 2.
     `@media (max-width: 639.98px) {`,
     `  html[${ATTR_MODE}] [data-testid="floating-header"] { background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; }`,
-    `  html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { height: auto !important; min-height: 44px !important; padding-top: 6px !important; padding-bottom: 6px !important; align-items: center !important; }`,
+    `  html[${ATTR_MODE}] [${ATTR_HEADER}="1"] { background-color: var(--pw-surface) !important; min-width: 0; position: relative; height: auto !important; min-height: 44px !important; padding-top: 6px !important; padding-bottom: 6px !important; align-items: center !important; }`,
     `  html[${ATTR_MODE}] [data-testid="floating-header"] [${ATTR_HEADER}="1"] { padding-top: 2px !important; padding-bottom: 8px !important; }`,
     `  #${BAR_ID} { --pw-control-height: 32px; --pw-tab-height: 26px; --pw-host-width: 44px; --pw-project-width: 100%; flex-wrap: wrap !important; row-gap: 6px !important; column-gap: 6px !important; }`,
     `  #${BAR_ID} > button:first-child { order: 1; }`,
@@ -3031,16 +3053,14 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `#${BAR_ID} [data-testid="paseo-watch-split-settings"] { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); color: var(--pw-muted); }`,
     `html[${ATTR_WIDE}="1"] #${BAR_ID} [data-testid="paseo-watch-split-settings"]:not([hidden]) { display: flex !important; }`,
     `html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { padding-right: var(--pw-dock-padding-right, 12px) !important; }`,
-    // Unify desktop (>=640px) left header (both ScreenHeader and narrowed CompactWorkspaceHeader) and right dock header
-    // to Paseo's 36px desktop titlebar rail so top edges, bottom dividers and backgrounds align flush with zero floating gap.
+    // Leave the host row and safe-area wrappers intact. Only our own dock follows the measured row.
     `@media (min-width: 640px) {`,
-    `  html[${ATTR_MODE}] { --pw-desktop-header-height: 36px; }`,
-    `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding-top: 0 !important; padding-bottom: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; position: relative; }`,
-    `  html[${ATTR_MODE}] [${ATTR_COMPACT_ROOT}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; padding: 0 !important; margin: 0 !important; background-color: var(--pw-surface) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; }`,
-    `  html[${ATTR_MODE}] [${ATTR_COMPACT_SHELL}="1"] > [${ATTR_COMPACT_ROOT}="1"] { height: 100% !important; min-height: 0 !important; border-bottom: none !important; background-color: transparent !important; }`,
-    `  html[${ATTR_MODE}] [${ATTR_COMPACT_ROOT}="1"] > [${ATTR_HEADER}="1"] { height: 100% !important; min-height: 0 !important; padding-top: 0 !important; padding-bottom: 0 !important; padding-left: 12px !important; padding-right: 12px !important; border-bottom: none !important; background-color: transparent !important; box-sizing: border-box !important; }`,
-    `  html[${ATTR_MODE}] [data-testid="composer-dock-header"] [${ATTR_HEADER}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; }`,
-    `  html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; box-sizing: border-box !important; }`,
+    // The bar carries the window-controls clearance, so it must be the last flex item.
+    `  #${BAR_ID} { order: 1; align-self: stretch; min-height: 0; }`,
+    `  [${ATTR_HEADER}="1"] > :not([${ATTR_HEADER_PART}]):not(:empty) ~ #${BAR_ID} { padding-left: 8px; }`,
+    `  #${BAR_ID} > * { box-sizing: border-box; max-height: 100%; }`,
+    `  html[${ATTR_SPLIT}="1"] [data-testid="paseo-watch-queue-dock"] { isolation: isolate; }`,
+    `  html[${ATTR_SPLIT}="1"] [data-testid="paseo-watch-dock-header"] { height: var(--pw-dock-header-height, 36px) !important; padding-top: var(--pw-dock-header-inset, 0px) !important; }`,
     `}`,
     // Keep only the explorer containing the queue visible in split mode.
     `html[${ATTR_MODE}="bot"][${ATTR_WIDE}="1"] [data-testid="workspace-explorer-toggle"] { display: none !important; }`,
@@ -3373,8 +3393,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   let lastAppliedDockIcon: "hide" | "show" = "hide";
   let mountedRow: DomElement | null = null;
   let taggedHeaderRow: DomElement | null = null;
-  let taggedCompactRoot: DomElement | null = null;
-  let taggedCompactShell: DomElement | null = null;
+  let taggedHeaderParts = new Set<DomElement>();
   let headerNeedsLookup = true;
 
   let appliedTheme: WebTopTabsTheme | undefined;
@@ -3408,56 +3427,28 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
 
   const restoreHeaderSiblings = () => {
     removeAttrIfPresent(taggedHeaderRow, ATTR_HEADER);
-    removeAttrIfPresent(taggedCompactRoot, ATTR_COMPACT_ROOT);
-    removeAttrIfPresent(taggedCompactShell, ATTR_COMPACT_SHELL);
+    for (const part of taggedHeaderParts) part.removeAttribute(ATTR_HEADER_PART);
+    taggedHeaderParts.clear();
     taggedHeaderRow = null;
-    taggedCompactRoot = null;
-    taggedCompactShell = null;
   };
 
-  const syncHeaderSiblings = (headerRow: DomElement | null) => {
-    if (taggedHeaderRow && taggedHeaderRow !== headerRow) {
-      restoreHeaderSiblings();
-    }
-    if (!headerRow) return;
+  const syncHeaderSiblings = (headerRow: DomElement) => {
+    if (taggedHeaderRow !== headerRow) restoreHeaderSiblings();
     setAttrIfChanged(headerRow, ATTR_HEADER, "1");
     taggedHeaderRow = headerRow;
 
-    const isInlineCompactHeader =
-      !headerRow.closest?.('[data-testid="composer-dock-header"]') &&
-      !headerRow.closest?.('[data-testid="floating-header"]');
-    let nextRoot: DomElement | null = null;
-    let nextShell: DomElement | null = null;
-    if (isInlineCompactHeader) {
-      const p1 = headerRow.parentElement;
-      if (
-        p1 &&
-        p1 !== document.body &&
-        p1 !== document.documentElement &&
-        p1.getBoundingClientRect().height <= 120
-      ) {
-        nextRoot = p1;
-        const p2 = p1.parentElement;
-        if (
-          p2 &&
-          p2 !== document.body &&
-          p2 !== document.documentElement &&
-          p2.getBoundingClientRect().height <= 120
-        ) {
-          nextShell = p2;
-        }
+    // Compact mobile replaces the whole row. On desktop leave unrelated host controls alone.
+    const mobile = (window.innerWidth || 1024) < 640;
+    const parts = new Set<DomElement>();
+    for (const child of Array.from(headerRow.children ?? [])) {
+      if (child === bar) continue;
+      if (mobile || child.matches?.(HEADER_PARTS) || child.querySelector?.(HEADER_PARTS)) {
+        parts.add(child);
+        setAttrIfChanged(child, ATTR_HEADER_PART, "1");
       }
     }
-    if (taggedCompactRoot && taggedCompactRoot !== nextRoot) {
-      removeAttrIfPresent(taggedCompactRoot, ATTR_COMPACT_ROOT);
-    }
-    if (taggedCompactShell && taggedCompactShell !== nextShell) {
-      removeAttrIfPresent(taggedCompactShell, ATTR_COMPACT_SHELL);
-    }
-    if (nextRoot) setAttrIfChanged(nextRoot, ATTR_COMPACT_ROOT, "1");
-    if (nextShell) setAttrIfChanged(nextShell, ATTR_COMPACT_SHELL, "1");
-    taggedCompactRoot = nextRoot;
-    taggedCompactShell = nextShell;
+    for (const part of taggedHeaderParts) if (!parts.has(part)) part.removeAttribute(ATTR_HEADER_PART);
+    taggedHeaderParts = parts;
   };
 
   let closingHostMenuEl: DomElement | null = null;
@@ -6376,7 +6367,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // Hide the translucent EdgeFade skirt while project view is active and reserve exact header clearance.
     const floatingHeader = mountedRow?.closest?.('[data-testid="floating-header"]') ?? null;
     const floatingOverlay = floatingHeader?.parentElement ?? null;
-    const headerBoxEl = floatingHeader ?? taggedCompactShell ?? taggedCompactRoot ?? mountedRow;
+    const headerBoxEl = floatingHeader ?? mountedRow;
     if (
       floatingOverlay &&
       floatingOverlay !== document.body &&
@@ -7272,7 +7263,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     removeAttrIfPresent(document.documentElement, ATTR_DOCK_HIDDEN);
     removeAttrIfPresent(document.documentElement, ATTR_PROJECT_ACTIVE);
     const rootStyle = document.documentElement?.style;
-    for (const name of ["surface0", "surface", "focus-bg", "border", "fg", "muted", "accent", "accent-fg", "danger", "warning", "success", "dock-padding-right"]) {
+    for (const name of ["surface0", "surface", "focus-bg", "border", "fg", "muted", "accent", "accent-fg", "danger", "warning", "success", "dock-padding-right", "dock-header-height", "dock-header-inset"]) {
       if (rootStyle?.getPropertyValue?.(`--pw-${name}`)) rootStyle.removeProperty?.(`--pw-${name}`);
     }
     restoreHeaderSiblings();
@@ -7364,17 +7355,18 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const onQueue = mode === "queue";
       if (rootEl) setAttrIfChanged(rootEl, ATTR_MODE, mode);
 
+      const splitInfo = measureSplitContainer();
       const headerRow =
         samePath &&
         !headerNeedsLookup &&
         mountedRow?.isConnected &&
         bar.parentElement === mountedRow &&
-        isVisibleOnScreen(mountedRow)
+        isVisibleOnScreen(mountedRow) &&
+        canMountHeader(mountedRow, splitInfo.containerEl)
           ? mountedRow
-          : findVisibleHeaderRow(mode);
+          : findVisibleHeaderRow(mode, splitInfo.containerEl);
       headerNeedsLookup = false;
       mountedRow = headerRow;
-      const splitInfo = measureSplitContainer();
       const docks = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]');
       const hasDockMounted = docks.length > 0;
       const isCompactViewport = (window.innerWidth || 1024) < 640;
@@ -7415,7 +7407,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         if (bar.parentElement) {
           bar.remove();
         }
-        // Mobile FloatingHeaderLayout can detach & remount CompactHeader while layout/opacity settles; retry boundedly until mounted.
+        // Desktop title skeletons and mobile header swaps both leave a brief gap.
         scheduleHeaderRecovery();
       }
 
@@ -7437,6 +7429,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           ? calcPaddingRightForControls(liveDockHeader, obstructions, 12)
           : 12;
         setCssVariableIfChanged(rootEl, "--pw-dock-padding-right", `${dockPadRight}px`);
+        if (splitActive && liveDockHeader) {
+          const row = headerRow?.getBoundingClientRect();
+          const offset = row ? row.top - liveDockHeader.getBoundingClientRect().top : 0;
+          const inset = row && offset > 0 && offset < row.height ? offset : 0;
+          setCssVariableIfChanged(rootEl, "--pw-dock-header-inset", `${inset}px`);
+          setCssVariableIfChanged(rootEl, "--pw-dock-header-height", `${(row?.height ?? 36) + inset}px`);
+        }
       }
 
       const currentTheme = manager.theme;
@@ -7740,7 +7739,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
     const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
     const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]';
-    const anchors = `${headerAnchors},${sidebarRows},[data-testid="message-input-root"],[data-testid="agent-chat-scroll"]`;
+    const anchors = `${headerAnchors},${SIDEBAR_CHROME},${sidebarRows},[data-testid="message-input-root"],[data-testid="agent-chat-scroll"]`;
     const LEAF_CONTENT_TAGS = new Set(["SPAN", "P", "A", "CODE", "PRE", "LI", "SVG", "PATH", "IMG", "TEXTAREA", "INPUT", "BUTTON", "LABEL", "BR", "HR"]);
     const containsAnchor = (node: DomElement) => {
       if (!node || (typeof node.nodeType === "number" && node.nodeType !== 1)) return false;
@@ -7792,6 +7791,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
               if (!activeEntry) continue;
               if (
                 target === mountedRow ||
+                (attributeName === "data-testid" && mountedRow?.contains?.(target)) ||
                 target === observedSplitContainer ||
                 target === observedDockHeader ||
                 (attributeName === "data-testid" && (dockPath.has(target) || target.matches?.(anchors))) ||
@@ -7820,6 +7820,10 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
                 }
               }
               continue;
+            }
+            if (target === mountedRow) {
+              relevant = true;
+              break;
             }
             // Unlabelled native strips can mount after the header or be
             // recycled into a composer. Only watch direct shell mutations.
@@ -7857,7 +7861,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         }
         if (!relevant) return;
         headerNeedsLookup = true;
-        if (activeEntry && (!bar.isConnected || !mountedRow || !isVisibleOnScreen(mountedRow))) renderNow();
+        if (activeEntry && (!bar.isConnected || !mountedRow || !isVisibleOnScreen(mountedRow) || !canMountHeader(mountedRow, observedSplitContainer))) renderNow();
         else scheduleRender();
       };
       observer = new window.MutationObserver(records => {
