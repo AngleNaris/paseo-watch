@@ -1271,6 +1271,81 @@ const RACE_HTML_SHELL = `<!doctype html>
   <script src="/race-bundle.js"></script>
 </body>`;
 
+test("typing and bot stream updates skip unchanged queue cards and composer layout reads", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 45000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1150 } });
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({
+      contentType: js ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8",
+      body: js ? bundle : HTML_SHELL,
+    });
+  });
+  await page.goto("http://watch.invalid/h/local/workspace/bot");
+  await page.getByTestId("pw-decision-card").nth(1).waitFor();
+  await page.getByTestId("pw-event-card").nth(1).waitFor();
+  const reads = await page.evaluate(async () => {
+    const root = document.querySelector('[data-testid="message-input-root"]');
+    const mirror = root.appendChild(document.createElement("div"));
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    await frame();
+    await frame();
+    let count = 0;
+    const rect = root.getBoundingClientRect.bind(root);
+    root.getBoundingClientRect = () => { count++; return rect(); };
+    window.__nativeHost.addSampleImage("first.png");
+    await Promise.resolve();
+    window.__nativeHost.addSampleImage("second.png");
+    await Promise.resolve();
+    const sync = count;
+    await frame();
+    const batched = count;
+    for (const ch of "输入时只更新编辑器") {
+      mirror.replaceChildren(Object.assign(document.createElement("span"), { textContent: ch }));
+      await Promise.resolve();
+    }
+    await frame();
+    delete root.getBoundingClientRect;
+    return { sync, batched, typing: count - batched };
+  });
+  assert.deepEqual(reads, { sync: 0, batched: 1, typing: 0 });
+
+  await page.locator('[aria-label^="直接回复"]').last().click();
+  const reply = page.getByTestId("pw-inline-reply-box").locator("textarea");
+  await reply.focus();
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => {
+    const counts = window.renders = { queue: 0, event: 0, decision: 0 };
+    window.__harness.onViewRender = id => {
+      if (id === "paseo-watch-queue-dock") counts.queue++;
+      if (id === "pw-event-card") counts.event++;
+      if (id === "pw-decision-card") counts.decision++;
+    };
+  });
+  await reply.pressSequentially("draft");
+  assert.equal(await reply.inputValue(), "draft");
+  const typed = await page.evaluate(() => ({ ...window.renders }));
+  assert.ok(typed.queue >= 5);
+  assert.equal(typed.event + typed.decision, 0);
+  await page.evaluate(() => window.__harness.streamCb({
+    type: "bot_message", seq: 101,
+    message: { id: "live", seq: 101, role: "assistant", text: "推送", createdAt: new Date().toISOString() },
+  }));
+  await page.waitForFunction(n => window.renders.queue > n, typed.queue);
+  assert.equal(await page.evaluate(() => window.renders.event + window.renders.decision), 0);
+  // A real card change must still reach just its own subtree.
+  await page.evaluate(async () => {
+    const { decisions } = await window.__harness.invokeRpc("watch.get-project-thread", {});
+    window.__harness.pushLiveDecision({ ...decisions[0], title: "更新后的决策" });
+  });
+  await page.getByText("更新后的决策", { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.renders.event, window.renders.decision]), [0, 1]);
+});
+
 async function auditIconCenteringAndZeroOutline(page, selectors) {
   return page.evaluate((sels) => {
     const iconDrifts = [];

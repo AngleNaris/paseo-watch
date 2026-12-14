@@ -96,6 +96,14 @@ export interface WatchQueuePanelProps extends PluginScreenProps {
   onOpenSettings?: (report: (title: string, err: unknown) => void) => void;
 }
 
+// Mutation results and host services can change identity on every render. Keep
+// memoized card props stable while dispatching to the last committed handlers.
+function useCardAction<Args extends unknown[], Result>(action: (...args: Args) => Result) {
+  const latest = useRef(action);
+  useLayoutEffect(() => { latest.current = action; }, [action]);
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
+
 function formatAttachmentSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}KB`;
@@ -978,7 +986,7 @@ export function WatchQueuePanel({
 
   const canOpenAgent = Boolean(navigation?.openAgent);
 
-  const handleResolvePermission = useCallback(
+  const handleResolvePermission = useCardAction(
     async (event: WatchEventItem, decision: "allow" | "deny") => {
       if (!event.permission) return;
       setResolvingMap((prev) => ({ ...prev, [event.id]: decision }));
@@ -1018,10 +1026,9 @@ export function WatchQueuePanel({
         });
       }
     },
-    [resolvePermissionMutation, toast],
   );
 
-  const handleToggleHandled = useCallback(
+  const handleToggleHandled = useCardAction(
     async (event: WatchEventItem) => {
       setDismissingMap((prev) => ({ ...prev, [event.id]: true }));
       try {
@@ -1042,7 +1049,6 @@ export function WatchQueuePanel({
         });
       }
     },
-    [dismissEventMutation],
   );
 
   const handleClearHandled = useCallback(async () => {
@@ -1128,7 +1134,7 @@ export function WatchQueuePanel({
     [closeInlineReplySmooth, host.id, inlineAttachments, inlineBehavior, inlineDraft, replyMutation, toast],
   );
 
-  const handleHandToNativeBot = useCallback(
+  const handleHandToNativeBot = useCardAction(
     async (event: WatchEventItem) => {
       const attempt = ++botHandoffAttempt.current;
       const { generation } = handoffSource.current;
@@ -1160,7 +1166,6 @@ export function WatchQueuePanel({
         toast.error(extractErrorMessage(err, "转交观星 Bot 失败"));
       }
     },
-    [ensureNativeBotMutation, host.id, navigation, toast],
   );
 
   const handleSavePersona = useCallback(
@@ -1243,7 +1248,7 @@ export function WatchQueuePanel({
     [handleHandToNativeBot],
   );
 
-  const handleAnswerDecision = useCallback(
+  const handleAnswerDecision = useCardAction(
     async (decision: WatchDecisionRecord, payload: WatchDecisionAnswerPayload) => {
       if (!answerDecisionMutation?.mutateAsync) {
         throw new Error("当前环境暂不支持决策回复");
@@ -1263,10 +1268,9 @@ export function WatchQueuePanel({
         { variant: "success" },
       );
     },
-    [answerDecisionMutation, toast],
   );
 
-  const handleDismissDecision = useCallback(
+  const handleDismissDecision = useCardAction(
     async (decision: WatchDecisionRecord) => {
       if (!dismissDecisionMutation?.mutateAsync) {
         throw new Error("当前环境暂不支持忽略决策");
@@ -1279,10 +1283,9 @@ export function WatchQueuePanel({
       }
       toast.show("已忽略该待决策项", { variant: "info" });
     },
-    [dismissDecisionMutation, toast],
   );
 
-  const handleLocateDecisionSource = useCallback(
+  const handleLocateDecisionSource = useCardAction(
     (decision: WatchDecisionRecord) => {
       if (!decision.sourceMessageId) return;
       requestLocateBotMessage({
@@ -1294,10 +1297,9 @@ export function WatchQueuePanel({
         onOpenWatch();
       }
     },
-    [dockMode, host.id, onOpenWatch],
   );
 
-  const handleAnswerQuestion = useCallback(
+  const handleAnswerQuestion = useCardAction(
     async (item: WatchEventItem, answers: Record<string, string>) => {
       const result = await replyMutation.mutateAsync({
         agentId: item.agentId,
@@ -1310,7 +1312,6 @@ export function WatchQueuePanel({
       if (!result.ok) throw new Error(result.error ?? "回答提交失败，请重试");
       toast.show("已回答问题", { variant: "success" });
     },
-    [replyMutation, toast],
   );
 
   const handleReplyTarget = useCallback(
@@ -1331,7 +1332,7 @@ export function WatchQueuePanel({
     [closeInlineReplySmooth, host.id],
   );
 
-  const handleOpenAgent = useCallback(
+  const handleOpenAgent = useCardAction(
     (agentId: string, serverId?: string | null) => {
       navigation?.openAgent({
         agentId,
@@ -1339,7 +1340,6 @@ export function WatchQueuePanel({
         focusHost: Boolean(serverId),
       });
     },
-    [navigation],
   );
 
   const handleSaveMemory = useCallback(

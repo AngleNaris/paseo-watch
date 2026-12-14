@@ -34,6 +34,7 @@ export const RN_SHIM = `
       },
       ref,
     ) {
+      if (testID) window.__harness?.onViewRender?.(testID);
       const extra = {};
       if (tag === "button") extra.type = "button";
       if (onPress) extra.onClick = onPress;

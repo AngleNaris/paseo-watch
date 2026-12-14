@@ -576,6 +576,36 @@ async function exerciseWideSplit(api) {
   check(mainPane.getBoundingClientRect().width >= 360, `split bot pane too narrow: ${mainPane.getBoundingClientRect().width}`);
   check(otherHost.getBoundingClientRect().width === 0, "stale explorer frame leaked into split view");
   check(getComputedStyle(explorerTabs).display === "none", "native Changes/Files explorer tabs were not hidden");
+  check(!document.getElementById("paseo-watch-web-top-tabs-style").textContent.includes(":has("),
+    "host chrome selectors must not depend on live conversation descendants");
+  const nativeRow = mainPane.querySelector(".agent-tabs");
+  check(getComputedStyle(nativeRow).display === "none", "unlabelled native tabs leaked");
+  const lateRow = document.createElement("div");
+  nativeRow.after(lateRow);
+  await Promise.resolve();
+  await frame();
+  check(getComputedStyle(lateRow).display === "none", "late native strip leaked");
+  lateRow.append(document.createElement("textarea"));
+  await Promise.resolve();
+  await frame();
+  check(getComputedStyle(lateRow).display !== "none", "recycled input row stayed hidden");
+  lateRow.remove();
+
+  // Retained hosts can swap a mounted dock without changing routes.
+  const dock = botHost.querySelector('[data-testid="paseo-watch-queue-dock"]');
+  const dockParent = dock.parentElement;
+  const wrapper = document.createElement("div");
+  otherHost.firstElementChild.prepend(wrapper);
+  wrapper.append(dock);
+  await Promise.resolve();
+  await frame();
+  check(botHost.offsetWidth === 0 && otherHost.offsetWidth === 320 && wrapper.offsetWidth === 320,
+    "moving the dock did not transfer visibility and width to its new path");
+  dockParent.append(dock);
+  await Promise.resolve();
+  await frame();
+  check(otherHost.offsetWidth === 0 && !wrapper.hasAttribute("data-paseo-watch-dock-path"),
+    "old dock path was not released");
 
   const dockHeader = document.querySelector('[data-testid="paseo-watch-dock-header"]');
   const refreshBtn = document.querySelector("#dock-refresh-btn");

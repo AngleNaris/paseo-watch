@@ -369,7 +369,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 40;
+const SHARED_MANAGER_REVISION = 41;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -1865,6 +1865,7 @@ const ATTR_COMPACT_ROOT = "data-paseo-watch-compact-root";
 const ATTR_COMPACT_SHELL = "data-paseo-watch-compact-shell";
 const ATTR_HIDDEN_WS = "data-paseo-watch-hidden-ws";
 const ATTR_HIDDEN_TABBAR = "data-paseo-watch-hidden-tabbar";
+const ATTR_DOCK_PATH = "data-paseo-watch-dock-path";
 const BOT_PROJECT_NAME = "paseo-watch-bot";
 const BOT_PROJECT_LABEL_RE = /^paseo-watch-bot(?:\s*[·•]\s*\S.*)?$/;
 const ATTR_PROJECT_ACTIVE = "data-paseo-watch-project-active";
@@ -2511,6 +2512,15 @@ function syncHiddenNativeTabBars(headerRow: DomElement | null): void {
   const headerShell = headerRow?.closest?.('[data-testid="composer-dock-header"]') ?? headerRow;
   const headerBottom = headerShell ? headerShell.getBoundingClientRect().bottom : mainRect.top + 48;
 
+  // The native strip can be an unlabelled sibling of the desktop or compact
+  // header. Classify only these rows when the shell changes, never in CSS.
+  const top = mainPane.querySelector?.(":scope > div:first-child");
+  if (top && !top.matches?.(PROTECTED_TABBAR_CONTENT_SELECTOR)) {
+    for (const row of Array.from(top.children ?? [])) {
+      if (!isProtectedFromTabBarHide(row)) hidden.add(row);
+    }
+  }
+
   // 1. Sibling rows directly inside composer-dock-header (not containing our bar or chat/composer).
   if (headerShell && headerRow && headerShell !== headerRow) {
     let cur: DomElement | null = headerRow;
@@ -2520,7 +2530,7 @@ function syncHiddenNativeTabBars(headerRow: DomElement | null): void {
         for (let i = 0; i < parent.children.length; i += 1) {
           const sib = parent.children[i];
           if (!sib || sib === cur || isProtectedFromTabBarHide(sib)) continue;
-          if (sib.getAttribute?.(ATTR_HIDDEN_TABBAR) === "1") {
+          if (parent === headerShell || cur === headerRow || sib.getAttribute?.(ATTR_HIDDEN_TABBAR) === "1") {
             hidden.add(sib);
             continue;
           }
@@ -3032,26 +3042,22 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `  html[${ATTR_MODE}] [data-testid="composer-dock-header"] [${ATTR_HEADER}="1"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; border-bottom: 1px solid var(--pw-border) !important; box-sizing: border-box !important; }`,
     `  html[${ATTR_MODE}] [data-testid="paseo-watch-dock-header"] { height: var(--pw-desktop-header-height, 36px) !important; min-height: var(--pw-desktop-header-height, 36px) !important; box-sizing: border-box !important; }`,
     `}`,
-    // On Duty Bot page: hide redundant desktop agent tab row without hiding CompactWorkspaceHeader on narrow windows, and hide right explorer pane unless split mode is active & hosting watch-queue-dock.
-    `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] > div:first-child > :not([data-testid="composer-dock-header"]):not(:has(#${BAR_ID})):not(:has([data-testid="menu-button"])):not(:has([data-testid="workspace-header-title"])):not(:has([data-testid="agent-chat-scroll"])):not(:has([data-testid="message-input-root"])):not(:has(textarea)) { display: none !important; }`,
-    `html[${ATTR_MODE}="bot"] [data-testid="composer-dock-header"]:has(#${BAR_ID}) > :not(#${BAR_ID}):not(:has(#${BAR_ID})):not(:has([data-testid="agent-chat-scroll"])):not(:has([data-testid="message-input-root"])):not(:has(textarea)),`,
-    `html[${ATTR_MODE}="bot"] [data-testid="composer-dock-header"]:has(#${BAR_ID}) :has(> [${ATTR_HEADER}="1"]) > :not([${ATTR_HEADER}="1"]):not(#${BAR_ID}):not(:has(#${BAR_ID})):not(:has([data-testid="agent-chat-scroll"])):not(:has([data-testid="message-input-root"])):not(:has(textarea)) { display: none !important; }`,
+    // Keep only the explorer containing the queue visible in split mode.
     `html[${ATTR_MODE}="bot"][${ATTR_WIDE}="1"] [data-testid="workspace-explorer-toggle"] { display: none !important; }`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="workspace-explorer-sidebar"],`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [data-testid="file-explorer-backdrop"],`,
     `html[${ATTR_MODE}="bot"]:not([${ATTR_SPLIT}="1"]) [id^="file-explorer-gesture-host-"],`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:not(:has([data-testid="paseo-watch-queue-dock"])),`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:not(:has([data-testid="paseo-watch-queue-dock"])),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:not([${ATTR_DOCK_PATH}]),`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:not([${ATTR_DOCK_PATH}]),`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="file-explorer-backdrop"] { display: none !important; }`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) > div:first-child:not([data-testid="paseo-watch-queue-dock"]):not(:has([data-testid="paseo-watch-queue-dock"])) { display: none !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"][${ATTR_DOCK_PATH}] > div:first-child:not([${ATTR_DOCK_PATH}]) { display: none !important; }`,
     `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-pane-main"] { min-width: 360px !important; }`,
     // Respect host ResizableDockFrame inline drag width (never lock #file-explorer-gesture-host-* or ResizableDockFrame with !important width/min-width).
     // Allow intermediate flex wrappers to shrink down to the host width (prevent min-width:auto overflow at <=320px),
     // and ensure workspace-explorer-sidebar and its inner plugin wrappers fill 100% of the host-owned dock width with zero right gap.
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"]:has([data-testid="paseo-watch-queue-dock"]) :has([data-testid="workspace-explorer-sidebar"]) { min-width: 0 !important; max-width: 100% !important; }`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]),`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"]:has([data-testid="paseo-watch-queue-dock"]) :has([data-testid="paseo-watch-queue-dock"]),`,
-    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"] [data-testid="paseo-watch-queue-dock"] { width: 100% !important; min-width: 0 !important; max-width: 100% !important; flex: 1 1 auto !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [id^="file-explorer-gesture-host-"][${ATTR_DOCK_PATH}] [${ATTR_DOCK_PATH}] { min-width: 0 !important; max-width: 100% !important; }`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"][${ATTR_DOCK_PATH}],`,
+    `html[${ATTR_MODE}="bot"][${ATTR_SPLIT}="1"] [data-testid="workspace-explorer-sidebar"] [${ATTR_DOCK_PATH}] { width: 100% !important; min-width: 0 !important; max-width: 100% !important; flex: 1 1 auto !important; }`,
   ].join("\n");
 
   const bar = document.createElement("div");
@@ -3380,6 +3386,23 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     if (publishedMounted === mounted) return;
     publishedMounted = mounted;
     for (const listener of window.__paseoWatchTopTabsListeners ?? []) listener();
+  };
+
+  let dockPath = new Set<DomElement>();
+  const syncDockPath = (docks?: DomNodeList) => {
+    const next = new Set<DomElement>();
+    for (const dock of Array.from(docks ?? [])) {
+      const boundary = dock.closest?.('[id^="file-explorer-gesture-host-"]') ??
+        dock.closest?.('[data-testid="workspace-explorer-sidebar"]');
+      if (!boundary) continue;
+      for (let node: DomElement | null = dock; node; node = node.parentElement) {
+        next.add(node);
+        if (node === boundary) break;
+      }
+    }
+    for (const node of dockPath) if (!next.has(node)) node.removeAttribute(ATTR_DOCK_PATH);
+    for (const node of next) setAttrIfChanged(node, ATTR_DOCK_PATH, "1");
+    dockPath = next;
   };
 
   const restoreHeaderSiblings = () => {
@@ -3777,6 +3800,23 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     return pill;
   };
 
+  const pillSelector = '[data-testid="composer-plugin-resource-attachment-pill"],[data-testid="composer-image-attachment-pill"],[data-attachment-source],.paseo-att-pill';
+  const attachmentSelector = `[data-testid="composer-attachment-tray"],.paseo-att-wrap,${pillSelector}`;
+  // Unlabelled RNW attachment rows are recognized by their buttons (see the
+  // structural fallback below). Text and editor mirror updates need no layout.
+  const mayChangeAttachments = ({ target, addedNodes, removedNodes }: DomMutationRecord) => {
+    if (target?.closest?.('textarea,[contenteditable="true"],[data-composer-input]')) return false;
+    if (target?.closest?.(attachmentSelector)) return true;
+    const candidate = `${attachmentSelector},button,[role="button"]`;
+    for (const nodes of [addedNodes, removedNodes]) {
+      for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i];
+        if (node?.nodeType === 1 && (node.matches?.(candidate) || node.querySelector?.(candidate))) return true;
+      }
+    }
+    return false;
+  };
+
   const findComposerAttachmentState = (
     root: DomElement,
   ): { tray: DomElement | null; pills: Array<{ key: string; el: DomElement }> } => {
@@ -3805,9 +3845,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       pills.push({ key, el: wrapper });
     };
 
-    const explicit = root.querySelectorAll?.(
-      '[data-testid="composer-plugin-resource-attachment-pill"],[data-testid="composer-image-attachment-pill"],[data-attachment-source],.paseo-att-pill',
-    );
+    const explicit = root.querySelectorAll?.(pillSelector);
     if (explicit && explicit.length > 0) {
       for (let i = 0; i < explicit.length; i += 1) {
         const node = explicit[i];
@@ -4116,8 +4154,13 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     liveRoot.addEventListener("pointerdown", handleComposerPointerPreSnapshot, true);
     liveRoot.addEventListener("pointerenter", handleComposerPointerPreSnapshot);
     if (window.MutationObserver) {
-      composerAttachmentObserver = new window.MutationObserver(() => {
-        reconcileComposerAttachmentMotion();
+      composerAttachmentObserver = new window.MutationObserver(records => {
+        if (composerMotionRaf || !records?.some(mayChangeAttachments)) return;
+        if (!window.requestAnimationFrame) return reconcileComposerAttachmentMotion();
+        composerMotionRaf = window.requestAnimationFrame(() => {
+          composerMotionRaf = 0;
+          if (observedComposerRoot === liveRoot) reconcileComposerAttachmentMotion();
+        });
       });
       composerAttachmentObserver.observe(liveRoot, { childList: true, subtree: true });
     }
@@ -7233,6 +7276,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     }
     restoreHeaderSiblings();
     clearHiddenNativeTabBars();
+    syncDockPath();
     mountedRow = null;
     bar.remove();
     for (const row of Array.from(document.querySelectorAll(`[${ATTR_HIDDEN_WS}]`))) row.removeAttribute(ATTR_HIDDEN_WS);
@@ -7294,6 +7338,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         removeAttrIfPresent(rootEl, ATTR_PROJECT_ACTIVE);
         restoreHeaderSiblings();
         clearHiddenNativeTabBars();
+        syncDockPath();
+        detachComposerAttachmentMotion();
         mountedRow = null;
         observeLayout(null, [], null, null);
         if (bar.parentElement) {
@@ -7327,7 +7373,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       headerNeedsLookup = false;
       mountedRow = headerRow;
       const splitInfo = measureSplitContainer();
-      const hasDockMounted = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]').length > 0;
+      const docks = document.querySelectorAll('[data-testid="paseo-watch-queue-dock"]');
+      const hasDockMounted = docks.length > 0;
       const isCompactViewport = (window.innerWidth || 1024) < 640;
       const desktopSidebarExpanded = !isCompactViewport && Boolean(splitInfo.containerEl);
       if (desktopSidebarExpanded) setAttrIfChanged(menuBtn, "hidden", "");
@@ -7339,6 +7386,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       const splitActive = splitCapable && !dockCollapsed;
       const dockHiddenInWide = splitCapable && dockCollapsed;
       activeSplit = splitActive;
+      syncDockPath(onBot && splitActive ? docks : undefined);
       if (rootEl) {
         if (splitCapable) setAttrIfChanged(rootEl, ATTR_WIDE, "1");
         else removeAttrIfPresent(rootEl, ATTR_WIDE);
@@ -7690,7 +7738,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
     const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
     const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]';
-    const anchors = `${headerAnchors},${sidebarRows}`;
+    const anchors = `${headerAnchors},${sidebarRows},[data-testid="message-input-root"],[data-testid="agent-chat-scroll"]`;
     const LEAF_CONTENT_TAGS = new Set(["SPAN", "P", "A", "CODE", "PRE", "LI", "SVG", "PATH", "IMG", "TEXTAREA", "INPUT", "BUTTON", "LABEL", "BR", "HR"]);
     const containsAnchor = (node: DomElement) => {
       if (!node || (typeof node.nodeType === "number" && node.nodeType !== 1)) return false;
@@ -7715,10 +7763,6 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
           renderNow();
           return;
         }
-        const needsProjectHostUpgrade =
-          activeMode === "bot" &&
-          Boolean(activeEntry?.activeProjectKey) &&
-          (!projectThreadEl?.parentElement || projectThreadEl.parentElement === document.body);
         let relevant = false;
         if (records) {
           for (let i = 0; i < records.length; i += 1) {
@@ -7739,6 +7783,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
                 target === mountedRow ||
                 target === observedSplitContainer ||
                 target === observedDockHeader ||
+                (attributeName === "data-testid" && (dockPath.has(target) || target.matches?.(anchors))) ||
                 target.matches?.(chromeAttrTargets)
               ) {
                 relevant = true;
@@ -7764,19 +7809,25 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
               }
               continue;
             }
+            // Unlabelled native strips can mount after the header or be
+            // recycled into a composer. Only watch direct shell mutations.
+            if (activeMode === "bot" && (
+              target === mountedRow?.parentElement ||
+              target.matches?.('[data-testid="composer-dock-header"],[data-testid="workspace-pane-main"]') ||
+              (target.matches?.('[data-testid="workspace-pane-main"] > div:first-child') &&
+                !target.matches?.(PROTECTED_TABBAR_CONTENT_SELECTOR)) ||
+              target.closest?.(`[${ATTR_HIDDEN_TABBAR}]`)
+            )) {
+              relevant = true;
+              break;
+            }
             if (target.closest?.('[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-row-"]')) {
               relevant = true;
               break;
             }
             for (let j = 0; j < addedNodes.length; j += 1) {
               const n = addedNodes[j]!;
-              if (
-                containsAnchor(n) ||
-                (needsProjectHostUpgrade &&
-                  n.nodeType === 1 &&
-                  (n.matches?.('[data-testid="agent-chat-scroll"],[data-testid="message-input-root"]') ||
-                    Boolean(n.querySelector?.('[data-testid="agent-chat-scroll"],[data-testid="message-input-root"]'))))
-              ) {
+              if (containsAnchor(n)) {
                 relevant = true;
                 break;
               }
