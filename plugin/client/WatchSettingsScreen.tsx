@@ -49,7 +49,7 @@ import { WatchMemoryPanel } from "./WatchMemoryPanel";
 import { FALLBACK_ROWS, MAX_COMPACTIONS, trimBotRpc } from "../shared/bot-history";
 import { WatchHistoryPanel } from "./WatchHistoryPanel";
 import { dispatchPoolsEqual, normalizeDispatchPool } from "./dispatchPoolModel";
-import { watchStateQueryKey } from "./useWatchStore";
+import { watchProjectMetaQueryKey, watchStateQueryKey } from "./useWatchStore";
 import { ensureWatchCardStyles } from "./web";
 
 const NO_OUTLINE_WEB =
@@ -86,12 +86,19 @@ function parseExtraMediaDirs(raw: string): string[] {
 }
 
 export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSurfaceProps & {
-  onTrimmed: (previousId: string, agentId: string) => Promise<void>;
+  onTrimmed: (previousId: string, agentId: string, options?: { manual?: boolean; baseSeq?: number }) => Promise<void>;
 }) {
   const trimBot = useRpc(trimBotRpc);
   const [trimming, setTrimming] = useState(false);
   const [trimFeedback, setTrimFeedback] = useState("");
   const [historyVersion, setHistoryVersion] = useState(0);
+  const mountedRef = useRef(true);
+  const activeHostIdRef = useRef(host.id);
+  activeHostIdRef.current = host.id;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const settings = useSettings(watchSettings);
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -195,6 +202,8 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
     setPersonaFeedback(null);
     setPoolError(null);
     setPoolFeedback(null);
+    setTrimming(false);
+    setTrimFeedback("");
   }, [host.id]);
 
   // Adopt updated saved fields unless the user has edited that field locally.
@@ -419,23 +428,42 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
 
   async function handleTrim() {
     if (trimming) return;
+    const startedHostId = host.id;
+    const isStillActive = () => mountedRef.current && activeHostIdRef.current === startedHostId;
     setTrimming(true);
     setTrimFeedback("");
     try {
-      const botAgentId = (await getWatchState({ includeProviders: false })).botStatus.botAgentId;
-      if (!botAgentId) return setTrimFeedback("尚未建立观星 Bot 对话。");
+      const state = await getWatchState({ includeProviders: false });
+      const botAgentId = state.botStatus.botAgentId;
+      if (!botAgentId) {
+        if (isStillActive()) setTrimFeedback("尚未建立观星 Bot 对话。");
+        return;
+      }
       const result = await trimBot({ botAgentId, manual: true });
-      if (result.status === "busy") return setTrimFeedback("对话正在更新，请在当前回合结束后重试。");
-      if (result.status === "retained") return setTrimFeedback("当前对话都在保留范围内，无需裁剪。");
-      if (result.status !== "rotated" || !result.botAgentId) return setTrimFeedback("无法核对完整对话，已保留原会话。");
-      setHistoryVersion(v => v + 1);
-      setTrimFeedback("已裁剪。近期对话可在新会话的恢复卡中查看。");
-      void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "settings-watch-state", host.id] });
-      void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "state", host.id] });
-      try { await onTrimmed(botAgentId, result.botAgentId); }
-      catch { setTrimFeedback("已裁剪，请重新打开观星台查看近期对话。"); }
-    } catch { setTrimFeedback("暂时无法确认裁剪结果，请重新打开观星台核对。"); }
-    finally { setTrimming(false); }
+      if (result.status === "busy") {
+        if (isStillActive()) setTrimFeedback("对话正在更新，请在当前回合结束后重试。");
+        return;
+      }
+      if (result.status === "retained") {
+        if (isStillActive()) setTrimFeedback("当前对话都在保留范围内，无需裁剪。");
+        return;
+      }
+      if (result.status !== "rotated" || !result.botAgentId) {
+        if (isStillActive()) setTrimFeedback("无法核对完整对话，已保留原会话。");
+        return;
+      }
+      void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "settings-watch-state", startedHostId] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-watch", "state", startedHostId] });
+      void queryClient.invalidateQueries({ queryKey: watchProjectMetaQueryKey(startedHostId) });
+      const stillActive = isStillActive();
+      if (stillActive) {
+        setHistoryVersion(v => v + 1);
+        setTrimFeedback("已裁剪。近期对话可在新会话的恢复卡中查看。");
+      }
+      try { await onTrimmed(botAgentId, result.botAgentId, { manual: stillActive, baseSeq: state.latestSeq }); }
+      catch { if (isStillActive()) setTrimFeedback("已裁剪，请重新打开观星台查看近期对话。"); }
+    } catch { if (isStillActive()) setTrimFeedback("暂时无法确认裁剪结果，请重新打开观星台核对。"); }
+    finally { if (isStillActive()) setTrimming(false); }
   }
 
   async function handleSavePersona(recreateBot: boolean) {

@@ -1660,7 +1660,7 @@ export class Store {
     }
     const from = patch.botHandoff?.reason === "history" && patch.botHandoff.ranges && patch.botHandoff.previousBotId;
     const to = patch.botAgentId;
-    if (from && (!to || from !== this.value.botAgentId)) throw new Error("观星 Bot 已变更");
+    if (from && (!to || to === from || from !== this.value.botAgentId)) throw new Error("观星 Bot 已变更");
     this.commit((s,seq) => {
       // Commit the pointer and every callback destination in a single durable snapshot.
       // Keep the original parent for a bound local grant and the original ACK source.

@@ -1,5 +1,6 @@
 import type {
   PluginClientContext,
+  PluginComposer,
   PluginSidebarItemProps,
   PluginSurfaceProps,
   PluginWorkspacePanelProps,
@@ -76,6 +77,16 @@ import { newerCountsRevision } from "./client/watchTypes";
 export default function contribute(client: PluginClientContext) {
   let activeWorkspaceId: string | null = null;
   let activeBotAgentId: string | null = null;
+  const trimmedFromIds = new Set<string>();
+  const recordTrimmedBot = (id: string) => {
+    const normalized = id.trim();
+    if (!normalized) return;
+    trimmedFromIds.add(normalized);
+    if (trimmedFromIds.size > 64) {
+      const oldest = trimmedFromIds.values().next().value;
+      if (oldest !== undefined) trimmedFromIds.delete(oldest);
+    }
+  };
   let selfServerId: string | null = null;
   let selfHostLabel: string | null = null;
   let knownHosts: WebTopTabsKnownHost[] = [];
@@ -192,7 +203,7 @@ export default function contribute(client: PluginClientContext) {
           activeWorkspaceId = state.botStatus.botWorkspaceId;
         }
         const stateBotId = state.botStatus.botAgentId?.trim() || null;
-        if (stateBotId) {
+        if (stateBotId && !trimmedFromIds.has(stateBotId)) {
           discoveredId = stateBotId;
           activeBotAgentId = stateBotId;
           setWatchBotAgentId(selfServerId, stateBotId);
@@ -218,13 +229,15 @@ export default function contribute(client: PluginClientContext) {
               updatedAt?: string;
               metadata?: Record<string, unknown>;
             });
-          if (discoveredId && !listed.some(a => a.id === discoveredId && a.archivedAt)) return discoveredId;
+          const knownId = discoveredId ?? initialBotId;
+          if (knownId && !listed.some(a => a.id === knownId && a.archivedAt)) return knownId;
           const candidates = listed
             .filter(
               (a) =>
                 typeof a?.id === "string" &&
                 a.id.trim().length > 0 &&
                 !a.archivedAt &&
+                !trimmedFromIds.has(a.id.trim()) &&
                 a.metadata?.["paseoWatch.role"] === "duty-bot",
             )
             .sort((a, b) => {
@@ -243,7 +256,7 @@ export default function contribute(client: PluginClientContext) {
       } catch {
         // Keep previously discovered ID if any.
       }
-      return discoveredId ?? activeBotAgentId ?? getWatchBotAgentId(selfServerId);
+      return activeBotAgentId ?? discoveredId ?? getWatchBotAgentId(selfServerId);
     })().finally(() => {
       if (botHydrateInFlight === run) botHydrateInFlight = null;
     });
@@ -476,13 +489,21 @@ export default function contribute(client: PluginClientContext) {
         summaryFailures = 0;
         summaryHealth.lastSuccessfulSummaryAt = lastSummaryAt;
         summaryHealth.stale = state.stale ?? false;
+        const prevAppliedSeq = latestAppliedSeq;
         latestAppliedSeq = Math.max(latestAppliedSeq, state.latestSeq);
         const revision = state.countsRevision ?? state.counts.countsRevision ?? 0;
         if (revision >= countsRevision) {
           unreadCount = state.unreadCount;
           openDecisions = state.counts.openDecisions ?? openDecisions;
         }
-        if (activeSlot.botId === activeBotAgentId) activeBotAgentId = state.botStatus.botAgentId ?? activeBotAgentId;
+        const incomingBotId = state.botStatus.botAgentId?.trim() || null;
+        if (
+          incomingBotId &&
+          !trimmedFromIds.has(incomingBotId) &&
+          (activeSlot.botId === activeBotAgentId || state.latestSeq > prevAppliedSeq)
+        ) {
+          activeBotAgentId = incomingBotId;
+        }
         if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
         if (state.localHostLabel && !selfHostLabel) {
           selfHostLabel = state.localHostLabel;
@@ -524,39 +545,82 @@ export default function contribute(client: PluginClientContext) {
   let expectStreamEvent: () => void;
   let subHandle: ReturnType<typeof client.subscribe> | undefined;
   let autoTrimming = false;
+  const isTrustedBotComposer = (composer: PluginComposer | undefined): composer is PluginComposer =>
+    Boolean(
+      composer &&
+      (composer.context === undefined || composer.context === "agent") &&
+      (!composer.agent || composer.agent.metadata?.["paseoWatch.role"] === "duty-bot"),
+    );
+
   const visibleBot = (id: string) => {
     const route = getWebTimelineConversation();
     if (disposed || !selfServerId || route?.hostId !== selfServerId) return false;
-    const composers = client.composers({ agentId: id });
+    let composers: readonly PluginComposer[];
+    try {
+      if (typeof client.composers !== "function") return false;
+      composers = client.composers({ agentId: id }) ?? [];
+    } catch { return false; }
+    if (composers.some(c => c.agent && c.agent.metadata?.["paseoWatch.role"] !== "duty-bot")) return false;
     const focused = !route.agentId && route.workspaceId === activeWorkspaceId &&
-      client.composers({ focused: true }).some(c => composers.includes(c));
+      (() => {
+        try { return (client.composers({ focused: true }) ?? []).some(c => composers.includes(c)); }
+        catch { return false; }
+      })();
     return (route.agentId === id || focused) && !composers.some(c => c.prompt || c.attachments?.length);
   };
 
   // The durable status frame and RPC can arrive in either order. Settings surfaces
   // don't receive host navigation. Composer focus reveals the native agent tab.
   let openedTrimId: string | undefined;
-  const followTrim = async (previousId: string, agentId: string, manual = false) => {
-    if (disposed || (activeBotAgentId && activeBotAgentId !== previousId && activeBotAgentId !== agentId)) return;
-    activeBotAgentId = agentId;
-    setWatchBotAgentId(selfServerId, agentId);
+  let pendingTrimFollow: { agentId: string; manual: boolean; promise: Promise<void> } | null = null;
+  const followTrim = async (previousId: string, agentId: string, manual = false, baseSeq?: number) => {
+    const prev = previousId.trim();
+    const next = agentId.trim();
+    if (disposed || !prev || !next || prev === next) return;
+    const supersedesStale = baseSeq !== undefined && baseSeq >= latestAppliedSeq;
+    if (activeBotAgentId && activeBotAgentId !== prev && activeBotAgentId !== next && !supersedesStale) return;
+    recordTrimmedBot(prev);
+    activeBotAgentId = next;
+    setWatchBotAgentId(selfServerId, next);
     syncNonWebComposerPill();
-    if (openedTrimId === agentId || (!manual && !visibleBot(previousId))) return;
-    openedTrimId = agentId;
-    setActiveProjectFilter(selfServerId, null);
-    try {
-      const composer = client.composers({ agentId })[0];
-      if (composer?.focus) return await composer.focus();
-    } catch { /* The host may still be registering the new agent. */ }
-    if (disposed || activeBotAgentId !== agentId || (!manual && !visibleBot(previousId))) return;
-    try {
-      client.openScreen({ screenId: "watchtower", params: {
-        openNative: "1", agentId, keepSession: "1", nonce: String(++openNonce),
-      } });
-    } catch (err) {
-      openedTrimId = undefined;
-      throw err;
+    if (pendingTrimFollow?.agentId === next) {
+      if (manual) pendingTrimFollow.manual = true;
+      return await pendingTrimFollow.promise;
     }
+    if (openedTrimId === next || (!manual && !visibleBot(prev))) return;
+    openedTrimId = next;
+    setActiveProjectFilter(selfServerId, null);
+    const slot = { agentId: next, manual, promise: Promise.resolve() };
+    const run = (async () => {
+      try {
+        try {
+          if (typeof client.composers === "function") {
+            const composer = (client.composers({ agentId: next }) ?? []).find(isTrustedBotComposer);
+            if (composer?.focus) {
+              await deadline(Promise.resolve().then(() => composer.focus()), 5_000, lifetime.signal);
+              return;
+            }
+          }
+        } catch { /* The host may still be registering the new agent. */ }
+        if (disposed || activeBotAgentId !== next || (!slot.manual && !visibleBot(prev))) {
+          if (openedTrimId === next) openedTrimId = undefined;
+          return;
+        }
+        try {
+          client.openScreen({ screenId: "watchtower", params: {
+            openNative: "1", agentId: next, keepSession: "1", nonce: String(++openNonce),
+          } });
+        } catch (err) {
+          if (openedTrimId === next) openedTrimId = undefined;
+          throw err;
+        }
+      } finally {
+        if (pendingTrimFollow === slot) pendingTrimFollow = null;
+      }
+    })();
+    slot.promise = run;
+    pendingTrimFollow = slot;
+    return await run;
   };
 
   const trimVisibleBot = async (id: string) => {
@@ -574,7 +638,14 @@ export default function contribute(client: PluginClientContext) {
     latestObservedSeq = Math.max(latestObservedSeq, ev.seq);
     publishEvent(ev);
     if (ev.type === "bot_status") {
-      if (ev.seq < latestAppliedSeq || (ev.seq === latestAppliedSeq && !live)) return;
+      if (ev.trimmedFromAgentId) recordTrimmedBot(ev.trimmedFromAgentId);
+      if (ev.seq < latestAppliedSeq || (ev.seq === latestAppliedSeq && !live)) {
+        if (live && ev.trimmedFromAgentId && ev.botStatus.botAgentId && ev.botStatus.botAgentId === activeBotAgentId) {
+          void followTrim(ev.trimmedFromAgentId, ev.botStatus.botAgentId).catch(err =>
+            reportWatchNavigationError("无法打开观星台", err));
+        }
+        return;
+      }
       summaryGeneration++;
       latestAppliedSeq = Math.max(latestAppliedSeq, ev.seq);
       const prevRunning = lastBotRunning;
@@ -728,7 +799,25 @@ export default function contribute(client: PluginClientContext) {
   }
 
   function BoundWatchSettingsScreen(props: PluginSurfaceProps) {
-    return <WatchSettingsScreen {...props} onTrimmed={(from, to) => followTrim(from, to, true)} />;
+    useEffect(() => {
+      if (!selfServerId && props.host.id) {
+        selfServerId = props.host.id;
+        flushEarlyEvents();
+        if (activeBotAgentId) setWatchBotAgentId(selfServerId, activeBotAgentId);
+        selfHostLabel = props.host.label || selfHostLabel;
+        webTopTabs.update({ serverId: selfServerId, hostLabel: selfHostLabel });
+      }
+    }, [props.host.id, props.host.label]);
+    return (
+      <WatchSettingsScreen
+        {...props}
+        onTrimmed={(from, to, opts) => {
+          if (selfServerId && props.host.id && props.host.id !== selfServerId) return Promise.resolve();
+          if (!selfServerId && props.host.id) selfServerId = props.host.id;
+          return followTrim(from, to, opts?.manual ?? true, opts?.baseSeq);
+        }}
+      />
+    );
   }
 
   function BoundWatchProjectThread(

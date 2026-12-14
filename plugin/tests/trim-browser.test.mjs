@@ -161,4 +161,41 @@ test("Chromium: manual and automatic trims replace the live Bot, route replies a
     await recent.getByText(/消息 217 /).waitFor();
     assert.doesNotMatch(await recent.textContent(), /消息 241 /);
   }
+
+  // Manual trim falls back to watchtower screen when composer.focus() rejects on a newly created Bot.
+  run = isolatedBot(t, []);
+  run.manual = true;
+  await page.goto(fixture.url + "?scene=trim&noFocus");
+  await connect();
+  await page.getByRole("button", { name: "立即裁剪" }).click();
+  await page.getByTestId("current-timeline").waitFor();
+  const fallbackId = run.store.state.botAgentId;
+  assert.notEqual(fallbackId, "review-bot");
+  const openCalls = await page.evaluate(() => window.__harness.calls.filter(c => c.name === "openScreen"));
+  assert.equal(openCalls.length, 1);
+  assert.equal(openCalls[0].input.screenId, "watchtower");
+  assert.equal(openCalls[0].input.params.agentId, fallbackId);
+  assert.equal(openCalls[0].input.params.keepSession, "1");
+
+  // Closing Settings while manual trim is in flight must not hijack navigation when the user is elsewhere.
+  run = isolatedBot(t, []);
+  run.manual = true;
+  let releaseTrim;
+  const origRpc = run.rpc.bind(run);
+  run.rpc = async (name, input, keep) => {
+    if (name === "watch.trim-bot") {
+      await new Promise(resolve => { releaseTrim = resolve; });
+    }
+    return origRpc(name, input, keep);
+  };
+  await page.goto(fixture.url + "?scene=trim");
+  await connect();
+  await page.getByRole("button", { name: "立即裁剪" }).click();
+  await page.waitForFunction(() => document.body.textContent.includes("裁剪中"));
+  await page.evaluate(() => window.__harness.closeSettings());
+  releaseTrim();
+  await page.waitForTimeout(150);
+  assert.notEqual(run.store.state.botAgentId, "review-bot");
+  assert.equal(await page.getByTestId("current-timeline").count(), 0);
+  assert.equal(await page.evaluate(() => window.__harness.calls.filter(c => c.name === "select").length), 0);
 });

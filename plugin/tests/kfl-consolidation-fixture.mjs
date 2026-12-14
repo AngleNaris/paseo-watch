@@ -151,7 +151,9 @@ const entry = String.raw`
   function TrimHost() {
     const [agentId,select]=React.useState("review-bot");
     const [screen,show]=React.useState(null);
+    const [closed,setClosed]=React.useState(false);
     React.useEffect(()=>{
+      window.__harness.closeSettings=()=>setClosed(true);
       const open = id => {
         calls.push({name:"select",id});
         select(id);
@@ -161,12 +163,20 @@ const entry = String.raw`
         rpc:(def,input)=>window.__harness.invokeRpc(def.name,input),
         subscribe:(_def,_input,emit)=>{window.__harness.emit=emit; return ()=>{};},
         addSettingsScreen:def=>{ show(()=>def.Component); return ()=>{}; },
-        composers:({agentId:id})=>id ? [{focus:async()=>open(id)}] : [],
+        openScreen:input=>{
+          calls.push({name:"openScreen",input});
+          if (input?.screenId==="watchtower" && input.params?.agentId) open(input.params.agentId);
+        },
+        composers:({agentId:id})=>{
+          if (!id) return [];
+          if (params.has("noFocus") && id !== "review-bot") return [{focus:async()=>{ throw new Error("not ready"); }}];
+          return [{focus:async()=>open(id)}];
+        },
       },{get:(obj,key)=>key in obj ? obj[key] : ()=>()=>{}}));
     },[]);
     // Paseo's settings host only supplies theme/layout/host, without navigation.
     return agentId==="review-bot"
-      ? <><div data-testid="old-timeline">旧对话</div>{screen && !params.has("auto") && React.createElement(screen,{theme,host,layout})}</>
+      ? <><div data-testid="old-timeline">旧对话</div>{screen && !closed && !params.has("auto") && React.createElement(screen,{theme,host,layout})}</>
       : <div data-testid="current-timeline" data-agent={agentId}>
           <Timeline botId={agentId}/>
           <input aria-label="发送消息" onKeyDown={e=>{

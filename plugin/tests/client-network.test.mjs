@@ -283,6 +283,92 @@ for (const first of ["stream", "rpc"]) test("trim follows the successor once whe
   assert.deepEqual(focused, ["next"]);
 });
 
+test("followTrim bounds a hung composer.focus(), rejects non-duty-bot composers, and falls back to watchtower", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  const screens = [];
+  let badFocusCalls = 0;
+  const f = globalFixture(t, async () => snapshot(1, 1));
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  f.client.openScreen = input => screens.push(input);
+  const old = { context: "agent", prompt: "", attachments: [], agent: { metadata: { "paseoWatch.role": "duty-bot" } } };
+  f.client.composers = sel => {
+    if (sel.agentId === "next-hung") {
+      return [{ context: "agent", agent: { metadata: { "paseoWatch.role": "duty-bot" } }, focus: () => new Promise(() => {}) }];
+    }
+    if (sel.agentId === "next-foreign") {
+      return [{ context: "agent", agent: { metadata: {} }, focus: async () => { badFocusCalls++; } }];
+    }
+    return [old];
+  };
+  f.surface.conversation = { hostId: "local", agentId: "bot" };
+  await tick();
+  const emit = f.subscriptions[0].onEvent;
+  emit({ type: "bot_status", seq: 2, botStatus: { botAgentId: "bot", botWorkspaceId: "ws" } });
+  emit({ type: "bot_status", seq: 3, trimmedFromAgentId: "bot", botStatus: { botAgentId: "next-hung", botWorkspaceId: "ws" } });
+  await tick();
+  assert.equal(screens.length, 0);
+  t.mock.timers.tick(5_001);
+  await tick();
+  assert.equal(screens.length, 1);
+  assert.equal(screens[0].params.agentId, "next-hung");
+  assert.equal(screens[0].params.keepSession, "1");
+
+  f.surface.conversation.agentId = "next-hung";
+  emit({ type: "bot_status", seq: 4, trimmedFromAgentId: "next-hung", botStatus: { botAgentId: "next-foreign", botWorkspaceId: "ws" } });
+  await tick();
+  assert.equal(badFocusCalls, 0);
+  assert.equal(screens.length, 2);
+  assert.equal(screens[1].params.agentId, "next-foreign");
+});
+
+test("trim stream follows even when summary RPC raced ahead, while replayed historical trims never hijack navigation", async t => {
+  const summary = deferred(), screens = [];
+  const f = globalFixture(t, () => summary.promise);
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  f.client.openScreen = input => screens.push(input);
+  f.client.composers = sel => sel.agentId === "bot"
+    ? [{ context: "agent", prompt: "", attachments: [], agent: { metadata: { "paseoWatch.role": "duty-bot" } } }]
+    : [];
+  f.surface.conversation = { hostId: "local", agentId: "bot" };
+  await tick();
+  const emit = f.subscriptions[0].onEvent;
+  emit({ type: "bot_status", seq: 2, botStatus: { botAgentId: "bot", botWorkspaceId: "ws" } });
+  // Summary RPC resolves at seq 5 (e.g. a receipt bumped seq right after seq 4 trim) before stream delivers seq 4.
+  summary.resolve({ ...snapshot(5, 2), botStatus: { botAgentId: "next", botWorkspaceId: "ws", running: false } });
+  await tick();
+  emit({ type: "bot_status", seq: 4, trimmedFromAgentId: "bot", botStatus: { botAgentId: "next", botWorkspaceId: "ws" } });
+  await tick();
+  assert.equal(screens.length, 1);
+  assert.equal(screens[0].params.agentId, "next");
+
+  // Replayed frame after counts already advanced latestObservedSeq must NOT hijack navigation.
+  f.surface.conversation.agentId = "next";
+  emit({ type: "counts", subscriptionStart: true, seq: 10, countsRevision: 3, counts: { running: 0 } });
+  emit({ type: "bot_status", seq: 9, trimmedFromAgentId: "next", botStatus: { botAgentId: "later", botWorkspaceId: "ws" } });
+  await tick();
+  assert.equal(screens.length, 1);
+  assert.equal(f.surface.binding.agentId, "later");
+});
+
+test("stale summary with a newer seq than pre-trim stream cannot roll activeBotAgentId back to trimmed bot", async t => {
+  const summary = deferred(), trim = deferred();
+  const f = globalFixture(t, contract => contract.name === "watch.trim-bot" ? trim.promise : summary.promise);
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  f.client.composers = sel => sel.agentId === "next"
+    ? [{ context: "agent", agent: { metadata: { "paseoWatch.role": "duty-bot" } }, focus: async () => {} }]
+    : [{ context: "agent", prompt: "", attachments: [], agent: { metadata: { "paseoWatch.role": "duty-bot" } } }];
+  f.surface.conversation = { hostId: "local", agentId: "bot" };
+  await tick();
+  f.subscriptions[0].onEvent({ type: "bot_status", seq: 2, botStatus: { botAgentId: "bot", botWorkspaceId: "ws", historyReady: true } });
+  trim.resolve({ status: "rotated", botAgentId: "next" });
+  await tick();
+  assert.equal(f.surface.binding.agentId, "next");
+  // Summary captured seq 3 (e.g. an unrelated attention event) before the seq 4 trim and resolves late.
+  summary.resolve({ ...snapshot(3, 2), botStatus: { botAgentId: "bot", botWorkspaceId: "ws", running: false } });
+  await tick();
+  assert.equal(f.surface.binding.agentId, "next");
+});
+
 test("weak link: a hung auto trim RPC times out cleanly and does not permanently wedge later trims", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const requests = [], replies = [deferred(), deferred()];

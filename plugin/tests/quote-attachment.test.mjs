@@ -525,3 +525,37 @@ test("card quote via subscribeActiveQuoteDraft attaches native pill without touc
     dispose();
   }
 });
+
+test("after trim, failed state hydration never reverts to an unarchived historical Duty Bot", async () => {
+  const { contribute, __webState, resetWebStub, setWatchBotAgentId } = await modPromise;
+  resetWebStub();
+  setWatchBotAgentId("srv_local", null);
+  let stateCalls = 0;
+  const host = createRealPaseoComposerHost({
+    agentsById: { "bot-old": { prompt: "旧草稿" } },
+    focusedAgentId: "bot-old",
+    stateBotAgentId: "bot-new",
+    listedAgents: [
+      { id: "bot-old", archivedAt: null, status: "idle", updatedAt: "2026-12-14T02:00:00Z", metadata: { "paseoWatch.role": "duty-bot" } },
+      { id: "bot-new", archivedAt: null, status: "closed", updatedAt: "2026-12-14T01:59:00Z", metadata: { "paseoWatch.role": "duty-bot" } },
+    ],
+  });
+  const baseRpc = host.client.rpc;
+  host.client.rpc = (contract, input) => {
+    if (contract.name === "watch.get-state" && ++stateCalls > 1) return Promise.reject(new Error("timeout"));
+    return baseRpc(contract, input);
+  };
+  const dispose = contribute(host.client);
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    const res = await __webState.options.onFillQuoteDraft(
+      { refId: "m-post-trim", role: "assistant", kind: "reply", snippet: "绝不回退旧会话" },
+    );
+    assert.equal(res.ok, false);
+    const oldStats = host.composersById.get("bot-old").__stats();
+    assert.equal(oldStats.attachments.length, 0);
+    assert.equal(oldStats.prompt, "旧草稿");
+  } finally {
+    dispose();
+  }
+});

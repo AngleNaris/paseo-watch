@@ -33,6 +33,7 @@ import { IconTooltipButton } from "./IconTooltipButton";
 import {
   clearActiveQuoteDraft,
   getActiveQuoteDraft,
+  getWatchBotAgentId,
   isActiveDecisionStatus,
   resolveProjectDisplayName,
   setActiveProjectFilter,
@@ -330,6 +331,7 @@ export function WatchProjectThread({
         setLoading(true);
       }
       setLoadError(null);
+      const botBeforeLoad = getWatchBotAgentId(reqHostId);
       try {
         const res = await getProjectThreadRef.current({
           ...(reqProjectKey ? { projectKey: reqProjectKey } : {}),
@@ -350,7 +352,7 @@ export function WatchProjectThread({
         }
         currentBot.current = res.watchBotId;
         setWatchBotId(res.watchBotId);
-        if (res.watchBotId) {
+        if (res.watchBotId && getWatchBotAgentId(reqHostId) === botBeforeLoad) {
           setWatchBotAgentId(reqHostId, res.watchBotId);
         }
         setProjects(res.projects);
