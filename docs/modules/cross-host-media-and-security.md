@@ -73,7 +73,7 @@
 ## 实时提问与权限严格隔离（`plugin/shared/questions.ts`）
 
 - `isQuestionRequest()` 仅在 `detail.type` 为空、`plain_text` 或 `unknown`，且满足 `kind === "question"`、工具名匹配 `request_user_input(_async)` 或无 `kind` 但输入含 `questions` 数组时判为提问，防止高危命令工具伪装成提问绕过审批。
-- `Actions.answerQuestion()` 提交前会再次刷新目标实时 `pendingPermissions` 并比对完整题目 JSON，若题目已变更或失效则拒绝提交，确保过期卡片永不误答新请求；回答通过 `respondToPermission({ behavior: "allow", updatedInput: { answers } })` 落生效。
+- `Actions.answerQuestion()` 在提交前刷新 `pendingPermissions`，若题目已变更或失效则拒绝提交。关注列表、对话卡和 Bot 都按题目 ID 填答。提交到 Claude 的 `AskUserQuestion` 时，服务端按实时题目全文生成 `updatedInput.answers` 的键，避免把表单序号或重名标题发给 Claude。Codex 沿用题目 ID。收到匹配的处理回执后才确认回答成功。
 
 ## 待关注直回附件限制（`plugin/server/actions.ts`）
 

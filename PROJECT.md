@@ -12,7 +12,7 @@
   - [docs/modules/attention-state-machine.md](docs/modules/attention-state-machine.md)（`document:attention-state-machine`）：事件收集、待关注状态机、非阻塞回合完成自动收敛、防风暴与原子存储。
   - [docs/modules/bot-dispatch-and-pool.md](docs/modules/bot-dispatch-and-pool.md)（`document:bot-dispatch-and-pool`）：观星 Bot 异步派发、模型池白名单、`thinkingOptionId` 校验、人格回显与记忆巡检。
   - [docs/modules/cross-host-media-and-security.md](docs/modules/cross-host-media-and-security.md)（`document:cross-host-media-and-security`）：跨主机 512 KiB 媒体分片传输、缓存与路径拦截边界、6 类媒体预览下载与权限审批门禁。
-  - [docs/modules/client-ui-and-cards.md](docs/modules/client-ui-and-cards.md)（`document:client-ui-and-cards`）：插件前端页面与分栏路由、36px 顶栏对齐、设置页重构、7 类 32px 默认收起卡片与 Android 伴侣衔接。
+  - [docs/modules/client-ui-and-cards.md](docs/modules/client-ui-and-cards.md)（`document:client-ui-and-cards`）：插件前端页面与分栏路由、桌面顶栏对齐、设置页重构、7 类 32px 默认收起卡片与 Android 伴侣衔接。
 - **既有专项接口契约（无损复用）**：
   - [docs/bot-settings-contract.md](docs/bot-settings-contract.md)：观星 Bot 设置页与模型池 / 人格回显 RPC 专项契约。
   - [android/CONTRACT.md](android/CONTRACT.md)：Android 端 `com.paseowatch` Core/Network/Service 与 UI 层 Kotlin 冻结契约。

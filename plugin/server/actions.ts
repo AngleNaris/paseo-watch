@@ -9,9 +9,10 @@ import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
 import type { RemoteHostWatcher } from "./remote-hosts";
 import { Store } from "./store";
 import { DISPATCH_SEND_MS, guardedRead } from "./network";
-import { HostReadError } from "./discovery";
+import { HostReadError, sendFailureKind } from "./discovery";
 import { deadline } from "../shared/network";
 import { extractQuestions, isQuestionRequest, mapQuestionAnswers } from "../shared/questions";
+import { providerAnswers } from "./questions";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
@@ -48,6 +49,121 @@ async function pruneOldUploads(uploadDir: string) {
   } catch {
     // Ignore missing upload dir.
   }
+}
+
+export function validateAttachments(
+  rawImages: NonNullable<RpcInput<typeof replyAgentRpc>["images"]>,
+  rawFiles: NonNullable<RpcInput<typeof replyAgentRpc>["files"]>,
+  remote: boolean,
+) {
+  // Pre-validate all attachments and total size BEFORE decoding or writing any file to disk.
+  let totalBytes = 0;
+  for (const img of rawImages) {
+    const est = estimateBase64Bytes(img.data);
+    if (est <= 0 || est > MAX_IMAGE_BYTES) {
+      throw new Error(`图片「${img.name || "image"}」大小无效或超过 10 MB 限制`);
+    }
+    totalBytes += est;
+  }
+  const preparedFiles: Array<
+    | { kind: "text"; fileName: string; textContent: string }
+    | { kind: "binary"; fileName: string; mimeType: string; buf: Buffer }
+  > = [];
+  for (const file of rawFiles) {
+    if (typeof file.textContent === "string") {
+      const byteLen = Buffer.byteLength(file.textContent, "utf8");
+      if (byteLen > MAX_TEXT_FILE_BYTES) {
+        throw new Error(`文本文件「${file.fileName}」超过 512 KB 限制`);
+      }
+      totalBytes += byteLen;
+      if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        throw new Error("本次附件总大小超过 25 MB 限制");
+      }
+      preparedFiles.push({ kind: "text", fileName: file.fileName, textContent: file.textContent });
+      continue;
+    }
+    if (file.dataBase64) {
+      if (remote) {
+        throw new Error(
+          `远程主机暂不支持直传二进制附件「${file.fileName}」（图片与文本/代码文件可直接发送），请点「打开原对话」上传`,
+        );
+      }
+      const est = estimateBase64Bytes(file.dataBase64);
+      if (est <= 0 || est > MAX_BINARY_UPLOAD_BYTES) {
+        throw new Error(`文件「${file.fileName}」大小无效或超过 15 MB 限制`);
+      }
+      if (totalBytes + est > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        throw new Error("本次附件总大小超过 25 MB 限制");
+      }
+      const buf = Buffer.from(file.dataBase64, "base64");
+      if (buf.length > MAX_BINARY_UPLOAD_BYTES) {
+        throw new Error(`文件「${file.fileName}」超过 15 MB 限制`);
+      }
+      totalBytes += buf.length;
+      if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        throw new Error("本次附件总大小超过 25 MB 限制");
+      }
+      preparedFiles.push({
+        kind: "binary",
+        fileName: file.fileName,
+        mimeType: file.mimeType || "application/octet-stream",
+        buf,
+      });
+      continue;
+    }
+    throw new Error(`附件「${file.fileName}」缺少有效内容`);
+  }
+  if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+    throw new Error("本次附件总大小超过 25 MB 限制");
+  }
+
+  return { rawImages, preparedFiles };
+}
+
+export async function prepareAttachments(
+  { rawImages, preparedFiles }: ReturnType<typeof validateAttachments>, createdFiles: string[],
+) {
+  const sendImages = rawImages.length
+    ? rawImages.map(img => ({ data: img.data, mimeType: img.mimeType }))
+    : undefined;
+
+  const sendAttachments: NonNullable<PaseoAgentSendOptions["attachments"]> = [];
+  if (preparedFiles.length > 0) {
+    const paseoHome = resolvePaseoHome();
+    const uploadDir = join(paseoHome, "paseo-watch-uploads");
+    let pruned = false;
+    for (const item of preparedFiles) {
+      if (item.kind === "text") {
+        sendAttachments.push({
+          type: "text",
+          mimeType: "text/plain",
+          title: item.fileName,
+          text: item.textContent,
+        });
+        continue;
+      }
+      if (!pruned) {
+        await mkdir(uploadDir, { recursive: true, mode: 0o700 });
+        await pruneOldUploads(uploadDir);
+        pruned = true;
+      }
+      const id = randomUUID();
+      const safeName = sanitizeUploadFileName(item.fileName);
+      const savedPath = join(uploadDir, `${id}-${safeName}`);
+      await writeFile(savedPath, item.buf, { mode: 0o600, flag: "wx" });
+      createdFiles.push(savedPath);
+      sendAttachments.push({
+        type: "uploaded_file",
+        id,
+        fileName: item.fileName,
+        mimeType: item.mimeType,
+        size: item.buf.length,
+        path: savedPath,
+      });
+    }
+  }
+
+  return { images: sendImages, attachments: sendAttachments };
 }
 
 async function releaseTimeline(subscription?: { release(): Promise<void> }) {
@@ -89,7 +205,9 @@ export class Actions {
       if (target?.phase === "stalled" && target.blockedReason?.includes("确认不明")) {
         throw new Error(`前次消息 ${target.messageId ?? target.dispatchId} 确认不明，请先核对原对话，勿重复派发`);
       }
-      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId, resolveOwner);
+      const messageId = randomUUID();
+      return this.remoteHosts.retryBeforeWrite(sid, writing =>
+        this.replyNow(paseo, { ...input, serverId: sid }, messageId, writing, sourceAgentId, dispatchId, resolveOwner));
     };
     const result = (previous ? previous.catch(() => {}).then(run) : run()).finally(() => {
       if (--currentQueue.count === 0 && this.replyQueues.get(key) === currentQueue) this.replyQueues.delete(key);
@@ -98,14 +216,15 @@ export class Actions {
     return result;
   }
 
-  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
+  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, messageId: string, writing: () => void,
+    sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
       if (!event) throw new Error("指定事件不存在或已清理");
       if (event.agentId !== input.agentId) throw new Error("事件与目标对话不匹配");
     }
     if (input.questionRequestId || input.answers || (event?.category === "question" && event.permission)) {
-      return this.answerQuestion(paseo, input);
+      return this.answerQuestion(paseo, input, writing);
     }
     const trimmedMessage = input.message.trim();
     const rawImages = input.images ?? [];
@@ -128,116 +247,16 @@ export class Actions {
         throw new Error("远程主机暂不支持排队模式，请改用「插话」或「打断」");
       }
 
-      // Pre-validate all attachments and total size BEFORE decoding or writing any file to disk.
-      let totalBytes = 0;
-      for (const img of rawImages) {
-        const est = estimateBase64Bytes(img.data);
-        if (est <= 0 || est > MAX_IMAGE_BYTES) {
-          throw new Error(`图片「${img.name || "image"}」大小无效或超过 10 MB 限制`);
-        }
-        totalBytes += est;
-      }
-      const preparedFiles: Array<
-        | { kind: "text"; fileName: string; textContent: string }
-        | { kind: "binary"; fileName: string; mimeType: string; buf: Buffer }
-      > = [];
-      for (const file of rawFiles) {
-        if (typeof file.textContent === "string") {
-          const byteLen = Buffer.byteLength(file.textContent, "utf8");
-          if (byteLen > MAX_TEXT_FILE_BYTES) {
-            throw new Error(`文本文件「${file.fileName}」超过 512 KB 限制`);
-          }
-          totalBytes += byteLen;
-          if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
-            throw new Error("本次附件总大小超过 25 MB 限制");
-          }
-          preparedFiles.push({ kind: "text", fileName: file.fileName, textContent: file.textContent });
-          continue;
-        }
-        if (file.dataBase64) {
-          if (remote) {
-            throw new Error(
-              `远程主机暂不支持直传二进制附件「${file.fileName}」（图片与文本/代码文件可直接发送），请点「打开原对话」上传`,
-            );
-          }
-          const est = estimateBase64Bytes(file.dataBase64);
-          if (est <= 0 || est > MAX_BINARY_UPLOAD_BYTES) {
-            throw new Error(`文件「${file.fileName}」大小无效或超过 15 MB 限制`);
-          }
-          if (totalBytes + est > MAX_TOTAL_ATTACHMENTS_BYTES) {
-            throw new Error("本次附件总大小超过 25 MB 限制");
-          }
-          const buf = Buffer.from(file.dataBase64, "base64");
-          if (buf.length > MAX_BINARY_UPLOAD_BYTES) {
-            throw new Error(`文件「${file.fileName}」超过 15 MB 限制`);
-          }
-          totalBytes += buf.length;
-          if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
-            throw new Error("本次附件总大小超过 25 MB 限制");
-          }
-          preparedFiles.push({
-            kind: "binary",
-            fileName: file.fileName,
-            mimeType: file.mimeType || "application/octet-stream",
-            buf,
-          });
-          continue;
-        }
-        throw new Error(`附件「${file.fileName}」缺少有效内容`);
-      }
-      if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
-        throw new Error("本次附件总大小超过 25 MB 限制");
-      }
-
+      const checked = validateAttachments(rawImages, rawFiles, remote);
       const { ref, agent } = await this.target(api, input.agentId);
-
-      const sendImages = rawImages.length
-        ? rawImages.map(img => ({ data: img.data, mimeType: img.mimeType }))
-        : undefined;
-
-      const sendAttachments: NonNullable<PaseoAgentSendOptions["attachments"]> = [];
-      if (preparedFiles.length > 0) {
-        const paseoHome = resolvePaseoHome();
-        const uploadDir = join(paseoHome, "paseo-watch-uploads");
-        let pruned = false;
-        for (const item of preparedFiles) {
-          if (item.kind === "text") {
-            sendAttachments.push({
-              type: "text",
-              mimeType: "text/plain",
-              title: item.fileName,
-              text: item.textContent,
-            });
-            continue;
-          }
-          if (!pruned) {
-            await mkdir(uploadDir, { recursive: true, mode: 0o700 });
-            await pruneOldUploads(uploadDir);
-            pruned = true;
-          }
-          const id = randomUUID();
-          const safeName = sanitizeUploadFileName(item.fileName);
-          const savedPath = join(uploadDir, `${id}-${safeName}`);
-          await writeFile(savedPath, item.buf, { mode: 0o600, flag: "wx" });
-          createdFiles.push(savedPath);
-          sendAttachments.push({
-            type: "uploaded_file",
-            id,
-            fileName: item.fileName,
-            mimeType: item.mimeType,
-            size: item.buf.length,
-            path: savedPath,
-          });
-        }
-      }
-
+      const { images: sendImages, attachments: sendAttachments } = await prepareAttachments(checked, createdFiles);
       const effectiveText =
         trimmedMessage ||
         (sendImages && sendAttachments.length === 0 ? "请查看图片" : "请查看附件");
 
       // Snapshot previous Bot target tracking so a failed send leaves tracking unchanged.
       const previousTarget = this.store.getBotTarget(serverId, input.agentId);
-      const messageId = randomUUID();
+      if (sourceAgentId && resolveOwner && resolveOwner(sourceAgentId) !== this.store.state.botAgentId) throw new Error("星台会话已关闭");
       if (sourceAgentId) {
         const phase = agent.pendingPermissions.length > 0 ? "blocked_permission" :
           agent.activeTurn ? input.activeTurnBehavior === "queue" ? "queued" : "running" : "accepted";
@@ -276,6 +295,12 @@ export class Actions {
         }), DISPATCH_SEND_MS);
       } catch (sendErr) {
         const failed = this.store.getBotTarget(serverId, input.agentId);
+        if (serverId && sendFailureKind(sendErr) === "not-sent") {
+          if (failed?.dispatchId === trackedAfterSend?.dispatchId) this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
+          this.remoteHosts.reportFailure(serverId, sendErr, paseo);
+          throw sendErr;
+        }
+        writing();
         const uncertain = new HostReadError(sendErr).kind !== "other";
         if (uncertain) {
           this.remoteHosts.reportFailure(serverId, sendErr, paseo);
@@ -305,6 +330,7 @@ export class Actions {
         throw sendErr;
       }
 
+      writing();
       return event && !event.permission ? this.store.mark(event.id, true, "已发送回复") : event;
     } catch (err) {
       if ((err as { code?: string })?.code !== "ACK_UNCERTAIN") {
@@ -316,22 +342,28 @@ export class Actions {
     }
   }
 
-  private async answerQuestion(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>) {
+  private async answerQuestion(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, writing: () => void) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     const requestId = input.questionRequestId ?? (event?.category === "question" ? event.permission?.requestId : undefined);
     if (!requestId) throw new Error("请指定 questionRequestId 或提问 eventId");
     if (event && (event.agentId !== input.agentId || event.permission?.requestId !== requestId)) throw new Error("事件与提问请求不匹配");
     if (input.images?.length || input.files?.length) throw new Error("提问回答暂不支持附件，请输入文字答案");
     const sid = await this.remoteHosts.eventHost(paseo, input.serverId, event);
+    const card = event ?? this.monitor.permission(input.agentId, requestId, sid);
+    if (card?.handled || card?.permission?.resolved || this.store.requestClosed(sid, input.agentId, requestId))
+      throw new Error("提问已回答或已失效，请刷新后确认");
     const resolved = await this.remoteHosts.apiFor(paseo, sid);
     let subscription: { release(): Promise<void> } | undefined;
     try {
       const { ref, agent } = await this.target(resolved.api, input.agentId);
       const pending = (ref.pendingPermissions ?? agent.pendingPermissions).find(p => p.id === requestId);
-      if (!pending) throw new Error("提问已回答或已失效，请刷新后确认");
+      if (!pending || agent.status === "closed") {
+        if (card) this.store.mark(card.id, true, "问题已处理", undefined, true);
+        throw new Error("提问已回答或已失效，请刷新后确认");
+      }
       if (!isQuestionRequest(pending)) throw new Error("目标不是提问请求，不能通过回答路径审批权限");
       const questions = extractQuestions(pending);
-      const answers = mapQuestionAnswers(questions, input.answers, input.message);
+      const byId = mapQuestionAnswers(questions, input.answers, input.message);
       if (resolved.serverId) {
         const sub = ref.timeline.subscribe(({ event: update }) => {
           if (subscription && update.type === "permission_resolved" && update.requestId === requestId) {
@@ -344,14 +376,20 @@ export class Actions {
       // Refresh after asynchronous preparation; a stale card must never answer a changed live request.
       const fresh = await guardedRead(resolved.api, `question:${input.agentId}`, () => ref.refresh());
       const live = fresh?.agent.pendingPermissions.find(p => p.id === requestId);
-      if (!live || !isQuestionRequest(live) || JSON.stringify(extractQuestions(live)) !== JSON.stringify(questions)) {
+      if (!live || fresh?.agent.status === "closed" || fresh?.agent.archivedAt || !isQuestionRequest(live) ||
+          (card && this.store.state.events.find(e => e.id === card.id)?.handled !== false) ||
+          JSON.stringify(extractQuestions(live)) !== JSON.stringify(questions)) {
         throw new Error("提问已变更或已处理，请刷新后重新回答");
       }
+      const answers = providerAnswers(agent.provider, live, questions, byId);
+      writing();
       const decision = await this.monitor.awaitResolution(input.agentId, requestId, () =>
         ref.respondToPermission({ requestId, response: { behavior: "allow", updatedInput: { answers } } }), resolved.serverId);
       const cards = this.store.state.events.filter(e => this.store.hostId(e.serverId) === this.store.hostId(resolved.serverId) &&
         e.agentId === input.agentId && e.permission?.requestId === requestId);
       for (const card of cards) this.store.mark(card.id, true, decision === "allow" ? "已回答问题" : "问题已取消", decision);
+      this.store.observeTarget(paseo, resolved.serverId, { ...fresh!.agent,
+        pendingPermissions: fresh!.agent.pendingPermissions.filter(p => p.id !== requestId) });
       if (decision !== "allow") throw new Error("问题已由其他客户端取消");
       return this.monitor.permission(input.agentId, requestId, resolved.serverId);
     } finally {
@@ -381,6 +419,7 @@ export class Actions {
       if (event.permission.decision === input.decision) return event;
       throw new Error("权限请求已处理");
     }
+    if (event?.handled || this.store.requestClosed(effectiveServerId, input.agentId, input.requestId)) throw new Error("该权限请求已处理");
     if (fromBot && event) {
       return this.store.proposePermission(event.id, input.decision, input.reason, dispatchId);
     }
@@ -390,8 +429,11 @@ export class Actions {
     let subscription: { release(): Promise<void> } | undefined;
     try {
       const { ref, agent } = await this.target(api, input.agentId);
-      const pending = ref.pendingPermissions?.find(p => p.id === input.requestId);
-      if (!pending) throw new Error("权限请求已失效");
+      const pending = (ref.pendingPermissions ?? agent.pendingPermissions).find(p => p.id === input.requestId);
+      if (!pending || agent.status === "closed") {
+        if (event) this.store.mark(event.id, true, "权限已处理", undefined, true);
+        throw new Error("权限请求已失效");
+      }
       if (isQuestionRequest(pending)) throw new Error("这是提问请求，请填写答案后提交回答");
       if (fromBot) {
         // Only a human queue action can resolve a request, including those not yet indexed by the monitor.
@@ -412,12 +454,21 @@ export class Actions {
         });
         subscription = sub;
         await deadline(sub.ready, 5000);
+        const fresh = await guardedRead(api, `permission:${input.agentId}`, () => ref.refresh());
+        const live = fresh?.agent.pendingPermissions.find(p => p.id === input.requestId);
+        if (!live || fresh?.agent.archivedAt || fresh?.agent.status === "closed" || isQuestionRequest(live) ||
+            live.name !== pending.name || JSON.stringify(live.input) !== JSON.stringify(pending.input) ||
+            (event && this.store.state.events.find(e => e.id === event!.id)?.handled !== false)) {
+          throw new Error("权限请求已变更或已处理，请刷新后确认");
+        }
       }
 
       const decision = await this.monitor.awaitResolution(input.agentId, input.requestId, () =>
         ref.respondToPermission({ requestId: input.requestId, response: { behavior: input.decision } }), serverId);
       const card = event ?? this.monitor.permission(input.agentId, input.requestId, serverId);
       if (card) this.store.mark(card.id, true, decision === "allow" ? "权限已批准" : "权限已拒绝", decision);
+      if (serverId) this.store.observeTarget(paseo, serverId, { ...agent,
+        pendingPermissions: agent.pendingPermissions.filter(p => p.id !== input.requestId) });
       if (decision !== input.decision) throw new Error("权限已由其他客户端处理，实际决定为 " + decision);
       return this.monitor.permission(input.agentId, input.requestId, serverId);
     } catch (err) {

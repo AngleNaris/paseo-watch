@@ -123,6 +123,7 @@ test("single-lock rules and unavailable/foreign rule detection preserve saved re
   assert.deepEqual(locked, [{ provider: "codex", model: "gpt-5.4", thinkingOptionId: "high" }]);
   assert.doesNotThrow(() => DispatchPoolSchema.parse(locked));
   assert.match(describeDispatchPool(locked, CATALOG), /单选锁定.*Codex.*GPT-5\.4.*high/);
+  assert.match(describeDispatchPool([{ provider: "codex", model: "gpt-5.4" }], CATALOG), /全部等级：low\/medium\/high/);
 
   const mixed = [
     { provider: "codex", model: "gpt-5.4", thinkingOptionId: "high" },

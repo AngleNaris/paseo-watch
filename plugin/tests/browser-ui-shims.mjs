@@ -87,6 +87,7 @@ export const RN_SHIM = `
 export const PASEO_SHIM = `
   import React from "react";
   const ICONS = {
+    Paperclip: '<path d="M21 11.5 12 20.5a6 6 0 0 1-8.5-8.5l9.5-9.5a4 4 0 0 1 5.7 5.7L9.2 17.7a2 2 0 0 1-2.8-2.8l8.7-8.7"/>',
     MoreHorizontal: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     Trash2: '<path d="M3 6h18M8 6V4h8v2M5 6l1 14h12l1-14M10 10v6m4-6v6"/>',
     Pencil: '<path d="m15 5 4 4M4 20l1-5L16 4l4 4L9 19z"/>',
@@ -131,7 +132,18 @@ export const PASEO_SHIM = `
       "aria-hidden": true, style: { display: "block", flexShrink: 0, pointerEvents: "none" },
       dangerouslySetInnerHTML: { __html: ICONS[name] || '<circle cx="12" cy="12" r="8"/>' },
     });
-  export const Markdown = ({ children }) => React.createElement("div", { style: { fontSize: 13, lineHeight: "20px", whiteSpace: "pre-wrap" } }, children);
+  export const Markdown = ({ children }) => {
+    const text = typeof children === "string" ? children : String(children ?? "");
+    const parts = [];
+    let last = 0;
+    for (const m of text.matchAll(/\\[([^\\]\\r\\n]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g)) {
+      if (m.index > last) parts.push(text.slice(last, m.index));
+      parts.push(React.createElement("a", { key: m.index, href: m[2], target: "_blank", rel: "noopener noreferrer" }, m[1]));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parts.push(text.slice(last));
+    return React.createElement("div", { style: { fontSize: 13, lineHeight: "20px", whiteSpace: "pre-wrap" } }, parts.length ? parts : children);
+  };
   export const Loading = () => React.createElement("span", { "data-testid": "paseo-loading" }, "加载中…");
   export const Modal = Object.assign(() => null, { Content: () => null });
   export const ScrollView = React.forwardRef(({ children, style, contentContainerStyle, ...rest }, ref) =>

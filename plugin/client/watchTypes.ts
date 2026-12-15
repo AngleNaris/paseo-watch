@@ -215,7 +215,7 @@ export function applyWatchStreamEvent(
           return prev;
         }
         // If snapshot already moved past this seq and the card isn't present (e.g. cleared/dismissed), ignore stale frame.
-        if (!existing && streamEvent.type === "attention") {
+        if (!existing) {
           return prev;
         }
       }

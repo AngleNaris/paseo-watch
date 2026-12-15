@@ -1,7 +1,7 @@
 export let surface;
 export function createSurface(){surface={counts:[],updates:[],routes:[]};return surface;}
 export const STARGAZE_SVG_ICON="mock-icon";
-export const WatchQueuePanel=()=>null, WatchSettingsScreen=()=>null, WatchSidebarItem=()=>null, WatchtowerScreen=()=>null, WatchProjectThread=()=>null;
+export const WatchQueuePanel=()=>null, WatchSettingsScreen=()=>null, WatchSidebarItem=()=>null, WatchtowerScreen=()=>null, WatchBotConversation=()=>null, WatchProjectThread=()=>null;
 export const contributeWatchTimelineCards=()=>()=>{};
 export function mountWebTopTabs(options){surface.options=options;surface.onMount?.();return {update:value=>surface.updates.push(value),destroy:()=>{}};}
 export function notifyAndroidWatchCounts(counts,meta){surface.counts.push(counts);return meta.serverId;}

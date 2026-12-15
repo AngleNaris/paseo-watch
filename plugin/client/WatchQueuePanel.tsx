@@ -4,6 +4,7 @@ import {
   useRpc,
 } from "@getpaseo/plugin/client";
 import { appendBotHandoffDraft, stageBotHandoffDraft } from "./BotHandoffDraft";
+import { formatWatchHandoffMessage } from "../shared/timelineCards";
 import {
   Icon,
   Loading,
@@ -1032,10 +1033,11 @@ export function WatchQueuePanel({
     async (event: WatchEventItem) => {
       setDismissingMap((prev) => ({ ...prev, [event.id]: true }));
       try {
-        await dismissEventMutation.mutateAsync({
+        const result = await dismissEventMutation.mutateAsync({
           eventId: event.id,
           handled: !event.handled,
         });
+        if (!result.ok) throw new Error("更新状态失败，请刷新后重试");
       } catch (err) {
         setCardErrors((prev) => ({
           ...prev,
@@ -1144,9 +1146,7 @@ export function WatchQueuePanel({
       try {
         const { botAgentId: targetBotId } = await confirmNativeBot(ensureNativeBotMutation.mutateAsync);
         if (!isCurrent()) return;
-        const hostPrefix = event.hostLabel ? `${event.hostLabel} / ` : "";
-        const serverPart = event.serverId ? ` | serverId=${event.serverId}` : "";
-        const promptSnippet = `[处理事件：${hostPrefix}${event.agentTitle} | agentId=${event.agentId}${serverPart} | eventId=${event.id}]\n`;
+        const promptSnippet = formatWatchHandoffMessage(event);
         const targetComposer = targetBotId === currentBot.current.botAgentId ? currentBot.current.composer : undefined;
         if (targetComposer) {
           await appendBotHandoffDraft(targetComposer, promptSnippet);

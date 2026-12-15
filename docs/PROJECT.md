@@ -36,7 +36,7 @@
 |---|---|---|
 | Paseo 插件服务端 | `plugin/index.server.ts`、`plugin/server/**` | 零 Token 生命周期钩子监听、5 秒周期对账、多主机同步与退避自愈、原子 JSON 持久化、观星 Bot 异步调度与 11 个 `watch_*` 工具、跨主机 512 KiB 媒体分片与 loopback 缓存端点 |
 | Paseo 插件共享契约 | `plugin/shared/**` | Zod RPC/订阅/设置契约（`contracts.ts`）、跨主机媒体 RPC 与路径解析（`media.ts`）、提问请求识别与答案映射（`questions.ts`）、7 类星台时间线卡片协议（`timelineCards.ts`）、富媒体分段（`richContent.ts`）与超时退避原语（`network.ts`） |
-| Paseo 插件前端 | `plugin/index.client.tsx`、`plugin/client/**` | 待关注队列（独立页 + 桌面分栏 Dock）、观星台原生跳转页、设置页（人格编辑器、4 模式派发模型池选择器、记忆管理、主机配置）、7 类 32px 默认收起时间线卡片、6 类媒体预览/下载与 Web 36px 顶栏状态条 |
+| Paseo 插件前端 | `plugin/index.client.tsx`、`plugin/client/**` | 待关注队列（独立页 + 桌面分栏 Dock）、观星台原生跳转页、设置页（人格编辑器、4 模式派发模型池选择器、记忆管理、主机配置）、7 类 32px 默认收起时间线卡片、6 类媒体预览/下载与 Web 顶部页签条 |
 | Android 伴侣端 | `android/**`（契约见 `android/CONTRACT.md`） | AndroidX View + WebView 承载完整 Paseo Web UI（继承 FanFrame 等主题），原生 OkHttp 实现局域网直连 / 官方 Relay（`Noise_NK_25519_ChaChaPoly_SHA256` / `crypto_box`）/ 自定义反代自动切线，前台服务推送脱敏系统通知（仅标题、状态、主机名，不含回复正文） |
 
 ## 插件注册入口与通信面
@@ -75,7 +75,7 @@
 
 插件前端采用 **Inherit（沿用体系）** 视觉路由：严格继承 Paseo 宿主主题色板（`theme.colors.*`），与 FanFrame 直角炭灰/深浅主题无缝融合，不硬编码亮/暗背景色，不覆盖宿主全局主题。
 
-- **36px 桌面顶栏统一对齐**：桌面端（非移动端视口）观星台主会话顶栏、内联紧凑顶栏（`ATTR_COMPACT_ROOT` / `ATTR_COMPACT_SHELL`）及右侧分栏 Dock 顶栏（`paseo-watch-dock-header`）统一锁定为 `36px`（`--pw-desktop-header-height: 36px`），与 Windows 非最大化标题栏及侧栏折叠/展开态对齐，不与窗口控制键重叠。拖拽区由宿主负责，Watch 只对自身交互按钮声明 `no-drag`。
+- **桌面顶栏对齐**　Paseo 决定标题行高度、安全区和窗口拖拽区域。观星台页签在主标题行内垂直居中，右侧队列栏跟随主标题行对齐，并为窗口控件留出空间。只有观星台自己的交互按钮声明 `no-drag`。
 - **32px 默认收起星台卡片**：时间线中的全部 7 类观星台结构化卡片统一通过 `CollapsibleTimelineStrip` 渲染，默认处于收起态，单行紧凑条外高 `32px`（`minHeight: 30` + 上下各 `1px` 边框）；点击展开后采用 `WatchCollapsible`（200ms CSS Grid `0fr -> 1fr` 平滑过渡，支持 `prefers-reduced-motion`，收起后卸载重媒体子树释放 Blob URL）。
 - **设置页重构基线**：独立划分多行「观星 Bot 人格设定」编辑器（异步回显不锁空值、后台刷新不覆盖正在编辑的草稿、支持「仅保存」与「保存并立即应用」）、4 模式「派发模型池」选择器（自主决定 / 全局全选 / 锁定单个 / 多选白名单，支持切换主机浏览目录且保留当前主机不可用的已存条目）、持久化记忆管理（卡片操作按钮按 `:hover` / `:focus-within` 零抖动浮现，粗指针设备常显兜底）以及兼容旧设置的宿主表单。
 - **零焦点外框与克制层级（KFL INT-2 / INT-3 / INT-3a / MIN）**：任何点击、键盘 Tab、程序聚焦或焦点恢复均严禁出现 `outline` 外框、`box-shadow` 阴影环、伪元素外框或装饰性左侧强调条；焦点状态仅通过既有边框或文字/图标色彩平滑过渡反馈。遵循操作频次三级分层，不堆砌等权重按钮、虚假在线绿点或装饰副标题。
@@ -90,7 +90,7 @@
 | `docs/modules/attention-state-machine.md` | `document:attention-state-machine` | 零 Token 钩子、待关注状态机、非阻塞回合完成自动收敛、去重防风暴与原子存储 |
 | `docs/modules/bot-dispatch-and-pool.md` | `document:bot-dispatch-and-pool` | 观星 Bot 架构、11 个 `watch_*` 工具、异步派发回执、模型池白名单/`thinkingOptionId` 与记忆巡检 |
 | `docs/modules/cross-host-media-and-security.md` | `document:cross-host-media-and-security` | 跨主机 512 KiB 媒体分片传输、缓存与路径拦截边界、6 类媒体预览下载与权限审批提案门禁 |
-| `docs/modules/client-ui-and-cards.md` | `document:client-ui-and-cards` | 插件页面与分栏路由、36px 顶栏管理、设置页重构、7 类 32px 收起卡片与 Android 伴侣衔接 |
+| `docs/modules/client-ui-and-cards.md` | `document:client-ui-and-cards` | 插件页面与分栏路由、桌面顶栏管理、设置页重构、7 类 32px 收起卡片与 Android 伴侣衔接 |
 | `docs/bot-settings-contract.md` | 既有专项接口契约（无损保留复用） | `watch.get-bot-settings`、`watch.save-dispatch-pool`、`watch.save-bot-persona` 的前后端字段与编码细则 |
 | `android/CONTRACT.md` | 既有 Android 端内部契约（无损保留复用） | `com.paseowatch` Core/Network/Service 与 UI 层的 Kotlin 数据模型、协调器与深链契约 |
 | `PROGRESS.md` | 当前进度与验证基线 | `v0.1.9` 发布增量、验证证据与 Starcode 正式接管待办 |

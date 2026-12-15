@@ -1,6 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { HISTORY_PAGE_SIZE, recentConversationRpc } from "../shared/bot-history";
 import { deadline } from "../shared/network";
+import { nativeTurnGuard } from "./nativeTurnGuard";
 import { hasRichMarkerOwner } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -11,6 +12,9 @@ import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
+import { WatchDecisionCard } from "./WatchDecisionCard";
+import { EventCard } from "./EventCard";
+import { useWatchDecisionActions, useWatchDecisions, useWatchEventActions, useWatchTimelineEvent } from "./useWatchStore";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
   animateWebCollapseHeight,
@@ -40,6 +44,8 @@ import { verifyTimelineRepliesRpc } from "../shared/timeline-reply-origin";
 import {
   WATCH_CONTEXT_RESTORED_KIND,
   WATCH_CONTEXT_RESTORED_VERSION,
+  WATCH_DECISION_KIND,
+  WATCH_DECISION_VERSION,
   WATCH_DISPATCH_STATUS_KIND,
   WATCH_DISPATCH_STATUS_VERSION,
   WATCH_FORWARD_KIND,
@@ -55,6 +61,7 @@ import {
   WATCH_RECEIPT_KIND,
   WATCH_RECEIPT_VERSION,
   WatchContextRestoredTimelineDataSchema,
+  WatchDecisionTimelineDataSchema,
   WatchDispatchStatusTimelineDataSchema,
   WatchForwardTimelineDataSchema,
   WatchHandoffTimelineDataSchema,
@@ -62,6 +69,7 @@ import {
   WatchPatrolTimelineDataSchema,
   WatchQuotedReplyTimelineDataSchema,
   WatchReceiptTimelineDataSchema,
+  isAgentMessageTool,
   parseWatchForwardMessage,
   parseWatchHandoffMessage,
   parseWatchPatrolMessage,
@@ -721,7 +729,66 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
   );
 });
 
-const WatchForwardCard = memo(function WatchForwardCard({
+const WatchForwardCard = memo(function WatchForwardCard(props: PluginTimelineItemProps<WatchForwardTimelineData>) {
+  const { data } = props.item;
+  if (props.host?.id && data.eventId && data.agentId && (data.category === "question" || data.category === "permission"))
+    return <WatchTimelineRequest key={data.eventId} {...props} />;
+  return <WatchForwardSummary {...props} />;
+});
+
+function WatchTimelineRequest(props: PluginTimelineItemProps<WatchForwardTimelineData>) {
+  const { item, agentId, host, theme, layout } = props;
+  const { data } = item;
+  const query = useWatchTimelineEvent(host.id, agentId, data.eventId!);
+  const { replyMutation, resolvePermissionMutation, dismissEventMutation } = useWatchEventActions(host.id);
+  const [error, setError] = useState<string | null>(null);
+  const event = query.data;
+  const run = async (action: () => Promise<{ ok: boolean; error?: string }>) => {
+    setError(null);
+    try {
+      const result = await action();
+      if (!result.ok) throw new Error(result.error || "处理失败，请重试");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "处理失败，请重试");
+      void query.refetch();
+    }
+  };
+  // Forward text is historical. Only the current Bot's matching server event
+  // supplies executable actions, request IDs, questions and approval details.
+  if (!event?.permission || event.agentId !== data.agentId || (event.serverId ?? null) !== (data.serverId ?? null) ||
+      event.category !== data.category) {
+    const categoryLabel = query.isError ? "同步失败" : query.isPending ? "同步中" : event ? data.categoryLabel : "历史记录";
+    return <WatchForwardSummary {...props} item={{ ...item, data: { ...data, categoryLabel } }} />;
+  }
+  // Keep the choices on an answered standalone question. EventCard renders
+  // resolved options as plain text and exposes no submission controls.
+  const answeredQuestion = data.rawText === "" && event.category === "question" &&
+    event.handled && event.permission.resolved && event.permission.questions?.length;
+  if ((event.handled || event.permission.resolved) && !answeredQuestion)
+    return <WatchForwardSummary {...props} item={{ ...item, data: { ...data, categoryLabel: event.handledNote || "已处理" } }} />;
+  const target = { agentId: event.agentId, serverId: event.serverId ?? undefined, eventId: event.id };
+  const requestId = event.permission.requestId;
+  return (
+    <View testID="paseo-watch-native-request">
+      <EventCard event={event} theme={theme} compact={layout.compact} isReplySelected={false} isBotFocused={false}
+        canOpenAgent={false} actionError={error}
+        dismissing={dismissEventMutation.isPending}
+        resolvingDecision={resolvePermissionMutation.isPending ? resolvePermissionMutation.variables?.decision ?? null : null}
+        onToggleHandled={() => void run(() => dismissEventMutation.mutateAsync({ eventId: event.id, handled: true }))}
+        onResolvePermission={(_, decision) => void run(() => resolvePermissionMutation.mutateAsync({ ...target, requestId, decision }))}
+        onAnswerQuestion={async (_, answers) => {
+          setError(null);
+          const result = await replyMutation.mutateAsync({ ...target, message: "", questionRequestId: requestId, answers });
+          if (!result.ok) {
+            void query.refetch();
+            throw new Error(result.error || "回答提交失败，请重试");
+          }
+        }} />
+    </View>
+  );
+}
+
+const WatchForwardSummary = memo(function WatchForwardSummary({
   item,
   timestamp,
   theme,
@@ -732,7 +799,7 @@ const WatchForwardCard = memo(function WatchForwardCard({
   const presentation = getCategoryPresentation(data.category, theme);
   const clock = formatClock(timestamp);
   const cleanBody = sanitizeTimelineText(data.body) || "(无文本输出)";
-  const sourceShort = data.sourceKind === "auto_forward" ? "转发" : "回传";
+  const sourceShort = data.sourceKind === "auto_forward" ? "转发" : data.rawText === "" && data.eventId ? "请求" : "回传";
   const categoryShort = data.categoryLabel || presentation.shortLabel;
 
   return (
@@ -844,6 +911,51 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
   );
 });
 
+function WatchTimelineDecision({ item, host, layout, theme, timestamp }:
+  PluginTimelineItemProps<z.infer<typeof WatchDecisionTimelineDataSchema>>) {
+  const query = useWatchDecisions(host.id);
+  const { answerDecisionMutation, dismissDecisionMutation } = useWatchDecisionActions(host.id);
+  const decision = query.data?.decisionRecords?.find(d => d.id === item.data.decisionId);
+  const colors = theme.colors;
+  if (decision && (decision.status === "open" || decision.status === "resolving")) {
+    return (
+      <View testID="paseo-watch-decision-card">
+        <WatchDecisionCard key={decision.id} decision={decision} theme={theme} compact={layout.compact}
+          hostId={host.id}
+          onAnswer={async (current, payload) => {
+            const res = await answerDecisionMutation.mutateAsync({ decisionId: current.id, ...payload });
+            if (!res.ok) throw new Error(res.error ?? "提交决策回复失败，请重试");
+          }}
+          onDismiss={async current => {
+            const res = await dismissDecisionMutation.mutateAsync({ decisionId: current.id });
+            if (!res.ok) throw new Error(res.error ?? "关闭决策失败，请重试");
+          }} />
+      </View>
+    );
+  }
+  if (!decision && query.isError) {
+    return (
+      <Pressable accessibilityRole="button" onPress={() => void query.refetch()} style={{ padding: 12 }}>
+        <Text style={{ color: colors.statusDanger }}>{item.data.title} · 无法读取决策，点击重试</Text>
+      </Pressable>
+    );
+  }
+  const tag = decision?.status === "resolved" ? "已拍板" : decision?.status === "dismissed" ? "已忽略" :
+    decision?.status === "superseded" ? "已替代" : query.isLoading ? "同步中" : "已归档";
+  const title = decision?.title ?? item.data.title;
+  return (
+    <CollapsibleTimelineStrip testID="paseo-watch-decision-result-card" icon="ListChecks"
+      iconColor={decision?.status === "resolved" ? colors.statusSuccess : colors.foregroundMuted}
+      tag={tag} title={title} snippet={decision?.resolutionNote ?? ""}
+      clock={formatClock(timestamp)} accessibilityLabel={tag + " · " + title} theme={theme} compact={layout.compact}>
+      <Text style={[styles.bodyText, { color: colors.foregroundMuted }]}>{decision?.prompt ?? title}</Text>
+      {decision?.resolutionNote ? (
+        <Text style={[styles.bodyText, { color: colors.foreground }]}>{decision.resolutionNote}</Text>
+      ) : null}
+    </CollapsibleTimelineStrip>
+  );
+}
+
 const WatchHandoffCard = memo(function WatchHandoffCard({
   item,
   timestamp,
@@ -852,31 +964,34 @@ const WatchHandoffCard = memo(function WatchHandoffCard({
 }: PluginTimelineItemProps<WatchHandoffTimelineData>) {
   const data = item.data;
   const clock = formatClock(timestamp);
-  const cleanUserText = sanitizeTimelineText(data.userText);
+  const body = data.body ?? sanitizeTimelineText(data.userText);
 
   return (
-    <CollapsibleTimelineStrip
-      testID="paseo-watch-handoff-card"
-      icon="Bot"
-      iconColor={theme.colors.accent}
-      tag="转交"
-      title={data.agentTitle}
-      snippet={compactOneLine(cleanUserText)}
-      clock={clock}
-      accessibilityLabel={`转交事件：${data.agentTitle}`}
-      theme={theme}
-      compact={layout.compact}
-    >
-      <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-        {data.agentTitle}
-      </Text>
-      <OriginMetaRow
-        hostLabel={data.hostLabel}
-        agentId={data.agentId}
+    <View>
+      {data.beforeText ? <Markdown>{data.beforeText}</Markdown> : null}
+      <CollapsibleTimelineStrip
+        testID="paseo-watch-handoff-card"
+        icon="Bot"
+        iconColor={theme.colors.accent}
+        tag="转交"
+        title={data.agentTitle}
+        snippet={compactOneLine(body)}
+        clock={clock}
+        accessibilityLabel={`转交事件：${data.agentTitle}`}
         theme={theme}
-      />
-      {cleanUserText ? <Markdown>{cleanUserText}</Markdown> : null}
-    </CollapsibleTimelineStrip>
+        compact={layout.compact}
+      >
+        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+          {data.agentTitle}
+        </Text>
+        <OriginMetaRow hostLabel={data.hostLabel} agentId={data.agentId} theme={theme} />
+        {body ? (
+          <WatchRichContent content={body} theme={theme} serverId={data.serverId}
+            agentId={data.agentId} eventId={data.eventId} requireConsent />
+        ) : null}
+      </CollapsibleTimelineStrip>
+      {data.body && data.userText ? <Markdown>{data.userText}</Markdown> : null}
+    </View>
   );
 });
 
@@ -1540,6 +1655,25 @@ function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
   return value;
 }
 
+/** The same validated renderers as the native timeline. Never render a
+ * restoration prompt or execute a transformer on untrusted historical text. */
+export function WatchConversationCard({ item, ...props }: PluginTimelineItemProps) {
+  function render<T>(schema: z.ZodType<T>, Component: React.ComponentType<PluginTimelineItemProps<T>>) {
+    const parsed = schema.safeParse(item.data);
+    if (parsed.success) return <Component {...props} item={{ ...item, data: parsed.data }} />;
+    return <Text style={{ color: props.theme.colors.foregroundMuted }}>此卡片无法显示</Text>;
+  }
+  switch (item.kind) {
+    case WATCH_FORWARD_KIND: return render(WatchForwardTimelineDataSchema, WatchForwardCard);
+    case WATCH_RECEIPT_KIND: return render(WatchReceiptTimelineDataSchema, WatchReceiptCard);
+    case WATCH_DISPATCH_STATUS_KIND: return render(WatchDispatchStatusTimelineDataSchema, WatchDispatchStatusBar);
+    case WATCH_HANDOFF_KIND: return render(WatchHandoffTimelineDataSchema, WatchHandoffCard);
+    case WATCH_MEMORY_NOTICE_KIND: return render(WatchMemoryNoticeTimelineDataSchema, WatchMemoryNoticeBar);
+    case WATCH_PATROL_KIND: return render(WatchPatrolTimelineDataSchema, WatchPatrolCard);
+    default: return null;
+  }
+}
+
 export function contributeWatchTimelineCards(
   client: PluginClientContext,
   getHostId: () => string | null = () => null,
@@ -1552,7 +1686,8 @@ export function contributeWatchTimelineCards(
   const removeMediaTransformer = client.addTimelineTransformer({
     id: "paseo-watch-media",
     query: { itemType: "assistant_message" },
-    transform: ({ item }) => {
+    transform: ({ item, phase }) => {
+      if (item.type !== "assistant_message" || phase === "streaming") return;
       const text = item.text ?? "";
       if (!text) return undefined;
       if (/\[\[fanframe-viz:/i.test(text)) {
@@ -1593,6 +1728,7 @@ export function contributeWatchTimelineCards(
     if (
       !trimmedStart.startsWith("[") &&
       !trimmedStart.startsWith("【") &&
+      !text.includes("\n[处理事件：") &&
       !text.includes("watch_") &&
       !text.includes("星台")
     ) {
@@ -1699,11 +1835,30 @@ export function contributeWatchTimelineCards(
     }
     return cacheSet(userCardCache, text, undefined);
   }
+  const turns = nativeTurnGuard(client, () => {
+    // Paseo memoizes projections by source row and transformer identity.
+    removeTransformer();
+    removeAgentTransformer();
+    removeTransformer = registerUserTransformer();
+    removeAgentTransformer = registerAgentTransformer();
+  });
   const registerUserTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
-    transform: ({ item }) => transformTimelineItem(item.text, item.clientMessageId ?? item.messageId,
-      "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined),
+    transform: ({ item, phase }) => {
+      if (item.type !== "user_message" || phase === "streaming") return;
+      const id = item.clientMessageId ?? item.messageId;
+      const agentId = "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined;
+      const card = transformTimelineItem(item.text, id, agentId);
+      if (!card) return;
+      const hostId = getHostId();
+      const route = getWebTimelineConversation();
+      const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const recipient = agentId ?? route?.agentId ?? botId;
+      if ((route?.hostId && hostId && route.hostId !== hostId) ||
+          (botId && recipient && recipient !== botId)) return;
+      if (turns.canReplace(recipient ?? undefined, "user", id, card.items[0])) return card;
+    },
   });
   let authDisposed = false;
   let verifying = false;
@@ -1773,13 +1928,25 @@ export function contributeWatchTimelineCards(
     }
   }
   // Paseo projects agent-message tool calls into native bubbles AFTER running plugin transforms.
-  const removeAgentTransformer = client.addTimelineTransformer({
+  const registerAgentTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-agent-notices",
     query: { itemType: "tool_call" },
-    transform: ({ item }) => item.agentMessage?.event === "message"
-      ? transformTimelineItem(item.agentMessage.text)
-      : undefined,
+    transform: ({ item, phase }) => {
+      if (item.type !== "tool_call" || phase === "streaming" || !isAgentMessageTool(item) ||
+          item.agentMessage?.event !== "message") return;
+      const sender = item.agentMessage.sender;
+      const hostId = getHostId();
+      const route = getWebTimelineConversation();
+      const recipient = route?.agentId ?? getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const senderId = sender?.id ?? (sender && "agentId" in sender ? sender.agentId : undefined);
+      if (typeof senderId !== "string" || !senderId || (recipient && senderId !== recipient) ||
+          (route?.hostId && hostId && route.hostId !== hostId) ||
+          (sender.serverId && hostId && sender.serverId !== hostId)) return;
+      const card = transformTimelineItem(item.agentMessage.text);
+      if (card && turns.canReplace(senderId, "agent", item.callId, card.items[0])) return card;
+    },
   });
+  let removeAgentTransformer = registerAgentTransformer();
   const removeTextRenderer = client.addTimelineRenderer({
     kind: "watch-text-notice", version: 1,
     schema: z.object({ label: z.string(), title: z.string(), body: z.string() }),
@@ -1875,6 +2042,13 @@ export function contributeWatchTimelineCards(
     Component: WatchContextRestoredRenderer,
   });
 
+  const removeDecisionRenderer = client.addTimelineRenderer({
+    kind: WATCH_DECISION_KIND,
+    version: WATCH_DECISION_VERSION,
+    schema: WatchDecisionTimelineDataSchema,
+    Component: props => <WatchTimelineDecision {...props} />,
+  });
+
   const removeMemoryNoticeRenderer = client.addTimelineRenderer({
     kind: WATCH_MEMORY_NOTICE_KIND,
     version: WATCH_MEMORY_NOTICE_VERSION,
@@ -1890,12 +2064,14 @@ export function contributeWatchTimelineCards(
   });
 
   return () => {
+    turns.dispose();
     removeMediaRenderer();
     removeMediaTransformer();
     removePatrolRenderer();
     removeProjectReplyRenderer();
     removeQuotedReplyRenderer();
     removeMemoryNoticeRenderer();
+    removeDecisionRenderer();
     removeContextRestoredRenderer();
     removeHandoffRenderer();
     removeStatusRenderer();

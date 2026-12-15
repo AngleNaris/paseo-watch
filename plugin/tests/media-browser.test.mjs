@@ -7,15 +7,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn, execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { build } from "esbuild";
-import { chromium } from "playwright";
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 const { WatchMedia } = await import("../server/media.ts");
 const { Store } = await import("../server/store.ts");
 const { WatchSettingsSchema } = await import("../shared/contracts.ts");
-const chrome = process.env.CHROME_BIN || [join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe")].find(existsSync);
 const ffmpeg = process.env.FFMPEG_BIN || join(process.env.USERPROFILE || "", "AppData/Local/hermes/bin/ffmpeg.exe");
 
 test("real React media cards at 390px/1200px: consent, binary RPC, image lightbox, playback/seek, PDF and escaped text", {
@@ -23,36 +20,16 @@ test("real React media cards at 390px/1200px: consent, binary RPC, image lightbo
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "watch-render-test-"));
   const root = join(dir, "workspace"); await mkdir(root);
-  let browserServer, browser, http, media;
+  let browserHandle, http, media;
   const ports = [];
-  const ownedBrowserPids = new Map();
-  const processSnapshot = async () => {
-    if (process.platform !== "win32") return [];
-    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{Name='CreatedMs';Expression={([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}} | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 });
-    return JSON.parse(stdout);
-  };
-  const captureOwnedTree = async () => {
-    if (!browserServer) return;
-    const processes = await processSnapshot();
-    const root = processes.find(p => p.ProcessId === browserServer.process().pid);
-    if (root && !ownedBrowserPids.has(root.ProcessId)) ownedBrowserPids.set(root.ProcessId, root.CreatedMs);
-    for (let previous = -1; previous !== ownedBrowserPids.size;) {
-      previous = ownedBrowserPids.size;
-      for (const p of processes) if (ownedBrowserPids.has(p.ParentProcessId) && p.CreatedMs >= ownedBrowserPids.get(p.ParentProcessId)) ownedBrowserPids.set(p.ProcessId, p.CreatedMs);
-    }
-  };
   t.after(async () => {
     const cleanupErrors = [];
     const clean = async fn => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-    await clean(captureOwnedTree);
-    await clean(() => browser?.close()); await clean(() => browserServer?.close());
+    await clean(() => browserHandle?.close());
     await clean(async () => { if (http) { http.closeAllConnections(); await new Promise(ok => http.close(ok)); } });
     await clean(() => media?.dispose());
     await clean(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-    for (const port of ports) await assert.rejects(fetch(`http://127.0.0.1:${port}`));
-    if (browserServer) assert.notEqual(browserServer.process().exitCode, null, "Chromium still running");
-    const survivors = (await processSnapshot()).filter(p => ownedBrowserPids.get(p.ProcessId) === p.CreatedMs);
-    assert.deepEqual(survivors, [], "owned Chromium descendant survived teardown");
+    for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
     assert.deepEqual(cleanupErrors, []);
     t.diagnostic("Test HTTP listener released; Chromium/FFmpeg exited; samples/cache/profile removed");
   });
@@ -89,7 +66,7 @@ export const Platform={OS:'web'}, Linking={openURL:async()=>{}}, Alert={alert(){
 function flatten(s){return Array.isArray(s)?Object.assign({},...s.filter(Boolean).map(flatten)):s||{};}
 function nativeStyle(raw){const s={borderWidth:0,...flatten(raw)};if(typeof s.lineHeight==='number')s.lineHeight=s.lineHeight+'px';for(const [key,sides] of Object.entries({paddingHorizontal:['paddingLeft','paddingRight'],paddingVertical:['paddingTop','paddingBottom'],marginHorizontal:['marginLeft','marginRight'],marginVertical:['marginTop','marginBottom']})){if(s[key]!==undefined){for(const side of sides)s[side]=s[key];delete s[key]}}if(Object.keys(s).some(k=>/^border.*Width$/.test(k)&&s[k]>0))s.borderStyle='solid';return s;}
 function node(tag){return React.forwardRef(({children,style,testID,accessibilityLabel,accessibilityRole,onPress,numberOfLines,...p},ref)=>React.createElement(tag,{...p,ref,'data-testid':testID,'aria-label':accessibilityLabel,role:accessibilityRole,onClick:onPress,style:{...(tag==='div'?{display:'flex',flexDirection:'column',minWidth:0}:{}),...(numberOfLines===1?{whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}:{}),...nativeStyle(typeof style==='function'?style({pressed:false}):style)}},children));}
-export const View=node('div'), Text=node('span'), Pressable=node('button'),ScrollView=node('div'),Image=node('img'),ActivityIndicator=node('span');
+export const View=node('div'), Text=node('span'), TextInput=node('textarea'), Pressable=node('button'),ScrollView=node('div'),Image=node('img'),ActivityIndicator=node('span');
 export const Modal=({visible,children})=>visible?children:null;
 export const StyleSheet={create:x=>x,hairlineWidth:1};
 export const Icon=({name,size=13,color='currentColor'})=>{const p={Download:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',Maximize2:'<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',Image:'<rect x="3" y="3" width="18" height="18" rx="0"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',Film:'<rect x="2" y="2" width="20" height="20" rx="0"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',Volume2:'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>',FileText:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>'};return React.createElement('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:color,strokeWidth:2,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true,style:{flexShrink:0},dangerouslySetInnerHTML:{__html:p[name]||p.FileText}});};
@@ -101,7 +78,8 @@ export const Easing={inOut:x=>x,out:x=>x,ease:x=>x,cubic:x=>x};
 const hooks=new Map();
 export function callRpc(contract,input,owner="host"){return (async()=>{const r=await fetch('/rpc/'+contract.name,{method:'POST',headers:{'x-test-owner':owner},body:JSON.stringify(input)});if(!r.ok)throw Error(await r.text());return contract.name.endsWith('.chunk')?new Uint8Array(await r.arrayBuffer()):r.json()})();}
 export function useRpc(contract){if(!hooks.has(contract.name))hooks.set(contract.name,input=>callRpc(contract,input));return hooks.get(contract.name)}
-export const defineRpc=x=>x,defineSettings=x=>x;`;
+export const defineRpc=x=>x,defineSettings=x=>x,defineSubscription=x=>x,PluginAttachmentSearchPayloadSchema={};
+export const useSubscription=()=>({status:'live'});`;
   const content = ["picture.png", "clip.webm", "tone.wav", "report.txt", "page.pdf", "bundle.zip"].map(name => '```watch-media\n' + JSON.stringify({ path: join(root, name), title: name }) + '\n```').join("\n");
   const entry = `import React from 'react';import{createRoot}from'react-dom/client';
 import{WatchRichContent,registerWatchMediaFence}from'./client/WatchMediaBlock';import{callRpc}from'@getpaseo/plugin/client';
@@ -150,9 +128,13 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
     } catch (err) { res.writeHead(403).end(err.message); }
   });
   await new Promise(ok => http.listen(0, "127.0.0.1", ok)); ports.push(http.address().port);
-  browserServer = await chromium.launchServer({ executablePath: chrome, headless: true, args: ["--autoplay-policy=no-user-gesture-required"] });
-  t.diagnostic(`Chromium PID ${browserServer.process().pid}; HTTP PID ${process.pid}, port ${ports[0]}, started ${new Date().toISOString()}`);
-  browser = await chromium.connect(browserServer.wsEndpoint());
+  browserHandle = await launchSafeBrowser({
+    executablePath: chrome,
+    args: ["--autoplay-policy=no-user-gesture-required"],
+    prefix: "watch-media-chrome-",
+  });
+  t.diagnostic(`Chromium PIDs ${[...browserHandle.ownedPids.keys()].join(",")}; HTTP PID ${process.pid}, port ${ports[0]}, started ${new Date().toISOString()}`);
+  const { browser } = browserHandle;
   for (const width of [390, 1200]) {
     const context = await browser.newContext({ viewport: { width, height: 900 }, ...(width === 390 ? { isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/145.0.0.0 Mobile Safari/537.36" } : {}) });
     const page = await context.newPage(); const errors = []; page.on("pageerror", e => errors.push(e.message));
@@ -219,7 +201,7 @@ createRoot(document.getElementById('root')).render(MixedRenderer?<Mixed/>:<App/>
     await page.locator('img[src$="/external.png"]').scrollIntoViewIfNeeded();
     await page.waitForFunction(() => [...document.images].some(img => img.src.endsWith('/external.png') && img.complete && img.naturalWidth > 0));
     assert.ok(requests.slice(before).some(r => r.external));
-    await captureOwnedTree();
+    await browserHandle.captureOwnedPids();
     if (process.env.WATCH_MEDIA_QA_DIR) { await mkdir(process.env.WATCH_MEDIA_QA_DIR, { recursive: true }); await page.screenshot({ path: join(process.env.WATCH_MEDIA_QA_DIR, `media-${width}.png`), fullPage: true }); }
     t.diagnostic(`${width}px (${width === 390 ? "Android WebView viewport emulation" : "desktop"}): no overflow, image/Escape, video+audio play/seek, PDF Blob, plain text and explicit consent passed`);
     await context.close();

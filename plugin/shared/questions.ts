@@ -10,6 +10,28 @@ export const WatchQuestionSchema = z.object({
 export type WatchQuestion = z.infer<typeof WatchQuestionSchema>;
 export const QuestionAnswersSchema = z.record(z.string(), z.string().trim().min(1));
 
+// Never echo raw transport messages or user-supplied question content into the UI or logs.
+export function questionSubmissionError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/question_answer_required|requires updatedInput\.answers/i.test(message)) {
+    return "主机未识别回答格式，请刷新题目后再提交。";
+  }
+  if (/题目正文重复/.test(message)) return "题目正文重复，无法区分答案，请打开原对话确认。";
+  if (/已回答或已失效|已由其他客户端取消|no pending permission|事件不存在或已清理/i.test(message)) {
+    return "提问已处理或已失效，请刷新待关注列表。";
+  }
+  if (/提问已变更|题目不匹配|事件与提问请求不匹配|不是提问请求/.test(message)) {
+    return "提问已变化，请刷新并核对题目后再回答。";
+  }
+  if (/尚未收到|超时|timeout|timed out|disconnected/i.test(message)) {
+    return "尚未确认回答是否送达，请先刷新查看结果，避免重复提交。";
+  }
+  if (/host_offline|离线或不可用|无法连接|网络失败/i.test(message)) {
+    return "暂时无法连接主机，回答已保留，请稍后重试。";
+  }
+  return "回答未能提交，请重试。";
+}
+
 function object(value: unknown): Record<string, unknown> | undefined {
   if (typeof value === "string") {
     try { return object(JSON.parse(value)); } catch { return undefined; }

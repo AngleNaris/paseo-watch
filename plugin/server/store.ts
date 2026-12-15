@@ -12,11 +12,11 @@ import { BOT_MESSAGE_LIMIT } from "../shared/history-window";
 import { goalVersion, isIdleGoal, memoryActivity, memoryIsProtected, newerGoalVersion, normalizeMemoryScope } from "./memory-context";
 import { attentionKey, isBotDelegatableTurnEvent, manualForwardNote, forwardedCallbackCompletionNote, forwardedCompletionNote } from "./attention";
 import { observationSchema, type Observation } from "./observation";
-import type { PaseoAgent, PaseoApi } from "./paseo-types";
+import type { PaseoAgent, PaseoApi, PaseoTimelineCard } from "./paseo-types";
 import { WatchDispatchPhaseSchema, WATCH_DISPATCH_STATUS_KIND, WATCH_DISPATCH_STATUS_VERSION } from "../shared/timelineCards";
 import {
   WatchDecisionRecordSchema, BotMessageIndexEntrySchema, watchProjectKey, type WatchDecisionRecord, type BotMessageIndexEntry,
-  BotMessageItemSchema, DispatchPoolSchema, type DispatchPool, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
+  BotMessageItemSchema, DispatchPoolSchema, type DispatchPool, WATCH_PLUGIN_ID, WatchEventItemSchema, WatchPermissionSchema, WatchStreamEventSchema, WatchMemoryItemSchema,
   type ActiveWatchAlertRef, type BotMessageItem, type BotStatus, type HostWatchCounts, type WatchCounts, type WatchEventItem, type WatchSettings, type WatchStreamEvent, type WatchMemoryItem,
 } from "../shared/contracts";
 
@@ -65,6 +65,7 @@ const botTargetSchema = z.object({
   pendingDispatchAlert: z.boolean().default(false).optional(),
   alertIntent: dispatchAlertIntentSchema.optional(),
   hostDegraded: z.boolean().optional(),
+  disconnectedAt: z.number().optional(),
   dismissedAt: z.string().optional(),
   dismissReason: z.string().optional(),
 });
@@ -103,7 +104,14 @@ const botPatrolSchema = z.object({
 });
 export type BotPatrol = z.infer<typeof botPatrolSchema>;
 
+const conversationSchema = z.object({
+  id: z.string().min(1), activeBotId: z.string().min(1), revision: z.number().int().nonnegative(),
+  segments: z.array(rangeSchema), legacySummaries: z.boolean().optional(),
+});
+type Conversation = z.infer<typeof conversationSchema>;
+
 const schema = z.object({
+  conversation: conversationSchema.optional(),
   historyHead: historyCursor.optional(),
   replySigningKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   dispatchAlertBatches: z.record(z.string(), z.object({ sentDispatchIds: z.array(z.string()), text: z.string() })).default({}),
@@ -117,7 +125,12 @@ const schema = z.object({
   seq: z.number().int().nonnegative(), events: z.array(WatchEventItemSchema.extend({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
     manuallyReopened: z.boolean().optional(),
+    timelineBotId: z.string().optional(),
+    passiveCardBotId: z.string().optional(),
+    pendingForward: z.object({ botId: z.string().optional(), automatic: z.boolean(), subagent: z.boolean(),
+      dispatchId: z.string().optional(), confirming: z.boolean().optional() }).optional(),
   })),
+  closedRequests: z.array(z.object({ key: z.string(), resolved: z.boolean() })).default([]),
   autoForwardedStates: z.record(z.string(), z.literal(true)).default({}),
   monitorCursors: z.record(z.string(), observationSchema).default({}),
   monitorHosts: z.record(z.string(), z.string()).default({}),
@@ -187,6 +200,7 @@ function emptyState(): State {
     receiptOutbox: [],
     seq: 0,
     events: [],
+    closedRequests: [],
     autoForwardedStates: {},
     monitorCursors: {},
     monitorHosts: {},
@@ -219,7 +233,6 @@ export class Store {
   private liveLocalHostLabel = "";
   private liveLocalRunning = 0;
   private liveLocalActive = 0;
-  private liveLocalPermission = 0;
   private liveLocalFailed = 0;
   private liveLocalStale = false;
   private liveRemoteHosts = new Map<string, HostLiveSnapshot>();
@@ -238,6 +251,7 @@ export class Store {
   readonly pendingDispatches = new Map<string, BotTrackedTarget>();
   private liveWorkspaceNames = new Map<string, { name: string; directoryBase: string }>();
   private milestones = new Map<string, Set<string>>();
+  onBotCard?: (paseo: PaseoApi, botId: string, card: PaseoTimelineCard) => void;
   private targetStalledHandler?: (paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>;
 
   setTargetStalledHandler(handler: ((paseo: PaseoApi, target: BotTrackedTarget) => void | Promise<void>) | undefined) {
@@ -266,6 +280,15 @@ export class Store {
     }
     // Older trackers predate dispatch IDs. Give their callbacks a durable identity on the next write.
     for (const target of Object.values(this.value.botTargets)) target.dispatchId ??= randomUUID();
+    // Preserve explicit decisions in pre-recovery state even if history is cleared
+    // before the first remote scan. Legacy "问题已处理" alone was not proof of an answer.
+    for (const event of this.value.events) {
+      if (!event.handled || !event.permission || (!event.permission.resolved && event.handledNote !== "已手动处理")) continue;
+      const key = this.requestKey(event.serverId, event.agentId, event.permission.requestId);
+      if (!this.value.closedRequests.some(item => item.key === key))
+        this.value.closedRequests.push({ key, resolved: event.permission.resolved });
+    }
+    this.value.closedRequests = this.value.closedRequests.slice(-2048);
     this.recentDispatches.push(...trimDispatchHistory(this.value.persistedRecentDispatches));
     // Migrate the old [serverId, reason] cooldown keys into the shared host bucket.
     const cooldown = new Map<string, number>();
@@ -325,6 +348,12 @@ export class Store {
   bindDecisionSource(id: string, sourceMessageId: string) {
     const decision = this.value.decisions.find(item => item.id === id);
     if (decision && !decision.sourceMessageId) this.writeDecision({ ...decision, sourceMessageId });
+  }
+
+  markDecisionPosted(id: string, botId: string) {
+    const current = this.value.decisions.find(item => item.id === id);
+    if (current && current.timelineBotId !== botId && this.value.botAgentId === botId)
+      this.writeDecision({ ...current, timelineBotId: botId });
   }
 
   beginDecisionAnswer(expected: WatchDecisionRecord, optionId: string | undefined,
@@ -476,9 +505,20 @@ export class Store {
   persona(settings: WatchSettings): string {
     return this.value.botPersonaOverride ?? settings.botPersona;
   }
+  // Older states only have the retained model ranges. Never infer ancestry from
+  // titles, directory listings or the presence of an unrelated archive.
+  conversation(): Conversation | undefined {
+    const { botAgentId, botHandoff, conversation } = this.value;
+    if (!botAgentId) return;
+    if (conversation?.activeBotId === botAgentId) return conversation;
+    const segments = botHandoff?.reason === "history" ? botHandoff.ranges ?? [] : [];
+    return { id: botAgentId, activeBotId: botAgentId, revision: 0, segments,
+      legacySummaries: botHandoff?.reason === "history" && !!this.value.historyHead };
+  }
+
   status(settings: WatchSettings): BotStatus {
     const c = this.config(settings);
-    return { running: this.running, botAgentId: this.value.botAgentId, botWorkspaceId: this.value.botWorkspaceId,
+    return { running: this.running, conversationId: this.conversation()?.id, botAgentId: this.value.botAgentId, botWorkspaceId: this.value.botWorkspaceId,
       provider: c.provider, model: c.model || null, modeId: c.modeId || null,
       thinkingOptionId: c.thinkingOptionId || null, persona: this.persona(settings), error: this.error };
   }
@@ -512,7 +552,7 @@ export class Store {
       }
     }
 
-    const localPermFinal = Math.max(localPermission, this.liveLocalPermission);
+    const localPermFinal = localPermission;
     // Keep failed count strictly aligned with open (unhandled) failed queue cards so handled/historical errors never leave a phantom red warning badge.
     const localFailedFinal = localFailed;
     const hosts: HostWatchCounts[] = [];
@@ -538,6 +578,14 @@ export class Store {
     let totalCompleted = localCompleted;
     let totalActive = this.liveLocalActive;
 
+    // Durable cards can precede the first successful directory read. Count them
+    // immediately, without inventing registrations for unknown or removed hosts.
+    for (const bucket of remoteEventCounts.values()) {
+      totalQuestion += bucket.question;
+      totalPermission += bucket.permission;
+      totalFailed += bucket.failed;
+      totalCompleted += bucket.completed;
+    }
     const remoteEntries = Array.from(this.liveRemoteHosts.values()).sort((a, b) =>
       a.hostLabel.localeCompare(b.hostLabel),
     );
@@ -546,7 +594,8 @@ export class Store {
       const evBucket = remoteEventCounts.get(remote.serverId);
       const rRunning = Math.max(0, remote.running);
       const rQuestion = evBucket?.question ?? 0;
-      const rPermission = Math.max(evBucket?.permission ?? 0, Math.max(0, remote.livePermission ?? 0));
+      // A previous live sample can still include an answered or explicitly dismissed request.
+      const rPermission = evBucket?.permission ?? 0;
       const rFailed = evBucket?.failed ?? 0;
       const rCompleted = evBucket?.completed ?? 0;
       const rActive = Math.max(0, remote.totalActive);
@@ -569,10 +618,6 @@ export class Store {
       });
 
       totalRunning += rRunning;
-      totalQuestion += rQuestion;
-      totalPermission += rPermission;
-      totalFailed += rFailed;
-      totalCompleted += rCompleted;
       totalActive += rActive;
     }
 
@@ -625,7 +670,6 @@ export class Store {
     this.liveLocalRunning = Math.max(0, running);
     this.liveLocalActive = Math.max(0, totalActive);
     this.liveLocalStale = meta?.stale ?? false;
-    if (meta?.livePermission !== undefined) this.liveLocalPermission = Math.max(0, meta.livePermission);
     if (meta?.liveFailed !== undefined) this.liveLocalFailed = Math.max(0, meta.liveFailed);
     this.emitCountsIfChanged();
   }
@@ -925,8 +969,52 @@ export class Store {
   isAttentionDeferred(id: string) { return this.deferredAttention.has(id); }
   attentionEvents() { return this.value.events.filter(e => !this.isAttentionDeferred(e.id)); }
   private limitAttention(events: State["events"], max: number) {
-    let visible = 0;
-    return events.filter(e => this.isAttentionDeferred(e.id) || visible++ < max);
+    // Never evict an actionable native request or the body of an undelivered callback for history.
+    const pinned = (e: State["events"][number]) => this.isAttentionDeferred(e.id) ||
+      (!e.handled && (!!e.permission || !!e.pendingForward));
+    let slots = Math.max(1, max - events.filter(e => pinned(e) && !this.isAttentionDeferred(e.id)).length);
+    return events.filter(e => pinned(e) || slots-- > 0);
+  }
+  private requestKey(serverId: string | null | undefined, agentId: string, requestId: string) {
+    return JSON.stringify([this.hostId(serverId), agentId, requestId]);
+  }
+  requestClosed(serverId: string | null | undefined, agentId: string, requestId: string) {
+    const key = this.requestKey(serverId, agentId, requestId);
+    return this.value.closedRequests.some(item => item.key === key);
+  }
+  // Dismissing a card does not answer the underlying agent. Only confirmed
+  // resolutions may override a late "still blocked" snapshot.
+  withoutResolvedRequests(sid: string | null, agent: PaseoAgent) {
+    if (!agent.pendingPermissions?.length) return agent;
+    const pendingPermissions = agent.status === "closed" || agent.archivedAt ? [] : agent.pendingPermissions.filter(p => {
+      const key = this.requestKey(sid, agent.id, p.id);
+      return !this.value.closedRequests.some(item => item.key === key && item.resolved);
+    });
+    return pendingPermissions.length === agent.pendingPermissions.length ? agent : { ...agent, pendingPermissions };
+  }
+  rememberResolution(sid: string | null, agentId: string, requestId: string) {
+    const key = this.requestKey(sid, agentId, requestId);
+    if (this.value.closedRequests.some(item => item.key === key && item.resolved)) return;
+    this.commit((s, seq) => {
+      s.closedRequests = [...s.closedRequests.filter(item => item.key !== key), { key, resolved: true }].slice(-2048);
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  markNativePosted(id: string, botId: string) {
+    if (this.value.botAgentId !== botId || !this.value.events.some(e => e.id === id && !e.handled)) return;
+    this.commit((s, seq) => {
+      s.events = s.events.map(e => e.id === id ? { ...e, timelineBotId: botId, passiveCardBotId: botId } : e);
+      return { type: "snapshot_stale", seq };
+    });
+  }
+  setPendingForward(id: string, pendingForward: State["events"][number]["pendingForward"]) {
+    const current = this.value.events.find(e => e.id === id);
+    if (!current || current.handled || current.forwardDelivered ||
+        JSON.stringify(current.pendingForward) === JSON.stringify(pendingForward)) return;
+    this.commit((s, seq) => {
+      s.events = s.events.map(e => e.id === id ? { ...e, pendingForward } : e);
+      return { type: "snapshot_stale", seq };
+    }, true);
   }
   add(input: Omit<WatchEventItem, "seq"|"id"|"createdAt"|"handled">, max = Infinity, forwardDispatchId?: string, deferred = false) {
     const id = randomUUID();
@@ -985,31 +1073,42 @@ export class Store {
     const old = this.value.events.find(e => e.id === id);
     if (!old || old.handled || input.category !== "question" || !input.permission ||
         old.permission?.requestId !== input.permission.requestId) return;
+    if (old.permission.questions?.length && !input.permission.questions?.length) return;
     if (old.category === input.category && old.summary === input.summary && old.detail === input.detail &&
-        JSON.stringify(old.permission) === JSON.stringify(input.permission)) return;
+        JSON.stringify(WatchPermissionSchema.parse(old.permission)) === JSON.stringify(WatchPermissionSchema.parse(input.permission))) return;
     this.commit((s, seq) => {
-      const event = { ...old, ...input, forwardDelivered: false, seq };
-      s.autoForwardedStates = { ...s.autoForwardedStates };
-      delete s.autoForwardedStates[JSON.stringify([this.targetKey(old.serverId, old.agentId), attentionKey(old)])];
+      // The native request ID owns delivery. A richer page updates the same live card.
+      const event = { ...old, ...input, seq };
       s.events = s.events.map(e => e.id === id ? event : e);
       return { type: "attention_updated", seq, event };
     });
   }
-  mark(id: string, handled: boolean, note: string, decision?: "allow"|"deny") {
+  mark(id: string, handled: boolean, note: string, decision?: "allow"|"deny", observedMissing = false) {
     const old = this.value.events.find(e => e.id === id);
     if (!old) return;
     if (old.handled === handled && (!decision || old.permission?.decision === decision)) return old;
+    if (!handled && old.permission?.resolved) return old;
     const event = {
       ...old,
       handled,
       handledAt: handled ? new Date().toISOString() : null,
       handledNote: handled ? note : null,
       manuallyReopened: handled ? undefined : true,
+      pendingForward: handled ? undefined : old.pendingForward,
     };
     if (decision && event.permission) event.permission = { ...event.permission, resolved: true, decision };
+    if (event.permission && handled && !observedMissing && /对话已(?:关闭|归档)$/.test(note))
+      event.permission = { ...event.permission, resolved: true };
     if (handled && event.permission?.botProposal) event.permission = { ...event.permission, botProposal: undefined };
     this.commit((s,seq) => {
       event.seq = seq;
+      if (event.permission && !observedMissing) {
+        const key = this.requestKey(event.serverId, event.agentId, event.permission.requestId);
+        // Resolving, dismissing or closing is final even after clearing history. A missing
+        // snapshot is only an observation and may be corrected by the same live request.
+        const others = s.closedRequests.filter(item => item.key !== key);
+        s.closedRequests = handled ? [...others, { key, resolved: !!event.permission.resolved }].slice(-2048) : others;
+      }
       s.events = s.events.map(e => e.id === id ? event : e);
       return { type: "attention_updated", seq, event };
     });
@@ -1132,6 +1231,7 @@ export class Store {
     clearTimeout(this.observationTimer); this.observationTimer = undefined;
     if (this.observationDirty) this.writeDisk(this.value);
     this.disposed = true;
+    this.onBotCard = undefined;
     this.deferredAttention.clear();
     this.milestones.clear();
     this.pendingDispatches.clear();
@@ -1150,7 +1250,7 @@ export class Store {
     if (!old || old.forwardDelivered) return;
     const archive = isBotDelegatableTurnEvent(old) && !old.handled && !old.manuallyReopened;
     this.commit((s, seq) => {
-      const event = { ...old, seq, forwardDelivered: true,
+      const event = { ...old, seq, forwardDelivered: true, pendingForward: undefined,
         ...(archive && { handled: true, handledAt: new Date().toISOString(), handledNote: manualForwardNote }) };
       s.events = s.events.map(e => e.id === old.id ? event : e);
       return { type: "attention_updated", seq, event };
@@ -1167,7 +1267,8 @@ export class Store {
     s.autoForwardedStates = receipts;
     const previous = eventId && s.events.find(e => e.id === eventId);
     if (!previous || previous.forwardDelivered) return { type: "snapshot_stale", seq };
-    const event = { ...previous, seq, forwardDelivered: true };
+    const event = { ...previous, seq, forwardDelivered: true, pendingForward: undefined,
+      ...(previous.permission ? { timelineBotId: s.botAgentId ?? undefined } : {}) };
     s.events = s.events.map(e => e.id === eventId ? event : e);
     return { type: "attention_updated", seq, event };
   }
@@ -1307,6 +1408,10 @@ export class Store {
     if (!isHostDegraded({ ...next, hostDegraded: undefined }) && patch.blockedReason !== old.blockedReason &&
         Object.hasOwn(patch, "blockedReason") && patch.hostDegraded === undefined) next.hostDegraded = undefined;
     if (next.phase !== old.phase) next.phaseUpdatedAt = new Date().toISOString();
+    if (next.alertIntent?.kind === "host-offline" && (next.phase !== "stalled" || !isHostDegraded(next))) {
+      next.alertIntent = undefined;
+      next.pendingDispatchAlert = false;
+    }
     const milestone = next.phase && ["running", "queued", "blocked_permission", "stalled"].includes(next.phase);
     const seen = this.milestones.get(next.dispatchId ?? key) ?? new Set<string>(old.lastStatusTimelinePhase ? [old.lastStatusTimelinePhase] : []);
     const botId = this.value.botAgentId;
@@ -1318,21 +1423,20 @@ export class Store {
     }
     if (JSON.stringify(next) !== JSON.stringify(old)) this.commit((s, seq) => {
       s.botTargets = { ...s.botTargets, [key]: next };
+      if (old.alertIntent && !next.alertIntent) this.pruneDispatchAlertBatches(s, this.recentDispatches);
       return { type: "snapshot_stale", seq };
     });
     if ((next.phase === "completed" || next.phase === "failed") && next.phase !== old.phase) {
       this.rememberFinished(next, next.phase, next.blockedReason);
     }
-    if (publish) void (async () => {
-      try {
-        await paseo!.agents.ref(botId!).timeline?.append?.({ id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
-          kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
-          data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
-            hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined, projectKey: next.projectKey,
-            agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
-            summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })) });
-      } catch { /* Observability must never fail or wake a dispatch. */ }
-    })();
+    if (publish && paseo && botId) this.onBotCard?.(paseo, botId, {
+      id: `${next.dispatchId ?? key}:${next.phase}`, type: "plugin",
+      kind: WATCH_DISPATCH_STATUS_KIND, version: WATCH_DISPATCH_STATUS_VERSION,
+      data: JSON.parse(JSON.stringify({ actionKind: next.actionKind ?? "reply", phase: next.phase!, serverId: next.serverId ?? (this.localServerId || undefined),
+        hostLabel: next.hostLabel ?? undefined, workspaceId: next.workspaceId ?? undefined, workspaceName: next.workspaceName ?? undefined, projectKey: next.projectKey,
+        agentId, agentTitle: next.agentTitle, dispatchId: next.dispatchId,
+        summary: next.blockedReason || next.phase!, elapsedSec: Math.max(0, (Date.now() - Date.parse(next.dispatchedAt)) / 1000) })),
+    });
     if (
       paseo &&
       next.phase === "stalled" &&
@@ -1348,6 +1452,15 @@ export class Store {
   observeTarget(paseo: PaseoApi, serverId: string | null, agent: PaseoAgent) {
     let target = this.getBotTarget(serverId, agent.id);
     if (!target || target.phase === "completed" || target.phase === "failed") return;
+    if (target.disconnectedAt !== undefined) {
+      target = this.updateTarget(serverId, agent.id, { disconnectedAt: undefined, hostDegraded: undefined,
+        ...(target.phase !== "stalled" ? { phaseUpdatedAt: new Date().toISOString() } : {}) })!;
+    }
+    if (target.phase === "blocked_permission" && (agent.status === "closed" || agent.archivedAt)) {
+      this.updateTarget(serverId, agent.id, { phase: "stalled", pendingPermissionsCount: 0,
+        blockedReason: agent.archivedAt ? "目标对话已归档" : "目标对话已关闭", hostDegraded: undefined }, paseo);
+      return;
+    }
     const turnId = agent.activeTurn?.turnId;
     const running = !!agent.activeTurn || agent.status === "running";
     if (turnId && (!target.queuedBehindTurn || target.activeTurnId !== turnId) &&
@@ -1356,7 +1469,7 @@ export class Store {
       target = this.getBotTarget(serverId, agent.id);
       if (!target) return;
     }
-    const count = agent.pendingPermissions?.length ?? 0;
+    const count = agent.status === "closed" || agent.archivedAt ? 0 : agent.pendingPermissions?.length ?? 0;
     if (count) {
       this.updateTarget(serverId, agent.id, { phase: "blocked_permission", pendingPermissionsCount: count,
         queuedIdleSince: undefined, blockedReason: agent.pendingPermissions[0]?.title || "等待权限审批" }, paseo);
@@ -1391,6 +1504,7 @@ export class Store {
     const target = this.getBotTarget(serverId, agentId);
     if (!target || target.phase === "completed" || target.phase === "failed") return;
     const age = Date.now() - Date.parse(target.phaseUpdatedAt ?? target.dispatchedAt);
+    if (target.disconnectedAt !== undefined && !offline && target.phase !== "stalled") return;
     if (target.phase === "stalled") {
       if (target.notifyBot !== false && this.targetStalledHandler) {
         void Promise.resolve(this.targetStalledHandler(paseo, target)).catch(() => {});
@@ -1428,6 +1542,20 @@ export class Store {
       if (age > 120_000) {
         this.updateTarget(serverId, agentId, { phase: "stalled",
           blockedReason: "排队超过 120 秒且未观测到运行中回合" }, paseo);
+      }
+    }
+  }
+  noteRemoteOutage(serverId: string, reason: string, paseo?: PaseoApi) {
+    for (const t of Object.values(this.value.botTargets)) {
+      if (this.hostId(t.serverId) !== serverId || t.phase === "completed" || t.phase === "failed" ||
+          (t.phase === "stalled" && !isHostDegraded(t)) || t.blockedReason?.includes("确认不明")) continue;
+      // A route failure says nothing about whether the agent stopped. Require another
+      // failed observation after a full reconnect window before declaring it stalled.
+      const since = t.disconnectedAt ?? Date.now();
+      if (Date.now() - since < 60_000) {
+        if (t.disconnectedAt === undefined) this.updateTarget(serverId, t.agentId, { disconnectedAt: since, hostDegraded: true });
+      } else {
+        this.updateTarget(serverId, t.agentId, { phase: "stalled", blockedReason: reason, hostDegraded: true }, paseo);
       }
     }
   }
@@ -1581,6 +1709,7 @@ export class Store {
     const allowed = new Set(categories);
     const targets = this.value.events.filter(e =>
       !e.handled &&
+      !e.pendingForward &&
       e.agentId === agentId &&
       allowed.has(e.category) &&
       !(e.category === "question" && e.permission && !e.permission.resolved) &&
@@ -1618,7 +1747,7 @@ export class Store {
     if (maxAgeMinutes <= 0) return 0;
     const cutoff = Date.now() - maxAgeMinutes * 60_000;
     const staleItems = this.value.events.filter(e => {
-      if (e.handled || e.manuallyReopened || e.category !== "completed" || this.isAttentionDeferred(e.id)) return false;
+      if (e.handled || e.manuallyReopened || e.pendingForward || e.category !== "completed" || this.isAttentionDeferred(e.id)) return false;
       const ts = Date.parse(e.createdAt);
       return Number.isFinite(ts) && ts < cutoff;
     });
@@ -1649,7 +1778,7 @@ export class Store {
     this.commit((_, seq) => ({ type: "bot_status", seq, botStatus: { ...this.status(settings), historyReady: true } }));
   }
 
-  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}) {
+  botStatus(settings: WatchSettings, patch: Partial<Pick<State,"botAgentId"|"botWorkspaceId"|"botPersonaOverride"|"botConfig"|"sessionConfig"|"pendingBot"|"archivingBot"|"botHandoff">> = {}, display?: HistoryRange[]) {
     const status = this.status(settings);
     if (patch.botAgentId !== undefined) status.botAgentId = patch.botAgentId;
     if (patch.botWorkspaceId !== undefined) status.botWorkspaceId = patch.botWorkspaceId;
@@ -1661,7 +1790,14 @@ export class Store {
     const from = patch.botHandoff?.reason === "history" && patch.botHandoff.ranges && patch.botHandoff.previousBotId;
     const to = patch.botAgentId;
     if (from && (!to || to === from || from !== this.value.botAgentId)) throw new Error("观星 Bot 已变更");
+    const chain = this.conversation();
+    const next = from && to && chain && display ? {
+      id: chain.id, activeBotId: to, revision: chain.revision + 1,
+      segments: [...chain.segments, ...display], legacySummaries: chain.legacySummaries,
+    } : undefined;
+    if (to !== undefined) status.conversationId = next?.id ?? to ?? undefined;
     this.commit((s,seq) => {
+      if (to !== undefined && to !== s.botAgentId) s.conversation = next;
       // Commit the pointer and every callback destination in a single durable snapshot.
       // Keep the original parent for a bound local grant and the original ACK source.
       if (from && to) {

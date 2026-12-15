@@ -29,6 +29,7 @@ const entry = String.raw`
   import {createRoot} from "react-dom/client";
   import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
   import {WatchSettingsScreen} from "./client/WatchSettingsScreen";
+  import {WatchBotConversation} from "./client/WatchBotConversation";
   import contribute from "./index.client";
   import {WatchQueuePanel} from "./client/WatchQueuePanel";
   import {WatchMemoryPanel} from "./client/WatchMemoryPanel";
@@ -69,6 +70,12 @@ const entry = String.raw`
   const calls=[];
   window.__harness={toasts:[],calls, personaFails:true,async invokeRpc(name,input){
     calls.push({name,input});
+    if(scene==="conversation" && ["watch.ensure-native-bot","watch.read-bot-conversation","watch.send-conversation","watch.trim-bot","watch.media.inspect","watch.media.chunk","watch.media.cancel","watch.media.fetch"].includes(name))
+      return name==="watch.media.chunk" ? window.chatFixture(name,input).then(out=>Array.isArray(out)?new Uint8Array(out):out) : window.chatFixture(name,input);
+    if(name==="watch.get-project-thread" && params.get("projects")==="1") return {
+      ok:true,snapshotSeq:3,watchBotId:"review-bot",items:[],decisions:[],totalCount:1,hasMore:false,
+      projects:[{projectKey:JSON.stringify([host.id,"proj-ws"]),serverId:host.id,workspaceId:"proj-ws",workspaceName:"星图观测工程",lastActivityAt:now,pendingCount:1,openDecisions:0}],
+    };
     if(name==="watch.get-state") return {latestSeq:3,unreadCount:2,localHostLabel:host.label,counts,events,botMessages:[],botStatus:status(),activeAgents:[],providers,memories};
     if(name==="watch.get-bot-settings") return {pool:[],persona,providers};
     if(name==="watch.save-bot-persona") {
@@ -159,7 +166,7 @@ const entry = String.raw`
         select(id);
       };
       return contribute(new Proxy({
-        paseo:{hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})}},
+        paseo:{hosts:{list:async()=>({self:{serverId:host.id},hosts:[]})},agents:{ref:()=>({})}},
         rpc:(def,input)=>window.__harness.invokeRpc(def.name,input),
         subscribe:(_def,_input,emit)=>{window.__harness.emit=emit; return ()=>{};},
         addSettingsScreen:def=>{ show(()=>def.Component); return ()=>{}; },
@@ -185,7 +192,99 @@ const entry = String.raw`
           }}/>
         </div>;
   }
-  const content=scene==="trim" ? React.createElement(TrimHost)
+  function ConversationHost() {
+    const shellVersion = params.get("paseo");
+    const [ screens, setScreens ] = React.useState({});
+    const [ activeSurface, setActiveSurface ] = React.useState(() =>
+      location.pathname.endsWith("/watch-queue") ? "watch-queue" : "watchtower");
+    const [ activeParams, setActiveParams ] = React.useState({});
+    const [ titleMounted, setTitleMounted ] = React.useState(true);
+    const [ vw, setVw ] = React.useState(() => innerWidth);
+    React.useEffect(()=>{
+      if (!shellVersion) return;
+      const onResize = () => setVw(innerWidth);
+      window.addEventListener("resize", onResize);
+      return () => window.removeEventListener("resize", onResize);
+    }, [shellVersion]);
+    React.useEffect(()=>{
+      const h = window.__harness;
+      h.observers = new Map();
+      h.panelOpens = [];
+      h.setTitleMounted = setTitleMounted;
+      h.stream = (agentId,type="timeline") => h.observers.get(agentId)?.({agentId,event:{type}});
+      const paseo = {
+        hosts:{list:async()=>({self:{serverId:host.id,label:host.label},hosts:[]})},
+        agents:{ref: agentId => ({timeline:{subscribe(fn){
+          h.observers.set(agentId,fn);
+          const off = () => { if (h.observers.get(agentId)===fn) h.observers.delete(agentId); };
+          off.ready = Promise.resolve();
+          return off;
+        }}})},
+      };
+      // Exercise the old component in isolation. Only TrimHost uses the
+      // production navigation and must always land in Paseo's own composer.
+      const listeners = new Set();
+      const watch = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+      h.emit = ev => listeners.forEach(fn => fn(ev.botStatus?.botAgentId));
+      const open = (screenId,params) => {
+        calls.push({name:"openScreen",input:{screenId,params}});
+        if (!shellVersion || screenId==="watch-project") return;
+        history.pushState({}, "", "/h/" + host.id + "/plugin/paseo-watch/surface/" + screenId + location.search);
+        window.dispatchEvent(new Event("paseo-watch-nav"));
+        setActiveSurface(screenId);
+        setActiveParams(params ?? {});
+      };
+      const onQueue = () => open("watch-queue"), onWatch = () => open("watchtower");
+      const onProject = projectKey => open("watch-project",{projectKey});
+      const onSettings = () => open("watch-settings");
+      setScreens({
+        watchtower: p => React.createElement(WatchBotConversation,{...p,paseo,watch,onQueue,onSettings,onProject}),
+        "watch-queue": p => React.createElement(WatchQueuePanel,{...p,onOpenWatch:onWatch,onOpenSettings:onSettings}),
+      });
+      if (!shellVersion) return;
+      const tabs = mountWebTopTabs({serverId:host.id,hostLabel:host.label,supportsSplit:true,continuousBotScreen:true,
+        onSelectBot:onWatch,onSelectQueue:onQueue,onOpenSettings:onSettings,onOpenProjectScreen:onProject});
+      h.invokeRpc("watch.get-project-thread",{}).then(({projects})=>tabs.update({
+        botWorkspaceId:"review-ws",knownHosts:hosts,theme:theme.colors,projects,
+      }));
+      return ()=>tabs.destroy();
+    },[]);
+    const Screen = screens[activeSurface];
+    if (!shellVersion) return Screen ? React.createElement(Screen,props) : null;
+    const compact = vw < 640;
+    const body = Screen ? React.createElement(Screen,{...props,layout:{compact,platform:"web"},params:activeParams}) : null;
+    const legacy = shellVersion === "0.20";
+    const titleText = activeSurface === "watch-queue" ? "待关注" : "观星台";
+    return React.createElement("div",{style:{display:"flex",width:"100%",height:"100vh",overflow:"hidden",background:theme.colors.surface0,color:theme.colors.foreground}},
+      !compact && React.createElement("aside",legacy ? {"data-testid":"desktop-sidebar",style:{width:240,flexShrink:0,background:theme.colors.surface1,borderRight:"1px solid " + theme.colors.border,display:"flex",flexDirection:"column"}} :
+        {id:"agent-list-gesture-host-desktop",style:{width:240,flexShrink:0,background:theme.colors.surface1,borderRight:"1px solid " + theme.colors.border,display:"flex",flexDirection:"column"}},
+        !legacy && React.createElement("div",{style:{height:36,padding:"0 12px",borderBottom:"1px solid " + theme.colors.border,display:"flex",alignItems:"center",justifyContent:"space-between"}},
+          React.createElement("button",{type:"button","data-testid":"menu-button","aria-label":"侧栏菜单",style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4,cursor:"pointer"}},"≡"),
+          React.createElement("div",{style:{display:"flex",gap:6}},
+            React.createElement("button",{type:"button","data-testid":"sidebar-search","aria-label":"搜索",onClick:()=>calls.push({name:"sidebar-search"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4,cursor:"pointer"}},"⌕"),
+            React.createElement("button",{type:"button","data-testid":"sidebar-global-new-workspace","aria-label":"新建工作区",onClick:()=>calls.push({name:"sidebar-new"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4,cursor:"pointer"}},"+"))),
+        React.createElement("div",{"data-testid":"sidebar-nav-scroll",style:{padding:"10px 12px",display:"flex",flexDirection:"column",gap:6}},
+          legacy && React.createElement("div",{style:{display:"flex",gap:8}},
+            React.createElement("button",{type:"button","data-testid":"sidebar-search",onClick:()=>calls.push({name:"sidebar-search"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,cursor:"pointer"}},"搜索"),
+            React.createElement("button",{type:"button","data-testid":"sidebar-global-new-workspace",onClick:()=>calls.push({name:"sidebar-new"}),style:{background:"none",border:0,color:theme.colors.foregroundMuted,cursor:"pointer"}},"新建工作区")),
+          React.createElement("div",{style:{fontSize:12,fontWeight:600,color:theme.colors.accent,padding:"6px 8px",background:theme.colors.surface2}},"观星台"),
+          React.createElement("div",{style:{fontSize:12,color:theme.colors.foregroundMuted,padding:"6px 8px"}},"星图观测工程"))),
+      React.createElement("main",{"data-testid":"workspace-pane-main",style:{flex:1,minWidth:0,height:"100%",display:"flex",flexDirection:"column"}},
+        compact
+          ? React.createElement("div",{"data-testid":"floating-header"},
+              React.createElement("div",{style:{display:"flex",flexDirection:"row",alignItems:"center",justifyContent:"space-between",minHeight:44,padding:"0 10px",background:theme.colors.surface1,borderBottom:"1px solid " + theme.colors.border}},
+                React.createElement("button",{type:"button","data-testid":"menu-button","aria-label":"菜单",style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:6}},"≡"),
+                titleMounted && React.createElement("span",{"data-testid":"plugin-surface-title"},titleText)))
+          : React.createElement("header",{"data-testid":"composer-dock-header"},
+              React.createElement("div",{style:{display:"flex",flexDirection:"row",alignItems:"center",justifyContent:"space-between",height:36,padding:"0 12px",background:theme.colors.surface1,borderBottom:"1px solid " + theme.colors.border}},
+                React.createElement("button",{type:"button","data-testid":"menu-button","aria-label":"菜单",style:{background:"none",border:0,color:theme.colors.foregroundMuted,padding:4}},"≡"),
+                titleMounted && React.createElement("span",{"data-testid":"plugin-surface-title"},titleText),
+                React.createElement("div",null))),
+        React.createElement("div",{style:{flex:1,minHeight:0,display:"flex",flexDirection:"column"}},body)),
+      !compact && React.createElement("div",{"data-testid":"desktop-window-controls",style:{position:"fixed",top:0,right:0,width:132,height:35,display:"flex",alignItems:"center",justifyContent:"space-around",color:theme.colors.foregroundMuted,fontSize:12,pointerEvents:"none"}},"−","□","×"));
+  }
+  const content=scene==="conversation" ? React.createElement(ConversationHost)
+    : scene==="trim" ? React.createElement(TrimHost)
     : scene==="topbar" ? React.createElement(Topbar)
     : scene==="timeline"||scene==="recent" ? React.createElement(Timeline)
     : scene==="memory" ? React.createElement("div",{style:{padding:16}},React.createElement(WatchMemoryPanel,{

@@ -136,6 +136,7 @@ export const saveDispatchPoolRpc = defineRpc({
 });
 
 export const BotStatusSchema = z.object({
+  conversationId: z.string().optional(),
   historyReady: z.boolean().optional(),
   running: z.boolean(),
   botAgentId: z.string().nullable(),
@@ -158,6 +159,7 @@ export const DispatchPermissionModeSchema = z.enum([
 export type DispatchPermissionMode = z.infer<typeof DispatchPermissionModeSchema>;
 
 export const WatchSettingsSchema = z.object({
+  botAutoTrim: z.boolean().default(true),
   botKeepCompactions: z.number().int().min(1).max(MAX_COMPACTIONS).default(DEFAULT_COMPACTIONS),
   botProvider: z.string().default("codex"),
   botModel: z.string().default(""),
@@ -565,7 +567,7 @@ const decisionFields = {
 export const WatchDecisionRecordSchema = z.object({
   ...decisionFields, id: identifier, options: options.default([]),
   status: z.enum(["open", "resolving", "resolved", "superseded", "dismissed"]).default("open"),
-  sourceBotId: identifier.optional(), sourceTurnId: identifier.optional(),
+  sourceBotId: identifier.optional(), sourceTurnId: identifier.optional(), timelineBotId: identifier.optional(),
   answerIntent: z.object({ botId: identifier, messageId: identifier, optionId: identifier.optional(),
     replyText: z.string().optional(), text: z.string(), quoteRef: QuoteRefSchema, startedAt: z.number().optional() }).optional(),
   createdAt: z.string(), updatedAt: z.string().optional(), resolvedAt: z.string().optional(), resolutionNote: z.string().max(1200).optional(),
@@ -596,7 +598,7 @@ export const WatchProjectSummarySchema = z.object({
 });
 export const getProjectThreadRpc = defineRpc({
   name: "watch.get-project-thread",
-  input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0), includeSystemCards: z.boolean().optional() }),
+  input: z.object({ projectKey: projectKey.optional(), beforeMessageId: identifier.optional(), limit: z.number().int().min(1).max(600).default(100), offset: z.number().int().nonnegative().default(0), includeSystemCards: z.boolean().optional(), includeClosedDecisions: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), error: z.string().optional(), snapshotSeq: z.number().int().nonnegative(),
     projects: z.array(WatchProjectSummarySchema), decisions: z.array(WatchDecisionRecordSchema),
     items: z.array(WatchProjectThreadItemSchema), totalCount: z.number().int().nonnegative(), hiddenSystemCardCount: z.number().int().nonnegative(),

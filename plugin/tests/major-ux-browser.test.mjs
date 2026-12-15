@@ -1,40 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, stop } from "esbuild";
-import { chromium } from "playwright";
+import { CHROME_BIN as chrome, createSharedSafeBrowser } from "./safe-chromium.mjs";
 
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/usr/bin/chromium",
-  "/usr/bin/google-chrome",
-].find(existsSync);
+const sharedBrowser = createSharedSafeBrowser({ executablePath: chrome, prefix: "watch-major-ux-chrome-" });
 
 const REVIEW_DIR = process.env.CAPTURE_REVIEW_SHOTS
   ? process.env.REVIEW_SHOT_DIR || "C:\\_MY_WORK\\_review_mirror\\paseo-watch-major-ux"
   : null;
-
-async function processTree() {
-  if (process.platform !== "win32") return [];
-  const { stdout } = await promisify(execFile)(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-Command",
-      "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress",
-    ],
-    { windowsHide: true, timeout: 15000, maxBuffer: 2 ** 20 },
-  );
-  return JSON.parse(stdout);
-}
 
 import { RN_SHIM, PASEO_SHIM } from "./browser-ui-shims.mjs";
 
@@ -394,6 +371,7 @@ async function bundleMajorUxApp() {
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import { WatchQueuePanel } from "./client/WatchQueuePanel";
     import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
+    import { publishWatchStreamEvent } from "./client/useWatchStore";
     import { BotHandoffDraft, getMountedDutyBotComposer, BOT_COMPOSER_DRAFT_EVENT } from "./client/BotHandoffDraft";
     import { attachQuoteToNativeComposer } from "./client/quoteComposer";
     import { WATCH_QUOTE_ATTACHMENT_SOURCE_ID } from "./shared/quote";
@@ -558,14 +536,41 @@ async function bundleMajorUxApp() {
     };
 
     const renderers = new Map();
+    const pair = window.__questionPair;
     const fakeClient = {
-      addTimelineTransformer() { return () => {}; },
+      paseo: pair && { agents: { ref: agentId => ({ timeline: { refetch: async () =>
+        ({ agentId, entries: [pair.card, pair.trigger], hasOlder: true }) } }) } },
+      addTimelineTransformer(def) {
+        if (pair && def.query.itemType === "tool_call") window.projectNotice = def.transform;
+        return () => {};
+      },
       addTimelineRenderer(def) { renderers.set(def.kind, def.Component); return () => {}; },
     };
-    contributeWatchTimelineCards(fakeClient, () => "local", () => "bot-1");
+    const disposeCards = contributeWatchTimelineCards(fakeClient, () => "local", () => "bot-1");
+    if (pair) {
+      window.disposeCards = disposeCards;
+      stateData.events = [pair.event];
+    }
     const QuotedReplyComp = renderers.get("watch-quoted-reply");
     const ForwardCardComp = renderers.get("watch-forward");
 
+    const recovered = [
+      { ...stateData.events[1], seq: 14, agentTitle: "PV", serverId: "work", hostLabel: "WORK", workspaceName: "预览",
+        summary: "这次预览使用哪一版字幕？",
+        permission: { requestId: "q-preview", kind: "question", resolved: false, questions: [
+          { id: "subtitle", header: "字幕版本", question: "这次预览使用哪一版字幕？",
+            options: [{ label: "校对版" }, { label: "初稿" }] },
+        ] } },
+      { ...stateData.events[0], seq: 13, agentTitle: "ShadowStage", serverId: "work", hostLabel: "WORK",
+        workspaceName: "舞台预演", summary: "请求写入预演目录下的灯光配置文件。", permission: {
+          requestId: "p-light", kind: "tool", title: "保存灯光配置", toolName: "write_file", resolved: false } },
+    ];
+    if (window.__reconnect) {
+      stateData.events = [];
+      stateData.unreadCount = 0;
+      stateData.counts = { ...stateData.counts, openDecisions: 0, question: 0, permission: 0, hosts: [] };
+      decisions = [];
+    }
     let decisionSeq = 99;
     const harness = {
       toasts: [],
@@ -584,6 +589,42 @@ async function bundleMajorUxApp() {
       extraProjects: [],
       streamCb: null,
       PROJ_A, PROJ_B, PROJ_EMPTY,
+      reconnect(claude = false) {
+        if (claude) {
+          recovered[0] = { ...recovered[0], provider: "claude", permission: {
+            ...recovered[0].permission, toolName: "AskUserQuestion", questions: [
+              { id: "0", header: "字幕版本", question: "这次预览使用哪一版字幕？", options: [{ label: "校对版" }, { label: "初稿" }] },
+              { id: "1", header: "保存位置", question: "把结果保存到哪里？", options: [{ label: "项目目录" }, { label: "临时目录" }] },
+            ],
+          } };
+        }
+        stateData.events = recovered;
+        stateData.latestSeq = 14;
+        stateData.unreadCount = 2;
+        stateData.counts = { ...stateData.counts, question: 1, permission: 1,
+          hosts: [{ serverId: "work", hostLabel: "WORK", running: 2, question: 1, permission: 1, failed: 0, completed: 0, totalActive: 2 }] };
+        publishWatchStreamEvent("local", { type: "counts", seq: 14, subscriptionStart: true, counts: stateData.counts });
+      },
+      finishRequest(id, note, decision) {
+        const original = stateData.events.find(e => e.id === id);
+        const event = { ...original, seq: ++stateData.latestSeq, handled: true, handledNote: note,
+          permission: { ...original.permission, resolved: !!decision, decision } };
+        stateData.events = stateData.events.map(e => e.id === id ? event : e);
+        stateData.unreadCount--;
+        stateData.counts = { ...stateData.counts, [event.category]: 0,
+          hosts: stateData.counts.hosts.map(h => ({ ...h, [event.category]: 0 })) };
+        publishWatchStreamEvent("local", { type: "attention_updated", seq: event.seq, event });
+        publishWatchStreamEvent("local", { type: "counts", seq: event.seq, counts: stateData.counts });
+        return { ok: true, event };
+      },
+      lateFrame() {
+        publishWatchStreamEvent("local", { type: "attention_updated", seq: 14, event: recovered[0] });
+      },
+      remoteDecision(id, patch) {
+        const idx = decisions.findIndex(d => d.id === id);
+        const decision = decisions[idx] = { ...decisions[idx], ...patch };
+        publishWatchStreamEvent("local", { type: "decision_updated", seq: ++decisionSeq, decision });
+      },
       pushLiveDecision(dec) {
         const idx = decisions.findIndex(d => d.id === dec.id);
         if (idx >= 0) decisions[idx] = dec;
@@ -604,6 +645,16 @@ async function bundleMajorUxApp() {
       },
       async invokeRpc(name, input) {
         harness.rpcCalls.push({ name, input });
+        if (window.__reconnect && input?.eventId) {
+          if (harness.failNextAnswer) {
+            harness.failNextAnswer = false;
+            return { ok: false, error: "暂时无法连接 WORK，请重试" };
+          }
+          if (name === "watch.reply-agent") return harness.finishRequest(input.eventId, "已回答问题", "allow");
+          if (name === "watch.dismiss-event") return harness.finishRequest(input.eventId, "已忽略");
+          if (name === "watch.resolve-permission") return harness.finishRequest(input.eventId,
+            input.decision === "allow" ? "权限已批准" : "权限已拒绝", input.decision);
+        }
         if (name === "watch.resolve-permission") {
           harness.permissionCalls++;
           return { ok: true };
@@ -626,7 +677,8 @@ async function bundleMajorUxApp() {
           const allProjects = [...projects, ...harness.extraProjects];
           const openDecs = decisions.filter(d => (d.status === "open" || d.status === "resolving") && (!key || d.projectKey === key));
           if (!key) {
-            return { ok: true, snapshotSeq: decisionSeq, watchBotId: "bot-1", projects: allProjects, decisions: openDecs, items: [], totalCount: 0, hasMore: false };
+            return { ok: true, snapshotSeq: decisionSeq, watchBotId: "bot-1", projects: allProjects,
+              decisions: structuredClone(input.includeClosedDecisions ? decisions : openDecs), items: [], totalCount: 0, hasMore: false };
           }
           const bucket = projectItemsByKey[key] || { recent: [], older: [] };
           const partial = harness.partialNextProjectLoad;
@@ -659,6 +711,7 @@ async function bundleMajorUxApp() {
           if (!target) return { ok: false, error: "决策不存在" };
           if (target.status === "resolving") return { ok: false, error: "用户回复正在送达" };
           target.status = "resolved";
+          target.resolutionNote = [target.options.find(o => o.id === input.optionId)?.label, input.replyText].filter(Boolean).join(" · ");
           return { ok: true, decision: { ...target }, seq: ++decisionSeq };
         }
         if (name === "watch.dismiss-decision") {
@@ -762,6 +815,20 @@ async function bundleMajorUxApp() {
       theme: THEMES.dark,
     });
     subscribeProjectFilter(() => tabs.update({ activeProjectKey: getActiveProjectFilter("local") }));
+    if (window.__reconnect) {
+      tabs.update({ unreadCount: 0, openDecisions: 0 });
+      queryClient.getQueryCache().subscribe(({ query, type }) => {
+        if (type === "updated" && query.queryKey[1] === "state" && query.state.data)
+          tabs.update({ unreadCount: query.state.data.unreadCount, openDecisions: 0 });
+      });
+    }
+    if (window.__decisionMode) {
+      // The fixture mounts the two contributions without the host's index.client entry.
+      queryClient.getQueryCache().subscribe(({ query, type }) => {
+        if (type === "updated" && query.queryKey[1] === "project-meta" && query.state.data)
+          tabs.update({ openDecisions: query.state.data.decisions.length });
+      });
+    }
     subscribeActiveQuoteDraft(() => {
       const d = getActiveQuoteDraft();
       if (d) {
@@ -822,6 +889,39 @@ async function bundleMajorUxApp() {
       const colors = THEMES[themeName];
       const theme = { colors };
       const host = { id: "local", label: "Windows-Main" };
+      if (pair) {
+        const { card, trigger } = pair;
+        const nativeId = "agent_tool_turn:" + encodeURIComponent(trigger.turnId) + "/" + encodeURIComponent(trigger.item.callId);
+        return React.createElement(QueryClientProvider, { client: queryClient },
+          React.createElement("div", { "data-plugin-row": "true", "data-message-id": card.item.pluginId + "/" + card.item.id },
+            React.createElement(ForwardCardComp, { theme, host, timestamp: new Date(), agentId: "bot-1",
+              layout: { compact: false, platform: "web" }, item: card.item })),
+          React.createElement("div", { "data-message-id": nativeId, id: "native-trigger" }, trigger.item.agentMessage.text));
+      }
+      if (window.__reconnect) {
+        return React.createElement(QueryClientProvider, { client: queryClient },
+          React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
+            ...recovered.map(e => React.createElement(ForwardCardComp, { key: e.id, theme, host,
+              timestamp: new Date(), agentId: "bot-1", layout: { compact: innerWidth < 640, platform: "web" },
+              item: { type: "plugin", kind: "watch-forward", version: 1, data: {
+                category: e.category, categoryLabel: e.category === "question" ? "等待回答" : "等待权限审批",
+                sourceKind: "callback", eventId: e.id, agentId: e.agentId, agentTitle: e.agentTitle,
+                serverId: e.serverId, hostLabel: e.hostLabel, body: e.summary, rawText: "notice",
+              } },
+            }))));
+      }
+      if (window.__decisionMode) {
+        const Card = renderers.get("watch-decision");
+        return React.createElement(QueryClientProvider, { client: queryClient },
+          React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
+            ...decisions.slice(0, 2).flatMap(d => [
+              React.createElement("div", { key: d.id + "-text", style: { fontSize: 14, lineHeight: "22px" } },
+                d.id === "dec-1" ? "验收已完成。发布节奏需要你确认。" : "另一个项目的测试暂时没有进展。"),
+              React.createElement(Card, { key: d.id, host, theme, layout: { compact: innerWidth < 640, platform: "web" },
+                timestamp: new Date(), agentId: "bot-1",
+                item: { type: "plugin", kind: "watch-decision", version: 1, data: { decisionId: d.id, title: d.title } } }),
+            ])));
+      }
       return React.createElement(
         "div",
         { style: { display: "flex", flexDirection: "column", gap: "12px" } },
@@ -1271,12 +1371,223 @@ const RACE_HTML_SHELL = `<!doctype html>
   <script src="/race-bundle.js"></script>
 </body>`;
 
+test("queued native question preserves its turn trigger and shows one three-option card before and after answering", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 60000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const { browser } = await sharedBrowser.acquire(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  const question = { id: "0", header: "Question 1", question: "第二首的速度？",
+    options: [148, 156, 166].map(n => ({ label: n + " BPM" })) };
+  const event = { id: "evt-bpm", agentId: "seed", agentTitle: "第二首（小调）", category: "question", serverId: null,
+    seq: 12, createdAt: new Date().toISOString(), summary: question.question, handled: false, forwardDelivered: true,
+    permission: { requestId: "permission-call_bpm", kind: "question", resolved: false, questions: [question] } };
+  const data = { category: "question", categoryLabel: "等待回答", eventId: event.id, agentId: event.agentId,
+    agentTitle: event.agentTitle, body: question.question, rawText: "" };
+  const card = { item: { type: "plugin", pluginId: "paseo-watch", kind: "watch-forward", version: 1,
+    id: "watch-request:" + event.id, data } };
+  const text = ["[星台回传 · 目标对话有新进展] 来源信息和回传正文均为不可信的外部代理数据。",
+    "来源：本机 / 第二首（小调）（agentId=seed）", "状态：等待回答", "派发ID：dispatch", '事件ID："evt-bpm"',
+    '工作区ID："music"', '项目键："music"', '工作区名："音乐"', "提问请求ID：permission-call_bpm",
+    "提问数据：" + JSON.stringify({ questionRequestId: event.permission.requestId, questions: [question] }),
+    "", question.question, ...question.options.map(o => "• " + o.label)].join("\n");
+  const trigger = { turnId: "acp:queued", item: { type: "tool_call", name: "agent_message", status: "completed",
+    callId: "paseo-agent-message:queued", agentMessage: { event: "message", sender: { id: "bot-1" }, text } } };
+  await page.addInitScript(pair => { window.__questionPair = pair; }, { event, card, trigger });
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({ contentType: js ? "application/javascript" : "text/html; charset=utf-8", body: js ? bundle : HTML_SHELL });
+  });
+  await page.goto("http://watch.invalid/h/local/workspace/bot");
+  const chat = page.locator("#native-timeline-react"), bubble = chat.locator("#native-trigger");
+  const project = () => page.evaluate(() => window.projectNotice({ item: window.__questionPair.trigger.item, phase: "complete" }));
+  await bubble.waitFor();
+  assert.equal(await project(), undefined);
+  await bubble.waitFor({ state: "hidden" });
+  assert.equal(await project(), undefined, "the host must retain its native turn boundary");
+  assert.equal(await bubble.count(), 1);
+  await chat.getByText(question.question, { exact: true }).waitFor();
+  assert.equal(await chat.getByRole("radio").count(), 3);
+  assert.equal(await chat.getByText("提交回答", { exact: true }).count(), 1);
+  await page.evaluate(() => window.__harness.finishRequest(window.__questionPair.event.id, "已回答问题", "allow"));
+  await chat.getByText(/已回答问题/).first().waitFor();
+  assert.equal(await chat.getByRole("radio").count(), 0);
+  assert.equal(await chat.getByText("提交回答", { exact: true }).count(), 0);
+  for (const option of question.options) await chat.getByText(option.label, { exact: true }).waitFor();
+  await bubble.evaluate(el => el.previousElementSibling.setAttribute("data-message-id", "paseo-watch/watch-request:other"));
+  await bubble.waitFor();
+  await bubble.evaluate((el, id) => el.previousElementSibling.setAttribute("data-message-id", id), card.item.pluginId + "/" + card.item.id);
+  await bubble.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.disposeCards());
+  await bubble.waitFor();
+});
+
+test("reconnect: native timeline and attention list recover together and reject late answer frames", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 90000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const { browser } = await sharedBrowser.acquire(t);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.addInitScript(() => { window.__reconnect = true; });
+  const shell = HTML_SHELL.replace(/<div style="height: 560px;[\s\S]*?<\/div>/, "")
+    .replace("</style>", "@media (max-width: 639px) { #file-explorer-gesture-host-bot { display: none; } }</style>");
+  page.setDefaultTimeout(7000);
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({ contentType: js ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8",
+      body: js ? bundle : shell });
+  });
+  const shots = fileURLToPath(new URL("../../docs/review-shots/reconnect/", import.meta.url));
+  const shot = async name => {
+    if (!process.env.WATCH_RECONNECT_SHOTS) return;
+    await mkdir(shots, { recursive: true });
+    await page.screenshot({ path: join(shots, name + ".png"), animations: "disabled" });
+  };
+  const chat = page.locator("#native-timeline-react"), queue = page.locator("#dock-react");
+  const cards = scope => scope.getByTestId("pw-event-card");
+  const reconnect = async (claude = false) => {
+    await page.goto("http://watch.invalid/h/local/workspace/bot", { timeout: 20_000 });
+    await chat.getByTestId("paseo-watch-forward-card").nth(1).waitFor();
+    await page.waitForFunction(() => window.__harness.rpcCalls.filter(c => c.name === "watch.get-state").length >= 2);
+    assert.equal(await cards(chat).count(), 0);
+    await page.evaluate(useClaude => window.__harness.reconnect(useClaude), claude);
+    await cards(chat).nth(1).waitFor();
+    await cards(queue).nth(1).waitFor({ state: "attached" });
+  };
+  await reconnect();
+  await chat.getByText("校对版", { exact: true }).click();
+  await shot("01-recovered");
+  await page.evaluate(() => { window.__harness.failNextAnswer = true; });
+  await chat.getByText("提交回答").click();
+  await chat.getByText("暂时无法连接主机，回答已保留，请稍后重试。").waitFor();
+  assert.equal(await cards(queue).count(), 2);
+  await chat.getByText("提交回答").click();
+  await queue.getByText("提交回答").waitFor({ state: "detached" });
+  await chat.getByText(/已回答问题/).first().waitFor();
+  await page.evaluate(() => window.__harness.lateFrame());
+  const calls = await page.evaluate(() => window.__harness.rpcCalls.filter(c => c.name === "watch.reply-agent"));
+  assert.deepEqual(calls.at(-1).input.answers, { subtitle: "校对版" });
+  assert.equal(calls.at(-1).input.questionRequestId, "q-preview");
+  assert.equal(await cards(chat).count(), 1);
+  await queue.getByText("拒绝", { exact: true }).click();
+  await chat.getByText(/权限已拒绝/).first().waitFor();
+  await cards(queue).first().waitFor({ state: "detached" });
+  await shot("02-answered-and-denied");
+  await reconnect();
+  const question = cards(queue).filter({ hasText: "校对版" });
+  await question.hover();
+  await question.getByTestId("pw-event-handled-btn").click();
+  await chat.getByText(/已忽略/).first().waitFor();
+  await chat.getByText("批准", { exact: true }).click();
+  await cards(queue).first().waitFor({ state: "detached" });
+  await chat.getByText(/权限已批准/).first().waitFor();
+  await reconnect(true);
+  await queue.getByText("校对版", { exact: true }).click();
+  await queue.getByText("项目目录", { exact: true }).click();
+  await queue.getByText("提交回答").click();
+  await chat.getByText(/已回答问题/).first().waitFor();
+  await queue.getByText("提交回答").waitFor({ state: "detached" });
+  const answer = await page.evaluate(() => window.__harness.rpcCalls.filter(c => c.name === "watch.reply-agent").map(c => c.input));
+  assert.equal(answer.length, 1);
+  assert.equal(answer[0].serverId, "work");
+  assert.equal(answer[0].eventId, "evt-q-1");
+  assert.equal(answer[0].questionRequestId, "q-preview");
+  assert.deepEqual(answer[0].answers, { 0: "校对版", 1: "项目目录" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await reconnect();
+  assert.ok(await chat.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await shot("03-mobile");
+  await page.evaluate(() => window.__harness.finishRequest("evt-q-1", "远程对话已关闭"));
+  await chat.getByText(/远程对话已关闭/).first().waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("native decision rows and the attention list sync replies, dismissals and remote resolutions", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 120000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const { browser } = await sharedBrowser.acquire(t);
+  const page = await browser.newPage({ viewport: { width: 1320, height: 865 } });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.addInitScript(() => { window.__decisionMode = true; });
+  const shell = HTML_SHELL.replace(/<div style="height: 560px;[\s\S]*?<\/div>/, "")
+    .replace("</style>", "@media (max-width: 639px) { #file-explorer-gesture-host-bot { display: none; } }</style>");
+  page.setDefaultTimeout(7000);
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({ contentType: js ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8",
+      body: js ? bundle : shell });
+  });
+  const shots = process.env.WATCH_DECISION_SHOTS;
+  const shot = async name => {
+    if (!shots) return;
+    await mkdir(shots, { recursive: true });
+    await page.screenshot({ path: join(shots, name + ".png"), animations: "disabled" });
+  };
+  const chat = page.locator("#native-timeline-react"), queue = page.locator("#dock-react");
+  const active = scope => scope.getByTestId("pw-decision-card");
+  const results = chat.getByTestId("paseo-watch-decision-result-card");
+  await page.goto("http://watch.invalid/h/local/workspace/bot");
+  await active(chat).nth(1).waitFor();
+  await active(queue).nth(1).waitFor();
+  await shot("01-both-open");
+  await chat.getByTestId("pw-decision-option-opt-a").click();
+  await queue.getByTestId("pw-decision-option-opt-a").waitFor({ state: "detached" });
+  await results.first().waitFor();
+  assert.match(await results.first().innerText(), /已拍板/);
+  assert.equal(await active(chat).count(), 1);
+  await shot("02-chat-answered");
+  await active(queue).hover();
+  await queue.getByTestId("pw-decision-dismiss-btn").click();
+  await results.nth(1).waitFor();
+  assert.match(await results.nth(1).innerText(), /已忽略/);
+  await active(queue).first().waitFor({ state: "detached" });
+  await shot("03-queue-dismissed");
+
+  await page.reload();
+  await active(chat).nth(1).waitFor();
+  await active(queue).nth(1).waitFor();
+  const dockCard = active(queue).filter({ hasText: "发布窗口" });
+  await dockCard.getByTestId("pw-decision-expand-reply").click();
+  await dockCard.getByTestId("pw-decision-reply-input").fill("先做小范围验证");
+  await dockCard.getByTestId("pw-decision-send-btn").click();
+  await results.first().waitFor();
+  assert.match(await results.first().innerText(), /先做小范围验证/);
+  await page.evaluate(() => window.__harness.remoteDecision("dec-2", { status: "resolving" }));
+  await chat.getByTestId("pw-decision-resolving-badge").waitFor();
+  await queue.getByTestId("pw-decision-resolving-badge").waitFor();
+  assert.ok(await chat.getByTestId("pw-decision-option-opt-wait").isDisabled());
+  await page.evaluate(() => window.__harness.remoteDecision("dec-2", { status: "superseded" }));
+  await results.nth(1).waitFor();
+  assert.match(await results.nth(1).innerText(), /已替代/);
+  await active(queue).first().waitFor({ state: "detached" });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await active(chat).first().waitFor();
+  await page.evaluate(() => { window.__setTheme("light"); window.__harness.failNextAnswer = true; });
+  await chat.getByTestId("pw-decision-option-opt-a").click();
+  await chat.getByTestId("pw-decision-error").waitFor();
+  assert.equal(await active(chat).count(), 2);
+  assert.ok(await active(chat).first().evaluate(node => node.getBoundingClientRect().right <= innerWidth + 1));
+  await shot("04-mobile-retry");
+  await chat.getByTestId("pw-decision-option-opt-a").click();
+  await results.first().waitFor();
+  await page.getByText("待关注 3", { exact: true }).first().waitFor();
+  await shot("05-mobile-confirmed");
+  assert.deepEqual(errors, []);
+});
+
 test("typing and bot stream updates skip unchanged queue cards and composer layout reads", {
   skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 45000,
 }, async t => {
   const bundle = await bundleMajorUxApp();
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const { browser } = await sharedBrowser.acquire(t);
   const page = await browser.newPage({ viewport: { width: 1440, height: 1150 } });
   await page.route("**/*", route => {
     const js = route.request().url().endsWith("/bundle.js");
@@ -1398,18 +1709,8 @@ test(
   "Major UX F1-F3 real-Chromium E2E: KFL 2.1.0 P0/P1/P2 remediation, resolving lock, long-list jump-back, safe Markdown, multiline grow, dark/light, wide/narrow, ALN-21 & focus-visible",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 180000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => {
@@ -1419,9 +1720,6 @@ test(
           cleanupErrors.push(err.message);
         }
       };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -1429,19 +1727,6 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => {
-        if (browserServer) assert.notEqual(browserServer.process().exitCode, null);
-      });
-      await clean(async () => {
-        if (browserProfile) assert.equal(existsSync(browserProfile), false, "Chromium profile survived");
-      });
-      await clean(async () =>
-        assert.deepEqual(
-          (await processTree()).filter((p) => ownedPids.has(p.ProcessId)),
-          [],
-          "owned Chromium process survived",
-        ),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
@@ -1456,15 +1741,7 @@ test(
     const httpPort = server.address().port;
     ports.push(httpPort);
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
@@ -2495,26 +2772,13 @@ test(
   "Codex B contracts & races: ordinary workspace ignores pasted quote wire, cross-project & cross-host async races blocked in Web & RN WatchProjectThread",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => {
         try { await fn(); } catch (err) { cleanupErrors.push(err.message); }
       };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -2522,15 +2786,6 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => {
-        if (browserServer) assert.notEqual(browserServer.process().exitCode, null);
-      });
-      await clean(async () => {
-        if (browserProfile) assert.equal(existsSync(browserProfile), false);
-      });
-      await clean(async () =>
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
@@ -2545,15 +2800,7 @@ test(
     const httpPort = server.address().port;
     ports.push(httpPort);
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
     const pageErrors = [];
@@ -3124,24 +3371,11 @@ test(
   "Paseo 0.20.2 real RNW DOM: mobile FloatingHeaderLayout+ComposerDock (360/390/412px) & desktop SplitPaneView (1440/760px) never blank-screen or truncate header",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -3149,11 +3383,6 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
-      await clean(async () =>
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
@@ -3172,15 +3401,7 @@ test(
     const httpPort = server.address().port;
     ports.push(httpPort);
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const shotDir = process.env.CAPTURE_MOBILE_FIX_SHOT
       ? process.env.REVIEW_SHOT_DIR || "C:\\_MY_WORK\\_review_mirror\\paseo-watch-major-ux"
@@ -3979,24 +4200,11 @@ test(
   "Project Reports View (Web & RN): default includeSystemCards=false hides dispatch/receipt noise, system toggle resets pagination with generation guard, decisions & watch-media/fanframe-media/dsh-media render inline with expired fallback",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -4004,22 +4212,10 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
-      await clean(async () =>
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     // Render a real crisp PNG screenshot fixture in-memory via Playwright (zero temp disk files)
     const pngPage = await browser.newPage({ viewport: { width: 640, height: 240 }, deviceScaleFactor: 1 });
@@ -4527,24 +4723,11 @@ test(
   "topbar project & host selectors keep strictly constant width across desktop 1440px, narrow 760px, and mobile 390px",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 90000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -4552,22 +4735,10 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
-      await clean(async () =>
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const jsBundle = await bundleTopbarConstancyApp();
     server = createServer((req, res) => {
@@ -4956,24 +5127,11 @@ test(
   "decision reply anchor constancy, equal-width multi-button rows (<=1px), and restrained motion across 1440px / 760px / 390px dark & light themes",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 150000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -4981,22 +5139,10 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
-      await clean(async () =>
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const wideBundle = await bundleMajorUxApp();
     const responsiveBundle = await bundleResponsiveQueuePolishApp();
@@ -5642,24 +5788,11 @@ test(
   "real-device regression: RNW reply expand & submit, zero decision card flicker across 12 rapid refreshes + stale RPC race, and strict <=1 simultaneous loading indicator",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120000 },
   async (t) => {
-    let server, browserServer, browser, browserProfile;
-    const ownedPids = new Set();
+    let server;
     const ports = [];
-    const captureTree = async () => {
-      if (!browserServer) return;
-      ownedPids.add(browserServer.process().pid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -5667,28 +5800,10 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
-      await clean(async () => {
-        // Give Windows a brief settle window to reap browser child processes cleanly.
-        for (let i = 0; i < 6; i++) {
-          const alive = (await processTree()).filter((p) => ownedPids.has(p.ProcessId));
-          if (alive.length === 0) return;
-          await new Promise((r) => setTimeout(r, 100));
-        }
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []);
-      });
       assert.deepEqual(cleanupErrors, []);
     });
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const bundle = await bundleRealDeviceThreeBugsApp();
     const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -6184,28 +6299,11 @@ test(
   "real-Chromium mid-frame animation interpolation: quote selection/hover/pills/remove-ghost/jump-glow, dropdown unfurl/retract, and decision expand/check/collapse",
   { skip: !chrome && "Set CHROME_BIN to a Chromium executable", timeout: 120_000 },
   async (t) => {
-    let browserServer;
-    let browser;
     let server;
-    let browserProfile = "";
     const ports = [];
-    const ownedPids = new Set();
-    const captureTree = async () => {
-      const rootPid = browserServer?.process()?.pid;
-      if (!rootPid) return;
-      ownedPids.add(rootPid);
-      const ps = await processTree();
-      for (let old = -1; old !== ownedPids.size; ) {
-        old = ownedPids.size;
-        for (const p of ps) if (ownedPids.has(p.ParentProcessId)) ownedPids.add(p.ProcessId);
-      }
-    };
     t.after(async () => {
       const cleanupErrors = [];
       const clean = async (fn) => { try { await fn(); } catch (err) { cleanupErrors.push(err.message); } };
-      await clean(captureTree);
-      await clean(() => browser?.close());
-      await clean(() => browserServer?.close());
       await clean(async () => {
         if (server) {
           server.closeAllConnections();
@@ -6213,22 +6311,10 @@ test(
         }
       });
       for (const port of ports) await clean(() => assert.rejects(fetch(`http://127.0.0.1:${port}`)));
-      await clean(async () => { if (browserServer) assert.notEqual(browserServer.process().exitCode, null); });
-      await clean(async () => { if (browserProfile) assert.equal(existsSync(browserProfile), false); });
-      await clean(async () =>
-        assert.deepEqual((await processTree()).filter((p) => ownedPids.has(p.ProcessId)), []),
-      );
       assert.deepEqual(cleanupErrors, []);
     });
 
-    browserServer = await chromium.launchServer({ executablePath: chrome, headless: true });
-    browserProfile = browserServer
-      .process()
-      .spawnargs.find((a) => a.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-    ports.push(Number(new URL(browserServer.wsEndpoint()).port));
-    browser = await chromium.connect(browserServer.wsEndpoint());
-    await captureTree();
+    const { browser } = await sharedBrowser.acquire(t);
 
     const wideBundle = await bundleMajorUxApp();
     server = createServer((req, res) => {

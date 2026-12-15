@@ -83,16 +83,22 @@ export async function recordAttention(store: Store, settings: WatchSettings, for
   }
   const key = attentionKey(input);
   const previous = store.state.events.find(e => e.agentId === input.agentId && store.hostId(e.serverId) === sid && attentionKey(e) === key);
-  if (previous?.handled) return;
+  if (input.permission && store.requestClosed(sid, input.agentId, input.permission.requestId)) return;
+  if (previous?.handled) {
+    // Older versions also wrote these notes when a reconnect returned an empty page.
+    if (!input.permission || previous.permission?.resolved ||
+        !["问题已处理", "权限已处理", "远程对话已归档"].includes(previous.handledNote ?? "")) return;
+    store.mark(previous.id, false, "");
+  }
   if (previous && input.category === "question" && input.permission) store.updateQuestion(previous.id, input);
   // Event retention and the bounded delivery index may both have been pruned.
-  if (!previous && store.observation(sid, input.agentId)?.lastHandledEventKey === key) return;
+  if (!previous && !input.permission && store.observation(sid, input.agentId)?.lastHandledEventKey === key) return;
   if (!previous && isBotDelegatableTurnEvent(input) && store.wasForwarded(sid, input.agentId, key)) return;
   let eventId = previous?.id;
   let deferred = false;
   if (!eventId) {
     if (!input.permission && input.category !== "permission") store.resolveAgentEvents(input.agentId, ["completed", "question", "failed"], "已被新回合替代", sid);
-    if (notificationEnabled(settings, input.category) || (dispatchId && input.permission)) {
+    if (notificationEnabled(settings, input.category) || dispatchId) {
       // Non-blocking completions and plain-text questions (no native permission/question request) can be delegated away from the human queue.
       deferred = isBotDelegatableTurnEvent(input) && !!forward && !!forwardRoute(store, settings, input, true, dispatchId, subagent);
       eventId = store.add(input, settings.maxEvents, dispatchId, deferred);

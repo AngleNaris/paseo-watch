@@ -1,22 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import ts from "typescript";
 import { runInNewContext } from "node:vm";
-
-// Run in Chromium so CSS serialization, flex geometry and mutation delivery are real.
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/usr/bin/chromium", "/usr/bin/google-chrome",
-].find(existsSync);
+import { CHROME_BIN as chrome, createSafeProfileDir, removeSafeProfileDir } from "./safe-chromium.mjs";
 
 async function exerciseTabs(api) {
   const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -324,8 +314,8 @@ test("desktop top tabs remain stable across host updates, safe-area changes and 
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/plugin/paseo-watch/surface/watch-queue`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -518,7 +508,11 @@ async function exerciseWideSplit(api) {
     '<div class="workspace-row" style="display:flex;flex:1 1 0%;min-width:0;position:relative">' +
       '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
         '<div>' +
-          '<header data-testid="composer-dock-header"><div class="row"><button type="button" data-testid="menu-button" id="active-menu-btn">M</button><span data-testid="plugin-surface-title">Bot</span><button type="button" data-testid="workspace-explorer-toggle" aria-expanded="true" id="native-explorer-toggle">E</button></div></header>' +
+          '<header data-testid="composer-dock-header"><div style="position:relative">' +
+            '<div data-window-drag-region style="position:absolute;inset:0;-webkit-app-region:drag"></div>' +
+            '<div style="position:absolute;top:0;width:100%;height:4px;-webkit-app-region:no-drag"></div>' +
+            '<div class="row"><button type="button" data-testid="menu-button" id="active-menu-btn">M</button><span data-testid="plugin-surface-title">Bot</span><button type="button" data-testid="workspace-explorer-toggle" aria-expanded="true" id="native-explorer-toggle">E</button></div>' +
+          '</div></header>' +
           '<div class="agent-tabs">Tab1</div>' +
         '</div>' +
       '</div>' +
@@ -580,6 +574,10 @@ async function exerciseWideSplit(api) {
     "host chrome selectors must not depend on live conversation descendants");
   const nativeRow = mainPane.querySelector(".agent-tabs");
   check(getComputedStyle(nativeRow).display === "none", "unlabelled native tabs leaked");
+  const dragLayer = mainPane.querySelector("[data-window-drag-region]");
+  check(dragLayer.offsetWidth === mainPane.offsetWidth && dragLayer.offsetHeight === 40,
+    "native titlebar drag layer was hidden with the agent tabs");
+  check(dragLayer.nextElementSibling.offsetHeight === 4, "top resize strip was hidden");
   const lateRow = document.createElement("div");
   nativeRow.after(lateRow);
   await Promise.resolve();
@@ -639,12 +637,17 @@ async function exerciseWideSplit(api) {
   check(splitEvents.some(e => e.splitActive && e.mode === "bot"), "split mode callback missing");
 
   // Verify the host drag region is untouched and Watch controls stay clickable.
-  const appRegionOf = (el) => {
-    const cs = getComputedStyle(el);
+  const appRegionOf = (el, pseudo = null) => {
+    const cs = getComputedStyle(el, pseudo);
     return cs.getPropertyValue("-webkit-app-region") || cs.getPropertyValue("app-region") || cs.webkitAppRegion || "";
   };
   check(appRegionOf(bar) !== "drag", `unexpected bar drag region, got "${appRegionOf(bar)}"`);
+  check(appRegionOf(dragLayer) === "drag" && appRegionOf(dragLayer.nextElementSibling) === "no-drag",
+    "native drag and resize regions must stay intact");
   check(appRegionOf(dockHeader) !== "drag", `unexpected dockHeader drag region, got "${appRegionOf(dockHeader)}"`);
+  check(appRegionOf(dockHeader, "::before") === "drag" &&
+    parseFloat(getComputedStyle(dockHeader, "::before").right) >= controls.offsetWidth,
+    "queue drag surface must stop before the window controls");
   check(appRegionOf(bar.querySelector("button")) === "no-drag", "menu button must be no-drag");
   check(appRegionOf(settingsBtn) === "no-drag", "settings button must be no-drag");
   check(appRegionOf(refreshBtn) === "no-drag", "dock refresh button must be no-drag");
@@ -696,6 +699,8 @@ async function exerciseWideSplit(api) {
   check(document.documentElement.getAttribute("data-paseo-watch-wide") === "1", "wide attribute dropped when dock hidden");
   check(document.documentElement.getAttribute("data-paseo-watch-dock-hidden") === "1", "dock-hidden attribute missing");
   check(botHost.getBoundingClientRect().width === 0, "dock remained visible after hiding");
+  check(appRegionOf(dockHeader, "::before") !== "drag" && dragLayer.offsetWidth === mainPane.offsetWidth,
+    "collapsed dock must leave only the expanded host drag surface");
   check(mainPane.getBoundingClientRect().width > mainWidthSplit + 200,
     `mainPane did not expand when dock hidden: ${mainPane.getBoundingClientRect().width} vs ${mainWidthSplit}`);
   check(getComputedStyle(tablist).display === "none", "tabs should remain hidden in wide dock-hidden mode");
@@ -785,8 +790,8 @@ test("mobile CompactHeader hides native chrome cleanly and styles full-width tab
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-mobile-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-mobile-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -816,8 +821,8 @@ test("wide desktop activates side-by-side split, hides tabs, keeps settings reac
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-split-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-split-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -930,19 +935,28 @@ async function exerciseNonMaximizedWindowsControls(api) {
   const gapNonMax = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
   check(gapNonMax >= 10, `non-maximized dock buttons overlapped window controls: gap=${gapNonMax}`);
 
-  // Verify left desktop CompactHeader and right dockHeader align flush at top=0, bottom=36px, full pane width (no 8px top gap or 12px floating sides).
+  // Preserve CompactHeader's 8px safe area and 56px row. Only the plugin dock follows it.
   const compactShell = headerSlot.querySelector(".compact-ws-shell");
+  const compactRoot = headerSlot.querySelector(".compact-ws-root");
+  const compactRow = headerSlot.querySelector(".compact-ws-row");
   const leftRectNonMax = compactShell.getBoundingClientRect();
   const dockRectNonMax = dockHeader.getBoundingClientRect();
   const paneRectNonMax = mainPane.getBoundingClientRect();
   check(Math.round(leftRectNonMax.top) === 0 && Math.round(dockRectNonMax.top) === 0,
     `top edge misaligned in non-maximized compact split: left=${leftRectNonMax.top}, right=${dockRectNonMax.top}`);
-  check(Math.round(leftRectNonMax.bottom) === 36 && Math.round(dockRectNonMax.bottom) === 36,
+  check(Math.round(leftRectNonMax.bottom) === 64 && Math.round(dockRectNonMax.bottom) === 64,
     `bottom divider misaligned in non-maximized compact split: left=${leftRectNonMax.bottom}, right=${dockRectNonMax.bottom}`);
   check(Math.round(leftRectNonMax.left) === Math.round(paneRectNonMax.left) && Math.round(leftRectNonMax.right) === Math.round(paneRectNonMax.right),
     `compact desktop header left/right floating gap detected: header=${leftRectNonMax.left}..${leftRectNonMax.right} vs pane=${paneRectNonMax.left}..${paneRectNonMax.right}`);
-  check(getComputedStyle(compactShell).borderBottomWidth === "1px",
-    `expected 1px bottom divider on desktop compact header, got ${getComputedStyle(compactShell).borderBottomWidth}`);
+  check(getComputedStyle(compactShell).borderBottomWidth === "0px" && getComputedStyle(compactRoot).padding === "8px 12px 0px",
+    "plugin changed the host's border or safe-area padding");
+  check(!headerSlot.querySelector("[data-paseo-watch-compact-root],[data-paseo-watch-compact-shell]"),
+    "plugin marked a compact header ancestor");
+  check(compactRow.getBoundingClientRect().height === 56 && bar.getBoundingClientRect().left === paneRectNonMax.left + 12,
+    "plugin changed the compact header height or horizontal inset");
+  const midY = el => el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2;
+  check(Math.abs(midY(bar.querySelector('[data-testid="paseo-watch-split-settings"]')) - midY(lastDockBtn)) <= 0.5,
+    "compact split actions are not centered on the same line");
 
   // Case 1b: Non-maximized 960px window with left sidebar COLLAPSED (≡ visible) -> split active (960 >= 900) with narrowed center CompactHeader.
   const leftSidebar = shell.querySelector("#agent-list-gesture-host-desktop");
@@ -953,7 +967,7 @@ async function exerciseNonMaximizedWindowsControls(api) {
   check(api.isWebSplitMode(), "expected split active at 960px when left sidebar collapsed");
   const leftRectCollapsed = headerSlot.querySelector(".compact-ws-shell").getBoundingClientRect();
   const dockRectCollapsed = dockHeader.getBoundingClientRect();
-  check(Math.round(leftRectCollapsed.top) === Math.round(dockRectCollapsed.top) && Math.round(leftRectCollapsed.bottom) === Math.round(dockRectCollapsed.bottom) && Math.round(dockRectCollapsed.height) === 36,
+  check(Math.round(leftRectCollapsed.top) === Math.round(dockRectCollapsed.top) && Math.round(leftRectCollapsed.bottom) === Math.round(dockRectCollapsed.bottom) && Math.round(dockRectCollapsed.height) === 64,
     `collapsed-sidebar non-maximized headers misaligned: left=${leftRectCollapsed.top}..${leftRectCollapsed.bottom}, right=${dockRectCollapsed.top}..${dockRectCollapsed.bottom}`);
   const gapCollapsed = Math.round(controls.getBoundingClientRect().left - lastDockBtn.getBoundingClientRect().right);
   check(gapCollapsed >= 10, `collapsed-sidebar dock buttons overlapped window controls: gap=${gapCollapsed}`);
@@ -1032,8 +1046,8 @@ test("non-maximized and maximized Windows desktop windows keep dock actions clea
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-nonmax-tabs-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-nonmax-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
@@ -1186,8 +1200,8 @@ test("macOS native layout fills inner explorer sidebar, hides duplicate explorer
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const profile = await mkdtemp(join(tmpdir(), "paseo-mac-layout-test-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const profile = await createSafeProfileDir("paseo-mac-layout-test-");
+  t.after(() => removeSafeProfileDir(profile));
   const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
   const browser = promisify(execFile)(chrome, [
     "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",

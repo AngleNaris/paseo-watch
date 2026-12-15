@@ -107,6 +107,7 @@ test("a terminal decision survives a late open, duplicate frames and an older RP
   f.frame("sidebar", 40, "old"); f.visible();
   f.frame("sidebar", 42, "old"); f.visible();
   await stale(40, [{ id: "old", status: "open" }]); f.visible();
+  assert.equal(f.client.getQueryData(f.options().queryKey).decisionRecords[0].status, "superseded");
   await f.pendingRead()(42); f.visible();
   await f.pendingRead()(40, [{ id: "old", status: "open" }]); f.visible();
   f.fresh();
@@ -199,13 +200,33 @@ test("final structural sharing rejects a snapshot which resolves after a newer s
 function globalFixture(t, rpc, ready = () => Promise.resolve()){
   const surface=createSurface(),directory=deferred(),subscriptions=[];
   const noop=()=>()=>{};
-  const client=new Proxy({paseo:{hosts:{list:()=>directory.promise}},rpc,subscribe:(contract,input,onEvent,options)=>{
+  const client=new Proxy({paseo:{hosts:{list:()=>directory.promise},agents:{ref:()=>({})}},rpc,subscribe:(contract,input,onEvent,options)=>{
     const sub={input,onEvent,options,releases:0};
     const handle=()=>{sub.releases++;};handle.ready=ready();subscriptions.push(sub);return handle;
   }},{get:(obj,key)=>key in obj?obj[key]:noop});
   const dispose=contribute(client);t.after(dispose);
   return {surface,directory,subscriptions,dispose,client};
 }
+
+test("a late project catalog cannot restore the decision badge after another surface answers", async t => {
+  const old = deferred(), summary = deferred();
+  let reads = 0;
+  const f = globalFixture(t, contract => {
+    if (contract.name !== "watch.get-project-thread") return summary.promise;
+    return ++reads === 1 ? old.promise : Promise.resolve({ ok: true, projects: [], decisions: [], snapshotSeq: 12 });
+  });
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  await tick();
+  f.surface.options.onRefreshProjects();
+  const emit = f.subscriptions[0].onEvent;
+  emit({ type: "decision_updated", seq: 11, decision: { id: "card", status: "resolving" } });
+  emit({ type: "decision_updated", seq: 12, decision: { id: "card", status: "resolved" } });
+  old.resolve({ ok: true, projects: [], decisions: [{ id: "card", status: "open" }], snapshotSeq: 10 });
+  await tick();
+  assert.equal(reads, 2);
+  assert.equal(f.surface.updates.some(x => x.openDecisions === 1), false);
+  assert.equal(f.surface.updates.findLast(x => x.openDecisions !== undefined).openDecisions, 0);
+});
 
 test("auto trim follows the visible Bot only, coalesces notifications and preserves drafts and navigation", async t => {
   const requests = [], screens = [], replies = [deferred(), deferred()];
@@ -637,7 +658,7 @@ test("native entries register before optional startup and command opens immediat
   const surface = createSurface(), order = [], commands = new Map(), screens = [], contributedScreens = new Map();
   surface.onMount = () => { order.push("mount"); throw Error("unsupported DOM"); };
   const client = new Proxy({
-    paseo: { hosts: { list() { throw Error("directory unavailable"); } } },
+    paseo: { hosts: { list() { throw Error("directory unavailable"); } }, agents: { ref: () => ({}) } },
     subscribe() { order.push("subscribe"); throw Error("stream unavailable"); },
     rpc(contract) { assert.equal(contract.name, "watch.get-state"); return new Promise(() => {}); },
     openScreen(input) { screens.push(input); },
@@ -653,6 +674,8 @@ test("native entries register before optional startup and command opens immediat
   assert.ok(order.indexOf("subscribe") > order.indexOf("mount"));
   commands.get("open-watchtower").onSelect();
   assert.equal(screens[0].screenId, "watchtower");
+  assert.equal(screens[0].params.openNative, "1");
+  assert.equal(screens[0].params.continuous, undefined);
   assert.ok(!screens[0].params.agentId, "initialization belongs to the destination screen");
   contributedScreens.get("watch-queue").Component({}).props.onOpenWatch();
   assert.equal(screens[1].screenId, "watchtower");

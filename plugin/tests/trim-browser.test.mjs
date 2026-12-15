@@ -1,20 +1,15 @@
 import "./backend-loader.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { chromium } from "playwright";
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 import { startKflFixture } from "./kfl-consolidation-fixture.mjs";
 const { Store } = await import("../server/store.ts");
 const { DutyBot } = await import("../server/bot.ts");
 const { WatchSettingsSchema } = await import("../shared/contracts.ts");
 const { BOT_ROLE, BOT_TAG } = await import("../server/activity.ts");
-
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find(existsSync);
 
 // Only Paseo itself is simulated. Browser actions use the real range scan,
 // archive files, cutover, receipt routing and paged recovery implementation.
@@ -69,8 +64,9 @@ function isolatedBot(t, markers) {
 test("Chromium: manual and automatic trims replace the live Bot, route replies and page retained dialogue without reload", { timeout: 60000 }, async t => {
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const browserHandle = await launchSafeBrowser({ executablePath: chrome, prefix: "watch-trim-chrome-" });
+  t.after(() => browserHandle.close());
+  const { browser } = browserHandle;
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
   let run;
@@ -94,15 +90,22 @@ test("Chromium: manual and automatic trims replace the live Bot, route replies a
       ? window.trimFixture(name, input, window.__settings.get().values.botKeepCompactions) : rpc(name, input);
   });
   for (const [markers, keep, start, manual = true] of [[[], 2, 42], [[61], 2, 61], [[40, 160], 2, 40],
-    [[12, 52, 118, 203], 3, 52], [[], 2, 42, false]]) {
+    [[12, 52, 118, 203], 3, 52], [[40, 160], 2, 40, false]]) {
     run = isolatedBot(t, markers);
     run.manual = manual;
     await page.goto(fixture.url + (manual ? "?scene=trim" : "h/review-host/agent/review-bot?scene=trim&auto"));
     await connect();
     if (manual) {
-      const select = page.getByLabel("主对话保留范围");
+      const select = page.getByLabel("主对话自动裁剪");
       assert.equal(await select.inputValue(), "2");
       const trim = page.getByRole("button", { name: "立即裁剪" });
+      if (!markers.length) {
+        await select.selectOption("off");
+        await page.getByRole("button", { name: "保存观星台设置" }).click();
+        await page.waitForFunction(() => window.__settings.get().values.botAutoTrim === false);
+        assert.equal(await select.inputValue(), "off");
+        assert.equal(await page.evaluate(() => window.__settings.get().values.botKeepCompactions), 2);
+      }
       if (keep !== 2) {
         await select.selectOption(String(keep));
         assert.ok(await trim.isDisabled());
@@ -120,6 +123,8 @@ test("Chromium: manual and automatic trims replace the live Bot, route replies a
     }
     const timeline = page.getByTestId("current-timeline");
     await timeline.waitFor();
+    assert.equal(await page.getByTestId("pw-chat-root").count(), 0);
+    assert.equal(await page.getByLabel("发送消息").count(), 1);
     const id = run.store.state.botAgentId;
     assert.notEqual(id, "review-bot");
     assert.equal(run.store.state.botHandoff.ranges[0].from, start);

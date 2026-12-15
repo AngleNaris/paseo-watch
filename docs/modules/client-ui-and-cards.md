@@ -1,5 +1,5 @@
 <!-- starcode:context-document
-{"schemaVersion":1,"id":"client-ui-and-cards","title":"前端面板、设置页重构、36px 顶栏与 7 类卡片渲染契约","applicability":{"modules":["client","settings-ui","timeline-cards","web-top-tabs","android-companion"],"paths":["plugin/index.client.tsx","plugin/client/**","plugin/shared/timelineCards.ts","android/CONTRACT.md"]},"dependsOn":["paseo-watch-overview","bot-dispatch-and-pool","cross-host-media-and-security"],"sections":[{"id":"ui-invariants","title":"前端架构与 KFL 强制视觉交互约束","global":true},{"id":"screens-and-topbar","title":"视图注册、桌面分栏与 36px 顶栏对齐机制","global":false},{"id":"settings-and-pool-ui","title":"设置页重构：多行人格编辑器、模型池选择器与记忆面板","global":false},{"id":"timeline-cards-and-android","title":"7 类 32px 默认收起卡片与 Android 伴侣衔接","global":false}]}
+{"schemaVersion":1,"id":"client-ui-and-cards","title":"前端面板、设置页重构、桌面顶栏与 7 类卡片渲染契约","applicability":{"modules":["client","settings-ui","timeline-cards","web-top-tabs","android-companion"],"paths":["plugin/index.client.tsx","plugin/client/**","plugin/shared/timelineCards.ts","android/CONTRACT.md"]},"dependsOn":["paseo-watch-overview","bot-dispatch-and-pool","cross-host-media-and-security"],"sections":[{"id":"ui-invariants","title":"前端架构与 KFL 强制视觉交互约束","global":true},{"id":"screens-and-topbar","title":"视图注册、桌面分栏与顶栏对齐机制","global":false},{"id":"settings-and-pool-ui","title":"设置页重构：多行人格编辑器、模型池选择器与记忆面板","global":false},{"id":"timeline-cards-and-android","title":"7 类 32px 默认收起卡片与 Android 伴侣衔接","global":false}]}
 -->
 <!-- starcode:section ui-invariants -->
 # 前端架构与 KFL 强制视觉交互约束
@@ -15,32 +15,33 @@
    - 任何受异步 RPC 驱动的编辑器（设置页人格/模型池、队列页 Bot 设定弹窗）在后台流事件或 React Query 刷新时严禁覆盖用户正在编辑的脏草稿；所有保存失败必须保留草稿并展示真实错误。
 
 <!-- starcode:section screens-and-topbar -->
-# 视图注册、桌面分栏与 36px 顶栏对齐机制
+# 视图注册、桌面分栏与顶栏对齐机制
 
 ## 入口与状态同步（`plugin/index.client.tsx`、`plugin/client/useWatchStore.ts`）
 
 - **注册视图**：
   - `watch-queue`（全屏待关注页）与 `watch-queue-dock`（工作区 `explorer` 侧栏 Dock，共用 `WatchQueuePanel` 组件，通过 `dockMode` 区分紧凑样式与下拉定位）。
-  - `watchtower`（观星台原生跳转页，自动确保本机观星 Bot 工作区就绪并路由至原生 Bot 会话）。
+  - `watchtower` 默认挂载 `WatchBotConversation`。页面按主机隔离，输入框按逻辑对话 ID 挂载。轮换后仅重绑原生时间线订阅，状态通知与裁剪 RPC 无论谁先返回，都不会跳转或抢焦点。缺少时间线订阅的旧客户端和显式原生引用交接仍使用 `WatchtowerScreen` 进入原生会话。
+  - `useConversation` 串行读取尾页与更早的消息，每页最多 48 条。订阅就绪、流式变更和重连触发合并刷新，15 秒轮询兜底。用原会话、时间线版本与起始序号定位消息，替换正在生成的同一行。回执按稳定投递 ID 去重，同文问答保留独立气泡。
+  - Web 同时渲染至多 144 条。上翻补页前记录第一条可见消息及纵坐标，插入后校正位置。回到底部后恢复跟随。正文复用 Markdown、媒体和插件卡片，历史媒体按需加载。普通重置会结束当前逻辑对话，旧草稿不能跨重置提交。
+  - 浏览器回归用 `tests/continuous-chat-browser.test.mjs`。设置 `WATCH_CHAT_SHOTS=1` 可在 `docs/review-shots/continuous-chat-scheme-c/` 生成连续轮换、双版本（0.20 / 0.21）顶栏会师、宽屏队列切换、按需媒体加载与移动端高清截图。使用独立 Chromium、模拟的 Paseo 宿主与测试消息，执行实际页面、服务端裁剪、媒体鉴权分片、持久化和发送逻辑。
   - 项目对话在 Web 和 React Native 每页取 64 条，最多保留 128 条消息。向前翻页按消息 ID 去重并裁掉较新端，点「回到最新记录」重新加载尾页。待决卡独立保留。项目记录稀疏时每次最多扫描 4 页原生时间线，结果为空但仍有历史时继续显示翻页入口。
   - `watch-settings`（设置 -> 插件 -> 观星台）。
   - 侧栏入口 `watchtower-nav`（`WatchSidebarItem`）与全局命令面板 `open-watchtower`、`open-watch-queue`。
 - **流订阅与抗抖动刷新**：`index.client.tsx` 维持单条 `watch.events` 订阅（断线指数退避 `500ms..15s`，上限 6 次后待摘要成功自愈）、15 秒低频摘要兜底轮询、单飞 `pendingSummaryRpc` 复用与 `countsRevision` 单调版本比较，避免旧响应倒灌计数。
 
-## 36px 桌面顶栏与分栏检测（`plugin/client/web.ts`、`WatchQueuePanel.tsx`）
+## 桌面顶栏与分栏检测（`plugin/client/web.ts`、`WatchQueuePanel.tsx`）
 
-- **共享跨主机顶栏管理器**：维持 `SHARED_MANAGER_VERSION = 12` 以兼容旧版远端主机共享实例不互相销毁，使用只增版本号 `SHARED_MANAGER_REVISION = 39` 进行前向无缝升级。
-- **36px 顶栏统一对齐（`v0.1.9` 加固）**：
-  - 桌面端统一通过 CSS 变量 `--pw-desktop-header-height: 36px` 锁定以下三处高度与底边结构线，消除 Windows 非最大化窗口及侧栏展开/收起时的错位与重叠：
-    1. 宿主主顶栏（`[data-testid="composer-dock-header"] [data-paseo-watch-header="1"]`）；
-    2. 窄窗/侧栏切换出现的内联紧凑顶栏外层容器（动态标记 `ATTR_COMPACT_ROOT` 与 `ATTR_COMPACT_SHELL`，保留 `-webkit-app-region: drag` 窗口拖拽区）；
-    3. 右侧分栏待关注 Dock 顶栏（`[data-testid="paseo-watch-dock-header"]` 及 `WatchQueuePanel.tsx` 内 `styles.header` `height: 36`，工具栏图标 `26px`、下拉菜单 `dropdownTop: 75`）。
-- **宽屏分栏与移动端适配**：桌面宽屏在观星 Bot 会话下支持右侧 `watch-queue-dock` 分栏并持久化折叠偏好（`paseo-watch:dock-collapsed`）；移动端（`layout.compact`）收拢为单栏并由顶栏双标签（「星台」/「待关注」）与主机状态下拉菜单快速切换。
+- **跨主机共享**　保持 `SHARED_MANAGER_VERSION = 12` 兼容旧主机，通过递增 `SHARED_MANAGER_REVISION` 升级共享实例。
+- **桌面挂载**　视口宽度达到 640px 时，须在主标题行找到 `workspace-header-title` 或 `plugin-surface-title`。标题暂缺时等待恢复，禁止仅凭 `menu-button` 定位。侧栏和带有 `sidebar-search` 或 `sidebar-global-new-workspace` 的独立操作栏均受保护。
+- **尺寸与可见性**　桌面端仅隐藏由页签条替代的标题与导航部分。保留宿主标题行及外层容器的高度、内外边距与边框。分栏时仅调整观星台自己的 `paseo-watch-dock-header`，使按钮与主标题行居中对齐。
+- **宽屏分栏与移动端适配**：原生工作区路由（`/workspace/<botWorkspaceId>`）下桌面宽屏支持右侧 `watch-queue-dock` 分栏并持久化折叠偏好（`paseo-watch:dock-collapsed`）；独立连续对话插件页（`watchtower`）及启用连续对话时的待关注页保持顶栏双页签（「星台对话」/「待关注」）常显，不误隐页签或将独立待关注页循环重定向，顶栏项目筛选直达独立 `watch-project` 页面；移动端（`layout.compact`）收拢为单栏双行紧凑顶栏。
 
 ## 待关注队列与交互卡片（`WatchQueuePanel.tsx`、`EventCard.tsx`）
 
 - 筛选标签：`pending`（待处理）、`all`（全部）、`permission`（权限）、`question`（提问）、`failed`（出错）、`completed`（完成）。
 - 支持多主机筛选、直回目标对话（`steer` 插话 / `interrupt` 打断 + 图片与附件上传）、待权限卡片一键批准/拒绝与显示 Bot 审批提案（`botProposal`）、交互式单选/多选/文本提问卡片、手动归档/重开与批量清理已处理。
+- 原生提问和审批共用 `EventCard`。当前 Bot 对话按事件 ID、主机、代理和类别匹配待关注记录，只有匹配到未决请求才显示操作。可安全转换的转发消息直接展示卡片。未转发的请求和必须保留原生消息分界的请求，在 Bot 空闲时按 `watch-request:<事件 ID>` 补一张卡，不唤醒 Bot。两处共享事件流和操作结果，销项后对话保留只读摘要，旧消息不能恢复已解决的请求。
 - 已自动收敛的完成卡片保留 `forwardDelivered` 标示（「已转交 Bot」），空队列提示明确说明已转交完成通知已收敛至「全部 / 完成」，而审批、提问与出错仍留在「待处理」。
 
 <!-- starcode:section settings-and-pool-ui -->
@@ -82,6 +83,8 @@
 | 7 | `watch-patrol` | `paseo-watch-patrol-card` | `user_message` 转换；定时巡检唤醒卡片（展示巡检原因、预定时间与脱噪正文） |
 
 此外，`contributeWatchTimelineCards()` 还注册了 `watch-rich-message` 转换与渲染器，将含 `fanframe-media` / `dsh-media` 块的 `assistant_message` 渲染为 `WatchRichContent` 内联预览与下载块。
+
+原生对话折叠工具调用前，Paseo 会先执行插件转换。转换后的用户消息和 Bot 自发消息丢失原生触发类型。若相邻回合 ID 不全，宿主就可能把上一轮的最终正文折进下一轮的工具列表。`nativeTurnGuard` 按消息 ID 或调用 ID 批量核对最近 160 行投影，只在可确认回合边界时转换。遇到脱离回合的回执、状态卡、历史缺口或读取超时，保留原生消息，可能显示转发原文。流式片段和普通工具输出不参与替换。
 
 ## Android 伴侣壳衔接（`android/CONTRACT.md`）
 

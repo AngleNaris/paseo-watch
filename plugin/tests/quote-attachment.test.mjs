@@ -56,6 +56,7 @@ async function loadQuoteHarness() {
     export function resetWebStub() { state.options = null; state.notices = []; state.urlConv = null; }
     export function isWebPlatform() { return true; }
     export function getWebTimelineConversation() { return state.urlConv; }
+    export function pairedQuestionNotices() { return { sync() {}, clear() {} }; }
     export function mountWebTopTabs(opts) { state.options = opts; return { update() {}, destroy() {} }; }
     export function showWebWatchNotice(msg, variant) { state.notices.push({ msg, variant }); }
     export function reportWatchNavigationError(title, err) { state.notices.push({ msg: title + ":" + String(err), variant: "error" }); }

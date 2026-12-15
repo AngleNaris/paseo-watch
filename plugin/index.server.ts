@@ -32,12 +32,15 @@ import { Store, errorText } from "./server/store";
 import { Monitor, providers } from "./server/monitor";
 import { Actions } from "./server/actions";
 import { getProjectThread } from "./server/project-thread";
+import { readConversation } from "./server/bot-conversation";
+import { readConversationRpc, sendConversationRpc } from "./shared/conversation";
 import { readHistory } from "./server/bot-history";
 import { readBotHistoryRpc, recentConversationRpc, trimBotRpc } from "./shared/bot-history";
 import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
 import { deadline } from "./shared/network";
 import { guardedRead } from "./server/network";
+import { questionSubmissionError } from "./shared/questions";
 
 export default function contribute(server: PluginServerContext) {
   const store = new Store();
@@ -191,6 +194,7 @@ export default function contribute(server: PluginServerContext) {
       if (patrolApi) {
         for (const target of Object.values(store.state.botTargets)) store.stallTarget(target.serverId, target.agentId, patrolApi);
         void bot.flushReceipts(patrolApi);
+        bot.retryPendingForwards(patrolApi);
         bot.retryDispatchFailures(patrolApi);
         void bot.reconcileDecisionAnswers(patrolApi)?.catch(err => console.warn("[paseo-watch] decision reconciliation failed:", errorText(err)));
       }
@@ -335,7 +339,12 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(replyAgentRpc, async (input, { paseo }) => {
     try { return { ok: true, event: await actions.reply(paseo, input) }; }
-    catch (err) { return { ok: false, error: errorText(err) }; }
+    catch (err) {
+      if (input.questionRequestId || input.answers) {
+        console.warn("[paseo-watch] question submission failed", questionSubmissionError(err));
+      }
+      return { ok: false, error: errorText(err) };
+    }
   });
 
   server.handle(resolvePermissionRpc, async (input, { paseo }) => {
@@ -485,6 +494,12 @@ export default function contribute(server: PluginServerContext) {
     catch (err) { return { ok: false, botStatus: { ...store.status(values), error: errorText(err) } }; }
   });
 
+  server.handle(readConversationRpc, ({ before }, { paseo }) => readConversation(store, paseo, before));
+  server.handle(sendConversationRpc, async (input, { paseo }) => {
+    await ready();
+    return bot.sendConversation(paseo, input);
+  });
+
   server.handle(trimBotRpc, async ({ botAgentId, manual }, { paseo }) => {
     try {
       await ready();
@@ -580,6 +595,9 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
+  console.log("[paseo-watch] reconnect recovery ready",
+    { pendingForwards: store.state.events.filter(e => !!e.pendingForward).length,
+      openRequests: store.state.events.filter(e => e.permission && !e.handled).length });
   return async () => {
     clearInterval(reconcileTimer);
     bot.dispose();

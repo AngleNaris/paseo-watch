@@ -23,12 +23,13 @@ export class HostReadError extends Error {
     const code = String((cause as { code?: unknown } | null)?.code ?? "").toLowerCase();
     if (["daemon_request_timeout", "etimedout", "timeout"].includes(code)) {
       this.kind = "timeout";
-    } else if (["daemon_connection_lost", "host_offline", "transport_closed", "host_channel_closed", "econnreset",
-      "enotconn", "abort_err"].includes(code) || (cause instanceof Error && cause.name === "AbortError")) {
+    } else if (["daemon_connection_lost", "host_offline", "host_unreachable", "transport_closed", "host_channel_closed",
+      "econnreset", "econnrefused", "ehostunreach", "enetunreach", "enotconn", "abort_err"].includes(code) ||
+      (cause instanceof Error && cause.name === "AbortError")) {
       this.kind = "closed";
     } else if (/timed?\s*out|timeout|超时/i.test(message) || (cause instanceof Error && cause.name === "TimeoutError")) {
       this.kind = "timeout";
-    } else if (/\b(?:transport|connection|channel|socket) (?:is |was )?(?:closed|lost|disconnected|not connected|unavailable)\b|\boffline$|^Paseo API is disposed$/i.test(message)) {
+    } else if (/\b(?:transport|connection|channel|socket) (?:is |was )?(?:closed|lost|disconnected|not connected|unavailable)\b|\b(?:offline|unreachable)$|^Paseo API is disposed$/i.test(message)) {
       this.kind = "closed";
     } else {
       this.kind = "other";
@@ -120,7 +121,7 @@ export class HostDiscovery {
           id: a.id, serverId, hostLabel, title: a.title || ws?.name || "未命名对话",
           workspaceId: a.workspaceId ?? null, workspaceName: ws?.name ?? null, provider: a.provider,
           status: a.status, isRunning: running.has(a.id), hasActiveTurn: Boolean(a.activeTurn),
-          pendingPermissionsCount: a.pendingPermissions?.length ?? 0, updatedAt: a.updatedAt,
+          pendingPermissionsCount: this.store.withoutResolvedRequests(serverId, a).pendingPermissions?.length ?? 0, updatedAt: a.updatedAt,
           lastUserMessageAt: a.lastUserMessageAt ?? null, requiresAttention: a.requiresAttention,
           attentionReason: a.attentionReason ?? null, dispatchPhase: this.store.getBotTarget(serverId, a.id)?.phase ?? null,
         };

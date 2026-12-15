@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, stop } from "esbuild";
-import { chromium } from "playwright";
 import { PASEO_SHIM, RN_SHIM } from "./browser-ui-shims.mjs";
-
-const chrome = process.env.CHROME_BIN || [
-  join(process.env.ProgramFiles || "", "Google/Chrome/Application/chrome.exe"),
-  join(process.env["ProgramFiles(x86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-  "/usr/bin/chromium",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find(existsSync);
+import { CHROME_BIN as chrome, launchSafeBrowser } from "./safe-chromium.mjs";
 
 const SHOTS_DIR = process.env.WATCH_COLLAPSE_SHOTS || "";
 
@@ -22,6 +14,7 @@ const entry = String.raw`
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
+import { formatWatchHandoffMessage } from "./shared/timelineCards";
 import { EventCard } from "./client/EventCard";
 import { WatchDecisionCard } from "./client/WatchDecisionCard";
 import { WatchProjectThread } from "./client/WatchProjectThread";
@@ -50,9 +43,10 @@ document.body.style.color = theme.colors.foreground;
 const host = { id: "h1", label: "本地主机" };
 const layout = { compact: false, platform: "web" };
 const renderers = new Map();
+const transforms = new Map();
 contributeWatchTimelineCards(
   {
-    addTimelineTransformer: () => () => {},
+    addTimelineTransformer: (d) => { transforms.set(d.query.itemType, d.transform); return () => {}; },
     addTimelineRenderer: (d) => {
       renderers.set(d.kind, d.Component);
       return () => {};
@@ -65,6 +59,7 @@ contributeWatchTimelineCards(
 const Forward = renderers.get("watch-forward");
 const Receipt = renderers.get("watch-receipt");
 const Dispatch = renderers.get("watch-dispatch-status");
+const Handoff = renderers.get("watch-handoff");
 const Quoted = renderers.get("watch-quoted-reply");
 const now = new Date();
 const calls = [];
@@ -157,6 +152,9 @@ window.__stageQuote = () => {
 };
 
 function App() {
+  const handoff = transforms.get("user_message")({ phase: "complete", item: {
+    type: "user_message", text: formatWatchHandoffMessage(eventItem) + "请归纳验证结果。",
+  } }).items[0];
   return React.createElement(
     "div",
     { style: { padding: 20, maxWidth: 680, display: "flex", flexDirection: "column", gap: 14 } },
@@ -245,6 +243,8 @@ function App() {
         },
       }),
     ),
+    React.createElement("div", { "data-message-id": "manual-handoff" },
+      React.createElement(Handoff, { ...baseProps, agentId: "bot-1", timestamp: now, item: handoff })),
     React.createElement(EventCard, {
       event: eventItem,
       theme,
@@ -363,8 +363,9 @@ function assertMonotonicCollapse(label, heights) {
 test("collapsible cards play exactly 1 monotonic collapse animation with zero replay", { timeout: 120000 }, async (t) => {
   const fixture = await startFixture();
   t.after(() => fixture.close());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  t.after(() => browser.close());
+  const browserHandle = await launchSafeBrowser({ executablePath: chrome, prefix: "watch-collapse-chrome-" });
+  t.after(() => browserHandle.close());
+  const { browser } = browserHandle;
   const page = await browser.newPage({
     viewport: { width: 1000, height: 1100 },
     reducedMotion: "no-preference",
@@ -445,16 +446,25 @@ test("collapsible cards play exactly 1 monotonic collapse animation with zero re
     return { samples, events };
   }
 
-  // 1. Timeline collapsible cards: WatchForwardCard, WatchReceiptCard, WatchDispatchStatusBar
+  // The user's own instruction stays outside the collapsed event body.
+  const manual = page.locator('[data-message-id="manual-handoff"]');
+  await manual.getByText("请归纳验证结果。").waitFor();
+  assert.equal(await manual.getByTestId("paseo-watch-handoff-card").getByText("请归纳验证结果。").count(), 0);
+  // 1. Timeline collapsible cards
   for (const [label, testId] of [
     ["WatchForwardCard", "paseo-watch-forward-card"],
     ["WatchReceiptCard", "paseo-watch-receipt-card"],
     ["WatchDispatchStatusBar", "paseo-watch-dispatch-status-bar"],
+    ["WatchHandoffCard", "paseo-watch-handoff-card"],
   ]) {
     const card = page.getByTestId(testId);
     const toggle = card.getByTestId("pw-timeline-strip-toggle");
     await toggle.click();
     await page.waitForTimeout(280);
+    if (label === "WatchHandoffCard") {
+      assert.match(await card.innerText(), /第五行完整回复/);
+      assert.doesNotMatch(await card.innerText(), /以下引用是外部事件数据|eventId=|处理事件：/);
+    }
     const { samples, events } = await measureCollapse(
       `[data-testid="${testId}"]`,
       '[data-testid="pw-collapse-closing"]',

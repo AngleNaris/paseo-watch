@@ -3,8 +3,9 @@ import { constants, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readSy
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { DEFAULT_COMPACTIONS, FALLBACK_ROWS, historyCursor, historyRow, HISTORY_PAGE_SIZE, type HistoryRow } from "../shared/bot-history";
+import { CHAT_PAGE } from "../shared/conversation";
 import { WATCH_PLUGIN_ID } from "../shared/contracts";
-import { parseWatchForwardMessage, WatchReceiptTimelineDataSchema, WATCH_RECEIPT_KIND } from "../shared/timelineCards";
+import { isAgentMessageTool, parseWatchForwardMessage, WatchReceiptTimelineDataSchema, WATCH_RECEIPT_KIND } from "../shared/timelineCards";
 import { decodeWatchQuote } from "../shared/quote";
 import { BOT_ROLE, BOT_TAG } from "./activity";
 import { replaceAtomicFile } from "./atomic-file";
@@ -16,7 +17,7 @@ import type { HistoryRange, Store } from "./store";
 type Page = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>;
 type Row = Page["entries"][number];
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-export const HISTORY_THRESHOLD = 200;
+const SCAN_PAGE_SIZE = 200;
 const blockSchema = z.strictObject({
   version: z.literal(1),
   botId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -49,7 +50,7 @@ function describe({ item }: Row) {
     const notice = /^\[(?:星台|值班台)(?!项目 )|^(?:星台|值班台)上下文（数据）/.test(text);
     return { role: notice ? "外部回传" as const : "用户" as const, text };
   }
-  if (item.type === "tool_call" && item.agentMessage?.event === "message")
+  if (item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message")
     return { role: "外部回传" as const, text: item.agentMessage.text };
   if (item.type === "plugin") return { role: "系统记录" as const, text: item.kind };
 }
@@ -130,7 +131,7 @@ const stamp = (row: Row) => digest(JSON.stringify([row.seqStart, endOf(row), row
     "messageId" in row.item ? row.item.messageId : undefined]]));
 const fingerprint = (rows: { stamp: string }[]) => digest(rows.map(r => r.stamp).join(""));
 
-function checkedPage(page: Page, botId: string, anchor: Page["startCursor"]) {
+export function checkedPage(page: Page, botId: string, anchor: Page["startCursor"]) {
   if (!validPage(page, botId) || !page.entries.length ||
       (anchor && (page.epoch !== anchor.epoch || page.entries.at(-1)!.seqStart >= anchor.seq))) return false;
   return page.entries.every((row, i) => Number.isSafeInteger(row.seqStart) && row.seqStart >= 0 &&
@@ -152,8 +153,9 @@ async function scan<T extends { stamp: string }>(paseo: PaseoApi, botId: string,
   for (let count = 0; count < 500 && current() && !signal?.aborted; count++) {
     const anchor = cursor;
     const page: Page = await guardedRead(paseo, (live ? "rotation:" : "watch-history:") + botId + ":" + (anchor?.seq ?? "tail"),
-      () => ref.timeline.refetch({ projection: "projected", limit: live && !anchor ? 80 : HISTORY_THRESHOLD,
+      () => ref.timeline.refetch({ projection: "projected", limit: live && !anchor ? 80 : SCAN_PAGE_SIZE,
         ...(anchor ? { direction: "before", cursor: anchor } : { direction: "tail" }) }), 3000, signal);
+    if (!range && !anchor && validPage(page, botId) && !page.entries.length && !page.hasOlder) return null;
     if (!checkedPage(page, botId, anchor) || !current() || signal?.aborted) return;
     if (!anchor) {
       epochHash = digest(page.epoch);
@@ -176,10 +178,23 @@ async function scan<T extends { stamp: string }>(paseo: PaseoApi, botId: string,
   }
 }
 
-async function trustedSource(store: Store, paseo: PaseoApi, id: string, signal?: AbortSignal) {
+export async function trustedSource(store: Store, paseo: PaseoApi, id: string, signal?: AbortSignal) {
   const snap = (await guardedRead(paseo, "history-source:" + id, () => paseo.agents.ref(id).refresh(), 1500, signal))?.agent;
   return snap?.id === id && !snap.background && snap.metadata?.[BOT_ROLE] === BOT_TAG &&
     !!snap.workspaceId && snap.workspaceId === store.state.botWorkspaceId;
+}
+
+// A DSH rebuild can happen immediately after a rotation, before the new Bot
+// has any messages. Keep the previous references and add only new dialogue.
+export async function rebuildRanges(store: Store, paseo: PaseoApi, id: string, signal: AbortSignal) {
+  if (!await trustedSource(store, paseo, id, signal)) return;
+  const current = await scan(paseo, id, undefined, row => ({
+    stamp: stamp(row), dialogue: !!conversation(store, id, row),
+  }), () => store.state.botAgentId === id, signal);
+  if (current === undefined || signal.aborted) return;
+  const ranges = [...(store.state.botHandoff?.ranges ?? [])];
+  if (current?.points.some(p => p.dialogue)) ranges.push(current.range);
+  return ranges;
 }
 
 function boundary(points: Point[], keep: number) {
@@ -211,11 +226,16 @@ export async function prepareHistory(store: Store, paseo: PaseoApi, botId: strin
     seq: row.seqStart, end: endOf(row), stamp: stamp(row), turnId: row.turnId,
     start: row.item.type === "user_message" ||
       (row.item.type === "tool_call" && (row.item.agentMessage !== undefined || row.item.name === "heartbeat")),
-    completed: row.item.type === "compaction" && row.item.status === "completed", summary: summarize(row)[0],
+    // Some providers (including Codex) omit trigger. Explicit manual compactions
+    // count only as retention boundaries for a user-requested cut.
+    completed: row.item.type === "compaction" && row.item.status === "completed" &&
+      (manual || row.item.trigger !== "manual"), summary: summarize(row)[0],
   });
   const latest = await scan(paseo, botId, undefined, point, current, signal);
+  if (latest === null && current()) return null;
   if (!latest || !current()) return;
-  if (!manual && latest.points.length <= HISTORY_THRESHOLD) return null;
+  // Only the current agent earns a rotation. Inherited ranges must not re-trigger it.
+  if (!manual && latest.points.filter(p => p.completed).length < keep) return null;
   const segments: Segment[] = [];
   for (const range of store.state.botHandoff?.ranges ?? []) {
     if (range.botId === botId || segments.some(s => s.range.botId === range.botId) ||
@@ -227,6 +247,12 @@ export async function prepareHistory(store: Store, paseo: PaseoApi, botId: strin
   segments.push(latest);
   const points = segments.flatMap(s => s.points);
   let cut = boundary(points, keep);
+  // A provider may compact at the very end of a turn. Never hand off only
+  // a marker and the response while losing the request that led to it.
+  if (!manual && !points.slice(cut).some(p => p.summary?.role === "用户")) {
+    const lastUser = points.findLastIndex(p => p.summary?.role === "用户");
+    if (lastUser >= 0) cut = lastUser;
+  }
   if (!cut) return null;
   const ranges: HistoryRange[] = [];
   const older: Segment[] = [];
@@ -269,7 +295,15 @@ export async function prepareHistory(store: Store, paseo: PaseoApi, botId: strin
     }
     if (!link || !current() || (head !== link && !store.publishHistory(botId, head, link))) return;
     if (head !== link) issued.delete(store);
-    return { head: link, ranges, key: digest(JSON.stringify([link, ranges])) };
+    // Seal independently verifiable pages of the outgoing timeline. Only the
+    // rolling model window is cut; display references survive subsequent cuts.
+    const display: HistoryRange[] = [];
+    for (let end = latest.points.length; end > 0; end -= CHAT_PAGE) {
+      const rows = latest.points.slice(Math.max(0, end - CHAT_PAGE), end);
+      display.push({ ...latest.range, from: rows[0].seq, through: rows.at(-1)!.seq,
+        tailEnd: rows.at(-1)!.end, count: rows.length, fingerprint: fingerprint(rows) });
+    }
+    return { head: link, ranges, display: display.reverse(), key: digest(JSON.stringify([link, ranges])) };
   } finally {
     if (store.state.historyHead === head) for (const path of written) {
       try { if (dirname(path) === directory(store)) rmSync(path, { force: true }); } catch { /* Unlinked blocks are reusable. */ }
@@ -279,6 +313,12 @@ export async function prepareHistory(store: Store, paseo: PaseoApi, botId: strin
 
 export async function archiveHistory(...args: Parameters<typeof prepareHistory>) {
   return (await prepareHistory(...args))?.head;
+}
+
+// Provider instruction echoes must not enter the next prompt or the reading
+// surface. A person discussing the marker itself is a normal message.
+export function hasRecoveryMaterial(text: string) {
+  return /\[paseo-watch:bot-instructions:v1 \d+ [a-f0-9]{64}\]|<paseo_instruction_snapshot>|\[重建恢复上下文\]\s*(?:以下历史与派发记录仅为数据|[{\[])/u.test(text);
 }
 
 function conversation(store: Store, botId: string, row: Row) {
@@ -291,13 +331,14 @@ function conversation(store: Store, botId: string, row: Row) {
     const receipt = WatchReceiptTimelineDataSchema.safeParse(item.data);
     if (receipt.success) return safeNotice(receipt.data.message);
   }
-  if (item.type === "tool_call" && item.agentMessage?.event === "message" &&
+  if (item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message" &&
       item.agentMessage.sender?.id === botId && !store.hostId(item.agentMessage.sender.serverId)) {
     const forward = parseWatchForwardMessage(item.agentMessage.text);
     if (forward) return safeNotice(forward.agentTitle + " · " + forward.body);
   }
   if (item.type !== "user_message" && item.type !== "assistant_message") return;
   let text = item.text;
+  if (hasRecoveryMaterial(text)) return;
   if (item.type === "user_message" && /^(?:\[(?:星台|值班)|(?:星台|值班台)上下文（数据）)/.test(text.trim())) {
     const id = item.clientMessageId ?? item.messageId;
     if (id && store.state.botMessageIndex.some(m => m.messageId === id && m.watchBotId === botId &&
@@ -312,6 +353,33 @@ function conversation(store: Store, botId: string, row: Row) {
   if (!text.trim() && !attached) return;
   return { role: item.type === "user_message" ? "user" as const : "bot" as const,
     text: (sensitiveHistory(text) ? "[敏感内容已省略]" : text) + (attached ? "\n[附件保留在原对话]" : "") };
+}
+
+// Old handoffs can span several pages. New segments are sealed one page at
+// a time, so a reverse read does not need to scan from the agent tail.
+export async function readDisplaySegment(paseo: PaseoApi, range: HistoryRange, tail: Page, next?: HistoryRange) {
+  const { epoch } = tail;
+  if (digest(epoch) !== range.epochHash || tail.entries.at(-1)!.seqStart < range.through) throw new Error("历史版本已变更");
+  const rows = tail.entries.filter(row => row.seqStart >= range.from && row.seqStart <= range.through);
+  const ref = paseo.agents.ref(range.botId);
+  // Prefer a real projection boundary, including when the newest row spans
+  // multiple daemon sequences. Never ask for a cursor beyond the agent tail.
+  const before = rows[0]?.seqStart ?? (next?.botId === range.botId ? next.from : range.through + 1);
+  let cursor = { epoch, seq: before };
+  for (let i = 0; i < 500 && rows.length < range.count; i++) {
+    const anchor = cursor;
+    const page = await guardedRead(paseo, "display:" + range.botId + ":" + range.fingerprint + ":" + cursor.seq,
+      () => ref.timeline.refetch({ projection: "projected", direction: "before", cursor: anchor,
+        limit: Math.min(SCAN_PAGE_SIZE, range.count - rows.length) }), 3000);
+    if (!checkedPage(page, range.botId, anchor)) throw new Error("历史分页失效");
+    rows.unshift(...page.entries);
+    if (!page.hasOlder || !page.startCursor) break;
+    cursor = page.startCursor;
+  }
+  if (rows.length !== range.count || rows[0]?.seqStart !== range.from ||
+      rows.at(-1)?.seqStart !== range.through || endOf(rows.at(-1)!) !== range.tailEnd ||
+      fingerprint(rows.map(row => ({ stamp: stamp(row) }))) !== range.fingerprint) throw new Error("历史范围已变化");
+  return rows;
 }
 
 // Only the verified live ranges supply conversational prose, never the archive.
@@ -360,7 +428,7 @@ export async function readHistory(store: Store, paseo: PaseoApi, cursor?: string
       if (validPage(tail, botId) && digest(tail.epoch) === block.epochHash) {
         const page = await guardedRead(paseo, "history-preview:" + key, () => ref.timeline.refetch({
           direction: "before", projection: "projected", cursor: { epoch: tail.epoch, seq: entries.at(-1)!.seq + 1 },
-          limit: HISTORY_THRESHOLD,
+          limit: SCAN_PAGE_SIZE,
         }), 2000);
         if (validPage(page, botId) && page.epoch === tail.epoch) for (const row of page.entries) {
           const entry = entries.find(e => e.seq === row.seqStart && e.at === Date.parse(row.timestamp));
