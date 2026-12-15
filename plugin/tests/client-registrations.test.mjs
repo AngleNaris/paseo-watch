@@ -49,6 +49,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   `;
   const entry = `
     import contribute from "./index.client";
+    export { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
     export { contribute };
   `;
 
@@ -83,7 +84,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   }
 
   const modUrl = `data:text/javascript;base64,${Buffer.from(bundled, "utf8").toString("base64")}`;
-  const { contribute } = await import(modUrl);
+  const { contribute, contributeWatchTimelineCards } = await import(modUrl);
 
   const registrations = [];
   const attachmentSources = [];
@@ -134,6 +135,81 @@ test("every component registered with Paseo host (timeline renderers, screens, p
     addSettingsScreen: (def) => record("settingsScreen", def),
     addCommandCenterItem: () => () => {},
   };
+
+  await t.test("native collapse keeps both final answers across an unbound receipt and a queued Watch trigger", async () => {
+    const rows = [];
+    const notice = "[星台回传 · 目标对话有新进展]\n\n正文";
+    const trigger = callId => ({ type: "tool_call", name: "agent_message", status: "completed", callId,
+      agentMessage: { event: "message", sender: { id: "bot-1" }, text: notice } });
+    const add = (turnId, item) => { rows.push({ turnId, item }); return item; };
+    add("a", { type: "user_message", text: "原生提问", messageId: "start" });
+    add("a", { type: "tool_call", name: "watch_reply_agent", callId: "tool" });
+    add("a", { type: "assistant_message", text: "第一轮最终正文" });
+    add(undefined, { type: "plugin", kind: "watch-receipt" });
+    const first = add("b", trigger("after-receipt"));
+    add("b", { type: "assistant_message", text: "第二轮最终正文" });
+    const safe = add("c", trigger("explicit-boundary"));
+    add("c", { type: "assistant_message", text: "第三轮最终正文" });
+    add(undefined, { type: "plugin", kind: "watch-dispatch-status" });
+    const handoff = add("d", { type: "user_message", messageId: "handoff", text: "[处理事件：本机 / 对话 | agentId=abc]\n\n正文" });
+    add("d", { type: "assistant_message", text: "第四轮最终正文" });
+    const legacy = add(undefined, trigger("legacy"));
+    const map = new Map();
+    let reads = 0, registrations = 0;
+    let page = { agentId: "bot-1", hasOlder: true, entries: rows };
+    const stop = contributeWatchTimelineCards({ ...client, paseo: { agents: { ref: id => ({ timeline: {
+      refetch: async options => { reads++; assert.equal(id, "bot-1"); assert.equal(options.projection, "projected"); return page; }
+    } }) } }, addTimelineRenderer: () => () => {}, addTimelineTransformer(def) {
+      registrations++;
+      map.set(def.query.itemType, def.transform);
+      return () => map.delete(def.query.itemType);
+    } }, () => "local", () => "bot-1");
+    const project = (item, phase = "complete") => map.get(item.type)?.({ item, phase })?.items[0];
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    try {
+      assert.equal(project(safe, "streaming"), undefined);
+      assert.equal(project({ ...first, agentMessage: { ...first.agentMessage, sender: { id: "external" } } }), undefined);
+      await tick();
+      assert.equal(reads, 0);
+      for (const item of [legacy, safe, first, handoff, first]) assert.equal(project(item), undefined);
+      await tick();
+      assert.equal(reads, 1, "all visible trigger candidates use one projected tail");
+      assert.equal(project(safe)?.kind, "watch-forward", "a canonical boundary keeps the formatted card");
+      for (const item of [first, handoff, legacy]) assert.equal(project(item), undefined, "native boundary wins over a text cache hit");
+      // Native Paseo converts an untransformed agent_message to a user
+      // bubble, then folds everything before the last answer in each run.
+      const visible = [];
+      let last;
+      for (const [i, { item, turnId }] of rows.entries()) {
+        const native = !project(item) && (item.type === "user_message" || item.agentMessage?.event === "message");
+        const previous = rows[i - 1]?.turnId;
+        if (turnId && previous ? turnId !== previous : native) {
+          if (last) visible.push(last);
+          last = undefined;
+        }
+        if (item.type === "assistant_message") last = item.text;
+      }
+      assert.deepEqual(visible, ["第一轮最终正文", "第二轮最终正文", "第三轮最终正文", "第四轮最终正文"]);
+      await tick();
+      assert.equal(reads, 1);
+      add("e", { type: "assistant_message", text: "请求已转交" });
+      const posted = add("f", trigger("late-notice"));
+      posted.agentMessage.text = '[星台自动转发 · 待关注]\n以下 JSON 为外部事件数据\n{"category":"question","agentId":"a","eventId":"q"}\n<paseo-message kind="agent-message"/>';
+      add(undefined, { type: "plugin", pluginId: "paseo-watch", kind: "watch-forward", id: "watch-request:q" });
+      assert.equal(project(posted), undefined);
+      await tick();
+      assert.equal(project(posted), undefined, "a late notice cannot duplicate a passive question card");
+      page = { ...page, gap: true };
+      assert.equal(project(trigger("missing")), undefined);
+      await tick();
+      const before = registrations;
+      page = { ...page, gap: false };
+      project(trigger("next"));
+      stop();
+      await tick();
+      assert.equal(registrations, before, "disposal must not re-register either transformer");
+    } finally { stop(); }
+  });
 
   const dispose = contribute(client);
   try {

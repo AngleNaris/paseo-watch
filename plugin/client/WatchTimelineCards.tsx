@@ -1,6 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { HISTORY_PAGE_SIZE, recentConversationRpc } from "../shared/bot-history";
 import { deadline } from "../shared/network";
+import { nativeTurnGuard } from "./nativeTurnGuard";
 import { hasRichMarkerOwner } from "./rich-fence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -1830,13 +1831,30 @@ export function contributeWatchTimelineCards(
     }
     return cacheSet(userCardCache, text, undefined);
   }
+  const turns = nativeTurnGuard(client, () => {
+    // Paseo memoizes projections by source row and transformer identity.
+    removeTransformer();
+    removeAgentTransformer();
+    removeTransformer = registerUserTransformer();
+    removeAgentTransformer = registerAgentTransformer();
+  });
   const registerUserTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
     query: { itemType: "user_message" },
-    transform: ({ item, phase }) => item.type === "user_message" && phase !== "streaming"
-      ? transformTimelineItem(item.text, item.clientMessageId ?? item.messageId,
-        "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined)
-      : undefined,
+    transform: ({ item, phase }) => {
+      if (item.type !== "user_message" || phase === "streaming") return;
+      const id = item.clientMessageId ?? item.messageId;
+      const agentId = "agentId" in item && typeof item.agentId === "string" ? item.agentId : undefined;
+      const card = transformTimelineItem(item.text, id, agentId);
+      if (!card) return;
+      const hostId = getHostId();
+      const route = getWebTimelineConversation();
+      const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const recipient = agentId ?? route?.agentId ?? botId;
+      if ((route?.hostId && hostId && route.hostId !== hostId) ||
+          (botId && recipient && recipient !== botId)) return;
+      if (turns.canReplace(recipient ?? undefined, "user", id, card.items[0])) return card;
+    },
   });
   let authDisposed = false;
   let verifying = false;
@@ -1906,7 +1924,7 @@ export function contributeWatchTimelineCards(
     }
   }
   // Paseo projects agent-message tool calls into native bubbles AFTER running plugin transforms.
-  const removeAgentTransformer = client.addTimelineTransformer({
+  const registerAgentTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-agent-notices",
     query: { itemType: "tool_call" },
     transform: ({ item, phase }) => {
@@ -1914,12 +1932,17 @@ export function contributeWatchTimelineCards(
           item.agentMessage?.event !== "message") return;
       const sender = item.agentMessage.sender;
       const hostId = getHostId();
-      const recipient = getWebTimelineConversation()?.agentId ?? getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const route = getWebTimelineConversation();
+      const recipient = route?.agentId ?? getBotAgentId?.() ?? getWatchBotAgentId(hostId);
       const senderId = sender?.id ?? (sender && "agentId" in sender ? sender.agentId : undefined);
-      if (!senderId || (recipient && senderId !== recipient) || (sender.serverId && hostId && sender.serverId !== hostId)) return;
-      return transformTimelineItem(item.agentMessage.text);
+      if (typeof senderId !== "string" || !senderId || (recipient && senderId !== recipient) ||
+          (route?.hostId && hostId && route.hostId !== hostId) ||
+          (sender.serverId && hostId && sender.serverId !== hostId)) return;
+      const card = transformTimelineItem(item.agentMessage.text);
+      if (card && turns.canReplace(senderId, "agent", item.callId, card.items[0])) return card;
     },
   });
+  let removeAgentTransformer = registerAgentTransformer();
   const removeTextRenderer = client.addTimelineRenderer({
     kind: "watch-text-notice", version: 1,
     schema: z.object({ label: z.string(), title: z.string(), body: z.string() }),
@@ -2037,6 +2060,7 @@ export function contributeWatchTimelineCards(
   });
 
   return () => {
+    turns.dispose();
     removeMediaRenderer();
     removeMediaTransformer();
     removePatrolRenderer();

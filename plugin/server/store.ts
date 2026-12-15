@@ -126,6 +126,7 @@ const schema = z.object({
     forwardDispatchId: z.string().optional(), proposalDispatchId: z.string().optional(),
     manuallyReopened: z.boolean().optional(),
     timelineBotId: z.string().optional(),
+    passiveCardBotId: z.string().optional(),
     pendingForward: z.object({ botId: z.string().optional(), automatic: z.boolean(), subagent: z.boolean(),
       dispatchId: z.string().optional(), confirming: z.boolean().optional() }).optional(),
   })),
@@ -1002,7 +1003,7 @@ export class Store {
   markNativePosted(id: string, botId: string) {
     if (this.value.botAgentId !== botId || !this.value.events.some(e => e.id === id && !e.handled)) return;
     this.commit((s, seq) => {
-      s.events = s.events.map(e => e.id === id ? { ...e, timelineBotId: botId } : e);
+      s.events = s.events.map(e => e.id === id ? { ...e, timelineBotId: botId, passiveCardBotId: botId } : e);
       return { type: "snapshot_stale", seq };
     });
   }

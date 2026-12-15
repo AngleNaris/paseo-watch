@@ -261,6 +261,36 @@ test("automatic and tracked Bot forwards carry questions and request ID in the a
   assert.equal(f.store.getBotTarget(null, "a").dispatchId, target.dispatchId, "a native question is not the final callback");
 });
 
+test("a queued question after an unbound receipt keeps one actionable card without another Bot turn", async t => {
+  const f = fixture(t), cards = [], ref = f.local.agents.ref;
+  const entries = [], notices = f.notices;
+  let reads = 0;
+  f.local.agents.ref = id => ({ ...ref(id), timeline: {
+    refetch: async () => { reads++; return { agentId: id, entries, hasOlder: false }; },
+    append: async card => { cards.push(card); }
+  } });
+  async function forward(requestId, afterGap) {
+    const request = question(requestId);
+    f.a.pendingPermissions = [request];
+    const id = f.add(request), event = f.store.state.events.find(e => e.id === id);
+    await f.bot.forwardReplyToBot(f.local, { ...event, eventId: id, hostLabel: "本机", serverId: null, forwardKey: requestId, automatic: true });
+    entries.push({ turnId: "previous", item: { type: "assistant_message", text: "上一轮最终正文" } });
+    if (afterGap) entries.push({ item: { type: "plugin", kind: "watch-receipt" } });
+    entries.push({ turnId: requestId, item: { type: "tool_call", callId: requestId, name: "agent_message", status: "completed",
+      agentMessage: { event: "message", sender: { id: "bot" }, text: notices.at(-1) } } });
+    return id;
+  }
+  const unsafe = await forward("with-gap", true);
+  const safe = await forward("bound", false);
+  await Promise.all([f.bot.flushCards(f.local), f.bot.flushCards(f.local)]);
+  await f.bot.flushCards(f.local);
+  assert.equal(reads, 1, "scan the projected turn once for both requests");
+  assert.deepEqual(cards.map(c => c.id), ["watch-request:" + unsafe]);
+  assert.equal(f.store.state.events.find(e => e.id === unsafe).passiveCardBotId, "bot");
+  assert.equal(f.store.state.events.find(e => e.id === safe).passiveCardBotId, undefined);
+  assert.equal(notices.length, 2);
+});
+
 test("reconnect publishes all three native questions before discovery and restores the same passively closed event", async t => {
   const f = fixture(t, true), sid = f.sid;
   const original = f.add();

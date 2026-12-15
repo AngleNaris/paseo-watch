@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { RequestDecisionSchema, ResolveDecisionSchema, type sendBotReplyRpc, type answerDecisionRpc, type dismissDecisionRpc, WatchMemoryCategorySchema, WatchMemoryExpirySchema, WatchMemoryStatusSchema, WatchMemorySummarySchema, WatchMemoryTopicSchema, type DispatchPool, type WatchMemoryItem, type BotDispatchedAction, type WatchSettings, type sendBotMessageRpc } from "../shared/contracts";
 import { buildMemoryContext, proposeMemoryConsolidation, type MemoryContext } from "./memory-context";
-import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, parseWatchForwardMessage, parseWatchReceiptMessage, watchEventBody,
+import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, isAgentMessageTool, parseWatchForwardMessage, parseWatchReceiptMessage, watchEventBody,
   WATCH_CONTEXT_RESTORED_KIND, WATCH_CONTEXT_RESTORED_VERSION, WATCH_MEMORY_NOTICE_KIND, WATCH_MEMORY_NOTICE_VERSION,
   WATCH_DECISION_KIND, WATCH_DECISION_VERSION, WATCH_FORWARD_KIND, WATCH_FORWARD_VERSION,
   WATCH_RECEIPT_KIND, WATCH_RECEIPT_VERSION, WatchReceiptTimelineDataSchema } from "../shared/timelineCards";
@@ -17,6 +17,7 @@ import { attentionKey, forwardedCallbackCompletionNote, forwardedCompletionNote,
 import { boundedSync, readWithTimeout, HostReadError, sendFailureKind } from "./discovery";
 import { DISPATCH_CREATE_MS, DISPATCH_MODE_MS, DISPATCH_SEND_MS, guardedRead } from "./network";
 import { backoff, deadline } from "../shared/network";
+import { canReplaceNativeTrigger, NATIVE_TURN_WINDOW } from "../shared/native-turn";
 import { prepareDispatchMode, resolveDispatchMode } from "./dispatch-mode";
 import { describePool, selectDispatch } from "./dispatch-pool";
 import { createTask, delegatedAction, permissionTask, replyTask, type DelegatedAction } from "./delegation";
@@ -214,6 +215,7 @@ export class DutyBot {
   private retryForwards = new Map<string, number>();
   private forwarding = new Map<string, Promise<void>>();
   private postingRequests = new Set<string>();
+  private inlineRequests = new Map<string, string>();
   private nextBotStart = 0;
   private patrolTimer?: ReturnType<typeof setTimeout>;
   private patrolTimerDueAt?: string;
@@ -695,9 +697,43 @@ export class DutyBot {
 
   private missingRequests(botId: string) {
     return this.store.state.events.filter(e => e.permission && !e.handled && !e.permission.resolved &&
-      !e.pendingForward && !this.postingRequests.has(e.id) && e.timelineBotId !== botId &&
-      // A delivered notice already renders the live card, including notices from older versions.
-      (!e.forwardDelivered || !!e.timelineBotId));
+      !e.pendingForward && !this.postingRequests.has(e.id) && e.passiveCardBotId !== botId &&
+      (!e.forwardDelivered || !!e.timelineBotId) &&
+      (e.timelineBotId !== botId || (e.forwardDelivered && this.inlineRequests.get(e.id) !== botId)));
+  }
+
+  // Delivery and display are independent. A forwarded question which has to
+  // stay a native prompt still needs exactly one interactive, passive card.
+  private async checkInlineRequests(ref: PaseoAgentHandle) {
+    const needsCard = new Set<string>();
+    const forwarded = this.missingRequests(ref.id).filter(e => e.forwardDelivered && e.timelineBotId === ref.id);
+    if (!forwarded.length) return needsCard;
+    const page = await guardedRead(this, "request-turns:" + ref.id, () => ref.timeline.refetch({
+      direction: "tail", projection: "projected", limit: NATIVE_TURN_WINDOW,
+    }), 2500).catch(() => undefined);
+    if (!page || page.error || page.gap || page.staleCursor || page.agentId !== ref.id || !this.canWakeBot(ref.id))
+      return needsCard;
+    const unmatched = new Map(forwarded.map(e => [e.id, e]));
+    for (const [index, { item }] of page.entries.entries()) {
+      const text = item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message" &&
+        item.agentMessage.sender?.id === ref.id && !this.store.hostId(item.agentMessage.sender.serverId) ? item.agentMessage.text :
+        item.type === "user_message" && (item.clientMessageId || item.messageId) ? item.text : undefined;
+      if (!text) continue;
+      const card = parseWatchForwardMessage(text.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, ""));
+      const event = card?.eventId && unmatched.get(card.eventId);
+      if (!card || !event || event.agentId !== card.agentId || event.category !== card.category ||
+          this.store.hostId(event.serverId) !== this.store.hostId(card.serverId)) continue;
+      unmatched.delete(event.id);
+      if (canReplaceNativeTrigger(page, index)) this.inlineRequests.set(event.id, ref.id);
+      else needsCard.add(event.id);
+    }
+    // The client's bounded projection leaves older, unloaded triggers native.
+    if (page.hasOlder) for (const id of unmatched.keys()) needsCard.add(id);
+    if (this.inlineRequests.size > 256) {
+      const open = new Set(this.store.state.events.filter(e => !e.handled).map(e => e.id));
+      for (const id of this.inlineRequests.keys()) if (!open.has(id)) this.inlineRequests.delete(id);
+    }
+    return needsCard;
   }
 
   private async flushCards(paseo: PaseoApi) {
@@ -706,12 +742,13 @@ export class DutyBot {
         (!this.pendingCards.length && !this.missingDecisions(botId).length && !this.missingRequests(botId).length)) return;
     try {
       const ref = paseo.agents.ref(botId);
+      const needsCard = await this.checkInlineRequests(ref);
       const snapshot = (await guardedRead(this, "receipt-agent:" + botId, () => ref.refresh(), 1500))?.agent;
       if (!snapshot || snapshot.id !== botId || snapshot.archivedAt || snapshot.background ||
           snapshot.metadata?.[BOT_ROLE] !== BOT_TAG || !this.canWakeBot(botId) || this.cardsBusy(botId, snapshot)) return;
       const pending = this.pendingCards.splice(0).filter(entry => this.callbackOwner(entry.botId) === botId);
       const decisions = this.missingDecisions(botId);
-      const requests = this.missingRequests(botId);
+      const requests = this.missingRequests(botId).filter(e => e.timelineBotId !== botId || needsCard.has(e.id));
       if (!pending.length && !decisions.length && !requests.length) return;
       this.historyGeneration++;
       await Promise.allSettled([

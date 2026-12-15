@@ -43,6 +43,16 @@ function notice(text: string) {
   if (patrol) return { kind: WATCH_PATROL_KIND, data: patrol };
 }
 
+// Keep the dedicated conversation and the native timeline at one actionable
+// card per request when the original notice had to stay a native trigger.
+function noticeCard(store: Store, botId: string, base: Omit<ConversationMessage, "role" | "text">, text: string): ConversationMessage | undefined {
+  const card = notice(text);
+  if (!card) return;
+  const eventId = card.kind === WATCH_FORWARD_KIND && "eventId" in card.data ? card.data.eventId : undefined;
+  if (eventId && store.state.events.some(e => e.id === eventId && e.passiveCardBotId === botId)) return;
+  return { ...base, role: "card", text: "", card };
+}
+
 // Only project the source timeline. Prompt material, tools and restoration
 // cards never become conversation entries, even on a second rotation.
 function display(store: Store, botId: string, epoch: string, row: Row): ConversationMessage | undefined {
@@ -55,7 +65,7 @@ function display(store: Store, botId: string, epoch: string, row: Row): Conversa
     card = { kind: item.kind, data: item.data };
   if (item.type === "tool_call" && isAgentMessageTool(item) && item.agentMessage?.event === "message" &&
       item.agentMessage.sender?.id === botId && !store.hostId(item.agentMessage.sender.serverId))
-    card = notice(item.agentMessage.text);
+    return noticeCard(store, botId, base, item.agentMessage.text);
   if (card) return { ...base, role: "card", text: "", card };
   if (item.type === "error") return { ...base, role: "system", text: "本回合执行失败，请查看原会话。" };
   if (item.type !== "user_message" && item.type !== "assistant_message") return;
@@ -64,9 +74,7 @@ function display(store: Store, botId: string, epoch: string, row: Row): Conversa
   if (item.type === "user_message") {
     const indexed = store.state.botMessageIndex.find(m => m.watchBotId === botId && m.messageId === sourceMessageId);
     if (indexed?.watchEnvelope === "notice" && !indexed.watchPending) {
-      const parsed = notice(text);
-      if (parsed) return { ...base, role: "card", text: "", card: parsed };
-      return;
+      return noticeCard(store, botId, base, text);
     }
     if (sourceMessageId && store.verifyReply(botId, sourceMessageId, text)) {
       const decoded = decodeWatchQuote(text);
