@@ -508,7 +508,11 @@ async function exerciseWideSplit(api) {
     '<div class="workspace-row" style="display:flex;flex:1 1 0%;min-width:0;position:relative">' +
       '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
         '<div>' +
-          '<header data-testid="composer-dock-header"><div class="row"><button type="button" data-testid="menu-button" id="active-menu-btn">M</button><span data-testid="plugin-surface-title">Bot</span><button type="button" data-testid="workspace-explorer-toggle" aria-expanded="true" id="native-explorer-toggle">E</button></div></header>' +
+          '<header data-testid="composer-dock-header"><div style="position:relative">' +
+            '<div data-window-drag-region style="position:absolute;inset:0;-webkit-app-region:drag"></div>' +
+            '<div style="position:absolute;top:0;width:100%;height:4px;-webkit-app-region:no-drag"></div>' +
+            '<div class="row"><button type="button" data-testid="menu-button" id="active-menu-btn">M</button><span data-testid="plugin-surface-title">Bot</span><button type="button" data-testid="workspace-explorer-toggle" aria-expanded="true" id="native-explorer-toggle">E</button></div>' +
+          '</div></header>' +
           '<div class="agent-tabs">Tab1</div>' +
         '</div>' +
       '</div>' +
@@ -570,6 +574,10 @@ async function exerciseWideSplit(api) {
     "host chrome selectors must not depend on live conversation descendants");
   const nativeRow = mainPane.querySelector(".agent-tabs");
   check(getComputedStyle(nativeRow).display === "none", "unlabelled native tabs leaked");
+  const dragLayer = mainPane.querySelector("[data-window-drag-region]");
+  check(dragLayer.offsetWidth === mainPane.offsetWidth && dragLayer.offsetHeight === 40,
+    "native titlebar drag layer was hidden with the agent tabs");
+  check(dragLayer.nextElementSibling.offsetHeight === 4, "top resize strip was hidden");
   const lateRow = document.createElement("div");
   nativeRow.after(lateRow);
   await Promise.resolve();
@@ -629,12 +637,17 @@ async function exerciseWideSplit(api) {
   check(splitEvents.some(e => e.splitActive && e.mode === "bot"), "split mode callback missing");
 
   // Verify the host drag region is untouched and Watch controls stay clickable.
-  const appRegionOf = (el) => {
-    const cs = getComputedStyle(el);
+  const appRegionOf = (el, pseudo = null) => {
+    const cs = getComputedStyle(el, pseudo);
     return cs.getPropertyValue("-webkit-app-region") || cs.getPropertyValue("app-region") || cs.webkitAppRegion || "";
   };
   check(appRegionOf(bar) !== "drag", `unexpected bar drag region, got "${appRegionOf(bar)}"`);
+  check(appRegionOf(dragLayer) === "drag" && appRegionOf(dragLayer.nextElementSibling) === "no-drag",
+    "native drag and resize regions must stay intact");
   check(appRegionOf(dockHeader) !== "drag", `unexpected dockHeader drag region, got "${appRegionOf(dockHeader)}"`);
+  check(appRegionOf(dockHeader, "::before") === "drag" &&
+    parseFloat(getComputedStyle(dockHeader, "::before").right) >= controls.offsetWidth,
+    "queue drag surface must stop before the window controls");
   check(appRegionOf(bar.querySelector("button")) === "no-drag", "menu button must be no-drag");
   check(appRegionOf(settingsBtn) === "no-drag", "settings button must be no-drag");
   check(appRegionOf(refreshBtn) === "no-drag", "dock refresh button must be no-drag");
@@ -686,6 +699,8 @@ async function exerciseWideSplit(api) {
   check(document.documentElement.getAttribute("data-paseo-watch-wide") === "1", "wide attribute dropped when dock hidden");
   check(document.documentElement.getAttribute("data-paseo-watch-dock-hidden") === "1", "dock-hidden attribute missing");
   check(botHost.getBoundingClientRect().width === 0, "dock remained visible after hiding");
+  check(appRegionOf(dockHeader, "::before") !== "drag" && dragLayer.offsetWidth === mainPane.offsetWidth,
+    "collapsed dock must leave only the expanded host drag surface");
   check(mainPane.getBoundingClientRect().width > mainWidthSplit + 200,
     `mainPane did not expand when dock hidden: ${mainPane.getBoundingClientRect().width} vs ${mainWidthSplit}`);
   check(getComputedStyle(tablist).display === "none", "tabs should remain hidden in wide dock-hidden mode");

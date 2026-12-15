@@ -371,7 +371,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 44;
+const SHARED_MANAGER_REVISION = 45;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -2474,6 +2474,9 @@ const PROTECTED_TABBAR_CONTENT_SELECTOR =
 
 function isProtectedFromTabBarHide(el: DomElement): boolean {
   if (el.id === BAR_ID || el.id === PROJECT_THREAD_ID) return true;
+  // Paseo renders the drag surface and its top resize strip as siblings of the title row.
+  if (el.matches?.("[data-window-drag-region]") ||
+      (el.previousElementSibling?.matches?.("[data-window-drag-region]") && el.style.webkitAppRegion === "no-drag")) return true;
   if (el.matches?.(PROTECTED_TABBAR_CONTENT_SELECTOR)) return true;
   return Boolean(el.querySelector?.(PROTECTED_TABBAR_CONTENT_SELECTOR));
 }
@@ -3068,6 +3071,8 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `  #${BAR_ID} > * { box-sizing: border-box; max-height: 100%; }`,
     `  html[${ATTR_SPLIT}="1"] [data-testid="paseo-watch-queue-dock"] { isolation: isolate; }`,
     `  html[${ATTR_SPLIT}="1"] [data-testid="paseo-watch-dock-header"] { height: var(--pw-dock-header-height, 36px) !important; padding-top: var(--pw-dock-header-inset, 0px) !important; }`,
+    // The queue replaces the explorer's own titlebar. Leave the resize edges and window controls clear.
+    `  html[${ATTR_SPLIT}="1"] [${ATTR_DOCK_PATH}][data-testid="paseo-watch-queue-dock"] [data-testid="paseo-watch-dock-header"]::before { content: ""; position: absolute; inset: 4px var(--pw-dock-padding-right, 12px) 0 4px; pointer-events: none; -webkit-app-region: drag; app-region: drag; }`,
     `}`,
     // Keep only the explorer containing the queue visible in split mode.
     `html[${ATTR_MODE}="bot"][${ATTR_WIDE}="1"] [data-testid="workspace-explorer-toggle"] { display: none !important; }`,
