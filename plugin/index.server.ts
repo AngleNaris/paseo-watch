@@ -193,6 +193,7 @@ export default function contribute(server: PluginServerContext) {
       if (patrolApi) {
         for (const target of Object.values(store.state.botTargets)) store.stallTarget(target.serverId, target.agentId, patrolApi);
         void bot.flushReceipts(patrolApi);
+        bot.retryPendingForwards(patrolApi);
         bot.retryDispatchFailures(patrolApi);
         void bot.reconcileDecisionAnswers(patrolApi)?.catch(err => console.warn("[paseo-watch] decision reconciliation failed:", errorText(err)));
       }
@@ -588,6 +589,9 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
+  console.log("[paseo-watch] reconnect recovery ready",
+    { pendingForwards: store.state.events.filter(e => !!e.pendingForward).length,
+      openRequests: store.state.events.filter(e => e.permission && !e.handled).length });
   return async () => {
     clearInterval(reconcileTimer);
     bot.dispose();

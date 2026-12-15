@@ -45,7 +45,9 @@
 - **单对话串行回复队列（`Actions.reply`）**：同一 `(serverId, agentId)` 最多排队 8 条回复；若前次发送因网络超时进入 `ACK_UNCERTAIN` 停滞态，则拒绝后续重复派发，要求先核对原对话。
 - **派发阶段与停滞判定（`BotTrackedTarget.phase`）**：
   - 阶段枚举：`accepting` → `accepted` / `queued` / `running` / `blocked_permission` / `stalled` → `completed` / `failed`。
-  - 停滞触发条件：主机离线、启动前会话被归档/关闭/报错、`accepted` 超过 30 秒未见回合启动、`queued` 在前序回合空闲后超 30 秒未推进，或 `queued` 持续超 120 秒未观测到运行回合。停滞后通过 `notifyDispatchStalled()` 通知观星 Bot。
+  - 远端首次不可达时保留上次阶段并记录断连时间。至少 60 秒后仍观测到失败才进入 `stalled`。发出告警前复查派发与主机状态，重连核对中暂缓离线告警。启动前关闭、归档或出错也会触发停滞。受理后 45 秒未启动，或排队超出等待窗口时独立检查停滞。
+  - 同一 Bot 对同一远端操作的并发重试共享派发 ID。准备阶段或明确未发送的失败可在 120 秒内退避重试。创建成功后只在原代理上核对并尝试首条消息。已发出但回执不明时保留原 ID，禁止盲目重发。等待重试的操作驻留在当前插件进程内。
+  - 对离线期间完成且不在活动列表的目标，按代理查询最后一轮消息，核对消息 ID 或回合 ID 后再补回传。
 - **权限模式落生效（`prepareDispatchMode`）**：创建 Agent 后先检查快照是否已处于目标 `modeId`；否则优先尝试 `ref.setMode` / `api.setAgentMode`；若宿主适配器不暴露显式 setter，则把 `sessionMode` 绑定到首条 `ref.send()` 消息，由守护进程在运行首回合前原子切换。
 
 <!-- starcode:section dispatch-pool-and-thinking -->

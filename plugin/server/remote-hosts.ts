@@ -1,4 +1,4 @@
-import type { PaseoApi } from "./paseo-types";
+import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import type { ActiveAgentSummary, WatchSettings } from "../shared/contracts";
 import { permissionAttention } from "./questions";
 import { isQuestionRequest } from "../shared/questions";
@@ -10,7 +10,7 @@ import { runningConversationIds } from "./activity";
 import { Store, errorText, isHostDegraded, type HostLiveSnapshot } from "./store";
 import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
 import { guardedRead, hasExpiredRead, LOCAL_BUSINESS_READ_MS, NetworkBudget, TARGET_RECOVERY_READ_MS } from "./network";
-import { backoff } from "../shared/network";
+import { backoff, pause } from "../shared/network";
 import { listActiveAgents } from "./activity";
 
 export interface WatchHost {
@@ -37,6 +37,7 @@ const REMOTE_READ_MS = 30_000;
 const DISCOVERY_READ_MS = 25_000;
 
 export class RemoteHostWatcher {
+  private lifetime = new AbortController();
   private missingCursors = new Map<string, string>();
   private directory: WatchHost[] = [];
   private discoveries = new Map<string, HostDiscovery>();
@@ -46,7 +47,7 @@ export class RemoteHostWatcher {
   private samples = new Map<string, { agents: ActiveAgentSummary[]; snapshot: HostLiveSnapshot }>();
   private retries = new Map<string, { failures: number; nextRetryAtMs: number }>();
   private auxiliaryRetries = new Map<string, { failures: number; nextRetryAtMs: number }>();
-  private operationGenerations = new Map<string, number>();
+  private operationGenerations = new Map<string, symbol>();
   private listBackoff = { failures: 0, nextRetryAtMs: 0 };
 
   private hostFlights = new Map<string, { controller: AbortController; job: Promise<void> }>();
@@ -81,7 +82,8 @@ export class RemoteHostWatcher {
       if (budget.idle && this.hostBudgets.get(sid) === budget) this.hostBudgets.delete(sid);
     };
     try {
-      if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) throw new Error("目标主机正在退避，请稍后核对状态");
+      if (Date.now() < (this.retries.get(sid)?.nextRetryAtMs ?? 0)) throw Object.assign(
+        new Error("目标主机正在退避，请稍后核对状态"), { code: "host_offline" });
       const cached = this.clients.get(sid)?.api;
       if (cached && hasExpiredRead(cached, ["active"])) {
         // Retire an unresponsive transport before granting the single half-open probe.
@@ -118,6 +120,11 @@ export class RemoteHostWatcher {
     }));
   }
   get discoveryCold() { return !this.directory.length || [...this.discoveries.values()].some(d => d.cold); }
+  checkingOnlineHost(sid: string) {
+    return !this.listBackoff.failures && !this.retries.has(sid) &&
+      this.directory.some(h => h.serverId === sid && h.enabled && h.status === "online") &&
+      (this.hostFlights.has(sid) || this.samples.get(sid)?.snapshot.stale === false);
+  }
   getWorkspaces() { return [...this.discoveries.values()].flatMap(d => d.workspaces); }
   getAgents(includeRecent = true) {
     return [...this.discoveries.entries()].flatMap(([sid, d]) =>
@@ -151,6 +158,26 @@ export class RemoteHostWatcher {
   }
   reportFailure(serverId: string | null, error: unknown, paseo?: PaseoApi) {
     if (serverId && new HostReadError(error).kind !== "other") this.deferHost(serverId, error, paseo);
+  }
+
+  // Only the pre-write portion of a user operation can be retried. Every attempt
+  // releases its lease before sleeping, leaving the monitor free to recover.
+  async retryBeforeWrite<T>(sid: string | null, operation: (writing: () => void) => Promise<T>) {
+    if (!sid) return operation(() => {});
+    const signal = this.lifetime.signal;
+    const expires = Date.now() + 120_000;
+    for (let attempt = 1; ; attempt++) {
+      signal.throwIfAborted();
+      let written = false;
+      try {
+        return await operation(() => { signal.throwIfAborted(); written = true; });
+      } catch (error) {
+        if (written || new HostReadError(error).kind === "other") throw error;
+        const delay = Math.max(backoff(attempt, 1_000, 10_000), (this.retries.get(sid)?.nextRetryAtMs ?? 0) - Date.now());
+        if (Date.now() + delay > expires) throw error;
+        await pause(delay, signal);
+      }
+    }
   }
 
   releaseAbortedClients(): void {
@@ -209,8 +236,9 @@ export class RemoteHostWatcher {
     }
     const match = dir.hosts.find((h) => h.serverId === serverId && h.enabled && h.status === "online");
     if (!match) {
-      this.store.degradeTargets(serverId, "目标主机离线或不可用", localPaseo);
-      throw new Error(`远程主机 ${serverId} 当前离线或不可用`);
+      this.store.noteRemoteOutage(serverId, "目标主机离线或不可用，运行状态待核对", localPaseo);
+      const registered = dir.hosts.some(h => h.serverId === serverId && h.enabled);
+      throw Object.assign(new Error(`远程主机 ${serverId} 当前离线或不可用`), { code: registered ? "host_offline" : "host_disabled" });
     }
     const releaseSlot = await this.acquire(serverId);
     let api: PaseoApi | undefined;
@@ -230,14 +258,17 @@ export class RemoteHostWatcher {
     }
     // Enrichment may run alongside this isolated lease. Its pre-operation snapshot
     // must not reconcile targets or attention after a user/bot action starts.
-    this.operationGenerations.set(serverId, (this.operationGenerations.get(serverId) ?? 0) + 1);
+    this.operationGenerations.set(serverId, Symbol());
     this.markSnapshotStale();
     const label = match.label?.trim() || this.remoteHostLabels.get(serverId)?.label || serverId;
+    let released = false;
     return {
       api,
       serverId,
       hostLabel: label,
       release: async () => {
+        if (released) return;
+        released = true;
         try { await this.safeDispose(api); } finally { releaseSlot(); }
       },
     };
@@ -338,7 +369,7 @@ export class RemoteHostWatcher {
         this.listBackoff = { failures, nextRetryAtMs: Date.now() + delay };
         for (const sample of this.samples.values()) sample.snapshot = { ...sample.snapshot, stale: true };
         const affected = new Set(Object.values(this.store.state.botTargets).map(target => this.store.hostId(target.serverId)));
-        for (const sid of affected) if (sid) this.store.degradeTargets(sid, "主机目录不可达，运行状态待核对", localPaseo);
+        for (const sid of affected) if (sid) this.store.noteRemoteOutage(sid, "主机目录不可达，运行状态待核对", localPaseo);
         this.publishSnapshots();
         console.warn("[paseo-watch] hosts.list failed:", errorText(err));
       }
@@ -377,9 +408,8 @@ export class RemoteHostWatcher {
       }
     }
     this.publishSnapshots();
-    for (const target of Object.values(this.store.state.botTargets)) {
-      const sid = this.store.hostId(target.serverId);
-      if (sid && !retained.has(sid)) this.store.stallTarget(sid, target.agentId, localPaseo, true);
+    for (const sid of new Set(Object.values(this.store.state.botTargets).map(t => this.store.hostId(t.serverId)))) {
+      if (sid && !online.has(sid)) this.store.noteRemoteOutage(sid, "目标主机离线或不可用，运行状态待核对", localPaseo);
     }
 
     await Promise.all(dir.hosts.map(async host => {
@@ -430,7 +460,7 @@ export class RemoteHostWatcher {
     this.retries.set(sid, { failures, nextRetryAtMs: Date.now() + delay });
     const sample = this.samples.get(sid);
     if (sample) sample.snapshot = { ...sample.snapshot, stale: true, businessHealth: "degraded" };
-    this.store.degradeTargets(sid, "目标主机业务不可达，运行状态待核对", paseo ?? this.clients.get(sid)?.origin);
+    this.store.noteRemoteOutage(sid, "目标主机业务不可达，运行状态待核对", paseo ?? this.clients.get(sid)?.origin);
     this.publishSnapshots();
     console.warn("[paseo-watch] remote sync deferred:", sid, errorText(error));
   }
@@ -486,6 +516,63 @@ export class RemoteHostWatcher {
     return null;
   }
 
+  private captureRequests(local: PaseoApi, sid: string, hostLabel: string, agent: PaseoAgent, verified = false) {
+    const settings = this.settings();
+    const target = this.store.getBotTarget(sid, agent.id);
+    const closed = agent.archivedAt || agent.status === "closed";
+    const pending = closed ? [] : agent.pendingPermissions;
+    const workspaceName = this.store.getLiveWorkspaceName(sid, agent.workspaceId)?.name ??
+      this.workspaceNames.get(`${sid}:${agent.workspaceId}`)?.name ?? target?.workspaceName ?? null;
+    // recordAttention publishes synchronously before awaiting the Bot. One slow
+    // callback must not hide another request, even on the very same agent.
+    const deliveries = pending.map(perm => recordAttention(this.store, settings, this.onBotForward, local, {
+      serverId: sid, hostLabel, agentId: agent.id, agentTitle: readableAgentTitle(agent.title, agent.id, workspaceName, agent.provider),
+      workspaceId: agent.workspaceId ?? null, workspaceName, provider: agent.provider, ...permissionAttention(perm),
+    }, target?.dispatchId, !!agent.labels?.["paseo.parent-agent-id"]));
+    if (closed || verified) {
+      for (const e of this.store.state.events) {
+        if (!e.permission || e.handled || e.agentId !== agent.id || this.store.hostId(e.serverId) !== sid ||
+            pending.some(p => p.id === e.permission!.requestId)) continue;
+        this.store.mark(e.id, true, closed ? "远程对话已关闭" : e.category === "question" ? "问题已处理" : "权限已处理",
+          undefined, !closed);
+      }
+    }
+    return Promise.allSettled(deliveries);
+  }
+
+  // The active list may no longer include a conversation which finished while
+  // the host was offline. Only accept a turn tied to this dispatch.
+  private async recoverUnlistedTurn(local: PaseoApi, remote: PaseoApi, sid: string, hostLabel: string,
+    agent: PaseoAgent, current: () => boolean, signal?: AbortSignal) {
+    const target = this.store.getBotTarget(sid, agent.id);
+    if (!target?.dispatchId || target.queuedBehindTurn || target.phase === "completed" || target.phase === "failed" ||
+        agent.activeTurn || agent.status === "running" || agent.archivedAt || agent.status === "closed" ||
+        agent.pendingPermissions.length || !(target.messageId || target.activeTurnId || target.approvalTurnId)) return;
+    const page = await guardedRead(remote, `timeline:${agent.id}`, () => remote.agents.ref(agent.id).timeline.refetch({
+      direction: "tail", limit: 1, wholeTurns: true,
+    }), TARGET_RECOVERY_READ_MS, signal);
+    if (!current() || this.store.getBotTarget(sid, agent.id) !== target || page.error || page.staleCursor || page.gap ||
+        (page.agentId && page.agentId !== agent.id)) return;
+    const turnId = page.entries.at(-1)?.turnId;
+    const rows = turnId ? page.entries.filter(row => row.turnId === turnId) : page.entries;
+    const matches = (turnId && (turnId === target.activeTurnId || turnId === target.approvalTurnId)) ||
+      (target.messageId && rows.some(({ item }) => item.type === "user_message" &&
+        (item.clientMessageId === target.messageId || item.messageId === target.messageId)));
+    if (!matches || !rows.some(({ item }) => item.type === "assistant_message" || item.type === "error")) return;
+    const failed = agent.status === "error" || !!agent.lastError;
+    const attention = failed ? { category: "failed" as const, summary: agent.lastError || "远程对话执行出错",
+      detail: agent.lastError || undefined } : replyAttention(rows);
+    const observation = observe(agent, this.store.observation(sid, agent.id));
+    const identity = completionIdentity(observation, turnId, attention.detail || attention.summary);
+    const source = { ...attention, turnId: identity.turnId, serverId: sid, hostLabel, agentId: agent.id,
+      agentTitle: agent.title || target.agentTitle, workspaceId: agent.workspaceId ?? target.workspaceId ?? null,
+      workspaceName: target.workspaceName ?? null, provider: agent.provider };
+    this.store.updateTarget(sid, agent.id, { phase: failed ? "failed" : "completed", blockedReason: undefined });
+    await recordAttention(this.store, this.settings(), this.onBotForward, local, source, target.dispatchId,
+      !!agent.labels?.["paseo.parent-agent-id"]);
+    if (current()) this.store.saveObservation(sid, agent.id, completedObservation(observation, turnId, identity, attentionKey(source)));
+  }
+
   private async syncHost(
     localPaseo: PaseoApi,
     serverId: string,
@@ -501,6 +588,7 @@ export class RemoteHostWatcher {
     if (isStale()) return null;
 
     // Publish active state before optional discovery/timeline work can fail or time out.
+    entries = entries.map(a => this.store.withoutResolvedRequests(serverId, a));
     const visible = entries.filter(a => !a.archivedAt && !a.background && a.id !== this.store.state.botAgentId &&
       a.metadata?.[BOT_ROLE] !== BOT_TAG && (settings.includeSubagents || !a.labels?.["paseo.parent-agent-id"] || this.store.getBotTarget(serverId, a.id)));
     const liveRunning = runningConversationIds(entries, serverId);
@@ -516,33 +604,61 @@ export class RemoteHostWatcher {
     const discovery = this.discoveries.get(serverId) ?? new HostDiscovery(this.store);
     this.discoveries.set(serverId, discovery);
     discovery.updateActive(entries);
-    const operationGeneration = this.operationGenerations.get(serverId);
+    const operationGeneration = Symbol();
+    this.operationGenerations.set(serverId, operationGeneration);
+    const current = () => !isStale() && operationGeneration === this.operationGenerations.get(serverId);
     const byId = new Map(entries.map(agent => [agent.id, agent]));
-    const missing = [];
+    const missing = new Set<string>();
     for (const target of Object.values(this.store.state.botTargets)) {
       if (this.store.hostId(target.serverId) !== serverId) continue;
       const agent = byId.get(target.agentId);
       if (agent) this.store.observeTarget(localPaseo, serverId, agent);
-      else if (target.phase === "stalled" && isHostDegraded(target)) missing.push(target);
+      else if (isHostDegraded(target) || target.phase === "blocked_permission" || target.phase === "running" ||
+          (target.phase === "accepted" && target.messageId)) missing.add(target.agentId);
       else this.store.stallTarget(serverId, target.agentId, localPaseo, false, true);
     }
-    // Idle tracked agents may have fallen outside the active page. Check a bounded number
-    // without holding up the successful core snapshot or optional discovery.
-    missing.sort((a, b) => a.agentId < b.agentId ? -1 : a.agentId === b.agentId ? 0 : 1);
+    const deliveries = visible.filter(a => a.pendingPermissions.length || a.status === "closed")
+      .map(a => this.captureRequests(localPaseo, serverId, hostLabel, a));
+    // List omissions on reconnect are not permission resolutions. Confirm against
+    // the individual agent, without blocking other cards on a missing detail page.
+    for (const e of this.store.state.events) {
+      if (e.handled || !e.permission || this.store.hostId(e.serverId) !== serverId) continue;
+      const agent = byId.get(e.agentId);
+      if (agent?.archivedAt || agent?.status === "closed") this.store.mark(e.id, true, "远程对话已关闭");
+      else if (!agent?.pendingPermissions.some(p => p.id === e.permission!.requestId)) missing.add(e.agentId);
+    }
+    const ids = [...missing].sort();
     const cursor = this.missingCursors.get(serverId);
-    const next = cursor === undefined ? 0 : missing.findIndex(target => target.agentId > cursor);
+    const next = cursor === undefined ? 0 : ids.findIndex(id => id > cursor);
     const start = Math.max(0, next);
-    const probes = [...missing.slice(start), ...missing.slice(0, start)].slice(0, 4);
-    if (probes.length) this.missingCursors.set(serverId, probes.at(-1)!.agentId);
+    const probes = [...ids.slice(start), ...ids.slice(0, start)].slice(0, 4);
+    if (probes.length) this.missingCursors.set(serverId, probes.at(-1)!);
     else this.missingCursors.delete(serverId);
-    for (const target of probes) {
-      const ref = remoteApi.agents.ref(target.agentId);
-      void guardedRead(remoteApi, `recover-target:${target.agentId}`, () => ref.refresh(), TARGET_RECOVERY_READ_MS, signal).then(result => {
-        const live = this.store.getBotTarget(serverId, target.agentId);
-        if (!isStale() && operationGeneration === this.operationGenerations.get(serverId) && live === target && result?.agent?.id === target.agentId)
-          this.store.observeTarget(localPaseo, serverId, result.agent);
+    for (const id of probes) {
+      const target = this.store.getBotTarget(serverId, id);
+      void guardedRead(remoteApi, `recover-target:${id}`, () => remoteApi.agents.ref(id).refresh(), TARGET_RECOVERY_READ_MS, signal).then(async result => {
+        if (!current() || this.store.getBotTarget(serverId, id) !== target) return;
+        if (result === null) {
+          // A successful not-found lookup is distinct from a timeout or a partial response.
+          for (const e of this.store.state.events) {
+            if (!e.handled && e.permission && this.store.hostId(e.serverId) === serverId && e.agentId === id)
+              this.store.mark(e.id, true, "远程对话已归档", undefined, true);
+          }
+          return;
+        }
+        if (!result?.agent) return;
+        const a = this.store.withoutResolvedRequests(serverId, result.agent);
+        if (a.id !== id ||
+            a.background || a.metadata?.[BOT_ROLE] === BOT_TAG || a.id === this.store.state.botAgentId ||
+            (!target && !settings.includeSubagents && a.labels?.["paseo.parent-agent-id"])) return;
+        this.store.observeTarget(localPaseo, serverId, a);
+        await this.captureRequests(localPaseo, serverId, hostLabel, a, true);
+        if (current() && target && !byId.has(id))
+          await this.recoverUnlistedTurn(localPaseo, remoteApi, serverId, hostLabel, a, current, signal);
       }).catch(() => {});
     }
+    await Promise.all(deliveries);
+    if (!current()) return null;
     const release = await this.auxiliaryBudget.acquire(signal).catch(() => null);
     if (!release) return activeSample;
     try {
@@ -628,19 +744,6 @@ export class RemoteHostWatcher {
         liveFailed++;
       }
 
-      // 1. New pending permissions (always capture even on first seed!)
-      if (settings.notifyOnPermission || settings.notifyOnQuestion || target) {
-        for (const perm of agent.pendingPermissions) {
-          if (isStale()) return null;
-          const workspaceName = await this.workspaceName(remoteApi, serverId, agent.workspaceId ?? null);
-          if (isStale()) return null;
-          await recordAttention(this.store, settings, this.onBotForward, localPaseo, {
-            serverId, hostLabel, agentId: agent.id, agentTitle: readableAgentTitle(agent.title, agent.id, workspaceName, agent.provider),
-            workspaceId: agent.workspaceId ?? null, workspaceName, provider: agent.provider, ...permissionAttention(perm),
-          }, target?.dispatchId, !!agent.labels?.["paseo.parent-agent-id"]);
-        }
-      }
-
       // 2. If running now -> auto-clear older waiting/completed cards & update Bot target turn state
       if (running) {
         this.store.resolveAgentEvents(agent.id, ["completed", "question", "failed"], "远程对话正在运行", serverId);
@@ -711,9 +814,8 @@ export class RemoteHostWatcher {
       );
       const now = Date.now();
       for (const ev of openForAgent) {
-        if (ev.permission && !currentPermIds.has(ev.permission.requestId)) {
-          this.store.mark(ev.id, true, ev.category === "question" ? "问题已处理" : "权限已处理");
-        } else if (ev.category === "completed" && !ev.manuallyReopened && !reqAttn && currentPermIds.size === 0) {
+        if (ev.permission) continue;
+        if (ev.category === "completed" && !ev.manuallyReopened && !ev.pendingForward && !reqAttn && currentPermIds.size === 0) {
           const ageMs = now - Date.parse(ev.createdAt);
           if (Number.isFinite(ageMs) && ageMs > 90_000) {
             this.store.mark(ev.id, true, "已在远程对话查看");
@@ -746,7 +848,7 @@ export class RemoteHostWatcher {
 
     // Auto-clear events for archived/gone remote agents
     for (const ev of this.store.state.events) {
-      if (!ev.handled && this.store.hostId(ev.serverId) === serverId && !liveIds.has(ev.agentId)) {
+      if (!ev.handled && !ev.permission && !ev.pendingForward && this.store.hostId(ev.serverId) === serverId && !liveIds.has(ev.agentId)) {
         this.store.mark(ev.id, true, "远程对话已归档");
       }
     }
@@ -771,6 +873,7 @@ export class RemoteHostWatcher {
   }
 
   dispose() {
+    this.lifetime.abort();
     for (const flight of this.hostFlights.values()) flight.controller.abort();
     this.hostFlights.clear();
     this.samples.clear();

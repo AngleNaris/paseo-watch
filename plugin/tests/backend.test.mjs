@@ -2459,9 +2459,13 @@ test("monitor hooks auto-approve status tool and keep queued old-turn completion
   assert.equal(f.store.getBotTarget(null, "a").phase, "failed");
 });
 
-test("remote offline targets stall and persisted old target records load without new fields", async t => {
+test("remote targets stall only after sustained offline observations and legacy records still load", async t => {
   const f = setup(t), api = f.api();
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   f.store.trackBotTarget({ serverId: "r1", agentId: "a", agentTitle: "A" });
+  await f.remote.syncAll(api);
+  assert.equal(f.store.getBotTarget("r1", "a").phase, "accepted");
+  t.mock.timers.tick(60_000);
   await f.remote.syncAll(api);
   assert.equal(f.store.getBotTarget("r1", "a").phase, "stalled");
   assert.match(f.store.getBotTarget("r1", "a").blockedReason, /离线/);
@@ -2573,8 +2577,12 @@ test("watch_dispatch_new_agent recovers through a half-open probe without waitin
   f.target.agents.list = async () => assert.fail("dispatch recovery must not request a full agent list");
   const pending = f.dispatch("default"); await tick();
   assert.equal(probes, 1); assert.equal(f.created.length, 0);
+  const duplicate = await f.dispatch("default");
+  assert.equal(duplicate.structuredContent.status, "pending");
+  assert.equal(f.store.pendingDispatches.size, 1);
   t.mock.timers.tick(20_000); probe.resolve({ self: { serverId: "r1" }, hosts: [] });
   const result = await pending;
+  assert.equal(duplicate.structuredContent.dispatchId, result.structuredContent.dispatchId);
   assert.equal(result.structuredContent.phase, "accepting", "slow probes keep the existing asynchronous dispatch receipt");
   await tick(); await tick();
   assert.equal(f.remote.retries.has("r1"), false);
@@ -2936,7 +2944,7 @@ for (const explicitWorkspace of [false, true]) for (const withGrant of [false, t
   });
 }
 
-test("counts include active refs, replace equal-count sets and remove handled events even with unchanged live counts", async t => {
+test("counts pin all native requests beyond history capacity and ignore stale live counts after resolution", async t => {
   const f = setup(t), stream = [], abort = new AbortController();
   t.after(() => abort.abort());
   f.store.subscribe(undefined, async event => { stream.push(event); }, abort.signal);
@@ -2948,6 +2956,8 @@ test("counts include active refs, replace equal-count sets and remove handled ev
   const firstFrame = stream.filter(e => e.type === "counts").at(-1);
   assert.deepEqual(firstFrame.activeEvents, [{ id: first, agentId: "a", category: "permission", requestId: "p1" }]);
   const second = f.store.add({ ...input, permission: { requestId: "p2" } }, 1);
+  assert.equal(f.store.counts().permission, 2);
+  f.store.mark(first, true, "handled");
   await tick();
   const secondFrame = stream.filter(e => e.type === "counts").at(-1);
   assert.deepEqual({ ...secondFrame.counts, countsRevision: 0 }, { ...firstFrame.counts, countsRevision: 0 });
@@ -2957,7 +2967,7 @@ test("counts include active refs, replace equal-count sets and remove handled ev
   await tick();
   const lastFrame = stream.filter(e => e.type === "counts").at(-1);
   for (const frame of stream.filter(e => e.type === "counts")) assert.equal(WatchStreamEventSchema.safeParse(frame).success, true);
-  assert.deepEqual({ ...lastFrame.counts, countsRevision: 0 }, { ...secondFrame.counts, countsRevision: 0 });
+  assert.equal(lastFrame.counts.permission, 0);
   assert.deepEqual(lastFrame.activeEvents, []);
   assert.deepEqual(f.store.activeAlertRefs(), []);
   const completed = f.store.add({ ...input, category: "completed", permission: undefined }, 1);

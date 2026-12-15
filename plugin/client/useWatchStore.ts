@@ -229,8 +229,10 @@ function notifyDecision(hostId: string, event: DecisionUpdate) {
   decisionListeners.get(hostId)?.forEach(listener => listener(event));
 }
 
+const passiveCaches = new WeakMap<ReturnType<typeof useQueryClient>, Map<string, { users: number; stop: () => void }>>();
+
 /**
- * Lightweight passive cache sync for sidebar items: consumes events pushed by the
+ * Lightweight passive cache sync for sidebar items and timeline cards: consumes events pushed by the
  * plugin's single persistent host subscription in index.client.tsx without opening a
  * duplicate watch.events subscription.
  */
@@ -240,6 +242,20 @@ export function useWatchStreamBusSync(hostId: string): void {
   const liteKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
 
   useEffect(() => {
+    const caches = passiveCaches.get(queryClient) ?? new Map();
+    passiveCaches.set(queryClient, caches);
+    const release = () => {
+      const entry = caches.get(hostId);
+      if (entry && --entry.users === 0) {
+        caches.delete(hostId);
+        entry.stop();
+      }
+    };
+    const existing = caches.get(hostId);
+    if (existing) {
+      existing.users++;
+      return release;
+    }
     let staleTimer: ReturnType<typeof setTimeout> | null = null;
     const listener: StreamBusListener = (streamEvent) => {
       syncDecisionEvent(queryClient, hostId, streamEvent);
@@ -264,14 +280,26 @@ export function useWatchStreamBusSync(hostId: string): void {
       );
     };
     const unsubscribe = subscribeWatchStream(hostId, listener);
-    return () => {
-      if (staleTimer) {
-        clearTimeout(staleTimer);
-        staleTimer = null;
-      }
+    caches.set(hostId, { users: 1, stop: () => {
+      if (staleTimer) clearTimeout(staleTimer);
       unsubscribe();
-    };
+    } });
+    return release;
   }, [fullKey, hostId, liteKey, queryClient]);
+}
+
+export function useWatchTimelineEvent(hostId: string, botId: string, eventId: string) {
+  const getWatchState = useRpc(getWatchStateRpc);
+  useWatchStreamBusSync(hostId);
+  const query = useQuery({
+    queryKey: watchStateQueryKey(hostId, false),
+    queryFn: ({ signal }) => loadWatchSnapshot(hostId, false, () => getWatchState({ includeProviders: false }), signal),
+    staleTime: 15_000,
+    structuralSharing: watchSnapshotSharing(hostId),
+  });
+  const state = query.data;
+  return { data: state?.botStatus.botAgentId === botId ? state.events.find(e => e.id === eventId) : undefined,
+    isError: query.isError, isPending: query.isPending, refetch: query.refetch };
 }
 
 /**
@@ -476,39 +504,11 @@ export function useWatchDecisionActions(hostId: string) {
   return { answerDecisionMutation, dismissDecisionMutation };
 }
 
-export function useWatchStore(hostId: string) {
+export function useWatchEventActions(hostId: string) {
   const queryClient = useQueryClient();
-  const queryKey = useMemo(() => watchStateQueryKey(hostId, true), [hostId]);
-  const liteQueryKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
-
-  const getWatchState = useRpc(getWatchStateRpc);
   const replyAgent = useRpc(replyAgentRpc);
   const resolvePermission = useRpc(resolvePermissionRpc);
   const dismissEvent = useRpc(dismissEventRpc);
-  const clearHandled = useRpc(clearHandledRpc);
-  const updateBotConfig = useRpc(updateBotConfigRpc);
-  const ensureNativeBot = useRpc(ensureNativeBotRpc);
-  const saveBotPersona = useRpc(saveBotPersonaRpc);
-  const upsertMemory = useRpc(upsertMemoryRpc);
-  const deleteMemory = useRpc(deleteMemoryRpc);
-  const sendBotReply = useRpc(sendBotReplyRpc);
-
-  const stateQuery = useQuery({
-    queryKey,
-    // WatchQueuePanel never reads state.providers (the Bot modal & Settings screen fetch providers on demand).
-    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: false }), signal),
-    staleTime: 10_000,
-    structuralSharing: watchSnapshotSharing(hostId),
-  });
-
-  const projectMetaQuery = useWatchDecisions(hostId);
-
-  useEffect(() => {
-    const botId = stateQuery.data?.botStatus.botAgentId ?? projectMetaQuery.data?.watchBotId;
-    if (botId) {
-      setWatchBotAgentId(hostId, botId);
-    }
-  }, [hostId, projectMetaQuery.data?.watchBotId, stateQuery.data?.botStatus.botAgentId]);
 
   const patchEventInCache = useCallback(
     (updated: WatchEventItem | undefined, source: ReturnType<typeof captureWatchMutation>) => {
@@ -527,21 +527,8 @@ export function useWatchStore(hostId: string) {
       queryClient.setQueryData<WatchState>(source.queryKey, updateState);
       queryClient.setQueryData<WatchState>(source.liteQueryKey, updateState);
     },
-    [liteQueryKey, queryClient, queryKey],
+    [queryClient],
   );
-
-  const subscription = useWatchStreamSync(hostId);
-  const lastRecoveredAtRef = useRef(0);
-  useEffect(() => {
-    if (
-      stateQuery.dataUpdatedAt > lastRecoveredAtRef.current &&
-      (subscription.status === "error" || subscription.status === "closed")
-    ) {
-      lastRecoveredAtRef.current = stateQuery.dataUpdatedAt;
-      // Preserve existing backoff saturation so 15s snapshot polls never trigger rapid reconnect bursts.
-      subscription.reconnect({ resetBackoff: false });
-    }
-  }, [stateQuery.dataUpdatedAt, subscription]);
 
   const replyMutation = useMutation({
     mutationFn: replyAgent,
@@ -575,6 +562,54 @@ export function useWatchStore(hostId: string) {
       }
     },
   });
+
+  return { replyMutation, resolvePermissionMutation, dismissEventMutation };
+}
+
+export function useWatchStore(hostId: string) {
+  const queryClient = useQueryClient();
+  const queryKey = useMemo(() => watchStateQueryKey(hostId, true), [hostId]);
+  const liteQueryKey = useMemo(() => watchStateQueryKey(hostId, false), [hostId]);
+
+  const getWatchState = useRpc(getWatchStateRpc);
+  const { replyMutation, resolvePermissionMutation, dismissEventMutation } = useWatchEventActions(hostId);
+  const clearHandled = useRpc(clearHandledRpc);
+  const updateBotConfig = useRpc(updateBotConfigRpc);
+  const ensureNativeBot = useRpc(ensureNativeBotRpc);
+  const saveBotPersona = useRpc(saveBotPersonaRpc);
+  const upsertMemory = useRpc(upsertMemoryRpc);
+  const deleteMemory = useRpc(deleteMemoryRpc);
+  const sendBotReply = useRpc(sendBotReplyRpc);
+
+  const stateQuery = useQuery({
+    queryKey,
+    // WatchQueuePanel never reads state.providers (the Bot modal & Settings screen fetch providers on demand).
+    queryFn: ({ signal }) => loadWatchSnapshot(hostId, true, () => getWatchState({ includeProviders: false }), signal),
+    staleTime: 10_000,
+    structuralSharing: watchSnapshotSharing(hostId),
+  });
+
+  const projectMetaQuery = useWatchDecisions(hostId);
+
+  useEffect(() => {
+    const botId = stateQuery.data?.botStatus.botAgentId ?? projectMetaQuery.data?.watchBotId;
+    if (botId) {
+      setWatchBotAgentId(hostId, botId);
+    }
+  }, [hostId, projectMetaQuery.data?.watchBotId, stateQuery.data?.botStatus.botAgentId]);
+
+  const subscription = useWatchStreamSync(hostId);
+  const lastRecoveredAtRef = useRef(0);
+  useEffect(() => {
+    if (
+      stateQuery.dataUpdatedAt > lastRecoveredAtRef.current &&
+      (subscription.status === "error" || subscription.status === "closed")
+    ) {
+      lastRecoveredAtRef.current = stateQuery.dataUpdatedAt;
+      // Preserve existing backoff saturation so 15s snapshot polls never trigger rapid reconnect bursts.
+      subscription.reconnect({ resetBackoff: false });
+    }
+  }, [stateQuery.dataUpdatedAt, subscription]);
 
   const clearHandledMutation = useMutation({
     mutationFn: (input?: { serverId?: string | null }) =>

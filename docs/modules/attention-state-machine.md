@@ -47,9 +47,10 @@
 ## 去重键与幂等投递
 
 - **事件去重键 `attentionKey`（`plugin/server/attention.ts`）**：含 `permission.requestId` 时为 `perm:<requestId>`；否则为 `turn:<turnId || sha256(detail || summary)>:<category>`。
-- **跨裁剪去重**：同一 `(serverId, agentId, attentionKey)` 若已 `handled` 直接跳过；即使旧事件已被上限裁剪，观测游标 `lastHandledEventKey` 仍阻止重复生成；交互式提问题目变更时原地 `store.updateQuestion()` 并重置转发回执以便重送。
+- **原生请求**用主机、代理和请求 ID 定位。远端活动列表一返回就建卡，不等工作区查询。列表缺项时按代理复查，每轮轮询最多四个代理。读取失败保留卡片。先前因快照缺项而销掉的同一请求再次出现时，恢复原卡和投递记录。题目补全只更新卡片。已回答、已忽略或对话已关闭的请求不会自动重开。
+- **回合事件**仍由观测游标 `lastHandledEventKey` 跨历史裁剪去重。原生提问和审批的回传保留派发追踪，供最终结果继续回传。
 - **回合身份对齐（`plugin/server/observation.ts`）**：`completionIdentity()` 联合 `generation`、`completedTurnId`、`completedAttentionTimestamp` 与输出签名消除钩子与快照双重上报；缺少 `turnId` 时按 `watch-attention:*` / `watch-output:*` / `watch-run:*` 稳定合成。
-- **转发去重**：由 `autoForwardedStates`（最多 200 键）、`event.forwardDelivered`、内存 `inFlightForwards` 以及基于 `sha256([botAgentId, key])` 生成的确定性 UUIDv8 `messageId` 四重保证。
+- **转发去重**使用 `autoForwardedStates`、`event.forwardDelivered`、同一请求共享的投递任务和稳定的 `messageId`。投递前将 `pendingForward` 和正文一起保存。每 5 秒检查待投递项，失败后至少等 15 秒再尝试。回执不明时先查原 Bot 的发送记录和时间线，历史不完整时继续等待，避免重复通知。
 
 <!-- starcode:section auto-convergence -->
 # 非阻塞回合完成自动收敛规则
@@ -83,7 +84,8 @@
 | 字段 | 说明 | 硬上限 / 过期策略 |
 |---|---|---|
 | `seq` / `journal` | 单调事件序号与 `sinceSeq` 断线补发日志 | 最多 512 帧（合并连续 `snapshot_stale`） |
-| `events` | 待关注与已处理事件列表（含 `manuallyReopened`、`forwardDispatchId` 等） | `settings.maxEvents`（范围 `20..500`，默认 `120`）；`completed` 默认 `30` 分钟自动归档（`0..1440`，`0` 禁用） |
+| `events` | 待关注与已处理事件列表 | 历史容量由 `settings.maxEvents` 控制，默认 120。未决原生请求和待投递正文豁免裁剪。已完成事件默认 30 分钟归档，待投递时保留 |
+| `closedRequests` | 明确销项的主机、代理、请求 ID 和是否已解决 | 最近 2048 条，清空已处理列表后仍有效 |
 | `autoForwardedStates` | 已转发去重索引 | 最多 200 键 |
 | `monitorCursors` / `monitorHosts` | 每 Agent 观测游标与主机活跃时间戳 | 游标上限 10,000 条 / 30 天 TTL（活跃派发豁免）；主机记录上限 128（`local` 置顶） |
 | `botTargets` / `persistedRecentDispatches` | 活跃异步派发追踪与近期结束派发历史 | 活跃上限 200（终态/停滞 24 小时 TTL）；近期结束历史上限 20 条 |

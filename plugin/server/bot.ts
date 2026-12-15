@@ -11,9 +11,9 @@ import { RequestDecisionSchema, ResolveDecisionSchema, type sendBotReplyRpc, typ
 import { buildMemoryContext, proposeMemoryConsolidation, type MemoryContext } from "./memory-context";
 import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, parseWatchForwardMessage, parseWatchReceiptMessage, watchEventBody,
   WATCH_CONTEXT_RESTORED_KIND, WATCH_CONTEXT_RESTORED_VERSION, WATCH_MEMORY_NOTICE_KIND, WATCH_MEMORY_NOTICE_VERSION,
-  WATCH_DECISION_KIND, WATCH_DECISION_VERSION,
+  WATCH_DECISION_KIND, WATCH_DECISION_VERSION, WATCH_FORWARD_KIND, WATCH_FORWARD_VERSION,
   WATCH_RECEIPT_KIND, WATCH_RECEIPT_VERSION, WatchReceiptTimelineDataSchema } from "../shared/timelineCards";
-import { forwardedCallbackCompletionNote, forwardedCompletionNote, isBotDelegatableTurnEvent, notificationEnabled, type ForwardPayload } from "./attention";
+import { attentionKey, forwardedCallbackCompletionNote, forwardedCompletionNote, isBotDelegatableTurnEvent, notificationEnabled, type ForwardPayload } from "./attention";
 import { boundedSync, readWithTimeout, HostReadError, sendFailureKind } from "./discovery";
 import { DISPATCH_CREATE_MS, DISPATCH_MODE_MS, DISPATCH_SEND_MS, guardedRead } from "./network";
 import { backoff, deadline } from "../shared/network";
@@ -100,7 +100,11 @@ async function resolveConfig(
   let providerId = c.provider.trim();
   if (!providerId || providerId.includes("/")) throw new Error("无效的 Provider");
 
-  const readyRes = await guardedRead(paseo, "providers:ready", () => paseo.providers.waitForReady({ timeoutMs: 5000 }), 5000).catch(() => null);
+  const readyRes = await guardedRead(paseo, "providers:ready", () => paseo.providers.waitForReady({ timeoutMs: 5000 }), 5000)
+    .catch(error => {
+      if (purpose === "dispatch" && new HostReadError(error).kind !== "other") throw error;
+      return null;
+    });
   const readyEntries = (readyRes?.entries ?? []).filter(e => e.enabled && e.status === "ready");
   let entry = readyEntries.find(e => e.provider === providerId);
   const restricted = pool === "all" || pool.length > 0;
@@ -199,6 +203,7 @@ export class DutyBot {
   private forwardChain: Promise<unknown> = Promise.resolve();
   private openingWorkers = new Map<string, DelegatedAction>();
   private pendingJobs = 0;
+  private pendingRemoteOperations = new Map<string, string>();
   private stopped = false;
   private turn?: { id: string; actions: BotDispatchedAction[] };
   private resetting = false;
@@ -207,6 +212,8 @@ export class DutyBot {
   private structuredSends = new Set<string>();
   private dispatchAlertSends = new Set<string>();
   private retryForwards = new Map<string, number>();
+  private forwarding = new Map<string, Promise<void>>();
+  private postingRequests = new Set<string>();
   private nextBotStart = 0;
   private patrolTimer?: ReturnType<typeof setTimeout>;
   private patrolTimerDueAt?: string;
@@ -278,30 +285,65 @@ export class DutyBot {
   forwardReplyToBot(localPaseo: PaseoApi, payload: ForwardPayload) {
     const { agentId, automatic } = payload;
     const sid = this.store.hostId(payload.serverId);
-    const dispatchId = automatic ? undefined : this.store.getBotTarget(sid, agentId)?.dispatchId;
-    return this.runForward(() => this.deliverForward(localPaseo, payload, dispatchId));
+    const dispatchId = automatic ? undefined : payload.dispatchId ?? this.store.getBotTarget(sid, agentId)?.dispatchId;
+    const key = JSON.stringify([this.store.targetKey(sid, agentId), payload.forwardKey]);
+    const active = this.forwarding.get(key);
+    if (active) return active;
+    // Persist the queued item before waiting for earlier deliveries. A plugin
+    // reload or a subsequent turn might remove the original source meanwhile.
+    if (payload.eventId && !this.stopped && !this.resetting && !this.store.wasForwarded(sid, agentId, payload.forwardKey, payload.eventId)) {
+      const event = this.store.state.events.find(e => e.id === payload.eventId);
+      const target = this.store.getBotTarget(sid, agentId);
+      if (event && !event.handled && !event.pendingForward && (automatic ||
+          (dispatchId && target?.dispatchId === dispatchId && this.store.shouldForwardBotTarget(sid, agentId, payload.forwardKey)))) {
+        this.store.setPendingForward(event.id, { automatic: !!automatic, dispatchId, subagent: !!payload.subagent,
+          botId: this.store.state.botAgentId ?? undefined });
+      }
+    }
+    const job = this.runForward(() => this.deliverForward(localPaseo, payload, dispatchId))
+      .finally(() => this.forwarding.delete(key));
+    this.forwarding.set(key, job);
+    return job;
+  }
+
+  retryPendingForwards(paseo: PaseoApi) {
+    for (const event of this.store.state.events) {
+      const pending = event.pendingForward;
+      if (!pending || event.handled || event.forwardDelivered || this.store.isAttentionDeferred(event.id)) continue;
+      if (pending.automatic && !this.settings().autoForwardToBot) continue;
+      void this.forwardReplyToBot(paseo, { ...event, serverId: this.store.hostId(event.serverId),
+        hostLabel: event.hostLabel ?? null, forwardKey: attentionKey(event), eventId: event.id,
+        dispatchId: pending.dispatchId, automatic: pending.automatic, subagent: pending.subagent })
+        .catch(err => console.warn("Watch pending forward:", errorText(err)));
+    }
   }
 
   private async deliverForward(localPaseo: PaseoApi, payload: ForwardPayload, dispatchId?: string) {
     const { agentId, forwardKey, eventId, automatic } = payload;
     const sid = this.store.hostId(payload.serverId);
+    const current = () => this.store.state.events.find(e => e.id === eventId);
     const eligible = () => {
       if (this.stopped || this.resetting || agentId === this.store.state.botAgentId ||
           this.store.wasForwarded(sid, agentId, forwardKey, eventId)) return false;
-      if (!automatic) return (!payload.dispatchId || payload.dispatchId === dispatchId) &&
-        this.store.getBotTarget(sid, agentId)?.dispatchId === dispatchId && this.store.shouldForwardBotTarget(sid, agentId, forwardKey);
-      const event = this.store.state.events.find(e => e.id === eventId);
+      const event = current();
+      if (eventId && (!event || event.handled)) return false;
+      const pending = event?.pendingForward;
+      if (pending?.botId && this.callbackOwner(pending.botId) !== this.store.state.botAgentId) return false;
+      if (!automatic) {
+        // A later dispatch must not erase an already captured result, nor may
+        // delivery of the old result consume the later dispatch's tracker.
+        if (pending?.dispatchId && pending.dispatchId === dispatchId && !event?.permission) return true;
+        return this.store.getBotTarget(sid, agentId)?.dispatchId === dispatchId && this.store.shouldForwardBotTarget(sid, agentId, forwardKey);
+      }
       const settings = this.settings();
       return event && !event.handled && settings.autoForwardToBot && (!payload.subagent || settings.includeSubagents) && notificationEnabled(settings, payload.category) &&
         !(!sid && event.workspaceId && event.workspaceId === this.store.state.botWorkspaceId);
     };
     if (!eligible()) return;
     const key = JSON.stringify([this.store.targetKey(sid, agentId), forwardKey]);
-    if (automatic) {
-      const now = Date.now();
-      if (now < (this.retryForwards.get(key) ?? 0) ||
-          (!this.store.state.botAgentId && now < this.nextBotStart)) return;
-    }
+    if (Date.now() < (this.retryForwards.get(key) ?? 0)) return;
+    const pending = current()?.pendingForward ?? { automatic: !!automatic, dispatchId, subagent: !!payload.subagent,
+      botId: this.store.state.botAgentId ?? undefined };
     const categoryLabel = {
       completed: "回合完成",
       question: "等待回答",
@@ -320,8 +362,11 @@ export class DutyBot {
         questionRequestId: payload.category === "question" ? payload.permission?.requestId : undefined, questions: payload.permission?.questions })
         .replace("\n", " " + forwardBoundary + "\n");
 
+    let sending = false;
     try {
+      if (eventId && !current()?.pendingForward) this.store.setPendingForward(eventId, pending);
       if (automatic && !this.store.state.botAgentId) {
+        if (Date.now() < this.nextBotStart) return;
         this.nextBotStart = Date.now() + 30_000;
         await this.ensureNative(localPaseo);
       }
@@ -335,13 +380,33 @@ export class DutyBot {
       if (!eligible()) return;
       // The same daemon message ID also covers delivery followed by a lost acknowledgement.
       const messageId = noticeId(botAgentId, key);
-      await guardedRead(localPaseo, `forward:${messageId}`, () => this.queueBotNotice(botAgentId, ref, notice, messageId), 8000);
+      let delivered = false;
+      if (pending.confirming && pending.botId) {
+        const originalId = noticeId(pending.botId, key);
+        delivered = !!this.store.getBotMessage(pending.botId, originalId);
+        if (!delivered) {
+          const history = await readProjectTimeline(localPaseo, pending.botId, undefined, page => timelineHasSentMessage(page, originalId));
+          delivered = timelineHasSentMessage(history.rows, originalId);
+          if (!delivered && history.partialReason) throw new Error("转发确认历史尚不完整");
+          if (delivered) this.store.markBotMessageSent(pending.botId, originalId);
+        }
+        if (!eligible()) return;
+      }
+      if (!delivered) {
+        if (eventId) this.store.setPendingForward(eventId, { ...pending, botId: botAgentId, confirming: true });
+        await guardedRead(this, `forward:${messageId}`, async () => {
+          if (!eligible()) throw new Error("转发已失效");
+          sending = true;
+          await this.queueBotNotice(botAgentId, ref, notice, messageId);
+        }, 8000);
+      }
       if (this.stopped || this.resetting || this.store.state.botAgentId !== botAgentId) return;
       // Mark forwarded / consume tracker ONLY after delivery succeeds so transient disconnect can retry.
-      const consume = payload.category !== "permission";
+      const consume = !payload.permission && payload.category !== "permission";
       this.retryForwards.delete(key);
       if (!automatic && this.store.getBotTarget(payload.serverId, payload.agentId)?.dispatchId === dispatchId) {
-        if (consume) this.store.updateTarget(payload.serverId, payload.agentId, { phase: payload.category === "failed" ? "failed" : "completed" });
+        if (consume) this.store.updateTarget(payload.serverId, payload.agentId, { phase: payload.category === "failed" ? "failed" : "completed",
+          pendingPermissionsCount: 0, blockedReason: undefined, hostDegraded: undefined, disconnectedAt: undefined });
         this.store.markBotTargetForwarded(sid, agentId, forwardKey, consume, eventId);
       } else {
         this.store.rememberForward(sid, agentId, forwardKey, eventId);
@@ -350,10 +415,11 @@ export class DutyBot {
         this.store.mark(eventId, true, automatic ? forwardedCompletionNote : forwardedCallbackCompletionNote);
       }
     } catch (err) {
-      if (automatic) {
-        for (const [id, until] of this.retryForwards) if (until <= Date.now()) this.retryForwards.delete(id);
-        this.retryForwards.set(key, Date.now() + 15_000);
+      if (eventId && sending && sendFailureKind(err) !== "uncertain") {
+        this.store.setPendingForward(eventId, { ...pending, confirming: false });
       }
+      for (const [id, until] of this.retryForwards) if (until <= Date.now()) this.retryForwards.delete(id);
+      this.retryForwards.set(key, Date.now() + 15_000);
       console.error("Watch bot forward failed:", errorText(err));
     }
   }
@@ -376,6 +442,7 @@ export class DutyBot {
         Date.now() - Date.parse(live.phaseUpdatedAt ?? live.dispatchedAt) < 600_000))) return;
     const kind = this.alertKind(live);
     const hostKey = kind === "host-offline" && live.serverId ? this.store.hostId(live.serverId) ?? undefined : undefined;
+    if (hostKey && this.remoteHosts.checkingOnlineHost(hostKey)) return;
     if (hostKey && Date.now() - (this.store.state.dispatchHostAlertAt[hostKey] ?? -Infinity) < 120_000) return;
     if (hostKey && !live.alertIntent && Object.values(this.store.state.botTargets).some(target =>
       target.phase === "stalled" && target.alertIntent?.hostKey === hostKey && target.alertIntent.botId === this.store.state.botAgentId)) return;
@@ -626,10 +693,17 @@ export class DutyBot {
         chain?.segments.some(s => s.botId === d.sourceBotId)));
   }
 
+  private missingRequests(botId: string) {
+    return this.store.state.events.filter(e => e.permission && !e.handled && !e.permission.resolved &&
+      !e.pendingForward && !this.postingRequests.has(e.id) && e.timelineBotId !== botId &&
+      // A delivered notice already renders the live card, including notices from older versions.
+      (!e.forwardDelivered || !!e.timelineBotId));
+  }
+
   private async flushCards(paseo: PaseoApi) {
     const botId = this.store.state.botAgentId;
     if (!botId || !this.canWakeBot(botId) || this.cardsBusy(botId) ||
-        (!this.pendingCards.length && !this.missingDecisions(botId).length)) return;
+        (!this.pendingCards.length && !this.missingDecisions(botId).length && !this.missingRequests(botId).length)) return;
     try {
       const ref = paseo.agents.ref(botId);
       const snapshot = (await guardedRead(this, "receipt-agent:" + botId, () => ref.refresh(), 1500))?.agent;
@@ -637,10 +711,25 @@ export class DutyBot {
           snapshot.metadata?.[BOT_ROLE] !== BOT_TAG || !this.canWakeBot(botId) || this.cardsBusy(botId, snapshot)) return;
       const pending = this.pendingCards.splice(0).filter(entry => this.callbackOwner(entry.botId) === botId);
       const decisions = this.missingDecisions(botId);
-      if (!pending.length && !decisions.length) return;
+      const requests = this.missingRequests(botId);
+      if (!pending.length && !decisions.length && !requests.length) return;
       this.historyGeneration++;
       await Promise.allSettled([
         ...pending.map(async ({ card }) => ref.timeline.append(card)),
+        ...requests.map(async e => {
+          this.postingRequests.add(e.id);
+          try {
+            // Passive timeline rows must never start a Bot turn.
+            await ref.timeline.append({ id: `watch-request:${e.id}`, type: "plugin",
+              kind: WATCH_FORWARD_KIND, version: WATCH_FORWARD_VERSION, data: {
+                eventId: e.id, agentId: e.agentId, agentTitle: e.agentTitle, category: e.category,
+                categoryLabel: e.category === "question" ? "等待回答" : "等待权限审批",
+                ...(e.serverId && { serverId: e.serverId }), ...(e.hostLabel && { hostLabel: e.hostLabel }),
+                ...(e.workspaceName && { workspaceName: e.workspaceName }), body: watchEventBody(e), rawText: "",
+              } });
+            this.store.markNativePosted(e.id, botId);
+          } finally { this.postingRequests.delete(e.id); }
+        }),
         ...decisions.map(async ({ id, title }) => {
           this.postingDecisions.add(id);
           try {
@@ -786,79 +875,111 @@ export class DutyBot {
     if (event && input.workspaceId && event.workspaceId !== input.workspaceId) throw new Error("事件与目标工作区不匹配");
     const isBotSubagent = !sid && workspaceId === this.store.state.botWorkspaceId;
     if (grant && !isBotSubagent) throw new Error("星台操作凭据限观星台本机子代理使用；向项目工作区派发任务请不要绑定 delegatedAction");
-    const target = await this.remoteHosts.apiFor(paseo, sid);
-    const hostLabel = target.hostLabel ?? await this.monitor.getLocalHostLabel(paseo);
-    const workspaceName = [...this.monitor.discovery.workspaces, ...this.remoteHosts.getWorkspaces()]
-      .find(ws => this.store.hostId(ws.serverId) === sid && ws.id === workspaceId)?.name ??
-      (await guardedRead(target.api, `workspace:${workspaceId}`, () => target.api.workspaces.ref(workspaceId).refresh()).catch(() => null))?.name;
-    const workerId = randomUUID();
-    try {
-      const { config, resolved } = await resolveConfig(target.api, {
-        ...choice, modeId: this.settings().dispatchModeId?.trim() || "default",
-      }, "dispatch", pool);
-      // Provider discovery can overlap a settings save. Never create against a stale policy.
-      if (pool !== this.store.state.dispatchPool) throw new Error("派发模型池已更新，请重新选择。当前允许范围：" + describePool(this.store.state.dispatchPool));
-      botId = this.callbackOwner(botId);
-      if (this.stopped || botId !== this.store.state.botAgentId) throw new Error("星台会话已关闭");
-      if (grant) this.openingWorkers.set(workerId, grant);
-      const messageId = randomUUID();
-      const provisional = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: workerId, dispatchId, messageId,
-        actionKind: "dispatch", phase: "accepting", workspaceId, workspaceName, agentTitle: input.title, delegatedAction: grant });
-      let ref: PaseoAgentHandle;
+    const workerId = randomUUID(), messageId = randomUUID();
+    dispatchId ??= randomUUID();
+    return this.remoteHosts.retryBeforeWrite(sid, async writing => {
+      let target = await this.remoteHosts.apiFor(paseo, sid);
+      const hostLabel = target.hostLabel ?? await this.monitor.getLocalHostLabel(paseo);
+      const workspaceName = [...this.monitor.discovery.workspaces, ...this.remoteHosts.getWorkspaces()]
+        .find(ws => this.store.hostId(ws.serverId) === sid && ws.id === workspaceId)?.name ??
+        (await guardedRead(target.api, `workspace:${workspaceId}`, () => target.api.workspaces.ref(workspaceId).refresh()).catch(() => null))?.name;
       try {
-        ref = await deadline(target.api.workspaces.ref(workspaceId).agents.create({
-          agentId: workerId, requestId: provisional.dispatchId,
-          config, title: input.title, ...(isBotSubagent ? { parent: paseo.agents.ref(botId).address } : {}),
-        }), DISPATCH_CREATE_MS);
-      } catch (error) {
-        if (new HostReadError(error).kind !== "other") {
-          this.remoteHosts.reportFailure(sid, error, paseo);
-          this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "创建确认不明，请按对话标识核对，勿重复派发" }, paseo);
-          throw Object.assign(new Error(`对话 ${workerId} 创建确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
+        const { config, resolved } = await resolveConfig(target.api, {
+          ...choice, modeId: this.settings().dispatchModeId?.trim() || "default",
+        }, "dispatch", pool);
+        // Provider discovery can overlap a settings save. Never create against a stale policy.
+        if (pool !== this.store.state.dispatchPool) throw new Error("派发模型池已更新，请重新选择。当前允许范围：" + describePool(this.store.state.dispatchPool));
+        botId = this.callbackOwner(botId);
+        if (this.stopped || botId !== this.store.state.botAgentId) throw new Error("星台会话已关闭");
+        if (grant) this.openingWorkers.set(workerId, grant);
+        const provisional = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: workerId, dispatchId, messageId,
+          actionKind: "dispatch", phase: "accepting", workspaceId, workspaceName, agentTitle: input.title, delegatedAction: grant });
+        let ref: PaseoAgentHandle;
+        try {
+          ref = await deadline(target.api.workspaces.ref(workspaceId).agents.create({
+            agentId: workerId, requestId: provisional.dispatchId, idempotencyKey: provisional.dispatchId,
+            config, title: input.title, ...(isBotSubagent ? { parent: paseo.agents.ref(botId).address } : {}),
+          }), DISPATCH_CREATE_MS);
+        } catch (error) {
+          if (sid && sendFailureKind(error) === "not-sent") {
+            this.store.untrackBotTarget(sid, workerId);
+            this.remoteHosts.reportFailure(sid, error, paseo);
+            throw error;
+          }
+          writing();
+          if (new HostReadError(error).kind !== "other") {
+            this.remoteHosts.reportFailure(sid, error, paseo);
+            this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "创建确认不明，请按对话标识核对，勿重复派发" }, paseo);
+            throw Object.assign(new Error(`对话 ${workerId} 创建确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
+          }
+          const currentProvisional = this.store.getBotTarget(sid, workerId) ?? provisional;
+          this.store.rememberFinished({
+            ...currentProvisional,
+            ownerBotId: this.callbackOwner(currentProvisional.ownerBotId ?? botId),
+            pendingDispatchAlert: true,
+          }, "failed", errorText(error)); this.store.untrackBotTarget(sid, workerId); throw error;
         }
-        const currentProvisional = this.store.getBotTarget(sid, workerId) ?? provisional;
-        this.store.rememberFinished({
-          ...currentProvisional,
-          ownerBotId: this.callbackOwner(currentProvisional.ownerBotId ?? botId),
-          pendingDispatchAlert: true,
-        }, "failed", errorText(error)); this.store.untrackBotTarget(sid, workerId); throw error;
-      }
-      const mode = await deadline(prepareDispatchMode(target.api, ref, resolved.modeId), DISPATCH_MODE_MS).catch(error => {
-        this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "权限模式确认不明，尚未发送消息" }, paseo); throw error;
-      });
-      if (ref.id !== workerId) this.store.untrackBotTarget(sid, workerId);
-      // Install callback and capability before starting the turn (including a one-token turn).
-      const tracked = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: ref.id, dispatchId: provisional.dispatchId,
-        actionKind: "dispatch", phase: "accepted", workspaceId, workspaceName,
-        agentTitle: input.title, delegatedAction: grant, delegatedParentId: grant ? botId : undefined, initialAttention: null, messageId });
-      try {
-        await deadline(ref.send(input.prompt + (grant ? "\n本次指定的星台操作已绑定，请调用 " + grant.tool + "（空参数）执行一次。" : ""),
-          { messageId, ...(mode.modeApplication === "first-prompt" ? { sessionMode: mode.sessionMode } : {}),
-            ...(isBotSubagent ? { sourceAgentId: botId } : {}) }), DISPATCH_SEND_MS);
-      } catch (err) {
-        const current = this.store.getBotTarget(sid, ref.id);
-        if (new HostReadError(err).kind !== "other") {
-          this.remoteHosts.reportFailure(sid, err, paseo);
-          if (current?.dispatchId === tracked.dispatchId) this.store.updateTarget(sid, ref.id, { phase: "stalled", blockedReason: "首条消息确认不明，请核对原对话，勿重复派发" }, paseo);
-          throw Object.assign(new Error(`对话 ${ref.id} 已创建，消息 ${messageId} 确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
+        writing(); // Creation is committed. Never restart it to retry the first prompt.
+        const mode = await deadline(prepareDispatchMode(target.api, ref, resolved.modeId), DISPATCH_MODE_MS).catch(error => {
+          this.store.updateTarget(sid, workerId, { phase: "stalled", blockedReason: "权限模式确认不明，尚未发送消息" }, paseo); throw error;
+        });
+        if (ref.id !== workerId) this.store.untrackBotTarget(sid, workerId);
+        // Install callback and capability before starting the turn (including a one-token turn).
+        const tracked = this.store.trackBotTarget({ serverId: sid, hostLabel, agentId: ref.id, dispatchId: provisional.dispatchId,
+          actionKind: "dispatch", phase: "accepted", workspaceId, workspaceName,
+          agentTitle: input.title, delegatedAction: grant, delegatedParentId: grant ? botId : undefined, initialAttention: null, messageId });
+        let reconnect = false;
+        try {
+          await this.remoteHosts.retryBeforeWrite(sid, async sending => {
+            if (reconnect) {
+              await target.release();
+              target = await this.remoteHosts.apiFor(paseo, sid);
+              ref = target.api.agents.ref(tracked.agentId);
+              const snapshot = (await guardedRead(target.api, `agent:${ref.id}`, () => ref.refresh()))?.agent;
+              if (!snapshot || snapshot.archivedAt || snapshot.background || snapshot.status === "closed" ||
+                  snapshot.workspaceId !== workspaceId || snapshot.activeTurn || snapshot.lastUserMessageAt ||
+                  this.store.getBotTarget(sid, ref.id)?.dispatchId !== dispatchId || this.callbackOwner(botId) !== this.store.state.botAgentId ||
+                  pool !== this.store.state.dispatchPool) throw new Error("目标对话或派发配置已变更，未重发首条消息");
+            }
+            try {
+              await deadline(ref.send(input.prompt + (grant ? "\n本次指定的星台操作已绑定，请调用 " + grant.tool + "（空参数）执行一次。" : ""),
+                { messageId, ...(mode.modeApplication === "first-prompt" ? { sessionMode: mode.sessionMode } : {}),
+                  ...(isBotSubagent ? { sourceAgentId: botId } : {}) }), DISPATCH_SEND_MS);
+            } catch (error) {
+              if (!sid || sendFailureKind(error) !== "not-sent") sending();
+              else {
+                reconnect = true;
+                await target.release();
+                this.remoteHosts.reportFailure(sid, error, paseo);
+              }
+              throw error;
+            }
+          });
+        } catch (err) {
+          const current = this.store.getBotTarget(sid, ref.id);
+          if (new HostReadError(err).kind !== "other") {
+            this.remoteHosts.reportFailure(sid, err, paseo);
+            if (current?.dispatchId === tracked.dispatchId) this.store.updateTarget(sid, ref.id, { phase: "stalled", blockedReason: "首条消息确认不明，请核对原对话，勿重复派发" }, paseo);
+            throw Object.assign(new Error(`对话 ${ref.id} 已创建，消息 ${messageId} 确认不明，请核对，勿重复派发`), { code: "ACK_UNCERTAIN" });
+          }
+          const failedTarget = current && current.dispatchId === tracked.dispatchId ? current : tracked;
+          this.store.rememberFinished({
+            ...failedTarget,
+            ownerBotId: this.callbackOwner(failedTarget.ownerBotId ?? botId),
+            pendingDispatchAlert: true,
+          }, "failed", errorText(err));
+          if (current?.dispatchId === tracked.dispatchId) this.store.untrackBotTarget(sid, ref.id);
+          if (!reconnect) await ref.archive?.().catch(() => {});
+          throw new Error((isBotSubagent ? "子代理 " : "项目对话 ") + ref.id + " 已创建，首条消息未获确认（权限 " + resolved.modeId + "）：" + errorText(err));
         }
-        const failedTarget = current && current.dispatchId === tracked.dispatchId ? current : tracked;
-        this.store.rememberFinished({
-          ...failedTarget,
-          ownerBotId: this.callbackOwner(failedTarget.ownerBotId ?? botId),
-          pendingDispatchAlert: true,
-        }, "failed", errorText(err));
-        if (current?.dispatchId === tracked.dispatchId) this.store.untrackBotTarget(sid, ref.id);
-        await ref.archive?.().catch(() => {});
-        throw new Error((isBotSubagent ? "子代理 " : "项目对话 ") + ref.id + " 已创建，首条消息未获确认（权限 " + resolved.modeId + "）：" + errorText(err));
+        return { agentId: ref.id, note: "已派发给 " + input.title + "（" + ref.id + "），派发权限 " + resolved.modeId,
+          data: { ...this.targetData(this.trackedDispatch(tracked.dispatchId) ?? tracked),
+            ...resolved, modeApplication: mode.modeApplication } };
+      } finally {
+        this.openingWorkers.delete(workerId);
+        await target.release();
       }
-      return { agentId: ref.id, note: "已派发给 " + input.title + "（" + ref.id + "），派发权限 " + resolved.modeId,
-        data: { ...this.targetData(this.trackedDispatch(tracked.dispatchId) ?? tracked),
-          ...resolved, modeApplication: mode.modeApplication } };
-    } finally {
-      this.openingWorkers.delete(workerId);
-      await target.release();
-    }
+    });
   }
 
   private targetData(target: BotTrackedTarget) {
@@ -912,9 +1033,16 @@ export class DutyBot {
     const action = ({ watch_reply_agent: "reply_agent", watch_resolve_permission: "resolve_permission",
       watch_dispatch_new_agent: "create_agent" } as const)[operation.tool];
     const turn = this.turn?.id === botId ? this.turn : undefined;
-    const dispatchId = randomUUID();
     const event = this.store.state.events.find(e => e.id === operation.input.eventId);
-    const pending: BotTrackedTarget = { serverId: this.store.hostId(operation.input.serverId ?? event?.serverId),
+    const serverId = this.store.hostId(operation.input.serverId ?? event?.serverId);
+    const operationKey = serverId ? noticeId(botId, JSON.stringify([ctx.agent.id, operation, grant])) : undefined;
+    const pendingResponse = (dispatchId: string) => ({ text: "已派发到后台，主机尚未回执；结束本回合，勿重发。",
+      structuredContent: { status: "pending", dispatchId, phase: "accepting" } });
+    const previous = operationKey && this.pendingRemoteOperations.get(operationKey);
+    if (previous) return pendingResponse(previous);
+    const dispatchId = randomUUID();
+    if (operationKey) this.pendingRemoteOperations.set(operationKey, dispatchId);
+    const pending: BotTrackedTarget = { serverId,
       hostLabel: event?.hostLabel ?? null, agentId: "agentId" in operation.input ? operation.input.agentId ?? event?.agentId ?? "" : "",
       workspaceId: "workspaceId" in operation.input ? operation.input.workspaceId ?? event?.workspaceId : event?.workspaceId,
       workspaceName: event?.workspaceName,
@@ -939,7 +1067,11 @@ export class DutyBot {
         if (!this.store.recentDispatches.some(t => t.dispatchId === dispatchId))
           this.store.rememberFinished({ ...pending, ownerBotId: this.callbackOwner(botId), pendingDispatchAlert: background || failedAfterDispatch }, "failed", note);
         return { text: note, isError: true, structuredContent: this.targetData({ ...pending, phase: "failed" }) };
-      }).finally(() => { this.pendingJobs--; this.store.pendingDispatches.delete(dispatchId); });
+      }).finally(() => {
+        this.pendingJobs--;
+        this.store.pendingDispatches.delete(dispatchId);
+        if (operationKey) this.pendingRemoteOperations.delete(operationKey);
+      });
     // The installed runtime gives tools its process-scoped PaseoApi. Keep one write in flight;
     // a slow daemon acknowledgement is reported later, never retried as a second write.
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -966,7 +1098,7 @@ export class DutyBot {
         }));
         await this.flushReceipts(ctx.paseo);
       }).catch(err => console.error("Watch bot receipt:", errorText(err)));
-      return { text: "已派发到后台，主机尚未回执；结束本回合，勿重发。", structuredContent: { status: "pending", dispatchId, phase: "accepting" } };
+      return pendingResponse(dispatchId);
     } finally { clearTimeout(timer); }
   }
 
@@ -1027,7 +1159,7 @@ export class DutyBot {
     const queuedDispatches = dispatches.filter(d => d.phase === "queued");
     const stalledDispatches = dispatches.filter(d => d.phase === "stalled");
     const stallSummary = stalledDispatches.length
-      ? `；暂未启动派发 ${stalledDispatches.length}（${stalledDispatches.slice(0, 5).map(d => `${d.agentTitle}[${d.agentId}]: ${d.blockedReason || "暂未启动"}`).join("；")}）`
+      ? `；${stalledDispatches.some(isHostDegraded) ? "待核对派发" : "暂未启动派发"} ${stalledDispatches.length}（${stalledDispatches.slice(0, 5).map(d => `${d.agentTitle}[${d.agentId}]: ${d.blockedReason || "状态未确认"}`).join("；")}）`
       : "";
     const queueNote = queuedDispatches.length ? `（含排队等待 ${queuedDispatches.length}）` : "";
     const end = input.offset + input.limit;

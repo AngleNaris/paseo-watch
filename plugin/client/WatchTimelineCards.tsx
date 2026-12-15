@@ -12,7 +12,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyn
 import { Platform, Pressable, StyleSheet, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { WatchCollapsible } from "./WatchCollapsible";
 import { WatchDecisionCard } from "./WatchDecisionCard";
-import { useWatchDecisionActions, useWatchDecisions } from "./useWatchStore";
+import { EventCard } from "./EventCard";
+import { useWatchDecisionActions, useWatchDecisions, useWatchEventActions, useWatchTimelineEvent } from "./useWatchStore";
 import { IconTooltipButton } from "./IconTooltipButton";
 import {
   animateWebCollapseHeight,
@@ -727,7 +728,62 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
   );
 });
 
-const WatchForwardCard = memo(function WatchForwardCard({
+const WatchForwardCard = memo(function WatchForwardCard(props: PluginTimelineItemProps<WatchForwardTimelineData>) {
+  const { data } = props.item;
+  if (props.host?.id && data.eventId && data.agentId && (data.category === "question" || data.category === "permission"))
+    return <WatchTimelineRequest key={data.eventId} {...props} />;
+  return <WatchForwardSummary {...props} />;
+});
+
+function WatchTimelineRequest(props: PluginTimelineItemProps<WatchForwardTimelineData>) {
+  const { item, agentId, host, theme, layout } = props;
+  const { data } = item;
+  const query = useWatchTimelineEvent(host.id, agentId, data.eventId!);
+  const { replyMutation, resolvePermissionMutation, dismissEventMutation } = useWatchEventActions(host.id);
+  const [error, setError] = useState<string | null>(null);
+  const event = query.data;
+  const run = async (action: () => Promise<{ ok: boolean; error?: string }>) => {
+    setError(null);
+    try {
+      const result = await action();
+      if (!result.ok) throw new Error(result.error || "处理失败，请重试");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "处理失败，请重试");
+      void query.refetch();
+    }
+  };
+  // Forward text is historical. Only the current Bot's matching server event
+  // supplies executable actions, request IDs, questions and approval details.
+  if (!event?.permission || event.agentId !== data.agentId || (event.serverId ?? null) !== (data.serverId ?? null) ||
+      event.category !== data.category) {
+    const categoryLabel = query.isError ? "同步失败" : query.isPending ? "同步中" : event ? data.categoryLabel : "历史记录";
+    return <WatchForwardSummary {...props} item={{ ...item, data: { ...data, categoryLabel } }} />;
+  }
+  if (event.handled || event.permission.resolved)
+    return <WatchForwardSummary {...props} item={{ ...item, data: { ...data, categoryLabel: event.handledNote || "已处理" } }} />;
+  const target = { agentId: event.agentId, serverId: event.serverId ?? undefined, eventId: event.id };
+  const requestId = event.permission.requestId;
+  return (
+    <View testID="paseo-watch-native-request">
+      <EventCard event={event} theme={theme} compact={layout.compact} isReplySelected={false} isBotFocused={false}
+        canOpenAgent={false} actionError={error}
+        dismissing={dismissEventMutation.isPending}
+        resolvingDecision={resolvePermissionMutation.isPending ? resolvePermissionMutation.variables?.decision ?? null : null}
+        onToggleHandled={() => void run(() => dismissEventMutation.mutateAsync({ eventId: event.id, handled: true }))}
+        onResolvePermission={(_, decision) => void run(() => resolvePermissionMutation.mutateAsync({ ...target, requestId, decision }))}
+        onAnswerQuestion={async (_, answers) => {
+          setError(null);
+          const result = await replyMutation.mutateAsync({ ...target, message: "", questionRequestId: requestId, answers });
+          if (!result.ok) {
+            void query.refetch();
+            throw new Error(result.error || "回答提交失败，请重试");
+          }
+        }} />
+    </View>
+  );
+}
+
+const WatchForwardSummary = memo(function WatchForwardSummary({
   item,
   timestamp,
   theme,
@@ -738,7 +794,7 @@ const WatchForwardCard = memo(function WatchForwardCard({
   const presentation = getCategoryPresentation(data.category, theme);
   const clock = formatClock(timestamp);
   const cleanBody = sanitizeTimelineText(data.body) || "(无文本输出)";
-  const sourceShort = data.sourceKind === "auto_forward" ? "转发" : "回传";
+  const sourceShort = data.sourceKind === "auto_forward" ? "转发" : data.rawText === "" && data.eventId ? "请求" : "回传";
   const categoryShort = data.categoryLabel || presentation.shortLabel;
 
   return (

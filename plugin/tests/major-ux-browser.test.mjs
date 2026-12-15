@@ -544,6 +544,23 @@ async function bundleMajorUxApp() {
     const QuotedReplyComp = renderers.get("watch-quoted-reply");
     const ForwardCardComp = renderers.get("watch-forward");
 
+    const recovered = [
+      { ...stateData.events[1], seq: 14, agentTitle: "PV", serverId: "work", hostLabel: "WORK", workspaceName: "预览",
+        summary: "这次预览使用哪一版字幕？",
+        permission: { requestId: "q-preview", kind: "question", resolved: false, questions: [
+          { id: "subtitle", header: "字幕版本", question: "这次预览使用哪一版字幕？",
+            options: [{ label: "校对版" }, { label: "初稿" }] },
+        ] } },
+      { ...stateData.events[0], seq: 13, agentTitle: "ShadowStage", serverId: "work", hostLabel: "WORK",
+        workspaceName: "舞台预演", summary: "请求写入预演目录下的灯光配置文件。", permission: {
+          requestId: "p-light", kind: "tool", title: "保存灯光配置", toolName: "write_file", resolved: false } },
+    ];
+    if (window.__reconnect) {
+      stateData.events = [];
+      stateData.unreadCount = 0;
+      stateData.counts = { ...stateData.counts, openDecisions: 0, question: 0, permission: 0, hosts: [] };
+      decisions = [];
+    }
     let decisionSeq = 99;
     const harness = {
       toasts: [],
@@ -562,6 +579,29 @@ async function bundleMajorUxApp() {
       extraProjects: [],
       streamCb: null,
       PROJ_A, PROJ_B, PROJ_EMPTY,
+      reconnect() {
+        stateData.events = recovered;
+        stateData.latestSeq = 14;
+        stateData.unreadCount = 2;
+        stateData.counts = { ...stateData.counts, question: 1, permission: 1,
+          hosts: [{ serverId: "work", hostLabel: "WORK", running: 2, question: 1, permission: 1, failed: 0, completed: 0, totalActive: 2 }] };
+        publishWatchStreamEvent("local", { type: "counts", seq: 14, subscriptionStart: true, counts: stateData.counts });
+      },
+      finishRequest(id, note, decision) {
+        const original = stateData.events.find(e => e.id === id);
+        const event = { ...original, seq: ++stateData.latestSeq, handled: true, handledNote: note,
+          permission: { ...original.permission, resolved: !!decision, decision } };
+        stateData.events = stateData.events.map(e => e.id === id ? event : e);
+        stateData.unreadCount--;
+        stateData.counts = { ...stateData.counts, [event.category]: 0,
+          hosts: stateData.counts.hosts.map(h => ({ ...h, [event.category]: 0 })) };
+        publishWatchStreamEvent("local", { type: "attention_updated", seq: event.seq, event });
+        publishWatchStreamEvent("local", { type: "counts", seq: event.seq, counts: stateData.counts });
+        return { ok: true, event };
+      },
+      lateFrame() {
+        publishWatchStreamEvent("local", { type: "attention_updated", seq: 14, event: recovered[0] });
+      },
       remoteDecision(id, patch) {
         const idx = decisions.findIndex(d => d.id === id);
         const decision = decisions[idx] = { ...decisions[idx], ...patch };
@@ -587,6 +627,16 @@ async function bundleMajorUxApp() {
       },
       async invokeRpc(name, input) {
         harness.rpcCalls.push({ name, input });
+        if (window.__reconnect && input?.eventId) {
+          if (harness.failNextAnswer) {
+            harness.failNextAnswer = false;
+            return { ok: false, error: "暂时无法连接 WORK，请重试" };
+          }
+          if (name === "watch.reply-agent") return harness.finishRequest(input.eventId, "已回答问题", "allow");
+          if (name === "watch.dismiss-event") return harness.finishRequest(input.eventId, "已忽略");
+          if (name === "watch.resolve-permission") return harness.finishRequest(input.eventId,
+            input.decision === "allow" ? "权限已批准" : "权限已拒绝", input.decision);
+        }
         if (name === "watch.resolve-permission") {
           harness.permissionCalls++;
           return { ok: true };
@@ -747,6 +797,13 @@ async function bundleMajorUxApp() {
       theme: THEMES.dark,
     });
     subscribeProjectFilter(() => tabs.update({ activeProjectKey: getActiveProjectFilter("local") }));
+    if (window.__reconnect) {
+      tabs.update({ unreadCount: 0, openDecisions: 0 });
+      queryClient.getQueryCache().subscribe(({ query, type }) => {
+        if (type === "updated" && query.queryKey[1] === "state" && query.state.data)
+          tabs.update({ unreadCount: query.state.data.unreadCount, openDecisions: 0 });
+      });
+    }
     if (window.__decisionMode) {
       // The fixture mounts the two contributions without the host's index.client entry.
       queryClient.getQueryCache().subscribe(({ query, type }) => {
@@ -814,6 +871,18 @@ async function bundleMajorUxApp() {
       const colors = THEMES[themeName];
       const theme = { colors };
       const host = { id: "local", label: "Windows-Main" };
+      if (window.__reconnect) {
+        return React.createElement(QueryClientProvider, { client: queryClient },
+          React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
+            ...recovered.map(e => React.createElement(ForwardCardComp, { key: e.id, theme, host,
+              timestamp: new Date(), agentId: "bot-1", layout: { compact: innerWidth < 640, platform: "web" },
+              item: { type: "plugin", kind: "watch-forward", version: 1, data: {
+                category: e.category, categoryLabel: e.category === "question" ? "等待回答" : "等待权限审批",
+                sourceKind: "callback", eventId: e.id, agentId: e.agentId, agentTitle: e.agentTitle,
+                serverId: e.serverId, hostLabel: e.hostLabel, body: e.summary, rawText: "notice",
+              } },
+            }))));
+      }
       if (window.__decisionMode) {
         const Card = renderers.get("watch-decision");
         return React.createElement(QueryClientProvider, { client: queryClient },
@@ -1274,6 +1343,76 @@ const RACE_HTML_SHELL = `<!doctype html>
   <div id="probe-react"></div>
   <script src="/race-bundle.js"></script>
 </body>`;
+
+test("reconnect: native timeline and attention list recover together and reject late answer frames", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 90000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const { browser } = await sharedBrowser.acquire(t);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.addInitScript(() => { window.__reconnect = true; });
+  const shell = HTML_SHELL.replace(/<div style="height: 560px;[\s\S]*?<\/div>/, "")
+    .replace("</style>", "@media (max-width: 639px) { #file-explorer-gesture-host-bot { display: none; } }</style>");
+  page.setDefaultTimeout(7000);
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({ contentType: js ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8",
+      body: js ? bundle : shell });
+  });
+  const shots = fileURLToPath(new URL("../../docs/review-shots/reconnect/", import.meta.url));
+  const shot = async name => {
+    if (!process.env.WATCH_RECONNECT_SHOTS) return;
+    await mkdir(shots, { recursive: true });
+    await page.screenshot({ path: join(shots, name + ".png"), animations: "disabled" });
+  };
+  const chat = page.locator("#native-timeline-react"), queue = page.locator("#dock-react");
+  const cards = scope => scope.getByTestId("pw-event-card");
+  const reconnect = async () => {
+    await page.goto("http://watch.invalid/h/local/workspace/bot");
+    await chat.getByTestId("paseo-watch-forward-card").nth(1).waitFor();
+    await page.waitForFunction(() => window.__harness.rpcCalls.filter(c => c.name === "watch.get-state").length >= 2);
+    assert.equal(await cards(chat).count(), 0);
+    await page.evaluate(() => window.__harness.reconnect());
+    await cards(chat).nth(1).waitFor();
+    await cards(queue).nth(1).waitFor({ state: "attached" });
+  };
+  await reconnect();
+  await chat.getByText("校对版", { exact: true }).click();
+  await shot("01-recovered");
+  await page.evaluate(() => { window.__harness.failNextAnswer = true; });
+  await chat.getByText("提交回答").click();
+  await chat.getByText("回答未能提交，请重试。").waitFor();
+  assert.equal(await cards(queue).count(), 2);
+  await chat.getByText("提交回答").click();
+  await queue.getByText("提交回答").waitFor({ state: "detached" });
+  await chat.getByText(/已回答问题/).first().waitFor();
+  await page.evaluate(() => window.__harness.lateFrame());
+  const calls = await page.evaluate(() => window.__harness.rpcCalls.filter(c => c.name === "watch.reply-agent"));
+  assert.deepEqual(calls.at(-1).input.answers, { subtitle: "校对版" });
+  assert.equal(calls.at(-1).input.questionRequestId, "q-preview");
+  assert.equal(await cards(chat).count(), 1);
+  await queue.getByText("拒绝", { exact: true }).click();
+  await chat.getByText(/权限已拒绝/).first().waitFor();
+  await cards(queue).first().waitFor({ state: "detached" });
+  await shot("02-answered-and-denied");
+  await reconnect();
+  const question = cards(queue).filter({ hasText: "校对版" });
+  await question.hover();
+  await question.getByTestId("pw-event-handled-btn").click();
+  await chat.getByText(/已忽略/).first().waitFor();
+  await chat.getByText("批准", { exact: true }).click();
+  await cards(queue).first().waitFor({ state: "detached" });
+  await chat.getByText(/权限已批准/).first().waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await reconnect();
+  assert.ok(await chat.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await shot("03-mobile");
+  await page.evaluate(() => window.__harness.finishRequest("evt-q-1", "远程对话已关闭"));
+  await chat.getByText(/远程对话已关闭/).first().waitFor();
+  assert.deepEqual(errors, []);
+});
 
 test("native decision rows and the attention list sync replies, dismissals and remote resolutions", {
   skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 120000,

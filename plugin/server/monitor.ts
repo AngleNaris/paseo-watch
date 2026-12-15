@@ -7,7 +7,7 @@ import type { ActiveAgentSummary, ProviderOption, WatchSettings } from "../share
 import { attentionKey, offerAttention, recordAttention, type BotForwardCallback } from "./attention";
 import { completedObservation, completionIdentity, expectedCompletionTurn, needsCompletion, observe } from "./observation";
 import { Store } from "./store";
-import { HostDiscovery, HostReadError, readWithTimeout } from "./discovery";
+import { HostDiscovery, HostReadError } from "./discovery";
 import { guardedRead, ReadStillPendingError } from "./network";
 import { permissionAttention } from "./questions";
 import { extractQuestions, formatQuestions, isQuestionRequest, type QuestionRequest } from "../shared/questions";
@@ -346,9 +346,6 @@ export class Monitor {
     });
     server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
       await ready();
-      const event = this.permission(agent.id, requestId, null);
-      if (event) this.store.mark(event.id, true, event.category === "question" ?
-        (resolution.behavior === "allow" ? "已回答问题" : "问题已取消") : resolution.behavior === "allow" ? "权限已批准" : "权限已拒绝", resolution.behavior);
       this.noteResolution(null, agent.id, requestId, resolution.behavior);
       const target = this.store.getBotTarget(null, agent.id);
       const live = (await guardedRead(paseo, `agent:${agent.id}`, () => paseo.agents.ref(agent.id).refresh()).catch(() => null))?.agent;
@@ -357,6 +354,18 @@ export class Monitor {
         phase: remaining?.length ? "blocked_permission" : target.queuedBehindTurn ? "queued" : live?.activeTurn || target.startedAt ? "running" : "accepted",
         pendingPermissionsCount: remaining?.length ?? 0, blockedReason: remaining?.length ? "等待权限审批" : undefined,
       }, paseo);
+    });
+    server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+      await ready();
+      await this.ordered(agent.id, async () => {
+        for (const e of this.store.state.events) {
+          if (e.permission && !e.handled && !this.store.hostId(e.serverId) && e.agentId === agent.id) {
+            this.store.mark(e.id, true, "对话已关闭");
+          }
+        }
+        if (this.store.getBotTarget(null, agent.id)?.phase === "blocked_permission")
+          this.store.updateTarget(null, agent.id, { phase: "stalled", pendingPermissionsCount: 0, blockedReason: "目标对话已关闭" }, paseo);
+      });
     });
     server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
       await ready();
@@ -378,6 +387,10 @@ export class Monitor {
     );
   }
   noteResolution(serverId: string | null, agentId: string, requestId: string, decision: "allow" | "deny") {
+    const event = this.permission(agentId, requestId, serverId);
+    if (event && !event.permission?.resolved) this.store.mark(event.id, true, event.category === "question" ?
+      (decision === "allow" ? "已回答问题" : "问题已取消") : decision === "allow" ? "权限已批准" : "权限已拒绝", decision);
+    else if (!event) this.store.rememberResolution(serverId, agentId, requestId);
     this.resolutions.get(JSON.stringify([serverId, agentId, requestId]))?.(decision);
   }
   async awaitResolution(agentId: string, requestId: string, send: () => Promise<void>, serverId: string | null = null) {
@@ -389,8 +402,10 @@ export class Monitor {
       timer = setTimeout(() => reject(Object.assign(new Error("尚未收到主机的权限处理回执，请刷新确认"), { code: "DAEMON_REQUEST_TIMEOUT" })), 10000);
     });
     try {
-      const [, decision] = await Promise.all([readWithTimeout(send(), 10000), acknowledged]);
-      return decision;
+      // The matching daemon resolution is authoritative even if the transport
+      // never acknowledges the frame. A successful send alone is insufficient.
+      const written = send().then(() => acknowledged);
+      return await Promise.race([acknowledged, written]);
     } finally {
       clearTimeout(timer);
       this.resolutions.delete(key);
@@ -407,7 +422,8 @@ export class Monitor {
 
       const seenAt = new Date().toISOString();
       const cursorsAtStart = this.store.state.monitorCursors;
-      const snapshot = await this.localActivity(paseo, false);
+      const activity = await this.localActivity(paseo, false);
+      const snapshot = { ...activity, records: activity.records.map(a => this.store.withoutResolvedRequests(null, a)) };
       const dutyBot = snapshot.records.find(a => isDutyBot(a, this.store));
       if (dutyBot) await this.reconcileManualForwards(paseo, dutyBot.id, dutyBot.lastUserMessageAt);
       const hostLastSeen = this.store.hostLastSeen(null);
@@ -433,7 +449,7 @@ export class Monitor {
           if (cursorsAtStart[this.store.targetKey(null, agent.id)] !== this.store.observation(null, agent.id)) return;
           const previous = this.store.observation(null, agent.id);
           const current = { ...observe(agent, previous), hookCompletion: false };
-          for (const perm of agent.pendingPermissions ?? []) {
+          for (const perm of agent.status === "closed" ? [] : agent.pendingPermissions ?? []) {
             await recordAttention(this.store, settings, this.onBotForward, paseo, { ...source, ...permissionAttention(perm),
             }, target?.dispatchId, subagent);
           }
@@ -488,23 +504,26 @@ export class Monitor {
       const now = Date.now();
       for (const ev of openEvents) {
         const live = byId.get(ev.agentId);
-        if (!live || live.archivedAt) {
-          this.store.mark(ev.id, true, "对话已归档");
+        if (!live || live.archivedAt || (ev.permission && live.status === "closed")) {
+          if (ev.pendingForward && !ev.permission) continue;
+          if (!live && ev.permission) {
+            this.store.mark(ev.id, true, ev.category === "question" ? "问题已处理" : "权限已处理", undefined, true);
+          } else this.store.mark(ev.id, true, "对话已归档");
           continue;
         }
         if (live.background || live.id === this.store.state.botAgentId || live.metadata?.[BOT_ROLE] === BOT_TAG) continue;
         if (ev.permission) {
           const reqId = ev.permission?.requestId;
-          if (reqId && !live.pendingPermissions?.some(perm => perm.id === reqId)) {
-            this.store.mark(ev.id, true, ev.category === "question" ? "问题已处理" : "权限已处理");
+          if (reqId && Array.isArray(live.pendingPermissions) && !live.pendingPermissions.some(perm => perm.id === reqId)) {
+            this.store.mark(ev.id, true, ev.category === "question" ? "问题已处理" : "权限已处理", undefined, true);
           }
           continue;
         }
-        if (live.activeTurn || live.status === "running") {
+        if (!ev.pendingForward && (live.activeTurn || live.status === "running")) {
           this.store.mark(ev.id, true, "对话正在运行");
           continue;
         }
-        if (ev.category === "completed" && !ev.manuallyReopened && !live.requiresAttention && !live.pendingPermissions?.length) {
+        if (ev.category === "completed" && !ev.manuallyReopened && !ev.pendingForward && !live.requiresAttention && !live.pendingPermissions?.length) {
           const ageMs = now - Date.parse(ev.createdAt);
           if (Number.isFinite(ageMs) && ageMs > 90_000) {
             this.store.mark(ev.id, true, "已在原对话查看");

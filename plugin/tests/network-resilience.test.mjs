@@ -46,6 +46,188 @@ function fixture(t) {
 }
 const host = serverId => ({ serverId, label: serverId, enabled: true, status: "online" });
 
+test("reconnect: an online probe cancels the pending offline alert even before a slow running snapshot arrives", async t => {
+  const f = fixture(t), route = host("work"), local = api([agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } })], [route]);
+  const remote = api(), page = deferred(), writes = [];
+  const ref = local.agents.ref;
+  local.agents.ref = id => ({ ...ref(id), send: async text => writes.push(text) });
+  local.hosts.client = async () => remote;
+  remote.agents.list = () => page.promise;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  f.store.setTargetStalledHandler((api, target) => f.bot.notifyDispatchStalled(api, target));
+  f.store.trackBotTarget({ serverId: "work", agentId: "a", agentTitle: "ShadowStar", phase: "running" });
+  route.status = "offline";
+  await f.remote.syncAll(local);
+  t.mock.timers.tick(3_001); await tick();
+  assert.equal(f.store.getBotTarget("work", "a").phase, "running");
+  t.mock.timers.tick(60_000); await f.remote.syncAll(local);
+  assert.equal(f.store.getBotTarget("work", "a").phase, "stalled");
+  route.status = "online";
+  const recovery = f.remote.syncAll(local); await tick();
+  t.mock.timers.tick(3_001); await tick();
+  assert.deepEqual(writes, []);
+  page.resolve({ entries: [{ agent: agent("a", { status: "running", activeTurn: { turnId: "t" } }) }], pageInfo: { hasMore: false } });
+  await recovery;
+  f.bot.retryDispatchFailures(local); t.mock.timers.tick(5_000); await tick();
+  assert.equal(f.store.getBotTarget("work", "a").phase, "running");
+  assert.equal(f.store.getBotTarget("work", "a").disconnectedAt, undefined);
+  assert.deepEqual(writes, []);
+});
+
+test("reconnect: a completed conversation missing from the active page forwards only the verified turn", async t => {
+  const f = fixture(t), local = api([agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } })], [host("work")]);
+  const remote = api(), notices = [], ref = local.agents.ref;
+  local.hosts.client = async () => remote;
+  local.agents.ref = id => ({ ...ref(id), send: async text => notices.push(text) });
+  f.remote.onBotForward = (paseo, payload) => f.bot.forwardReplyToBot(paseo, payload);
+  f.store.trackBotTarget({ serverId: "work", agentId: "a", agentTitle: "A", phase: "running", activeTurnId: "current" });
+  let turnId = "old";
+  remote.agents.ref = id => ({ id, refresh: async () => ({ agent: agent(id) }), timeline: { refetch: async () => ({
+    agentId: id, entries: [{ turnId, item: { type: "assistant_message", text: "断线期间完成的正文" } }],
+  }) } });
+  await f.remote.syncAll(local); await tick(); assert.equal(notices.length, 0);
+  turnId = "current";
+  await f.remote.syncAll(local); await tick();
+  await f.remote.syncAll(local); await tick();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /断线期间完成的正文/);
+  assert.equal(f.store.recentDispatches.at(-1).phase, "completed");
+});
+
+test("reconnect: preflight offline and refused first prompt retry the same worker; no second creation or alert", async t => {
+  const f = fixture(t), route = host("work"), local = api([], [route]), remote = api();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  route.status = "offline";
+  local.hosts.client = async () => remote;
+  const creates = [], sends = [];
+  let checks = 0;
+  remote.providers = { waitForReady: async () => {
+    if (!checks++) throw Object.assign(Error("route unavailable"), { code: "host_unreachable" });
+    return { entries: [{ provider: "codex", enabled: true, status: "ready",
+      models: [{ id: "model" }], modes: [{ id: "default" }] }] };
+  } };
+  const ref = id => ({ id, current: () => ({ currentModeId: "default" }),
+    refresh: async () => ({ agent: agent(id, { workspaceId: "ws" }) }),
+    send: async (text, options) => {
+      sends.push({ id, text, messageId: options.messageId });
+      if (sends.length === 1) throw Object.assign(Error("offline"), { code: "host_offline" });
+    } });
+  remote.agents.ref = ref;
+  remote.workspaces.ref = () => ({ refresh: async () => ({ name: "project" }), agents: { create: async input => {
+    creates.push(input); return ref(input.agentId);
+  } } });
+  const dispatch = f.bot.dispatch(local, "bot", { serverId: "work", workspaceId: "ws", title: "worker", prompt: "完整正文" });
+  await tick();
+  assert.equal(creates.length, 0);
+  route.status = "online";
+  for (let i = 0; i < 5 && sends.length < 2; i++) { t.mock.timers.tick(10_000); await tick(); }
+  const result = await dispatch;
+  assert.equal(checks, 2);
+  assert.equal(creates.length, 1);
+  assert.equal(result.agentId, creates[0].agentId);
+  assert.equal(creates[0].requestId, creates[0].idempotencyKey);
+  assert.equal(sends.length, 2); assert.deepEqual(sends[0], sends[1]); assert.equal(sends[1].text, "完整正文");
+  assert.equal(f.store.getBotTarget("work", result.agentId).alertCount, 0);
+});
+
+test("reconnect: transient route refusal reuses reply ID; lost ACK never triggers a second write", async t => {
+  const f = fixture(t), local = api([], [host("work")]), remote = api([agent("a")]);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  local.hosts.client = async () => remote;
+  const ids = [], base = remote.agents.ref;
+  remote.agents.ref = id => ({ ...base(id), send: async (text, options) => {
+    ids.push(options.messageId);
+    if (ids.length === 1) throw Object.assign(Error("offline"), { code: "host_offline" });
+    if (text === "ack") throw Object.assign(Error("lost"), { code: "DAEMON_CONNECTION_LOST" });
+  } });
+  const input = { agentId: "a", serverId: "work", message: "once" };
+  const reply = f.actions.reply(local, input, "bot");
+  await tick();
+  for (let i = 0; i < 5 && ids.length < 2; i++) { t.mock.timers.tick(10_000); await tick(); }
+  await reply;
+  assert.equal(ids.length, 2); assert.equal(ids[0], ids[1]);
+  await assert.rejects(f.actions.reply(local, { ...input, message: "ack" }, "bot"), /确认不明/);
+  t.mock.timers.tick(120_000); await tick();
+  assert.equal(ids.length, 3);
+  assert.equal(f.store.getBotTarget("work", "a").messageId, ids[2]);
+});
+
+test("reconnect: a durable callback survives source disappearance and reconciles a lost ACK before replay", async t => {
+  const f = fixture(t), local = api([agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } })]);
+  const target = f.store.trackBotTarget({ agentId: "a", agentTitle: "任务", serverId: "work", phase: "running" });
+  const event = { category: "completed", serverId: "work", agentId: "a", agentTitle: "任务", workspaceId: "ws",
+    summary: "完成", detail: "完整回传正文\n第二行", turnId: "turn", provider: "codex", workspaceName: "项目" };
+  const id = f.store.add(event, 1, target.dispatchId);
+  const payload = { ...event, eventId: id, dispatchId: target.dispatchId, forwardKey: "turn:turn:completed" };
+  const writes = [], base = local.agents.ref;
+  let gap = true;
+  local.agents.ref = agentId => ({ ...base(agentId), send: async (text, options) => {
+    writes.push({ text, id: options.messageId }); throw Object.assign(Error("timeout"), { code: "DAEMON_REQUEST_TIMEOUT" });
+  }, timeline: { refetch: async () => ({ agentId: "bot", epoch: "e", hasOlder: false, gap, entries: gap ? [] : [
+    { item: { type: "user_message", text: writes[0].text, clientMessageId: writes[0].id } },
+  ] }) } });
+  await Promise.all([f.bot.forwardReplyToBot(local, payload), f.bot.forwardReplyToBot(local, payload)]);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0].text, /完整回传正文\n第二行/);
+  f.store.add({ ...event, agentId: "other", turnId: "other" }, 1);
+  const store = new Store(f.path);
+  const bot = new DutyBot(store, () => f.settings, f.monitor, f.actions, f.remote);
+  t.after(() => { bot.dispose(); store.dispose(); });
+  const current = () => store.state.events.find(e => e.id === id);
+  assert.equal(current().pendingForward.confirming, true);
+  assert.equal(current().detail, event.detail);
+  store.untrackBotTarget("work", "a");
+  bot.retryPendingForwards(local); await tick();
+  assert.equal(writes.length, 1); assert.equal(current().handled, false);
+  gap = false;
+  bot.retryForwards.clear();
+  bot.retryPendingForwards(local); await tick();
+  assert.equal(current().forwardDelivered, true); assert.equal(current().handled, true);
+  assert.equal(current().pendingForward, undefined);
+  assert.equal(writes.length, 1); assert.ok(store.getBotMessage("bot", writes[0].id));
+});
+
+test("reconnect: a refused callback is retried with the saved body and cannot consume the next dispatch", async t => {
+  const f = fixture(t), local = api([agent("bot", { metadata: { [BOT_ROLE]: BOT_TAG } })]);
+  const first = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", serverId: "work" });
+  const event = { serverId: "work", agentId: "a", agentTitle: "A", workspaceId: "ws", workspaceName: "预演",
+    provider: "codex", turnId: "t1", category: "completed", summary: "摘要", detail: "完整正文\n第二行" };
+  const id = f.store.add(event, 1, first.dispatchId), writes = [], base = local.agents.ref;
+  local.agents.ref = agentId => ({ ...base(agentId), send: async (text, options) => {
+    writes.push({ text, messageId: options.messageId });
+    if (writes.length === 1) throw Object.assign(Error("offline"), { code: "host_offline" });
+  } });
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+  await f.bot.forwardReplyToBot(local, { ...event, eventId: id, forwardKey: "turn:t1:completed", dispatchId: first.dispatchId });
+  const next = f.store.trackBotTarget({ agentId: "a", agentTitle: "A", serverId: "work" });
+  f.store.resolveAgentEvents("a", ["completed"], "新回合", "work");
+  t.mock.timers.tick(15_001);
+  f.bot.retryPendingForwards(local); f.bot.retryPendingForwards(local);
+  await tick();
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], writes[0]);
+  assert.match(writes[1].text, /完整正文\n第二行/);
+  assert.equal(f.store.getBotTarget("work", "a").dispatchId, next.dispatchId);
+  assert.equal(f.store.state.events.find(e => e.id === id).handled, true);
+});
+
+test("legacy migration keeps explicit resolutions and dismissals across history cleanup but permits passive recovery", t => {
+  const f = fixture(t);
+  const rows = ["answered", "dismissed", "absent"];
+  for (const requestId of rows) {
+    const id = f.store.add({ serverId: "work", agentId: "a", agentTitle: "A", workspaceId: null, workspaceName: null,
+      category: "question", provider: "codex", summary: "问题", permission: { requestId, resolved: false } });
+    f.store.mark(id, true, requestId === "dismissed" ? "已手动处理" : "问题已处理", requestId === "answered" ? "allow" : undefined);
+  }
+  const state = JSON.parse(readFileSync(f.path, "utf8"));
+  delete state.closedRequests;
+  writeFileSync(f.path, JSON.stringify(state));
+  const reloaded = new Store(f.path); t.after(() => reloaded.dispose());
+  reloaded.clearHandled();
+  assert.deepEqual(rows.map(id => reloaded.requestClosed("work", "a", id)), [true, true, false]);
+  assert.equal(reloaded.requestClosed("another", "a", "answered"), false);
+});
+
 test("weak link: one failed directory read incurs one backoff even with overlapping polls", async t => {
   const { remote } = fixture(t), local = api(), held = deferred();
   t.mock.timers.enable({apis:["Date","setTimeout"], now:2_000_000});
@@ -237,7 +419,7 @@ test("synthetic timeout cannot stack reads and cancels any subsequent pages", as
   assert.equal(calls, 1);
 });
 
-test("local business reads require two failures, reset on success, and preserve remote failure behavior",async t=>{
+test("local business reads require two failures and remote route failures preserve the last confirmed phase",async t=>{
   const f=fixture(t),local=api([agent("a",{status:"running"})]);
   f.store.trackBotTarget({agentId:"a",agentTitle:"a",phase:"running"});
   const wakes = [];
@@ -272,7 +454,8 @@ test("local business reads require two failures, reset on success, and preserve 
   const origin=api([],[host("peer")]);origin.hosts.client=async()=>peer;
   f.store.trackBotTarget({serverId:"peer",agentId:"b",agentTitle:"b",phase:"running"});
   const uncertain=f.store.trackBotTarget({serverId:"peer",agentId:"c",agentTitle:"c",phase:"stalled",blockedReason:"消息确认不明，请核对",messageId:"stable"});
-  await f.remote.syncAll(origin);assert.equal(f.store.getBotTarget("peer","b").phase,"stalled");
+  await f.remote.syncAll(origin);assert.equal(f.store.getBotTarget("peer","b").phase,"running");
+  assert.equal(f.store.getBotTarget("peer","b").hostDegraded,true);
   assert.equal(f.store.getBotTarget("peer","c").messageId,uncertain.messageId);assert.match(f.store.getBotTarget("peer","c").blockedReason,/确认不明/);
 });
 

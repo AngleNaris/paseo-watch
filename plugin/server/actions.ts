@@ -9,7 +9,7 @@ import { BOT_ROLE, BOT_TAG, Monitor, readableAgentTitle } from "./monitor";
 import type { RemoteHostWatcher } from "./remote-hosts";
 import { Store } from "./store";
 import { DISPATCH_SEND_MS, guardedRead } from "./network";
-import { HostReadError } from "./discovery";
+import { HostReadError, sendFailureKind } from "./discovery";
 import { deadline } from "../shared/network";
 import { extractQuestions, isQuestionRequest, mapQuestionAnswers } from "../shared/questions";
 
@@ -204,7 +204,9 @@ export class Actions {
       if (target?.phase === "stalled" && target.blockedReason?.includes("确认不明")) {
         throw new Error(`前次消息 ${target.messageId ?? target.dispatchId} 确认不明，请先核对原对话，勿重复派发`);
       }
-      return this.replyNow(paseo, { ...input, serverId: sid }, sourceAgentId, dispatchId, resolveOwner);
+      const messageId = randomUUID();
+      return this.remoteHosts.retryBeforeWrite(sid, writing =>
+        this.replyNow(paseo, { ...input, serverId: sid }, messageId, writing, sourceAgentId, dispatchId, resolveOwner));
     };
     const result = (previous ? previous.catch(() => {}).then(run) : run()).finally(() => {
       if (--currentQueue.count === 0 && this.replyQueues.get(key) === currentQueue) this.replyQueues.delete(key);
@@ -213,14 +215,15 @@ export class Actions {
     return result;
   }
 
-  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
+  private async replyNow(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, messageId: string, writing: () => void,
+    sourceAgentId?: string, dispatchId?: string, resolveOwner?: (id: string) => string) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     if (input.eventId) {
       if (!event) throw new Error("指定事件不存在或已清理");
       if (event.agentId !== input.agentId) throw new Error("事件与目标对话不匹配");
     }
     if (input.questionRequestId || input.answers || (event?.category === "question" && event.permission)) {
-      return this.answerQuestion(paseo, input);
+      return this.answerQuestion(paseo, input, writing);
     }
     const trimmedMessage = input.message.trim();
     const rawImages = input.images ?? [];
@@ -252,7 +255,7 @@ export class Actions {
 
       // Snapshot previous Bot target tracking so a failed send leaves tracking unchanged.
       const previousTarget = this.store.getBotTarget(serverId, input.agentId);
-      const messageId = randomUUID();
+      if (sourceAgentId && resolveOwner && resolveOwner(sourceAgentId) !== this.store.state.botAgentId) throw new Error("星台会话已关闭");
       if (sourceAgentId) {
         const phase = agent.pendingPermissions.length > 0 ? "blocked_permission" :
           agent.activeTurn ? input.activeTurnBehavior === "queue" ? "queued" : "running" : "accepted";
@@ -291,6 +294,12 @@ export class Actions {
         }), DISPATCH_SEND_MS);
       } catch (sendErr) {
         const failed = this.store.getBotTarget(serverId, input.agentId);
+        if (serverId && sendFailureKind(sendErr) === "not-sent") {
+          if (failed?.dispatchId === trackedAfterSend?.dispatchId) this.store.restoreBotTarget(serverId, input.agentId, previousTarget);
+          this.remoteHosts.reportFailure(serverId, sendErr, paseo);
+          throw sendErr;
+        }
+        writing();
         const uncertain = new HostReadError(sendErr).kind !== "other";
         if (uncertain) {
           this.remoteHosts.reportFailure(serverId, sendErr, paseo);
@@ -320,6 +329,7 @@ export class Actions {
         throw sendErr;
       }
 
+      writing();
       return event && !event.permission ? this.store.mark(event.id, true, "已发送回复") : event;
     } catch (err) {
       if ((err as { code?: string })?.code !== "ACK_UNCERTAIN") {
@@ -331,19 +341,25 @@ export class Actions {
     }
   }
 
-  private async answerQuestion(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>) {
+  private async answerQuestion(paseo: PaseoApi, input: RpcInput<typeof replyAgentRpc>, writing: () => void) {
     const event = input.eventId ? this.store.state.events.find(e => e.id === input.eventId) : undefined;
     const requestId = input.questionRequestId ?? (event?.category === "question" ? event.permission?.requestId : undefined);
     if (!requestId) throw new Error("请指定 questionRequestId 或提问 eventId");
     if (event && (event.agentId !== input.agentId || event.permission?.requestId !== requestId)) throw new Error("事件与提问请求不匹配");
     if (input.images?.length || input.files?.length) throw new Error("提问回答暂不支持附件，请输入文字答案");
     const sid = await this.remoteHosts.eventHost(paseo, input.serverId, event);
+    const card = event ?? this.monitor.permission(input.agentId, requestId, sid);
+    if (card?.handled || card?.permission?.resolved || this.store.requestClosed(sid, input.agentId, requestId))
+      throw new Error("提问已回答或已失效，请刷新后确认");
     const resolved = await this.remoteHosts.apiFor(paseo, sid);
     let subscription: { release(): Promise<void> } | undefined;
     try {
       const { ref, agent } = await this.target(resolved.api, input.agentId);
       const pending = (ref.pendingPermissions ?? agent.pendingPermissions).find(p => p.id === requestId);
-      if (!pending) throw new Error("提问已回答或已失效，请刷新后确认");
+      if (!pending || agent.status === "closed") {
+        if (card) this.store.mark(card.id, true, "问题已处理", undefined, true);
+        throw new Error("提问已回答或已失效，请刷新后确认");
+      }
       if (!isQuestionRequest(pending)) throw new Error("目标不是提问请求，不能通过回答路径审批权限");
       const questions = extractQuestions(pending);
       const answers = mapQuestionAnswers(questions, input.answers, input.message);
@@ -359,14 +375,19 @@ export class Actions {
       // Refresh after asynchronous preparation; a stale card must never answer a changed live request.
       const fresh = await guardedRead(resolved.api, `question:${input.agentId}`, () => ref.refresh());
       const live = fresh?.agent.pendingPermissions.find(p => p.id === requestId);
-      if (!live || !isQuestionRequest(live) || JSON.stringify(extractQuestions(live)) !== JSON.stringify(questions)) {
+      if (!live || fresh?.agent.status === "closed" || fresh?.agent.archivedAt || !isQuestionRequest(live) ||
+          (card && this.store.state.events.find(e => e.id === card.id)?.handled !== false) ||
+          JSON.stringify(extractQuestions(live)) !== JSON.stringify(questions)) {
         throw new Error("提问已变更或已处理，请刷新后重新回答");
       }
+      writing();
       const decision = await this.monitor.awaitResolution(input.agentId, requestId, () =>
         ref.respondToPermission({ requestId, response: { behavior: "allow", updatedInput: { answers } } }), resolved.serverId);
       const cards = this.store.state.events.filter(e => this.store.hostId(e.serverId) === this.store.hostId(resolved.serverId) &&
         e.agentId === input.agentId && e.permission?.requestId === requestId);
       for (const card of cards) this.store.mark(card.id, true, decision === "allow" ? "已回答问题" : "问题已取消", decision);
+      this.store.observeTarget(paseo, resolved.serverId, { ...fresh!.agent,
+        pendingPermissions: fresh!.agent.pendingPermissions.filter(p => p.id !== requestId) });
       if (decision !== "allow") throw new Error("问题已由其他客户端取消");
       return this.monitor.permission(input.agentId, requestId, resolved.serverId);
     } finally {
@@ -396,6 +417,7 @@ export class Actions {
       if (event.permission.decision === input.decision) return event;
       throw new Error("权限请求已处理");
     }
+    if (event?.handled || this.store.requestClosed(effectiveServerId, input.agentId, input.requestId)) throw new Error("该权限请求已处理");
     if (fromBot && !this.settings().botCanResolvePermissions && event) {
       return this.store.proposePermission(event.id, input.decision, input.reason, dispatchId);
     }
@@ -407,8 +429,11 @@ export class Actions {
     let subscription: { release(): Promise<void> } | undefined;
     try {
       const { ref, agent } = await this.target(api, input.agentId);
-      const pending = ref.pendingPermissions?.find(p => p.id === input.requestId);
-      if (!pending) throw new Error("权限请求已失效");
+      const pending = (ref.pendingPermissions ?? agent.pendingPermissions).find(p => p.id === input.requestId);
+      if (!pending || agent.status === "closed") {
+        if (event) this.store.mark(event.id, true, "权限已处理", undefined, true);
+        throw new Error("权限请求已失效");
+      }
       if (isQuestionRequest(pending)) throw new Error("这是提问请求，请填写答案后提交回答");
       const propose = () => {
         // A live request can precede its monitor hook or have notifications disabled.
@@ -430,6 +455,13 @@ export class Actions {
         });
         subscription = sub;
         await deadline(sub.ready, 5000);
+        const fresh = await guardedRead(api, `permission:${input.agentId}`, () => ref.refresh());
+        const live = fresh?.agent.pendingPermissions.find(p => p.id === input.requestId);
+        if (!live || fresh?.agent.archivedAt || fresh?.agent.status === "closed" || isQuestionRequest(live) ||
+            live.name !== pending.name || JSON.stringify(live.input) !== JSON.stringify(pending.input) ||
+            (event && this.store.state.events.find(e => e.id === event!.id)?.handled !== false)) {
+          throw new Error("权限请求已变更或已处理，请刷新后确认");
+        }
       }
       // Re-read after all asynchronous preparation, immediately before the only permission write.
       if (fromBot && !this.settings().botCanResolvePermissions) return propose();
@@ -450,6 +482,8 @@ export class Actions {
         ref.respondToPermission({ requestId: input.requestId, response: { behavior: input.decision } }), serverId);
       const card = event ?? this.monitor.permission(input.agentId, input.requestId, serverId);
       if (card) this.store.mark(card.id, true, decision === "allow" ? "权限已批准" : "权限已拒绝", decision);
+      if (serverId) this.store.observeTarget(paseo, serverId, { ...agent,
+        pendingPermissions: agent.pendingPermissions.filter(p => p.id !== input.requestId) });
       if (decision !== input.decision) throw new Error("权限已由其他客户端处理，实际决定为 " + decision);
       return this.monitor.permission(input.agentId, input.requestId, serverId);
     } catch (err) {

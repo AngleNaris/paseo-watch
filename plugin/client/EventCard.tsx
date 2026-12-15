@@ -121,8 +121,8 @@ export interface EventCardProps {
   actionError?: string | null;
   onResolvePermission: (event: WatchEventItem, decision: "allow" | "deny") => void;
   onAnswerQuestion?: (event: WatchEventItem, answers: Record<string, string>) => Promise<void>;
-  onReplyTarget: (event: WatchEventItem) => void;
-  onFocusBot: (event: WatchEventItem) => void;
+  onReplyTarget?: (event: WatchEventItem) => void;
+  onFocusBot?: (event: WatchEventItem) => void;
   onToggleHandled: (event: WatchEventItem) => void;
   onOpenAgent?: (agentId: string, serverId?: string | null) => void;
 }
@@ -271,7 +271,7 @@ export const EventCard = memo(function EventCard({
     }
   };
   const pendingPermission =
-    event.category === "permission" && event.permission && !event.permission.resolved;
+    event.category === "permission" && event.permission && !event.permission.resolved && !event.handled;
   const resolvedDecision =
     event.category === "permission" && event.permission?.resolved
       ? event.permission.decision
@@ -361,18 +361,18 @@ export const EventCard = memo(function EventCard({
                 onPress={() => onOpenAgent(event.agentId, event.serverId)}
               />
             ) : null}
-            <IconTooltipButton
+            {!event.permission?.resolved ? <IconTooltipButton
               theme={theme}
               icon={event.handled ? "RotateCcw" : "CheckCircle"}
               iconColor={event.handled ? theme.colors.foregroundMuted : theme.colors.statusSuccess}
               tooltip={event.handled ? "恢复为待处理" : "标为已处理"}
               testID="pw-event-handled-btn"
               size={26}
-              disabled={dismissing}
+              disabled={dismissing || answering || !!resolvingDecision}
               loading={dismissing}
               onPress={() => onToggleHandled(event)}
-            />
-            {pendingPermission ? (
+            /> : null}
+            {pendingPermission && onReplyTarget && onFocusBot ? (
               <WatchActionMenu theme={theme} size={26} label="事件更多操作">
                 {(close) => {
                   const row = (title: string, icon: string, run: () => void, disabled = false) => (
@@ -610,7 +610,7 @@ export const EventCard = memo(function EventCard({
               label={botProposal?.decision === "allow" ? "确认批准" : "批准"}
               accessibilityLabel="批准该权限请求"
               variant="accent"
-              disabled={resolvingDecision !== null}
+              disabled={resolvingDecision !== null || dismissing}
               loading={resolvingDecision === "allow"}
               onPress={() => onResolvePermission(event, "allow")}
               theme={theme}
@@ -621,7 +621,7 @@ export const EventCard = memo(function EventCard({
               label={botProposal?.decision === "deny" ? "确认拒绝" : "拒绝"}
               accessibilityLabel="拒绝该权限请求"
               variant="danger"
-              disabled={resolvingDecision !== null}
+              disabled={resolvingDecision !== null || dismissing}
               loading={resolvingDecision === "deny"}
               onPress={() => onResolvePermission(event, "deny")}
               theme={theme}
@@ -668,10 +668,10 @@ export const EventCard = memo(function EventCard({
           <View testID="pw-event-primary-actions" style={styles.primaryActions}>
             {pendingQuestion && questions?.length ? (
               <CardActionButton icon="Send" label="提交回答" accessibilityLabel="提交问题回答" variant="accent"
-                loading={answering} disabled={answering || !onAnswerQuestion} onPress={() => { void submitAnswer(); }} theme={theme} />
+                loading={answering} disabled={answering || dismissing || !onAnswerQuestion} onPress={() => { void submitAnswer(); }} theme={theme} />
             ) : null}
 
-            {!pendingQuestion ? <CardActionButton
+            {!pendingQuestion && onReplyTarget ? <CardActionButton
               icon="CornerDownLeft"
               label="回复"
               accessibilityLabel={`直接回复 ${event.agentTitle}`}
@@ -680,7 +680,7 @@ export const EventCard = memo(function EventCard({
               theme={theme}
             /> : null}
 
-            {!pendingPermission ? <CardActionButton
+            {!pendingPermission && onFocusBot ? <CardActionButton
               icon="Bot"
               label={event.forwardDelivered && !isBotFocused ? "再次转交" : "交给 Bot"}
               accessibilityLabel={`交给观星 Bot 处理 ${event.agentTitle}`}

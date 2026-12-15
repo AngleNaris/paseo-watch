@@ -1033,10 +1033,11 @@ export function WatchQueuePanel({
     async (event: WatchEventItem) => {
       setDismissingMap((prev) => ({ ...prev, [event.id]: true }));
       try {
-        await dismissEventMutation.mutateAsync({
+        const result = await dismissEventMutation.mutateAsync({
           eventId: event.id,
           handled: !event.handled,
         });
+        if (!result.ok) throw new Error("更新状态失败，请刷新后重试");
       } catch (err) {
         setCardErrors((prev) => ({
           ...prev,
