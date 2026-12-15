@@ -12,7 +12,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import type { WatchEventItem } from "../shared/contracts";
-import { mapQuestionAnswers } from "../shared/questions";
+import { mapQuestionAnswers, questionSubmissionError } from "../shared/questions";
 import { WatchActionMenu } from "./WatchActionMenu";
 import { IconTooltipButton } from "./IconTooltipButton";
 import { animateWebHeightDelta, measureWebHeight, stopWebHeightAnimation } from "./watchMotion";
@@ -263,8 +263,8 @@ export const EventCard = memo(function EventCard({
     setAnswering(true);
     try {
       await onAnswerQuestion(event, validated);
-    } catch {
-      setAnswerError("回答未能提交，请重试。");
+    } catch (error) {
+      setAnswerError(questionSubmissionError(error));
     } finally {
       answerLock.current = false;
       setAnswering(false);

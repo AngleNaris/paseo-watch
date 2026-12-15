@@ -11,11 +11,16 @@ const { RemoteHostWatcher } = await import("../server/remote-hosts.ts");
 const { DutyBot } = await import("../server/bot.ts");
 const { permissionAttention } = await import("../server/questions.ts");
 const { WatchSettingsSchema, WatchEventItemSchema, replyAgentRpc } = await import("../shared/contracts.ts");
-const { extractQuestions, isQuestionRequest, mapQuestionAnswers } = await import("../shared/questions.ts");
+const { extractQuestions, isQuestionRequest, mapQuestionAnswers, questionSubmissionError } = await import("../shared/questions.ts");
 
 const question = (id = "q", extra = {}) => ({ id, provider: "codex", kind: "question", name: "request_user_input_async", title: "Question",
   input: { questions: [{ id: "0", header: "Question 1", question: "选择发布渠道？", options: [{ label: "测试渠道", description: "先验证手机" }, { label: "正式渠道" }] }] }, ...extra });
 const source = { agentId: "a", agentTitle: "目标", provider: "codex", workspaceId: "ws", workspaceName: "项目", serverId: null };
+
+const claudeQuestion = () => question("ask", { provider: "claude", name: "AskUserQuestion", input: { questions: [
+  { header: "发布渠道", question: "本次发布到哪里？", options: [{ label: "内测" }, { label: "公开" }], multiSelect: false, allowOther: true },
+  { header: "记录位置", question: "把验证结果保存在哪里？", options: [{ label: "项目目录" }, { label: "临时目录" }], multiSelect: false, allowOther: true },
+] } });
 
 function fixture(t, remote = false, settingsInput = {}) {
   const dir = mkdtempSync(join(tmpdir(), "watch-questions-"));
@@ -42,6 +47,14 @@ function fixture(t, remote = false, settingsInput = {}) {
       send: async text => { (id === "bot" ? notices : sent).push(text); },
       respondToPermission: async input => {
         if (rejectWrite) throw Error("模拟提交失败");
+        // Claude rejects an allow with no deliverable answer and leaves the request pending.
+        const pending = a.pendingPermissions.find(p => p.id === input.requestId);
+        if (a.provider === "claude" && pending?.name === "AskUserQuestion" && input.response.behavior === "allow") {
+          const answers = input.response.updatedInput?.answers ?? {};
+          if (!pending.input.questions.some(q => answers[q.question] || answers[q.header])) {
+            throw Object.assign(Error("Claude requires answers keyed by question text or header"), { code: "question_answer_required" });
+          }
+        }
         responses.push(input); a.pendingPermissions = a.pendingPermissions.filter(p => p.id !== input.requestId);
         if (remote) listener({ event: { type: "permission_resolved", requestId: input.requestId, resolution: input.response } });
         else await emit("agent.permission.after", { agent: a, requestId: input.requestId, resolution: input.response });
@@ -96,6 +109,25 @@ test("multi-question answers require every ID; unique headers and single free te
   assert.throws(() => mapQuestionAnswers(qs, { "0": "A", extra: "B" }), /不匹配/);
 });
 
+test("question submit failures distinguish expiry, missing confirmation and validation without disclosing the raw error", () => {
+  assert.match(questionSubmissionError(Error("提问已回答或已失效，请刷新后确认")), /已失效/);
+  assert.match(questionSubmissionError(Error("尚未收到主机的权限处理回执，请刷新确认")), /先刷新.*避免重复/);
+  assert.match(questionSubmissionError(Error("requires updatedInput.answers keyed by text")), /格式/);
+  assert.match(questionSubmissionError(Error("提问已变更或已处理，请刷新后重新回答")), /核对题目/);
+  assert.equal(questionSubmissionError(Error("private answer and raw transport stack")), "回答未能提交，请重试。");
+});
+
+test("Claude rejects ambiguous duplicate text before writing and retains the unanswered card", async t => {
+  const f = fixture(t), request = claudeQuestion();
+  request.input.questions[1].question = request.input.questions[0].question;
+  f.a.provider = "claude";
+  f.a.pendingPermissions = [request];
+  const id = f.add(request);
+  await assert.rejects(f.actions.reply(f.local, { agentId: "a", eventId: id, answers: { 0: "A", 1: "B" }, message: "" }), /正文重复/);
+  assert.equal(f.responses.length, 0);
+  assert.equal(f.store.state.events[0].handled, false);
+});
+
 for (const remote of [false, true]) {
   const where = remote ? "remote" : "local";
   test(`${where}: scan upgrades legacy Question cards, forwards real structured questions, retains running async cards`, async t => {
@@ -119,6 +151,27 @@ for (const remote of [false, true]) {
     assert.equal(result.handled, true); assert.equal(result.permission.resolved, true); assert.deepEqual(f.sent, []);
     assert.equal(f.store.activeAlertRefs().length, 0); if (remote) assert.equal(f.releases(), 1);
   });
+  test(`${where}: Claude AskUserQuestion maps both card indices to full question text and resolves once`, async t => {
+    const f = fixture(t, remote), request = claudeQuestion();
+    f.a.provider = "claude";
+    f.a.pendingPermissions = [request];
+    await f.scan();
+    const card = f.store.state.events.find(e => e.permission?.requestId === request.id);
+    assert.deepEqual(card.permission.questions.map(q => q.id), ["0", "1"]);
+    const input = replyAgentRpc.input.parse({ agentId: "a", serverId: f.sid, eventId: card.id, questionRequestId: request.id,
+      message: "", answers: { "0": "内测", "1": "我的自定义目录" } });
+    const [first, duplicate] = await Promise.allSettled([f.actions.reply(f.local, input), f.actions.reply(f.local, input)]);
+    if (first.status === "rejected") throw first.reason;
+    assert.equal(first.value.handled, true);
+    assert.equal(duplicate.status, "rejected");
+    assert.deepEqual(f.responses, [{ requestId: "ask", response: { behavior: "allow", updatedInput: {
+      answers: { "本次发布到哪里？": "内测", "把验证结果保存在哪里？": "我的自定义目录" },
+    } } }]);
+    assert.equal(f.store.counts().question, 0);
+    f.a.pendingPermissions = [request];
+    await f.scan();
+    assert.equal(f.store.activeAlertRefs().length, 0, "a late pending snapshot must not reopen the answered card");
+  });
   test(`${where}: multiple answers resolve only the chosen question alongside a dangerous pending tool`, async t => {
     const f = fixture(t, remote), q = question();
     q.input.questions.push({ id: "target", header: "目标", question: "保存在哪里？", options: [] });
@@ -129,6 +182,22 @@ for (const remote of [false, true]) {
     assert.deepEqual(f.responses, [{ requestId: "q", response: { behavior: "allow", updatedInput: { answers: { "0": "测试渠道", target: "记录目录" } } } }]);
     assert.equal(f.store.state.events.find(e => e.id === permissionId).handled, false);
     assert.deepEqual(f.a.pendingPermissions.map(p => p.id), ["danger"]);
+  });
+  test(`${where}: Claude Bot answers with repeated headers use the same provider mapping after a failed card retry`, async t => {
+    const f = fixture(t, remote), request = claudeQuestion();
+    request.input.questions[1].header = request.input.questions[0].header;
+    f.a.provider = "claude";
+    f.a.pendingPermissions = [request];
+    const id = f.add(request);
+    const answers = { 0: "内测", 1: "项目目录" };
+    f.fail(true);
+    await assert.rejects(f.actions.reply(f.local, { agentId: "a", eventId: id, message: "", answers }), /模拟提交失败/);
+    assert.equal(f.store.state.events[0].handled, false);
+    f.fail(false);
+    const result = await f.runBot({ eventId: id, questionRequestId: request.id, answers, message: "" });
+    assert.equal(result.isError, false, result.text);
+    assert.deepEqual(f.responses.map(r => r.response.updatedInput.answers), [{ "本次发布到哪里？": "内测", "把验证结果保存在哪里？": "项目目录" }]);
+    assert.equal(f.store.state.events[0].permission.resolved, true);
   });
   test(`${where}: Bot explicitly answers question while permission approval stays disabled`, async t => {
     const f = fixture(t, remote), id = f.add();

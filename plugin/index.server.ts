@@ -40,6 +40,7 @@ import { DutyBot } from "./server/bot";
 import { RemoteHostWatcher, type BotForwardCallback } from "./server/remote-hosts";
 import { deadline } from "./shared/network";
 import { guardedRead } from "./server/network";
+import { questionSubmissionError } from "./shared/questions";
 
 export default function contribute(server: PluginServerContext) {
   const store = new Store();
@@ -338,7 +339,12 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(replyAgentRpc, async (input, { paseo }) => {
     try { return { ok: true, event: await actions.reply(paseo, input) }; }
-    catch (err) { return { ok: false, error: errorText(err) }; }
+    catch (err) {
+      if (input.questionRequestId || input.answers) {
+        console.warn("[paseo-watch] question submission failed", questionSubmissionError(err));
+      }
+      return { ok: false, error: errorText(err) };
+    }
   });
 
   server.handle(resolvePermissionRpc, async (input, { paseo }) => {

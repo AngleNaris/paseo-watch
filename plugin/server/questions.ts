@@ -1,5 +1,15 @@
 import type { WatchEventItem } from "../shared/contracts";
-import { extractQuestions, formatQuestions, isQuestionRequest, type QuestionRequest } from "../shared/questions";
+import { extractQuestions, formatQuestions, isQuestionRequest, type QuestionRequest, type WatchQuestion } from "../shared/questions";
+
+// The form and Bot use stable IDs. Claude's AskUserQuestion has no IDs and
+// accepts full question text or headers. Headers can repeat across questions.
+export function providerAnswers(provider: string, request: QuestionRequest, questions: WatchQuestion[], byId: Record<string, string>) {
+  if (provider !== "claude" || request.name !== "AskUserQuestion") return byId;
+  if (new Set(questions.map(q => q.question)).size !== questions.length) {
+    throw new Error("题目正文重复，无法区分答案，请打开原对话确认");
+  }
+  return Object.fromEntries(questions.map(q => [q.question, byId[q.id]]));
+}
 
 export function permissionAttention(request: QuestionRequest & { id: string; title?: string; description?: string }):
   Pick<WatchEventItem, "category" | "summary" | "detail" | "permission"> {

@@ -579,7 +579,15 @@ async function bundleMajorUxApp() {
       extraProjects: [],
       streamCb: null,
       PROJ_A, PROJ_B, PROJ_EMPTY,
-      reconnect() {
+      reconnect(claude = false) {
+        if (claude) {
+          recovered[0] = { ...recovered[0], provider: "claude", permission: {
+            ...recovered[0].permission, toolName: "AskUserQuestion", questions: [
+              { id: "0", header: "字幕版本", question: "这次预览使用哪一版字幕？", options: [{ label: "校对版" }, { label: "初稿" }] },
+              { id: "1", header: "保存位置", question: "把结果保存到哪里？", options: [{ label: "项目目录" }, { label: "临时目录" }] },
+            ],
+          } };
+        }
         stateData.events = recovered;
         stateData.latestSeq = 14;
         stateData.unreadCount = 2;
@@ -1369,12 +1377,12 @@ test("reconnect: native timeline and attention list recover together and reject 
   };
   const chat = page.locator("#native-timeline-react"), queue = page.locator("#dock-react");
   const cards = scope => scope.getByTestId("pw-event-card");
-  const reconnect = async () => {
-    await page.goto("http://watch.invalid/h/local/workspace/bot");
+  const reconnect = async (claude = false) => {
+    await page.goto("http://watch.invalid/h/local/workspace/bot", { timeout: 20_000 });
     await chat.getByTestId("paseo-watch-forward-card").nth(1).waitFor();
     await page.waitForFunction(() => window.__harness.rpcCalls.filter(c => c.name === "watch.get-state").length >= 2);
     assert.equal(await cards(chat).count(), 0);
-    await page.evaluate(() => window.__harness.reconnect());
+    await page.evaluate(useClaude => window.__harness.reconnect(useClaude), claude);
     await cards(chat).nth(1).waitFor();
     await cards(queue).nth(1).waitFor({ state: "attached" });
   };
@@ -1383,7 +1391,7 @@ test("reconnect: native timeline and attention list recover together and reject 
   await shot("01-recovered");
   await page.evaluate(() => { window.__harness.failNextAnswer = true; });
   await chat.getByText("提交回答").click();
-  await chat.getByText("回答未能提交，请重试。").waitFor();
+  await chat.getByText("暂时无法连接主机，回答已保留，请稍后重试。").waitFor();
   assert.equal(await cards(queue).count(), 2);
   await chat.getByText("提交回答").click();
   await queue.getByText("提交回答").waitFor({ state: "detached" });
@@ -1405,6 +1413,18 @@ test("reconnect: native timeline and attention list recover together and reject 
   await chat.getByText("批准", { exact: true }).click();
   await cards(queue).first().waitFor({ state: "detached" });
   await chat.getByText(/权限已批准/).first().waitFor();
+  await reconnect(true);
+  await queue.getByText("校对版", { exact: true }).click();
+  await queue.getByText("项目目录", { exact: true }).click();
+  await queue.getByText("提交回答").click();
+  await chat.getByText(/已回答问题/).first().waitFor();
+  await queue.getByText("提交回答").waitFor({ state: "detached" });
+  const answer = await page.evaluate(() => window.__harness.rpcCalls.filter(c => c.name === "watch.reply-agent").map(c => c.input));
+  assert.equal(answer.length, 1);
+  assert.equal(answer[0].serverId, "work");
+  assert.equal(answer[0].eventId, "evt-q-1");
+  assert.equal(answer[0].questionRequestId, "q-preview");
+  assert.deepEqual(answer[0].answers, { 0: "校对版", 1: "项目目录" });
   await page.setViewportSize({ width: 390, height: 844 });
   await reconnect();
   assert.ok(await chat.evaluate(node => node.scrollWidth <= node.clientWidth + 1));

@@ -12,6 +12,7 @@ import { DISPATCH_SEND_MS, guardedRead } from "./network";
 import { HostReadError, sendFailureKind } from "./discovery";
 import { deadline } from "../shared/network";
 import { extractQuestions, isQuestionRequest, mapQuestionAnswers } from "../shared/questions";
+import { providerAnswers } from "./questions";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
@@ -362,7 +363,7 @@ export class Actions {
       }
       if (!isQuestionRequest(pending)) throw new Error("目标不是提问请求，不能通过回答路径审批权限");
       const questions = extractQuestions(pending);
-      const answers = mapQuestionAnswers(questions, input.answers, input.message);
+      const byId = mapQuestionAnswers(questions, input.answers, input.message);
       if (resolved.serverId) {
         const sub = ref.timeline.subscribe(({ event: update }) => {
           if (subscription && update.type === "permission_resolved" && update.requestId === requestId) {
@@ -380,6 +381,7 @@ export class Actions {
           JSON.stringify(extractQuestions(live)) !== JSON.stringify(questions)) {
         throw new Error("提问已变更或已处理，请刷新后重新回答");
       }
+      const answers = providerAnswers(agent.provider, live, questions, byId);
       writing();
       const decision = await this.monitor.awaitResolution(input.agentId, requestId, () =>
         ref.respondToPermission({ requestId, response: { behavior: "allow", updatedInput: { answers } } }), resolved.serverId);
