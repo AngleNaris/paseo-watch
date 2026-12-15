@@ -309,7 +309,7 @@ export const EventCard = memo(function EventCard({
           >
             <Icon name={presentation.icon} size={12} color={presentation.color} />
             <Text style={[styles.categoryLabel, { color: presentation.color }]} numberOfLines={1}>
-              {presentation.label}
+              {event.category === "question" && event.permission?.resolved ? "提问" : presentation.label}
             </Text>
           </View>
 

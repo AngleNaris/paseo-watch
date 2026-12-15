@@ -575,6 +575,28 @@ export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
 
 const msgFlashTimers = new WeakMap<DomElement, ReturnType<typeof setTimeout>>();
 
+// Match Paseo's stream row IDs, not the text of user bubbles. If either row
+// is virtualized away or the host changes IDs, leave the native message visible.
+export function pairedQuestionNotices() {
+  let style: DomElement | undefined;
+  const clear = () => { style?.remove(); style = undefined; };
+  return {
+    clear,
+    sync(pairs: { eventId: string; turnId?: string | null; callId: string }[]) {
+      if (Platform.OS !== "web" || typeof document === "undefined" || !document.head) return;
+      const css = pairs.map(({ eventId, turnId, callId }) => {
+        if (!/^[\w-]+$/.test(eventId) || !/^paseo-agent-message:[\w-]+$/.test(callId)) return "";
+        const key = turnId ? `turn:${encodeURIComponent(turnId)}/${encodeURIComponent(callId)}` : callId;
+        return `[data-plugin-row="true"][data-message-id="paseo-watch/watch-request:${eventId}"] + [data-message-id="agent_tool_${key}"] { display: none !important; }`;
+      }).join("\n");
+      if (!css) return clear();
+      style ??= document.createElement("style");
+      if (style.textContent !== css) style.textContent = css;
+      if (!style.isConnected) document.head.appendChild(style);
+    },
+  };
+}
+
 export function findClosestWatchMessageId(node: unknown): string | null {
   if (Platform.OS !== "web" || !node || typeof node !== "object") return null;
   const el = node as DomElement;

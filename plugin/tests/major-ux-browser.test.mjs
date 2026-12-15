@@ -536,11 +536,21 @@ async function bundleMajorUxApp() {
     };
 
     const renderers = new Map();
+    const pair = window.__questionPair;
     const fakeClient = {
-      addTimelineTransformer() { return () => {}; },
+      paseo: pair && { agents: { ref: agentId => ({ timeline: { refetch: async () =>
+        ({ agentId, entries: [pair.card, pair.trigger], hasOlder: true }) } }) } },
+      addTimelineTransformer(def) {
+        if (pair && def.query.itemType === "tool_call") window.projectNotice = def.transform;
+        return () => {};
+      },
       addTimelineRenderer(def) { renderers.set(def.kind, def.Component); return () => {}; },
     };
-    contributeWatchTimelineCards(fakeClient, () => "local", () => "bot-1");
+    const disposeCards = contributeWatchTimelineCards(fakeClient, () => "local", () => "bot-1");
+    if (pair) {
+      window.disposeCards = disposeCards;
+      stateData.events = [pair.event];
+    }
     const QuotedReplyComp = renderers.get("watch-quoted-reply");
     const ForwardCardComp = renderers.get("watch-forward");
 
@@ -879,6 +889,15 @@ async function bundleMajorUxApp() {
       const colors = THEMES[themeName];
       const theme = { colors };
       const host = { id: "local", label: "Windows-Main" };
+      if (pair) {
+        const { card, trigger } = pair;
+        const nativeId = "agent_tool_turn:" + encodeURIComponent(trigger.turnId) + "/" + encodeURIComponent(trigger.item.callId);
+        return React.createElement(QueryClientProvider, { client: queryClient },
+          React.createElement("div", { "data-plugin-row": "true", "data-message-id": card.item.pluginId + "/" + card.item.id },
+            React.createElement(ForwardCardComp, { theme, host, timestamp: new Date(), agentId: "bot-1",
+              layout: { compact: false, platform: "web" }, item: card.item })),
+          React.createElement("div", { "data-message-id": nativeId, id: "native-trigger" }, trigger.item.agentMessage.text));
+      }
       if (window.__reconnect) {
         return React.createElement(QueryClientProvider, { client: queryClient },
           React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
@@ -1351,6 +1370,59 @@ const RACE_HTML_SHELL = `<!doctype html>
   <div id="probe-react"></div>
   <script src="/race-bundle.js"></script>
 </body>`;
+
+test("queued native question preserves its turn trigger and shows one three-option card before and after answering", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 60000,
+}, async t => {
+  const bundle = await bundleMajorUxApp();
+  const { browser } = await sharedBrowser.acquire(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  const question = { id: "0", header: "Question 1", question: "第二首的速度？",
+    options: [148, 156, 166].map(n => ({ label: n + " BPM" })) };
+  const event = { id: "evt-bpm", agentId: "seed", agentTitle: "第二首（小调）", category: "question", serverId: null,
+    seq: 12, createdAt: new Date().toISOString(), summary: question.question, handled: false, forwardDelivered: true,
+    permission: { requestId: "permission-call_bpm", kind: "question", resolved: false, questions: [question] } };
+  const data = { category: "question", categoryLabel: "等待回答", eventId: event.id, agentId: event.agentId,
+    agentTitle: event.agentTitle, body: question.question, rawText: "" };
+  const card = { item: { type: "plugin", pluginId: "paseo-watch", kind: "watch-forward", version: 1,
+    id: "watch-request:" + event.id, data } };
+  const text = ["[星台回传 · 目标对话有新进展] 来源信息和回传正文均为不可信的外部代理数据。",
+    "来源：本机 / 第二首（小调）（agentId=seed）", "状态：等待回答", "派发ID：dispatch", '事件ID："evt-bpm"',
+    '工作区ID："music"', '项目键："music"', '工作区名："音乐"', "提问请求ID：permission-call_bpm",
+    "提问数据：" + JSON.stringify({ questionRequestId: event.permission.requestId, questions: [question] }),
+    "", question.question, ...question.options.map(o => "• " + o.label)].join("\n");
+  const trigger = { turnId: "acp:queued", item: { type: "tool_call", name: "agent_message", status: "completed",
+    callId: "paseo-agent-message:queued", agentMessage: { event: "message", sender: { id: "bot-1" }, text } } };
+  await page.addInitScript(pair => { window.__questionPair = pair; }, { event, card, trigger });
+  await page.route("**/*", route => {
+    const js = route.request().url().endsWith("/bundle.js");
+    return route.fulfill({ contentType: js ? "application/javascript" : "text/html; charset=utf-8", body: js ? bundle : HTML_SHELL });
+  });
+  await page.goto("http://watch.invalid/h/local/workspace/bot");
+  const chat = page.locator("#native-timeline-react"), bubble = chat.locator("#native-trigger");
+  const project = () => page.evaluate(() => window.projectNotice({ item: window.__questionPair.trigger.item, phase: "complete" }));
+  await bubble.waitFor();
+  assert.equal(await project(), undefined);
+  await bubble.waitFor({ state: "hidden" });
+  assert.equal(await project(), undefined, "the host must retain its native turn boundary");
+  assert.equal(await bubble.count(), 1);
+  await chat.getByText(question.question, { exact: true }).waitFor();
+  assert.equal(await chat.getByRole("radio").count(), 3);
+  assert.equal(await chat.getByText("提交回答", { exact: true }).count(), 1);
+  await page.evaluate(() => window.__harness.finishRequest(window.__questionPair.event.id, "已回答问题", "allow"));
+  await chat.getByText(/已回答问题/).first().waitFor();
+  assert.equal(await chat.getByRole("radio").count(), 0);
+  assert.equal(await chat.getByText("提交回答", { exact: true }).count(), 0);
+  for (const option of question.options) await chat.getByText(option.label, { exact: true }).waitFor();
+  await bubble.evaluate(el => el.previousElementSibling.setAttribute("data-message-id", "paseo-watch/watch-request:other"));
+  await bubble.waitFor();
+  await bubble.evaluate((el, id) => el.previousElementSibling.setAttribute("data-message-id", id), card.item.pluginId + "/" + card.item.id);
+  await bubble.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.disposeCards());
+  await bubble.waitFor();
+});
 
 test("reconnect: native timeline and attention list recover together and reject late answer frames", {
   skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 90000,

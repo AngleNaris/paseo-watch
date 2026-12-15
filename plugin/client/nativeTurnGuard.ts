@@ -2,7 +2,8 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { canReplaceNativeTrigger, NATIVE_TURN_WINDOW } from "../shared/native-turn";
 import { deadline } from "../shared/network";
 import { WATCH_PLUGIN_ID } from "../shared/contracts";
-import { WATCH_FORWARD_KIND } from "../shared/timelineCards";
+import { isAgentMessageTool, parseWatchForwardMessage, WATCH_FORWARD_KIND, WatchForwardTimelineDataSchema } from "../shared/timelineCards";
+import { pairedQuestionNotices } from "./web";
 
 // The host projects and memoizes individual items (including streaming
 // updates) out of order. Never infer adjacency from transformer call order.
@@ -12,6 +13,7 @@ export function nativeTurnGuard(client: PluginClientContext, refresh: () => void
   const decisions = new Map<string, boolean>();
   let reading = false;
   let owner: string | undefined;
+  const notices = pairedQuestionNotices();
 
   async function read() {
     try {
@@ -24,9 +26,25 @@ export function nativeTurnGuard(client: PluginClientContext, refresh: () => void
           }), 4000, controller.signal);
           if (controller.signal.aborted || owner !== botId || page.agentId !== botId ||
               page.error || page.gap || page.staleCursor) continue;
-          const posted = new Set(page.entries.flatMap(({ item }) =>
-            item.type === "plugin" && item.pluginId === WATCH_PLUGIN_ID && item.kind === WATCH_FORWARD_KIND
-              ? [item.id] : []));
+          const posted = new Set<string>();
+          const pairs = [];
+          for (const [index, { item: prev }] of page.entries.entries()) {
+            if (prev.type !== "plugin" || prev.pluginId !== WATCH_PLUGIN_ID || prev.kind !== WATCH_FORWARD_KIND) continue;
+            posted.add(prev.id);
+            // A queued notice can arrive immediately after its passive card.
+            // Keep the trigger in the host's turn model even in this case.
+            const next = page.entries[index + 1];
+            const item = next?.item;
+            if (prev.version !== 1 || item?.type !== "tool_call" || !isAgentMessageTool(item) || item.agentMessage?.event !== "message" ||
+                item.agentMessage.sender?.id !== botId || item.agentMessage.sender.serverId) continue;
+            const card = WatchForwardTimelineDataSchema.safeParse(prev.data).data;
+            if (card?.category !== "question" || !card.eventId || !card.agentId || prev.id !== "watch-request:" + card.eventId) continue;
+            const notice = parseWatchForwardMessage(item.agentMessage.text);
+            if (notice?.category === "question" && notice.eventId === card.eventId &&
+                notice.agentId === card.agentId && notice.serverId === card.serverId)
+              pairs.push({ eventId: card.eventId, turnId: next.turnId, callId: item.callId });
+          }
+          notices.sync(pairs);
           let changed = false;
           page.entries.forEach(({ item }, index) => {
             const key = item.type === "user_message" ? "user:" + (item.clientMessageId ?? item.messageId) :
@@ -56,6 +74,7 @@ export function nativeTurnGuard(client: PluginClientContext, refresh: () => void
       if (!client.paseo?.agents?.ref) return true;
       if (!botId || !id || controller.signal.aborted) return false;
       if (owner !== botId) {
+        notices.clear();
         owner = botId;
         pending.clear();
         decisions.clear();
@@ -74,6 +93,7 @@ export function nativeTurnGuard(client: PluginClientContext, refresh: () => void
     },
     dispose() {
       controller.abort();
+      notices.clear();
       pending.clear();
       decisions.clear();
     },

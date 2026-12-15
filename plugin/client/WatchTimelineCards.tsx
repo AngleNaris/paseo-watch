@@ -760,7 +760,11 @@ function WatchTimelineRequest(props: PluginTimelineItemProps<WatchForwardTimelin
     const categoryLabel = query.isError ? "同步失败" : query.isPending ? "同步中" : event ? data.categoryLabel : "历史记录";
     return <WatchForwardSummary {...props} item={{ ...item, data: { ...data, categoryLabel } }} />;
   }
-  if (event.handled || event.permission.resolved)
+  // Keep the choices on an answered standalone question. EventCard renders
+  // resolved options as plain text and exposes no submission controls.
+  const answeredQuestion = data.rawText === "" && event.category === "question" &&
+    event.handled && event.permission.resolved && event.permission.questions?.length;
+  if ((event.handled || event.permission.resolved) && !answeredQuestion)
     return <WatchForwardSummary {...props} item={{ ...item, data: { ...data, categoryLabel: event.handledNote || "已处理" } }} />;
   const target = { agentId: event.agentId, serverId: event.serverId ?? undefined, eventId: event.id };
   const requestId = event.permission.requestId;
