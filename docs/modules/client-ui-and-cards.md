@@ -41,7 +41,7 @@
 
 - 筛选标签：`pending`（待处理）、`all`（全部）、`permission`（权限）、`question`（提问）、`failed`（出错）、`completed`（完成）。
 - 支持多主机筛选、直回目标对话（`steer` 插话 / `interrupt` 打断 + 图片与附件上传）、待权限卡片一键批准/拒绝与显示 Bot 审批提案（`botProposal`）、交互式单选/多选/文本提问卡片、手动归档/重开与批量清理已处理。
-- 原生提问和审批共用 `EventCard`。当前 Bot 对话按事件 ID、主机、代理和类别匹配待关注记录，只有匹配到未决请求才显示操作。已有转发消息直接展示卡片，未转发的请求在 Bot 空闲时补写一条时间线记录。两处共享事件流和操作结果，销项后对话保留只读摘要，旧消息不能恢复已解决的请求。
+- 原生提问和审批共用 `EventCard`。当前 Bot 对话按事件 ID、主机、代理和类别匹配待关注记录，只有匹配到未决请求才显示操作。可安全转换的转发消息直接展示卡片。未转发的请求和必须保留原生消息分界的请求，在 Bot 空闲时按 `watch-request:<事件 ID>` 补一张卡，不唤醒 Bot。两处共享事件流和操作结果，销项后对话保留只读摘要，旧消息不能恢复已解决的请求。
 - 已自动收敛的完成卡片保留 `forwardDelivered` 标示（「已转交 Bot」），空队列提示明确说明已转交完成通知已收敛至「全部 / 完成」，而审批、提问与出错仍留在「待处理」。
 
 <!-- starcode:section settings-and-pool-ui -->
@@ -83,6 +83,8 @@
 | 7 | `watch-patrol` | `paseo-watch-patrol-card` | `user_message` 转换；定时巡检唤醒卡片（展示巡检原因、预定时间与脱噪正文） |
 
 此外，`contributeWatchTimelineCards()` 还注册了 `watch-rich-message` 转换与渲染器，将含 `fanframe-media` / `dsh-media` 块的 `assistant_message` 渲染为 `WatchRichContent` 内联预览与下载块。
+
+原生对话折叠工具调用前，Paseo 会先执行插件转换。转换后的用户消息和 Bot 自发消息丢失原生触发类型。若相邻回合 ID 不全，宿主就可能把上一轮的最终正文折进下一轮的工具列表。`nativeTurnGuard` 按消息 ID 或调用 ID 批量核对最近 160 行投影，只在可确认回合边界时转换。遇到脱离回合的回执、状态卡、历史缺口或读取超时，保留原生消息，可能显示转发原文。流式片段和普通工具输出不参与替换。
 
 ## Android 伴侣壳衔接（`android/CONTRACT.md`）
 

@@ -1159,10 +1159,14 @@ export class DutyBot {
   }
 
   private async listAttention(input: z.infer<typeof attentionInput>, ctx: AgentToolContext) {
+    // Do not extend the discovery deadline or attribute local models to a remote host.
+    const loadingCatalog = this.matchesHost(this.store.localServerId, this.monitor.localHostLabel, input.serverId)
+      ? this.providerCatalog(ctx.paseo, 1500, input.refresh) : undefined;
     if (input.refresh || this.monitor.discovery.cold || this.remoteHosts.discoveryCold) {
       await boundedSync(Promise.allSettled([this.monitor.refreshDiscovery(ctx.paseo, input.refresh),
         this.remoteHosts.syncAll(ctx.paseo, undefined, { refreshDiscovery: input.refresh })]));
     }
+    const catalogProviders = await loadingCatalog;
     const localServerId = this.store.localServerId || null;
     const localHostLabel = this.monitor.localHostLabel;
     const allWorkspaces = [...this.monitor.discovery.workspaces, ...this.remoteHosts.getWorkspaces()];
@@ -1204,9 +1208,8 @@ export class DutyBot {
       : "";
     const queueNote = queuedDispatches.length ? `（含排队等待 ${queuedDispatches.length}）` : "";
     const end = input.offset + input.limit;
-    const catalogProviders = await this.providerCatalog(ctx.paseo, 1500, input.refresh);
     const catalog = catalogProviders ? dispatchCatalog(this.store.state.dispatchPool, catalogProviders) : [];
-    const catalogText = catalog.length ? "；派发目录：" + formatDispatchCatalog(catalog) : "";
+    const catalogText = catalog.length ? "；本机派发目录：" + formatDispatchCatalog(catalog) : "";
     return { text: `待处理事件 ${events.length}；主机：${hosts.map(h => `${h.serverId ?? "未识别"} / ${h.label} (${h.status})`).join("、") || "无匹配"}；工作区 ${workspaces.length}；会话 ${agents.length}；进行中派发 ${activeDispatches}${queueNote}${stallSummary}${catalogText}`,
       structuredContent: { localServerId, localHostLabel, hosts, pendingDecisions, dispatchPool: this.store.state.dispatchPool,
         ...(catalog.length ? { dispatchCatalog: catalog } : {}),
@@ -1250,7 +1253,7 @@ export class DutyBot {
       : "";
     const ownPrompt = [
       ...(persona ? [persona] : []),
-      "watch_dispatch_new_agent 的派发模型池：" + describePool(pool, catalog) + "。" + catalogText +
+      "watch_dispatch_new_agent 的派发模型池：" + describePool(pool) + "。" + catalogText +
         "可指定 provider、model、thinkingOptionId（思考强度/reasoning effort）。即使用户指定的思考强度在池条目中省略了 thinkingOptionId，也可从该模型支持的档位中明确传入；唯一匹配自动补齐，多项匹配请明确选择。watch_list_attention.dispatchPool 与 structuredContent.dispatchCatalog 可查询最新范围与档位。",
       "你是用户的观星 Bot，负责异步调度，始终保持随时可响应。只使用 watch_* 进行观星操作和异步任务派发。若当前工具清单确实提供仅渲染的只读可视化工具（例如 fanframe_visualize），可用本轮已知数据按需绘图并采用工具返回的定位标记。没有该能力就使用文字。可视化不授权读取文件、访问网络或执行任务，不改变媒体获取和审批边界。严禁自行执行命令、读写代码、打开浏览器、拉日志、轮询、等待派发任务或同步等待。所有耗时工作用 watch_dispatch_new_agent 异步派发，立刻先回复用户「已派发」并结束回合；任务完成后会自动回传，再汇报结果。待回执仅表示受理，勿重发或宣称成功。",
       "本机 serverId 可省略、传空或本机真实 ID；远端传准确 serverId，或传 eventId 继承事件主机。指定项目工作区或通过 eventId 继承时，会在目标项目下创建独立对话，不挂为观星 Bot 的子代理，进度与结果同样自动回传。只有 Bot 自己的内部辅助任务（省略 workspaceId/eventId，落在本机观星台工作区，或显式指定该工作区）才作为 Bot 子代理。delegatedAction 仅限这种本机子代理，用于绑定一次确切的目标操作、消息或审批决定；向项目派活请勿绑定。",

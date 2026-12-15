@@ -65,7 +65,7 @@
 3. **匹配、自动补齐与歧义拦截（`selectDispatch`）**：
    - 逐条匹配，**严禁跨条目拼接**（例如条目 A 的模型不能搭配条目 B 的思考等级）。
    - 部分输入若在允许池内能唯一确定组合（例如锁定单个组合后省略参数），自动补齐完整 `(provider, model, thinkingOptionId)`；若存在多个候选歧义，则抛出错误并附 `describePool(pool)` 要求 Bot 明确选择；越界或在目标主机已失效时，创建与首条消息均不执行。
-4. **目录与思考等级实时暴露**：观星 Bot 打开会话时在系统提示词中获得当前模型池说明、本机可用模型目录及可提交的 `thinkingOptionId` 档位；`watch_list_attention` 同时返回 `structuredContent.dispatchPool` 与当前主机的 `structuredContent.dispatchCatalog`（按模型列出允许的思考等级），无需重建 Bot 会话即可感知模型池变更。即使白名单条目只写了 `{ provider, model }`（全部等级），Bot 也可按目录中的真实档位（如 GPT-6.3-Astra 的 `low/medium/high/xhigh/max/ultra/persistent`）显式向 `watch_dispatch_new_agent` 传入 `thinkingOptionId`，并原样透传到 Paseo 会话配置；不支持的档位会返回错误并列出目标模型可选等级，不创建会话也不发送首条消息。
+4. **派发思考强度**。观星 Bot 打开会话时获得模型池说明和本机可选档位。已打开的会话可通过 `watch_list_attention` 的 `structuredContent.dispatchPool` 查询范围，通过 `structuredContent.dispatchCatalog` 查看本机目录与模型池的交集。只查远端时省略本机目录。即使白名单只写了 `{ provider, model }`，Bot 也可把用户指定的 `thinkingOptionId` 传给 `watch_dispatch_new_agent`。实际档位由目标主机核验，不支持的档位会在创建会话前报错。
 
 <!-- starcode:section persona-memory-patrol -->
 # 人格回显、长期记忆与定时巡检

@@ -2577,6 +2577,14 @@ test("dispatch catalog lists GPT thinking levels and forwards an explicitly requ
   assert.equal(invalid.isError, true);
   assert.match(invalid.text, /可选思考等级：low、medium、high、xhigh、max、ultra、persistent/);
   assert.equal(f.created.length, 1);
+  const remote = await execute(tools.get("watch_list_attention"), { serverId: "r1" }, f.ctx(f.api));
+  assert.equal(remote.structuredContent.dispatchCatalog, undefined, "a remote filter cannot advertise local thinking levels");
+  const lock = thinkingOptionId => ({ provider: "codex", model: gpt.id, thinkingOptionId });
+  f.store.saveDispatchPool([lock("retired"), lock("high")]);
+  const current = await execute(tools.get("watch_list_attention"), {}, f.ctx(f.api));
+  assert.deepEqual(current.structuredContent.dispatchCatalog[0].models, [{ id: gpt.id, thinkingOptions: ["high"] }]);
+  f.store.saveDispatchPool([lock("retired")]);
+  assert.equal((await execute(tools.get("watch_list_attention"), {}, f.ctx(f.api))).structuredContent.dispatchCatalog, undefined);
 });
 
 test("destination catalog drift and concurrent pool edits cannot escape a dispatch lock", async t => {
