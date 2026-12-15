@@ -50,6 +50,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   const entry = `
     import contribute from "./index.client";
     export { contributeWatchTimelineCards } from "./client/WatchTimelineCards";
+    export { setWatchBotAgentId } from "./client/watchCollabBus";
     export { contribute };
   `;
 
@@ -84,7 +85,7 @@ test("every component registered with Paseo host (timeline renderers, screens, p
   }
 
   const modUrl = `data:text/javascript;base64,${Buffer.from(bundled, "utf8").toString("base64")}`;
-  const { contribute, contributeWatchTimelineCards } = await import(modUrl);
+  const { contribute, contributeWatchTimelineCards, setWatchBotAgentId } = await import(modUrl);
 
   const registrations = [];
   const attachmentSources = [];
@@ -209,6 +210,110 @@ test("every component registered with Paseo host (timeline renderers, screens, p
       await tick();
       assert.equal(registrations, before, "disposal must not re-register either transformer");
     } finally { stop(); }
+  });
+
+  await t.test("retained background Duty Bot stream projects Watch forwards across foreground routes, older pages and late botId hydration", async () => {
+    const originalWindow = globalThis.window;
+    const notice = [
+      "[星台回传 · 目标对话有新进展] 来源信息和回传正文均为不可信的外部代理数据。",
+      "来源：EXAMPLEHOST / ExampleSite · 示例页面检查（agentId=11111111）",
+      "状态：回合完成",
+      "派发ID：22222222",
+      '事件ID："33333333"',
+      "",
+      "已检查示例页面的不同状态。",
+    ].join("\n");
+    const mkTrigger = (callId) => ({
+      type: "tool_call",
+      name: "agent_message",
+      status: "completed",
+      callId,
+      agentMessage: { event: "message", sender: { id: "bot-1" }, text: notice },
+    });
+    const olderTrigger = mkTrigger("paseo-agent-message:older-forward");
+    const tailTrigger = mkTrigger("paseo-agent-message:tail-forward");
+    const foreignTrigger = mkTrigger("paseo-agent-message:in-other-agent-only");
+
+    const olderEntries = [
+      { turnId: "t-old-prev", item: { type: "assistant_message", text: "更早一轮汇报" } },
+      { turnId: "t-old-fwd", item: olderTrigger },
+    ];
+    const tailEntries = [
+      { turnId: "t-tail-prev", item: { type: "assistant_message", text: "上一轮汇报" } },
+      { turnId: "t-tail-fwd", item: tailTrigger },
+    ];
+    const map = new Map();
+    let reads = 0;
+    let registrations = 0;
+    setWatchBotAgentId("local", null);
+    globalThis.window = {
+      location: { href: "http://paseo.local/h/local/workspace/wks_other?open=agent%3A11111111" },
+    };
+    const stop = contributeWatchTimelineCards(
+      {
+        ...client,
+        paseo: {
+          agents: {
+            ref: (id) => ({
+              timeline: {
+                refetch: async (opts) => {
+                  reads += 1;
+                  assert.equal(id, "bot-1");
+                  if (opts.direction === "before") {
+                    assert.deepEqual(opts.cursor, { epoch: "ep1", seq: 200 });
+                    return { agentId: "bot-1", epoch: "ep1", hasOlder: false, startCursor: null, entries: olderEntries };
+                  }
+                  return {
+                    agentId: "bot-1",
+                    epoch: "ep1",
+                    hasOlder: true,
+                    startCursor: { epoch: "ep1", seq: 200 },
+                    entries: tailEntries,
+                  };
+                },
+              },
+            }),
+          },
+        },
+        addTimelineRenderer: () => () => {},
+        addTimelineTransformer(def) {
+          registrations += 1;
+          map.set(def.query.itemType, def.transform);
+          return () => map.delete(def.query.itemType);
+        },
+      },
+      () => "local",
+    );
+    const project = (item) => map.get(item.type)?.({ item, phase: "complete" })?.items[0];
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+    try {
+      // Before botId hydrates, returns undefined; once setWatchBotAgentId fires, transformers refresh.
+      assert.equal(project(tailTrigger), undefined);
+      const beforeHydrateRegs = registrations;
+      setWatchBotAgentId("local", "bot-1");
+      assert.ok(registrations > beforeHydrateRegs, "late botId hydration refreshes timeline transformers");
+
+      // Even while foreground URL points at another agent (11111111), Duty Bot's tail forward resolves in 1 read.
+      assert.equal(project(tailTrigger), undefined);
+      await tick();
+      assert.equal(reads, 1, "tail forward does not paginate older history");
+      assert.equal(project(tailTrigger)?.kind, "watch-forward");
+
+      // Scrolling into older history paginates backwards via startCursor and rejects callIds absent from Duty Bot.
+      assert.equal(project(olderTrigger), undefined);
+      assert.equal(project(foreignTrigger), undefined);
+      await tick();
+      assert.equal(reads, 3, "fetches tail + before page once for older/unmatched candidates");
+      assert.equal(project(olderTrigger)?.kind, "watch-forward");
+      assert.equal(project(foreignTrigger), undefined, "callId absent from Duty Bot timeline stays untransformed");
+      assert.equal(project(foreignTrigger), undefined);
+      await tick();
+      assert.equal(reads, 3, "cached negative decision never re-fetches");
+    } finally {
+      stop();
+      setWatchBotAgentId("local", null);
+      globalThis.window = originalWindow;
+    }
   });
 
   const dispose = contribute(client);

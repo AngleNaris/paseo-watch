@@ -1222,3 +1222,189 @@ test("cross-host navigation uses the registered host action and never rewrites a
   await assert.rejects(exports.navigateWatchHostSurface("remote", "watch-queue"), /请先在 Paseo 切换到该主机/);
   assert.equal(location.href, "/untouched");
 });
+
+test("single-column desktop tab switch (workspace <-> watch-queue) hides Paseo PluginSurface host/close controls, keeps identical topbar geometry, preserves drag surface, and renders EXAMPLEHOST untruncated", {
+  skip: !chrome && "Set CHROME_BIN to a Chromium executable",
+}, async t => {
+  const src = await readFile(new URL("../client/web.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  async function exerciseUnifiedSingleColumnTabs(api) {
+    const check = (ok, message) => { if (!ok) throw new Error(message); };
+    let frames = [];
+    window.requestAnimationFrame = (fn) => frames.push(fn);
+    const frame = async () => {
+      const pending = frames;
+      frames = [];
+      pending.forEach(fn => fn());
+      await Promise.resolve();
+    };
+
+    const shell = document.createElement("div");
+    shell.style.cssText = "display:flex;width:860px;height:720px";
+    shell.innerHTML =
+      '<div id="agent-list-gesture-host-desktop" style="position:relative;flex:0 0 230px;width:230px;height:100%;display:flex;flex-direction:column">' +
+        '<div data-testid="sidebar-nav-scroll" style="height:120px">Nav</div>' +
+        '<div data-testid="sidebar-footer" style="height:40px">Footer</div>' +
+        '<div data-testid="left-sidebar-resize-handle" style="position:absolute;top:0;right:0;bottom:0;width:6px"></div>' +
+      '</div>' +
+      '<div data-testid="workspace-pane-main" style="flex:1 1 0%;min-width:0;display:flex;flex-direction:column">' +
+        '<div id="header-host"></div>' +
+      '</div>' +
+      '<div data-testid="desktop-window-controls" style="position:fixed;top:0;right:0;width:138px;height:36px"></div>';
+    document.body.prepend(shell);
+    const headerHost = shell.querySelector("#header-host");
+
+    const mountWorkspaceHeader = () => {
+      headerHost.innerHTML =
+        '<header data-testid="composer-dock-header"><div style="position:relative">' +
+          '<div data-window-drag-region style="position:absolute;inset:0;-webkit-app-region:drag"></div>' +
+          '<div style="position:absolute;top:0;width:100%;height:4px;-webkit-app-region:no-drag"></div>' +
+          '<div class="row" style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;height:36px;padding:0 12px">' +
+            '<div class="left" style="display:flex;align-items:center;gap:8px;flex:1;min-width:0"><button type="button" data-testid="menu-button">M</button><span data-testid="workspace-header-title">观星台</span></div>' +
+            '<div class="right" style="display:flex;align-items:center;gap:8px"><button type="button" data-testid="workspace-explorer-toggle">E</button></div>' +
+          '</div>' +
+        '</div></header>';
+    };
+
+    const mountPluginSurfaceQueueHeader = (withImmediateHostPicker = true) => {
+      headerHost.innerHTML =
+        '<header data-testid="composer-dock-header"><div style="position:relative">' +
+          '<div data-window-drag-region style="position:absolute;inset:0;-webkit-app-region:drag"></div>' +
+          '<div style="position:absolute;top:0;width:100%;height:4px;-webkit-app-region:no-drag"></div>' +
+          '<div class="row" style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;height:36px;padding:0 12px">' +
+            '<div class="left" style="display:flex;align-items:center;gap:8px;flex:1;min-width:0"><button type="button" data-testid="menu-button">M</button><span data-testid="plugin-surface-title">待关注</span></div>' +
+            '<div class="right" style="display:flex;align-items:center;gap:8px;flex-shrink:0">' +
+              (withImmediateHostPicker ? '<button type="button" data-testid="plugin-host-filter-trigger">EXAMPLEHOST</button>' : '') +
+              '<button type="button" data-testid="plugin-surface-close" aria-label="Close plugin">×</button>' +
+            '</div>' +
+          '</div>' +
+        '</div></header>';
+    };
+
+    mountWorkspaceHeader();
+    let activeProjectKey = null;
+    const tabs = api.mountWebTopTabs({
+      serverId: "local",
+      hostLabel: "EXAMPLEHOST",
+      supportsSplit: true,
+      onSelectBot() {
+        history.pushState({}, "", "/h/local/workspace/bot");
+        mountWorkspaceHeader();
+        window.dispatchEvent(new Event("paseo-watch-nav"));
+      },
+      onSelectQueue() {
+        history.pushState({}, "", "/h/local/plugin/paseo-watch/surface/watch-queue");
+        mountPluginSurfaceQueueHeader(true);
+        window.dispatchEvent(new Event("paseo-watch-nav"));
+      },
+      onSelectProject(k) {
+        activeProjectKey = k;
+        tabs.update({ activeProjectKey });
+      },
+      onOpenSettings() {},
+    });
+    tabs.update({
+      botWorkspaceId: "bot",
+      unreadCount: 3,
+      knownHosts: [
+        { serverId: "local", hostLabel: "EXAMPLEHOST" },
+        { serverId: "work", hostLabel: "WORK" },
+        { serverId: "mac", hostLabel: "Mac" },
+      ],
+      projects: [
+        { projectKey: JSON.stringify([null, "wks_pw"]), workspaceName: "paseo-watch", workspaceId: "wks_pw", lastActivityAt: "2026-12-15T10:00:00.000Z", pendingCount: 2, openDecisions: 0 },
+      ],
+    });
+    await frame();
+
+    const measure = () => {
+      const bar = document.getElementById("paseo-watch-web-top-tabs");
+      const tablist = bar.querySelector('[role="tablist"]');
+      const projWrap = bar.querySelector('[data-testid="paseo-watch-project-wrap"]');
+      const hostBtn = bar.querySelector('[aria-haspopup="menu"]');
+      const hostLabel = hostBtn.querySelector('[data-pw-host-label="1"]');
+      const dragLayer = headerHost.querySelector("[data-window-drag-region]");
+      const resizeStrip = dragLayer?.nextElementSibling;
+      return {
+        bar: bar.getBoundingClientRect().toJSON(),
+        tablist: tablist.getBoundingClientRect().toJSON(),
+        projWrap: projWrap.getBoundingClientRect().toJSON(),
+        projVisible: getComputedStyle(projWrap).display !== "none" && !projWrap.hasAttribute("hidden"),
+        hostBtn: hostBtn.getBoundingClientRect().toJSON(),
+        hostTruncated: hostLabel.scrollWidth > hostLabel.clientWidth + 1,
+        dragRegion: dragLayer ? getComputedStyle(dragLayer).getPropertyValue("-webkit-app-region") : "",
+        dragH: dragLayer?.offsetHeight ?? 0,
+        resizeH: resizeStrip?.offsetHeight ?? 0,
+      };
+    };
+
+    const botMetrics = measure();
+    check(botMetrics.projVisible, "project filter must be visible on 星台对话");
+    check(!botMetrics.hostTruncated, "EXAMPLEHOST must not truncate on 星台对话 at 860px window");
+    check(botMetrics.dragRegion === "drag" && botMetrics.dragH === 36 && botMetrics.resizeH === 4, "drag surface broken on 星台对话");
+
+    // Switch to 待关注 -> PluginSurface right cluster (plugin-host-filter-trigger + plugin-surface-close) must hide,
+    // project filter must stay visible, and every control box must match 星台对话 to 0px.
+    document.querySelector('#paseo-watch-web-top-tabs [aria-label="切换到待关注队列"]').click();
+    await frame();
+
+    const leakedHost = headerHost.querySelector('[data-testid="plugin-host-filter-trigger"]');
+    const leakedClose = headerHost.querySelector('[data-testid="plugin-surface-close"]');
+    check(leakedHost && leakedHost.getBoundingClientRect().width === 0, "Paseo plugin-host-filter-trigger leaked on 待关注");
+    check(leakedClose && leakedClose.getBoundingClientRect().width === 0, "Paseo plugin-surface-close leaked on 待关注");
+
+    const queueMetrics = measure();
+    check(queueMetrics.projVisible, "project filter disappeared on 待关注");
+    check(!queueMetrics.hostTruncated, "EXAMPLEHOST truncated on 待关注");
+    check(queueMetrics.dragRegion === "drag" && queueMetrics.dragH === 36 && queueMetrics.resizeH === 4, "drag surface broken on 待关注");
+    for (const key of ["bar", "tablist", "projWrap", "hostBtn"]) {
+      check(
+        Math.abs(botMetrics[key].left - queueMetrics[key].left) <= 0.5 &&
+        Math.abs(botMetrics[key].width - queueMetrics[key].width) <= 0.5,
+        `${key} shifted between 星台对话 and 待关注: ${JSON.stringify(botMetrics[key])} vs ${JSON.stringify(queueMetrics[key])}`,
+      );
+    }
+
+    // Selecting a project while on 待关注 keeps project filter active & clear button visible without shifting outer box.
+    document.querySelector('[data-testid="paseo-watch-project-filter"]').click();
+    document.querySelector('#paseo-watch-project-dropdown button[role="option"]:nth-child(2)').click();
+    await frame();
+    const queueSelectedMetrics = measure();
+    check(activeProjectKey === JSON.stringify([null, "wks_pw"]), "project filter did not update on 待关注");
+    check(!document.querySelector('[data-testid="paseo-watch-project-clear"]').hasAttribute("hidden"), "project clear button missing on 待关注");
+    check(Math.abs(queueSelectedMetrics.projWrap.width - queueMetrics.projWrap.width) <= 0.5, "project wrap shifted on 待关注 selection");
+
+    // Late async host picker mount inside an initially empty right wrapper must also hide immediately.
+    mountPluginSurfaceQueueHeader(false);
+    headerHost.querySelector(".right").innerHTML = "";
+    await frame();
+    headerHost.querySelector(".right").innerHTML = '<button type="button" data-testid="plugin-host-filter-trigger">EXAMPLEHOST</button>';
+    await Promise.resolve();
+    await frame();
+    check(headerHost.querySelector('[data-testid="plugin-host-filter-trigger"]').getBoundingClientRect().width === 0,
+      "asynchronously mounted plugin-host-filter-trigger leaked");
+
+    tabs.destroy();
+  }
+
+  const html = `<!doctype html><meta charset=utf-8><style>*{box-sizing:border-box}html,body{margin:0;width:860px;height:720px;background:#121518;color:#edf0f5;font:13px "Segoe UI","Microsoft YaHei",sans-serif}</style><body><main></main><output></output><script>
+    const exports = {}, require = () => ({Platform:{OS:"web"}});
+    ${outputText}
+    (${exerciseUnifiedSingleColumnTabs})(exports).then(() => document.querySelector("output").textContent = "passed",
+      error => document.querySelector("output").textContent = error.stack);
+  </script></body>`;
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const profile = await createSafeProfileDir("paseo-unified-tabs-test-");
+  t.after(() => removeSafeProfileDir(profile));
+  const url = `http://127.0.0.1:${server.address().port}/h/local/workspace/bot`;
+  const browser = promisify(execFile)(chrome, [
+    "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run", "--disable-background-networking",
+    `--user-data-dir=${profile}`, "--window-size=860,720", "--dump-dom", url,
+  ], { timeout: 30000, windowsHide: true, maxBuffer: 2 ** 20 });
+  const { stdout } = await browser;
+  assert.equal(stdout.match(/<output>([\s\S]*?)<\/output>/)?.[1], "passed");
+});

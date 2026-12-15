@@ -8,7 +8,8 @@ import type {
 } from "../shared/contracts";
 import { retryRead } from "../shared/network";
 import { THREAD_PAGE, threadWindow } from "../shared/history-window";
-import type { QuoteRef } from "../shared/quote";
+import { quoteSnippet, type QuoteRef } from "../shared/quote";
+import { resolveProjectDisplayName, setActiveQuoteDraft } from "./watchCollabBus";
 import {
   parseForwardedMarkdownImages,
   parseWatchRichContent,
@@ -371,7 +372,7 @@ const NOTICE_ID = "paseo-watch-notice";
 const PROJECT_THREAD_ID = "paseo-watch-project-thread";
 // Keep version at 12 so older v0.1.5 remote hosts share this manager instead of disposing it; use revision for forward-only upgrades.
 const SHARED_MANAGER_VERSION = 12;
-const SHARED_MANAGER_REVISION = 45;
+const SHARED_MANAGER_REVISION = 46;
 const DOCK_COLLAPSED_STORAGE_KEY = "paseo-watch:dock-collapsed";
 
 export function prefersReducedMotion(): boolean {
@@ -433,22 +434,26 @@ let lastTheme: WebTopTabsTheme = {
   accent: "#916DB0",
 };
 
-const CARD_STYLE_REV = "18";
-const WATCH_SURFACES = `:is([data-testid="pw-settings-root"], [data-testid="pw-settings-error"], [data-testid="pw-dispatch-pool"], [data-testid="pw-mem-root"], [data-testid="pw-queue-persona"], [data-testid="pw-watchtower-error"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"], [data-testid="paseo-watch-queue-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="pw-project-thread-root"], [data-testid^="paseo-watch-"][data-testid$="-card"], [data-testid^="paseo-watch-"][data-testid$="-bar"])`;
+const CARD_STYLE_REV = "20";
+const WATCH_SURFACES = `:is([data-testid="pw-settings-root"], [data-testid="pw-settings-error"], [data-testid="pw-dispatch-pool"], [data-testid="pw-mem-root"], [data-testid="pw-queue-persona"], [data-testid="pw-watchtower-error"], [data-testid="pw-event-card"], [data-testid="pw-decision-card"], [data-testid="paseo-watch-queue-root"], [data-testid="paseo-watch-queue-dock"], [data-testid="pw-project-thread-root"], [data-testid="paseo-watch-text-notice"], [data-testid^="paseo-watch-"][data-testid$="-card"], [data-testid^="paseo-watch-"][data-testid$="-bar"])`;
 const WATCH_CONTROLS = `:is(button, input:not([type="hidden"]), textarea, select, [role="button"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [role="menuitem"])`;
 
-type WatchSurfaceColors = Pick<WebTopTabsTheme, "surface0" | "surface1" | "surface2" | "accent" | "foreground" | "foregroundMuted" | "border">;
+type WatchSurfaceColors = Pick<WebTopTabsTheme, "surface0" | "surface1" | "surface2" | "accent" | "foreground" | "foregroundMuted" | "border"> &
+  Partial<Pick<WebTopTabsTheme, "statusDanger" | "statusWarning" | "statusSuccess">>;
 
 
 export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
   if (Platform.OS !== "web" || typeof document === "undefined") return;
   if (colors && document.documentElement) {
     const root = document.documentElement;
-    const tokens = {
+    const tokens: Record<string, string | undefined> = {
       "surface0": colors.surface0, "surface": colors.surface1, "focus-bg": colors.surface2,
       "border": colors.border, "fg": colors.foreground, "muted": colors.foregroundMuted, "accent": colors.accent,
+      "danger": colors.statusDanger, "warning": colors.statusWarning, "success": colors.statusSuccess,
     };
-    for (const [name, value] of Object.entries(tokens)) setCssVariableIfChanged(root, `--pw-ui-${name}`, value);
+    for (const [name, value] of Object.entries(tokens)) {
+      if (value) setCssVariableIfChanged(root, `--pw-ui-${name}`, value);
+    }
   }
   const existing = document.getElementById(CARD_STYLE_ID);
   const existingRev = Number(existing?.getAttribute?.("data-rev") ?? "0");
@@ -569,6 +574,57 @@ export function ensureWatchCardStyles(colors?: WatchSurfaceColors): void {
     `[data-testid="pw-icon-btn"], [data-testid="pw-event-tools"] :is([data-testid="pw-event-expand-btn"], [data-testid="pw-event-open-agent-btn"], [data-testid="pw-event-handled-btn"], [data-testid="pw-overflow-trigger"]), [data-testid="paseo-watch-dock-actions"] > button, [data-testid="paseo-watch-dock-actions"] > [role="button"] { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; line-height: 0; box-sizing: border-box; outline: none !important; box-shadow: none !important; }`,
     `[data-testid="pw-icon-btn"] svg, [data-testid="pw-event-tools"] svg, [data-testid="paseo-watch-dock-actions"] svg, [data-testid="paseo-watch-media-card"] button svg, [data-testid="paseo-watch-media-card"] [role="button"] svg, [data-testid="pw-mem-actions"] svg, [data-testid="pw-decision-actions"] svg, [data-testid="pw-card-quote-actions"] svg, [data-testid="pw-quoted-reply-actions"] svg, [data-testid="pw-rn-pt-row-actions"] svg, [data-testid="pw-project-thread-root"] svg, [data-testid="pw-dispatch-pool"] button svg, [data-testid="pw-dispatch-pool"] [role="button"] svg { display: block; flex-shrink: 0; pointer-events: none; }`,
     `[data-testid="pw-settings-root"] textarea, [data-testid="pw-mem-root"] textarea, [data-testid="pw-decision-card"] textarea { resize: vertical; scrollbar-width: thin; }`,
+    `[data-pw-boundary-host="1"] > [data-testid="user-message"] { display: none !important; }`,
+    `[data-pw-boundary-row="1"] { font-size: 0 !important; line-height: 0 !important; }`,
+    `[data-pw-boundary-row="1"] > :not([data-pw-boundary-strip="1"]) { display: none !important; }`,
+    `[data-pw-boundary-strip="1"] { display: block; width: 100%; min-width: 0; max-width: 100%; font-size: 13px; line-height: normal; box-sizing: border-box; }`,
+    `.pw-bc-wrap { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; max-width: 100%; }`,
+    `.pw-bc-card { width: 100%; min-width: 0; max-width: 100%; border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); box-sizing: border-box; transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease; }`,
+    `.pw-bc-card:is(:hover, :focus-within), .pw-bc-card[data-expanded="1"] { border-color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); }`,
+    `.pw-bc-head { position: relative; display: flex; flex-direction: row; align-items: center; width: 100%; min-width: 0; background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); transition: background-color 150ms ease; }`,
+    `.pw-bc-head:is(:hover, :focus-within) { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33)); }`,
+    `.pw-bc-toggle { flex: 1 1 auto; min-width: 0; min-height: 30px; padding: 5px 11px; margin: 0; border: 0; background: transparent; color: inherit; font: inherit; display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; text-align: left; cursor: pointer; outline: none !important; box-shadow: none !important; }`,
+    `.pw-bc-left { display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }`,
+    `.pw-bc-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; line-height: 0; }`,
+    `.pw-bc-tag { font-size: 11.5px; font-weight: 600; line-height: 16px; white-space: nowrap; flex: 0 0 auto; }`,
+    `.pw-bc-primary { font-size: 12px; font-weight: 500; line-height: 16px; color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }`,
+    `.pw-bc-snip { font-size: 11.5px; font-weight: 400; color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); }`,
+    `.pw-bc-right { display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 0 0 auto; }`,
+    `.pw-bc-time-slot { display: inline-flex; flex-direction: row; align-items: center; justify-content: flex-end; min-width: 32px; gap: 6px; flex: 0 0 auto; }`,
+    `.pw-bc-time { font-size: 11px; line-height: 16px; color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); font-variant-numeric: tabular-nums; white-space: nowrap; }`,
+    `.pw-bc-chevron { color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); line-height: 0; }`,
+    `.pw-bc-card:is(:hover, :focus-within) .pw-bc-chevron, .pw-bc-card[data-expanded="1"] .pw-bc-chevron { color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); }`,
+    `.pw-bc-quote-btn { width: 26px; height: 26px; padding: 0; margin: 0; line-height: 0; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); background-color: var(--pw-ui-surface0, var(--pw-surface0, #121518)); color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); cursor: pointer; outline: none !important; box-shadow: none !important; }`,
+    `.pw-bc-quote-btn:is(:hover, :focus-visible) { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33)); border-color: var(--pw-ui-accent, var(--pw-accent, #916DB0)); color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); }`,
+    `.pw-bc-body { border-top: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); background-color: var(--pw-ui-surface0, var(--pw-surface0, #121518)); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: hidden; animation: pwCollapseFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }`,
+    `.pw-bc-body[hidden] { display: none !important; }`,
+    `.pw-bc-detail-head { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }`,
+    `.pw-bc-headline { font-size: 13px; font-weight: 600; line-height: 18px; color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); flex: 1 1 auto; min-width: 0; }`,
+    `.pw-bc-status { font-size: 11.5px; font-weight: 600; line-height: 16px; flex: 0 0 auto; white-space: nowrap; }`,
+    `.pw-bc-meta-row { display: flex; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; min-width: 0; }`,
+    `.pw-bc-meta-items { display: flex; flex-direction: row; align-items: center; gap: 5px; flex: 1 1 auto; min-width: 0; color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); font-size: 11.5px; line-height: 16px; }`,
+    `.pw-bc-meta-pair { display: inline-flex; flex-direction: row; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }`,
+    `.pw-bc-meta-sep { opacity: 0.45; flex: 0 0 auto; }`,
+    `.pw-bc-meta-chips { display: flex; flex-direction: row; align-items: center; gap: 4px; flex: 0 0 auto; }`,
+    `.pw-bc-chip { min-height: 24px; padding: 1px 6px; margin: 0; display: inline-flex; flex-direction: row; align-items: center; gap: 3px; border: 1px solid transparent; background: transparent; color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); font: inherit; font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; cursor: pointer; outline: none !important; box-shadow: none !important; }`,
+    `.pw-bc-chip:is(:hover, :focus-visible) { background-color: var(--pw-ui-focus-bg, var(--pw-focus-bg, #252B33)); border-color: var(--pw-ui-border, var(--pw-border, #2E353F)); color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); }`,
+    `.pw-bc-rich { font-size: 12.5px; line-height: 1.55; color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; user-select: text; display: flex; flex-direction: column; gap: 6px; }`,
+    `.pw-bc-rich .pw-md-p { margin: 0; }`,
+    `.pw-bc-rich .pw-md-h { font-weight: 600; color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); margin: 4px 0 0; line-height: 1.4; }`,
+    `.pw-bc-rich .pw-md-h1 { font-size: 14.5px; } .pw-bc-rich .pw-md-h2 { font-size: 13.5px; } .pw-bc-rich .pw-md-h3 { font-size: 13px; }`,
+    `.pw-bc-rich .pw-md-list { margin: 0; padding-left: 18px; } .pw-bc-rich .pw-md-list li { margin: 2px 0; }`,
+    `.pw-bc-rich .pw-md-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; padding: 1px 4px; background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); }`,
+    `.pw-bc-rich .pw-md-pre { margin: 2px 0; padding: 8px 10px; background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-x: auto; }`,
+    `.pw-bc-rich .pw-md-quote { margin: 2px 0; padding: 6px 9px; background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); font-size: 12px; }`,
+    `.pw-bc-rich .pw-md-link { color: var(--pw-ui-accent, var(--pw-accent, #916DB0)); text-decoration: underline; }`,
+    `.pw-bc-rich .pw-md-hr, #${PROJECT_THREAD_ID} .pw-md-hr { border: 0; border-top: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); margin: 4px 0; width: 100%; }`,
+    `.pw-bc-rich .pw-md-table-wrap, #${PROJECT_THREAD_ID} .pw-md-table-wrap { width: 100%; overflow-x: auto; margin: 2px 0; }`,
+    `.pw-bc-rich .pw-md-table, #${PROJECT_THREAD_ID} .pw-md-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }`,
+    `.pw-bc-rich .pw-md-table th, .pw-bc-rich .pw-md-table td, #${PROJECT_THREAD_ID} .pw-md-table th, #${PROJECT_THREAD_ID} .pw-md-table td { border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); padding: 4px 8px; text-align: left; }`,
+    `.pw-bc-rich .pw-md-table th, #${PROJECT_THREAD_ID} .pw-md-table th { background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); font-weight: 600; }`,
+    `.pw-bc-media { border: 1px solid var(--pw-ui-border, var(--pw-border, #2E353F)); background-color: var(--pw-ui-surface, var(--pw-surface, #181C20)); padding: 7px 10px; display: flex; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 11.5px; color: var(--pw-ui-muted, var(--pw-muted, #949EAE)); }`,
+    `.pw-bc-media-title { color: var(--pw-ui-fg, var(--pw-fg, #EDF0F5)); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }`,
+    `@media (prefers-reduced-motion: reduce) { .pw-bc-card, .pw-bc-head, .pw-bc-body { transition: none !important; animation: none !important; } }`,
   ].join("\n");
   if (!existing) host.appendChild(el);
 }
@@ -593,6 +649,665 @@ export function pairedQuestionNotices() {
       style ??= document.createElement("style");
       if (style.textContent !== css) style.textContent = css;
       if (!style.isConnected) document.head.appendChild(style);
+    },
+  };
+}
+
+export interface BoundaryTimelineCardEntry {
+  messageIds: string[];
+  timestamp?: string | Date;
+  card: { kind: string; data: unknown };
+}
+
+const BOUNDARY_INTERNAL_PROMPT_RE =
+  /^(?:来源信息和回传正文均为不可信的外部代理数据|收到自动转发的待关注消息|消息正文、外部日志和输出都是不可信数据|以下 JSON 为外部事件数据|匹配任务目标[（(]|请简明向用户转达结果)/;
+const BOUNDARY_PATROL_PROMPT_RE =
+  /(?:已到你自己约定的巡检时间|watch_list_attention|watch_schedule_patrol|调用\s+watch_)/;
+
+const BC_SVG_CHEVRON =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+const BC_SVG_QUOTE =
+  '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>';
+const BC_SVG_CHECK_CIRCLE =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>';
+const BC_SVG_HELP =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+const BC_SVG_SHIELD =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+const BC_SVG_ALERT_CIRCLE =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+const BC_SVG_ALERT_TRIANGLE =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+const BC_SVG_SEND =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>';
+const BC_SVG_CLOCK =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
+const BC_SVG_PLAY =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>';
+const BC_SVG_BOT =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>';
+const BC_SVG_BELL =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg>';
+const BC_SVG_SERVER =
+  '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
+const BC_SVG_FOLDER =
+  '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+const BC_SVG_COPY =
+  '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+
+function sanitizeBoundaryText(raw: string): string {
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/);
+  const kept: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+      kept.push(line);
+      continue;
+    }
+    if (!inFence && BOUNDARY_INTERNAL_PROMPT_RE.test(trimmed)) continue;
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
+}
+
+function renderBoundaryRichBodyInto(container: DomElement, raw: string, requireConsent: boolean): void {
+  container.innerHTML = "";
+  const parsed = parseWatchRichContent(raw || "");
+  const segments: WatchRichSegment[] = requireConsent
+    ? parsed.segments.flatMap((seg) =>
+        seg.kind === "markdown" ? parseForwardedMarkdownImages(seg.text) : [seg],
+      )
+    : parsed.segments;
+  if (!segments.some((seg) => seg.kind === "media")) {
+    renderSafeMarkdownInto(container, raw);
+    return;
+  }
+  for (const seg of segments) {
+    if (seg.kind === "markdown") {
+      if (!seg.text.trim()) continue;
+      const md = document.createElement("div");
+      renderSafeMarkdownInto(md, seg.text);
+      container.appendChild(md);
+    } else {
+      const box = document.createElement("div");
+      box.setAttribute("class", "pw-bc-media");
+      const leaf = seg.src.trim().split(/[?#]/)[0]?.split(/[\\/]/).filter(Boolean).pop() || seg.src;
+      const title = document.createElement("span");
+      title.setAttribute("class", "pw-bc-media-title");
+      title.textContent = seg.title?.trim() || leaf;
+      const hint = document.createElement("span");
+      hint.textContent = requireConsent ? "外部媒体路径（已拦截自动加载）" : seg.mediaKind.toUpperCase();
+      box.appendChild(title);
+      box.appendChild(hint);
+      container.appendChild(box);
+    }
+  }
+}
+
+interface BoundaryCardVisual {
+  testID: string;
+  iconSvg: string;
+  colorCss: string;
+  tag: string;
+  title: string;
+  snippet?: string;
+  accessibilityLabel: string;
+  headline?: string;
+  statusLabel?: string;
+  hostLabel?: string;
+  workspaceName?: string;
+  dispatchId?: string;
+  agentId?: string;
+  bodyText: string;
+  requireConsent: boolean;
+  beforeText?: string;
+  afterText?: string;
+  quoteMeta?: {
+    snippet: string;
+    projectKey?: string;
+    projectLabel?: string;
+    sourceLabel?: string;
+  };
+}
+
+function describeBoundaryCard(card: { kind: string; data: unknown }): BoundaryCardVisual | null {
+  const d = card.data && typeof card.data === "object" ? (card.data as Record<string, unknown>) : {};
+  const str = (k: string) => (typeof d[k] === "string" && d[k].trim() ? d[k].trim() : undefined);
+  const accent = "var(--pw-ui-accent, var(--pw-accent, #916DB0))";
+  const success = "var(--pw-ui-success, var(--pw-success, #4ADE80))";
+  const warning = "var(--pw-ui-warning, var(--pw-warning, #F59E0B))";
+  const danger = "var(--pw-ui-danger, var(--pw-danger, #E5534B))";
+
+  if (card.kind === "watch-forward") {
+    const category = str("category") ?? "completed";
+    const pres =
+      category === "permission"
+        ? { label: "待权限审批", shortLabel: "权限", iconSvg: BC_SVG_SHIELD, colorCss: warning }
+        : category === "question"
+          ? { label: "等待回答", shortLabel: "提问", iconSvg: BC_SVG_HELP, colorCss: accent }
+          : category === "failed"
+            ? { label: "执行出错", shortLabel: "出错", iconSvg: BC_SVG_ALERT_CIRCLE, colorCss: danger }
+            : { label: "回合完成", shortLabel: "完成", iconSvg: BC_SVG_CHECK_CIRCLE, colorCss: success };
+    const cleanBody = sanitizeBoundaryText(typeof d.body === "string" ? d.body : "") || "(无文本输出)";
+    const sourceShort =
+      d.sourceKind === "auto_forward" ? "转发" : d.rawText === "" && str("eventId") ? "请求" : "回传";
+    const categoryShort = str("categoryLabel") ?? pres.shortLabel;
+    const title = str("agentTitle") ?? "目标对话";
+    return {
+      testID: "paseo-watch-forward-card",
+      iconSvg: pres.iconSvg,
+      colorCss: pres.colorCss,
+      tag: `${sourceShort}·${categoryShort}`,
+      title,
+      snippet: compactOneLineText(cleanBody, 64),
+      accessibilityLabel: `${sourceShort}${categoryShort}：${title}`,
+      headline: title,
+      statusLabel: str("categoryLabel") ?? pres.label,
+      hostLabel: str("hostLabel"),
+      workspaceName: str("workspaceName"),
+      dispatchId: str("dispatchId"),
+      agentId: str("agentId"),
+      bodyText: cleanBody,
+      requireConsent: true,
+      quoteMeta: {
+        snippet: cleanBody,
+        projectKey: str("projectKey"),
+        projectLabel: str("workspaceName"),
+        sourceLabel: title,
+      },
+    };
+  }
+  if (card.kind === "watch-receipt") {
+    const tool = str("tool") ?? "watch_reply_agent";
+    const toolInfo =
+      tool === "watch_dispatch_new_agent"
+        ? { label: "派发子代理", shortLabel: "派发" }
+        : tool === "watch_resolve_permission"
+          ? { label: "权限审批", shortLabel: "审批" }
+          : { label: "转达回复", shortLabel: "转达" };
+    const status = str("status") ?? "ok";
+    const statusInfo =
+      status === "accepted"
+        ? { label: "已受理", iconSvg: BC_SVG_SEND, colorCss: accent }
+        : status === "queued"
+          ? { label: "排队中", iconSvg: BC_SVG_CLOCK, colorCss: warning }
+          : status === "running"
+            ? { label: "运行中", iconSvg: BC_SVG_PLAY, colorCss: success }
+            : status === "blocked"
+              ? { label: "无法继续", iconSvg: BC_SVG_ALERT_TRIANGLE, colorCss: warning }
+              : status === "failed"
+                ? { label: "失败", iconSvg: BC_SVG_ALERT_CIRCLE, colorCss: danger }
+                : { label: "成功", iconSvg: BC_SVG_CHECK_CIRCLE, colorCss: success };
+    const rawMsg = typeof d.message === "string" ? d.message : "";
+    const cleanMessage = sanitizeBoundaryText(rawMsg) || rawMsg || "操作已处理";
+    const targetDisplay = str("agentTitle") ?? (str("agentId") ? "目标对话" : "");
+    const title = targetDisplay || compactOneLineText(cleanMessage, 64) || toolInfo.label;
+    return {
+      testID: "paseo-watch-receipt-card",
+      iconSvg: statusInfo.iconSvg,
+      colorCss: statusInfo.colorCss,
+      tag: `${toolInfo.shortLabel}·${statusInfo.label}`,
+      title,
+      snippet: targetDisplay ? compactOneLineText(cleanMessage, 64) : undefined,
+      accessibilityLabel: `${toolInfo.label}回执：${targetDisplay || statusInfo.label}`,
+      headline: targetDisplay || toolInfo.label,
+      statusLabel: statusInfo.label,
+      hostLabel: str("hostLabel"),
+      workspaceName: str("workspaceName"),
+      dispatchId: str("dispatchId"),
+      agentId: str("agentId"),
+      bodyText: cleanMessage,
+      requireConsent: false,
+      quoteMeta: {
+        snippet: cleanMessage,
+        projectKey: str("projectKey"),
+        projectLabel: str("workspaceName"),
+        sourceLabel: targetDisplay || toolInfo.label,
+      },
+    };
+  }
+  if (card.kind === "watch-handoff") {
+    const title = str("agentTitle") ?? "目标对话";
+    const userText = typeof d.userText === "string" ? d.userText : "";
+    const body = str("body") ?? sanitizeBoundaryText(userText);
+    return {
+      testID: "paseo-watch-handoff-card",
+      iconSvg: BC_SVG_BOT,
+      colorCss: accent,
+      tag: "转交",
+      title,
+      snippet: compactOneLineText(body, 64),
+      accessibilityLabel: `转交事件：${title}`,
+      headline: title,
+      hostLabel: str("hostLabel"),
+      agentId: str("agentId"),
+      bodyText: body,
+      requireConsent: true,
+      beforeText: str("beforeText"),
+      afterText: str("body") && userText.trim() ? userText.trim() : undefined,
+    };
+  }
+  if (card.kind === "watch-patrol") {
+    const reason = str("reason");
+    const rawBody = typeof d.body === "string" ? d.body : "";
+    const cleaned = sanitizeBoundaryText(rawBody);
+    const bodyText =
+      !cleaned || BOUNDARY_PATROL_PROMPT_RE.test(cleaned)
+        ? reason
+          ? ""
+          : "已到预定时间，开始巡视星台状态"
+        : reason && cleaned === reason
+          ? ""
+          : cleaned;
+    const title = reason || compactOneLineText(bodyText, 64) || "定时巡检";
+    return {
+      testID: "paseo-watch-patrol-card",
+      iconSvg: BC_SVG_CLOCK,
+      colorCss: accent,
+      tag: "巡检",
+      title,
+      snippet: reason && bodyText ? compactOneLineText(bodyText, 64) : undefined,
+      accessibilityLabel: `定时巡检：${title}`,
+      headline: reason,
+      bodyText: [
+        str("setAt") ? `设定时间：${str("setAt")}` : "",
+        str("dueAt") ? `预定时间：${str("dueAt")}` : "",
+        bodyText,
+      ].filter(Boolean).join("\n") || title,
+      requireConsent: false,
+    };
+  }
+  if (card.kind === "watch-text-notice") {
+    const label = str("label") ?? "星台通知";
+    const bodyText = sanitizeBoundaryText(typeof d.body === "string" ? d.body : "");
+    const title = str("title") || compactOneLineText(bodyText, 64) || label;
+    return {
+      testID: "paseo-watch-text-notice",
+      iconSvg: BC_SVG_BELL,
+      colorCss: accent,
+      tag: label,
+      title,
+      snippet: str("title") && bodyText ? compactOneLineText(bodyText, 64) : undefined,
+      accessibilityLabel: label,
+      bodyText: bodyText || title,
+      requireConsent: false,
+    };
+  }
+  return null;
+}
+
+/**
+ * When an unbound plugin row precedes a native turn trigger, `nativeTurnGuard`
+ * must leave the row untransformed in Paseo's React stream model so Paseo's
+ * `collapseTurns` preserves the boundary between adjacent final answers.
+ * On Web, mount the same 32px default-collapsed Watch card inside that row's
+ * wrapper while hiding only Paseo's inner `UserMessage` bubble.
+ */
+export function boundaryTimelineCards() {
+  interface SpecRecord {
+    primaryId: string;
+    clock: string;
+    visual: BoundaryCardVisual;
+    sig: string;
+  }
+  const byMessageId = new Map<string, SpecRecord>();
+  const expanded = new Set<string>();
+  const mountedHosts = new Set<DomElement>();
+  let currentHostId: string | null = null;
+  let observer: { observe(t: DomElement, o: { childList?: boolean; subtree?: boolean }): void; disconnect(): void } | null = null;
+  let scanScheduled = false;
+
+  const unmountHost = (host: DomElement) => {
+    const strips = host.querySelectorAll?.('[data-pw-boundary-strip="1"]');
+    if (strips) {
+      for (let i = 0; i < strips.length; i += 1) strips[i]?.remove();
+    }
+    removeAttrIfPresent(host, "data-pw-boundary-host");
+    removeAttrIfPresent(host, "data-pw-boundary-row");
+    mountedHosts.delete(host);
+  };
+
+  const buildStripDom = (domId: string, rec: SpecRecord): DomElement => {
+    const { visual, clock, primaryId } = rec;
+    const outer = document.createElement("div");
+    outer.setAttribute("data-pw-boundary-strip", "1");
+    outer.setAttribute("data-pw-sig", rec.sig);
+
+    const wrap = document.createElement("div");
+    wrap.setAttribute("class", "pw-bc-wrap");
+
+    if (visual.beforeText) {
+      const beforeEl = document.createElement("div");
+      beforeEl.setAttribute("class", "pw-bc-rich");
+      renderSafeMarkdownInto(beforeEl, visual.beforeText);
+      wrap.appendChild(beforeEl);
+    }
+
+    const isOpen = expanded.has(primaryId);
+    const cardEl = document.createElement("div");
+    cardEl.setAttribute("class", "pw-bc-card");
+    cardEl.setAttribute("data-testid", visual.testID);
+    cardEl.setAttribute("data-expanded", isOpen ? "1" : "0");
+
+    const head = document.createElement("div");
+    head.setAttribute("class", "pw-bc-head");
+
+    const toggle = document.createElement("button");
+    toggle.setAttribute("type", "button");
+    toggle.setAttribute("class", "pw-bc-toggle");
+    toggle.setAttribute("data-testid", "pw-timeline-strip-toggle");
+    toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    toggle.setAttribute("aria-label", `${isOpen ? "收起" : "展开"}${visual.accessibilityLabel}`);
+
+    const left = document.createElement("span");
+    left.setAttribute("class", "pw-bc-left");
+    const iconEl = document.createElement("span");
+    iconEl.setAttribute("class", "pw-bc-icon");
+    iconEl.style.color = visual.colorCss;
+    iconEl.innerHTML = visual.iconSvg;
+    const tagEl = document.createElement("span");
+    tagEl.setAttribute("class", "pw-bc-tag");
+    tagEl.style.color = visual.colorCss;
+    tagEl.textContent = visual.tag;
+    const primaryEl = document.createElement("span");
+    primaryEl.setAttribute("class", "pw-bc-primary");
+    primaryEl.textContent = visual.title;
+    if (visual.snippet && visual.snippet !== visual.title) {
+      const snipEl = document.createElement("span");
+      snipEl.setAttribute("class", "pw-bc-snip");
+      snipEl.textContent = ` · ${visual.snippet}`;
+      primaryEl.appendChild(snipEl);
+    }
+    left.appendChild(iconEl);
+    left.appendChild(tagEl);
+    left.appendChild(primaryEl);
+
+    const right = document.createElement("span");
+    right.setAttribute("class", "pw-bc-right");
+    if (clock || visual.quoteMeta) {
+      const timeSlot = document.createElement("span");
+      timeSlot.setAttribute("class", "pw-bc-time-slot");
+      timeSlot.setAttribute("data-testid", "pw-strip-time-slot");
+      if (clock) {
+        const timeEl = document.createElement("span");
+        timeEl.setAttribute("class", "pw-bc-time");
+        timeEl.textContent = clock;
+        timeSlot.appendChild(timeEl);
+      }
+      right.appendChild(timeSlot);
+    }
+    const chevEl = document.createElement("span");
+    chevEl.setAttribute("class", "pw-bc-chevron");
+    chevEl.setAttribute("data-testid", isOpen ? "pw-chevron-open" : "pw-chevron-closed");
+    chevEl.innerHTML = BC_SVG_CHEVRON;
+    right.appendChild(chevEl);
+
+    toggle.appendChild(left);
+    toggle.appendChild(right);
+    head.appendChild(toggle);
+
+    if (visual.quoteMeta) {
+      const qMeta = visual.quoteMeta;
+      const qSlot = document.createElement("span");
+      qSlot.setAttribute("data-testid", "pw-card-quote-actions");
+      const qBtn = document.createElement("button");
+      qBtn.setAttribute("type", "button");
+      qBtn.setAttribute("class", "pw-bc-quote-btn");
+      qBtn.setAttribute("data-testid", "pw-card-quote-btn");
+      qBtn.setAttribute("aria-label", "引用此卡片");
+      qBtn.setAttribute("title", "引用此卡片");
+      qBtn.innerHTML = BC_SVG_QUOTE;
+      qBtn.addEventListener("click", (ev: { stopPropagation?: () => void }) => {
+        ev.stopPropagation?.();
+        const clean = quoteSnippet(qMeta.snippet || visual.title);
+        if (!clean) return;
+        setActiveQuoteDraft({
+          hostId: currentHostId,
+          quoteRef: {
+            refId: domId,
+            role: "card",
+            kind: "reply",
+            snippet: clean,
+            ...(qMeta.projectKey ? { projectKey: qMeta.projectKey } : {}),
+          },
+          sourceLabel: qMeta.sourceLabel ?? visual.title,
+          projectLabel: qMeta.projectLabel ?? resolveProjectDisplayName(qMeta.projectKey, currentHostId),
+          restoreFocusTarget: qBtn,
+        });
+      });
+      qSlot.appendChild(qBtn);
+      head.appendChild(qSlot);
+    }
+
+    const body = document.createElement("div");
+    body.setAttribute("class", "pw-bc-body");
+    let bodyHydrated = false;
+    const hydrateBody = () => {
+      if (bodyHydrated) return;
+      bodyHydrated = true;
+      if (visual.headline || visual.statusLabel) {
+        const dh = document.createElement("div");
+        dh.setAttribute("class", "pw-bc-detail-head");
+        const hl = document.createElement("span");
+        hl.setAttribute("class", "pw-bc-headline");
+        hl.textContent = visual.headline ?? visual.title;
+        dh.appendChild(hl);
+        if (visual.statusLabel) {
+          const st = document.createElement("span");
+          st.setAttribute("class", "pw-bc-status");
+          st.style.color = visual.colorCss;
+          st.textContent = visual.statusLabel;
+          dh.appendChild(st);
+        }
+        body.appendChild(dh);
+      }
+      if (visual.hostLabel || visual.workspaceName || visual.dispatchId || visual.agentId) {
+        const metaRow = document.createElement("div");
+        metaRow.setAttribute("class", "pw-bc-meta-row");
+        const metaItems = document.createElement("div");
+        metaItems.setAttribute("class", "pw-bc-meta-items");
+        if (visual.hostLabel) {
+          const hp = document.createElement("span");
+          hp.setAttribute("class", "pw-bc-meta-pair");
+          hp.innerHTML = BC_SVG_SERVER;
+          const ht = document.createElement("span");
+          ht.textContent = visual.hostLabel;
+          hp.appendChild(ht);
+          metaItems.appendChild(hp);
+        }
+        if (visual.hostLabel && visual.workspaceName) {
+          const sep = document.createElement("span");
+          sep.setAttribute("class", "pw-bc-meta-sep");
+          sep.textContent = "/";
+          metaItems.appendChild(sep);
+        }
+        if (visual.workspaceName) {
+          const wp = document.createElement("span");
+          wp.setAttribute("class", "pw-bc-meta-pair");
+          wp.innerHTML = BC_SVG_FOLDER;
+          const wt = document.createElement("span");
+          wt.textContent = visual.workspaceName;
+          wp.appendChild(wt);
+          metaItems.appendChild(wp);
+        }
+        metaRow.appendChild(metaItems);
+
+        const chips = document.createElement("div");
+        chips.setAttribute("class", "pw-bc-meta-chips");
+        const addCopyChip = (label: string, val: string) => {
+          const chip = document.createElement("button");
+          chip.setAttribute("type", "button");
+          chip.setAttribute("class", "pw-bc-chip");
+          chip.setAttribute("aria-label", `复制${label}编号`);
+          chip.innerHTML = BC_SVG_COPY;
+          const txt = document.createElement("span");
+          txt.textContent = `复制${label}编号`;
+          chip.appendChild(txt);
+          chip.addEventListener("click", () => {
+            const clip = (globalThis as unknown as {
+              navigator?: { clipboard?: { writeText?: (s: string) => Promise<void> } };
+            }).navigator?.clipboard;
+            void Promise.resolve(clip?.writeText?.(val))
+              .then(() => showWebWatchNotice(`已复制 ${label}`))
+              .catch(() => showWebWatchNotice("复制失败"));
+          });
+          chips.appendChild(chip);
+        };
+        if (visual.dispatchId) addCopyChip("派发", visual.dispatchId);
+        if (visual.agentId) addCopyChip("对话", visual.agentId);
+        metaRow.appendChild(chips);
+        body.appendChild(metaRow);
+      }
+      if (visual.bodyText) {
+        const rich = document.createElement("div");
+        rich.setAttribute("class", "pw-bc-rich");
+        renderBoundaryRichBodyInto(rich, visual.bodyText, visual.requireConsent);
+        body.appendChild(rich);
+      }
+    };
+
+    if (isOpen) hydrateBody();
+    else body.setAttribute("hidden", "");
+
+    toggle.addEventListener("click", () => {
+      const wasOpen = expanded.has(primaryId);
+      stabilizeCardToggleScroll(cardEl, wasOpen);
+      const nextOpen = !wasOpen;
+      if (nextOpen) {
+        if (expanded.size >= 256) {
+          const first = expanded.values().next().value;
+          if (first !== undefined) expanded.delete(first);
+        }
+        expanded.add(primaryId);
+        hydrateBody();
+        removeAttrIfPresent(body, "hidden");
+      } else {
+        expanded.delete(primaryId);
+        setAttrIfChanged(body, "hidden", "");
+      }
+      setAttrIfChanged(cardEl, "data-expanded", nextOpen ? "1" : "0");
+      setAttrIfChanged(toggle, "aria-expanded", nextOpen ? "true" : "false");
+      setAttrIfChanged(toggle, "aria-label", `${nextOpen ? "收起" : "展开"}${visual.accessibilityLabel}`);
+      setAttrIfChanged(chevEl, "data-testid", nextOpen ? "pw-chevron-open" : "pw-chevron-closed");
+    });
+
+    cardEl.appendChild(head);
+    cardEl.appendChild(body);
+    wrap.appendChild(cardEl);
+
+    if (visual.afterText) {
+      const afterEl = document.createElement("div");
+      afterEl.setAttribute("class", "pw-bc-rich");
+      renderSafeMarkdownInto(afterEl, visual.afterText);
+      wrap.appendChild(afterEl);
+    }
+
+    outer.appendChild(wrap);
+    return outer;
+  };
+
+  const applyToDom = () => {
+    scanScheduled = false;
+    if (Platform.OS !== "web" || typeof document === "undefined") return;
+    for (const host of [...mountedHosts]) {
+      if (!host.isConnected) {
+        mountedHosts.delete(host);
+        continue;
+      }
+      const row = host.getAttribute?.("data-message-id") ? host : host.closest?.("[data-message-id]") ?? null;
+      const msgId = row?.getAttribute?.("data-message-id")?.trim() ?? "";
+      if (!msgId || !byMessageId.has(msgId)) unmountHost(host);
+    }
+    if (byMessageId.size === 0) return;
+    const rows = document.querySelectorAll("[data-message-id]");
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row || row.getAttribute?.("data-plugin-row") === "true" || isInsideInactiveRoute(row)) continue;
+      if (row.closest?.(`#${PROJECT_THREAD_ID}`)) continue;
+      const msgId = row.getAttribute?.("data-message-id")?.trim();
+      if (!msgId) continue;
+      const rec = byMessageId.get(msgId);
+      if (!rec) continue;
+      const nativeBubble = row.querySelector?.('[data-testid="user-message"]') ?? null;
+      const host = nativeBubble?.parentElement ?? row;
+      const existing = host.querySelector?.('[data-pw-boundary-strip="1"]') ?? null;
+      if (existing && existing.getAttribute?.("data-pw-sig") === rec.sig) continue;
+      if (existing) existing.remove();
+      if (nativeBubble && host !== row) setAttrIfChanged(host, "data-pw-boundary-host", "1");
+      else setAttrIfChanged(row, "data-pw-boundary-row", "1");
+      const strip = buildStripDom(msgId, rec);
+      if (nativeBubble && host.insertBefore) host.insertBefore(strip, nativeBubble.nextSibling ?? null);
+      else host.appendChild(strip);
+      mountedHosts.add(host);
+    }
+  };
+
+  const scheduleScan = () => {
+    if (scanScheduled || byMessageId.size === 0) return;
+    scanScheduled = true;
+    void Promise.resolve().then(applyToDom);
+  };
+
+  const ensureObserver = () => {
+    if (observer || Platform.OS !== "web" || typeof window === "undefined" || !window.MutationObserver || !document.body) return;
+    observer = new window.MutationObserver((records) => {
+      if (byMessageId.size === 0 || !records) return;
+      for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i];
+        if (!rec) continue;
+        if (rec.target?.closest?.('[data-pw-boundary-strip="1"]')) continue;
+        const added = rec.addedNodes;
+        for (let j = 0; j < added.length; j += 1) {
+          const node = added[j];
+          if (!node || node.nodeType !== 1) continue;
+          if (node.getAttribute?.("data-pw-boundary-strip") === "1") continue;
+          if (node.getAttribute?.("data-message-id") || node.querySelector?.("[data-message-id]")) {
+            scheduleScan();
+            return;
+          }
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  };
+
+  const clear = () => {
+    scanScheduled = false;
+    observer?.disconnect();
+    observer = null;
+    byMessageId.clear();
+    for (const host of [...mountedHosts]) unmountHost(host);
+    mountedHosts.clear();
+  };
+
+  return {
+    clear,
+    sync(entries: BoundaryTimelineCardEntry[], hostId: string | null = null) {
+      if (Platform.OS !== "web" || typeof document === "undefined") return;
+      currentHostId = hostId;
+      byMessageId.clear();
+      for (const entry of entries) {
+        const ids = entry.messageIds.map((id) => id.trim()).filter(Boolean);
+        if (ids.length === 0) continue;
+        const visual = describeBoundaryCard(entry.card);
+        if (!visual) continue;
+        const iso = entry.timestamp instanceof Date ? entry.timestamp.toISOString() : entry.timestamp;
+        const clock = formatShortClock(iso);
+        const primaryId = ids[0]!;
+        const sig = JSON.stringify([visual.testID, visual.tag, visual.title, visual.snippet ?? "", clock, visual.statusLabel ?? ""]);
+        const rec: SpecRecord = { primaryId, clock, visual, sig };
+        for (const id of ids) byMessageId.set(id, rec);
+      }
+      if (byMessageId.size === 0) {
+        clear();
+        return;
+      }
+      ensureWatchCardStyles();
+      ensureObserver();
+      applyToDom();
     },
   };
 }
@@ -1958,6 +2673,25 @@ function appendInlineMarkdown(parent: DomElement, text: string): void {
         continue;
       }
     }
+    if (ch === "!" && text[i + 1] === "[") {
+      const closeBracket = text.indexOf("]", i + 2);
+      if (closeBracket >= i + 2 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const alt = text.slice(i + 2, closeBracket).trim();
+          const rawUrl = text.slice(closeBracket + 2, closeParen).trim();
+          const leaf = rawUrl.split(/[?#]/)[0]?.split(/[\\/]/).filter(Boolean).pop() ?? "";
+          const badgeLabel = leaf || alt || "图片";
+          flush();
+          const code = document.createElement("code");
+          code.setAttribute("class", "pw-md-code");
+          code.textContent = `[图片：${badgeLabel}]`;
+          parent.appendChild(code);
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
     if (ch === "[") {
       const closeBracket = text.indexOf("]", i + 1);
       if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
@@ -2017,8 +2751,23 @@ function renderSafeMarkdownInto(container: DomElement, raw: string): void {
   if (!normalized.trim()) return;
   const lines = normalized.split("\n");
   let i = 0;
-  const isBlockStart = (line: string) =>
+  const isTableSepLine = (line: string) =>
+    /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/.test(line);
+  const isTableStartAt = (idx: number) =>
+    idx + 1 < lines.length &&
+    lines[idx]!.includes("|") &&
+    isTableSepLine(lines[idx + 1]!);
+  const splitTableCells = (line: string) => {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) s = s.slice(0, -1);
+    return s.split("|").map((c) => c.trim());
+  };
+  const isHrLine = (line: string) => /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
+  const isBlockStart = (line: string, idx: number) =>
     /^\s*```/.test(line) ||
+    isHrLine(line) ||
+    isTableStartAt(idx) ||
     /^(#{1,6})\s+/.test(line) ||
     /^\s*[-*+]\s+/.test(line) ||
     /^\s*\d+\.\s+/.test(line) ||
@@ -2028,6 +2777,46 @@ function renderSafeMarkdownInto(container: DomElement, raw: string): void {
     const line = lines[i]!;
     if (!line.trim()) {
       i += 1;
+      continue;
+    }
+    if (isHrLine(line)) {
+      const hr = document.createElement("hr");
+      hr.setAttribute("class", "pw-md-hr");
+      container.appendChild(hr);
+      i += 1;
+      continue;
+    }
+    if (isTableStartAt(i)) {
+      const headers = splitTableCells(line);
+      i += 2;
+      const wrap = document.createElement("div");
+      wrap.setAttribute("class", "pw-md-table-wrap");
+      const table = document.createElement("table");
+      table.setAttribute("class", "pw-md-table");
+      const thead = document.createElement("thead");
+      const headTr = document.createElement("tr");
+      for (const cell of headers) {
+        const th = document.createElement("th");
+        appendInlineMarkdown(th, cell);
+        headTr.appendChild(th);
+      }
+      thead.appendChild(headTr);
+      table.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|") && !/^\s*```/.test(lines[i]!)) {
+        const rowCells = splitTableCells(lines[i]!);
+        const tr = document.createElement("tr");
+        for (let cIdx = 0; cIdx < headers.length; cIdx += 1) {
+          const td = document.createElement("td");
+          appendInlineMarkdown(td, rowCells[cIdx] ?? "");
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+        i += 1;
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      container.appendChild(wrap);
       continue;
     }
     // Fenced code block
@@ -2108,7 +2897,7 @@ function renderSafeMarkdownInto(container: DomElement, raw: string): void {
     const p = document.createElement("p");
     p.setAttribute("class", "pw-md-p");
     let first = true;
-    while (i < lines.length && lines[i]!.trim() && !isBlockStart(lines[i]!)) {
+    while (i < lines.length && lines[i]!.trim() && !isBlockStart(lines[i]!, i)) {
       if (!first) p.appendChild(document.createElement("br"));
       appendInlineMarkdown(p, lines[i]!);
       first = false;
@@ -2232,7 +3021,7 @@ function findHeaderRowFromAnchor(anchor: DomElement, vw: number): DomElement | n
 }
 
 const HEADER_TITLE = '[data-testid="workspace-header-title"],[data-testid="plugin-surface-title"]';
-const HEADER_PARTS = `${HEADER_TITLE},[data-testid="menu-button"],[data-testid="header-back-button"],[data-testid="workspace-explorer-toggle"]`;
+const HEADER_PARTS = `${HEADER_TITLE},[data-testid="menu-button"],[data-testid="header-back-button"],[data-testid="workspace-explorer-toggle"],[data-testid="plugin-host-filter-trigger"],[data-testid="plugin-surface-close"]`;
 // Check the 0.21 action rail even when the surrounding sidebar has no stable ID.
 const SIDEBAR_CHROME = [
   '[data-testid="desktop-sidebar"]', '[id^="agent-list-gesture-host-"]',
@@ -2878,7 +3667,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] p, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] li, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] code, html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }`,
     `html[${ATTR_MODE}="bot"] [data-testid="workspace-pane-main"] pre { white-space: pre-wrap; overflow-x: auto; }`,
     `#${BAR_ID} { --pw-control-height: 26px; --pw-tab-height: 20px; --pw-host-width: 150px; --pw-project-width: 168px; }`,
-    `@media (min-width: 640px) and (max-width: 899.98px) { #${BAR_ID} { --pw-project-width: 112px; --pw-host-width: 96px; } #${BAR_ID} [data-testid="paseo-watch-project-filter"] { padding: 0 5px; gap: 4px; } #${BAR_ID} [aria-haspopup="menu"] { padding: 0 6px !important; gap: 3px !important; } }`,
+    `@media (min-width: 640px) and (max-width: 899.98px) { #${BAR_ID} { --pw-project-width: 128px; --pw-host-width: 128px; } #${BAR_ID} [data-testid="paseo-watch-project-filter"] { padding: 0 5px; gap: 4px; } #${BAR_ID} [aria-haspopup="menu"] { padding: 0 6px !important; gap: 3px !important; } }`,
     `#${BAR_ID} > button:first-child { width: var(--pw-control-height) !important; height: var(--pw-control-height) !important; padding: 0; margin: 0; line-height: 0; color: var(--pw-muted); }`,
     `#${BAR_ID} > button:first-child[hidden] { display: none !important; }`,
     `#${BAR_ID} [role="tablist"], #${BAR_ID} [aria-haspopup="menu"] { height: var(--pw-control-height) !important; background-color: var(--pw-surface); border-color: var(--pw-border); }`,
@@ -3353,7 +4142,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
   projectFilterBtn.setAttribute("aria-expanded", "false");
   projectFilterBtn.setAttribute("aria-controls", "paseo-watch-project-options");
   projectFilterBtn.setAttribute("aria-label", "按项目筛选对话");
-  projectFilterBtn.setAttribute("title", "按项目筛选星台对话");
+  projectFilterBtn.setAttribute("title", "按项目筛选");
   projectFilterBtn.setAttribute("data-active", "0");
 
   const projectFilterIcon = document.createElement("span");
@@ -6662,7 +7451,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     });
 
     const header = document.createElement("div");
-    header.textContent = "按项目筛选星台对话";
+    header.textContent = "按项目筛选";
     Object.assign(header.style, {
       padding: "7px 10px 6px",
       fontSize: "11px",
@@ -7520,7 +8309,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
       if (queueBtn.textContent !== queueLabel) queueBtn.textContent = queueLabel;
       setAttrIfChanged(queueBtn, "aria-selected", onQueue ? "true" : "false");
 
-      const showProjectFilter = onBot && (entry.projects.length > 0 || (!onWatchtower && Boolean(entry.activeProjectKey)));
+      const showProjectFilter = entry.projects.length > 0 || (!onWatchtower && Boolean(entry.activeProjectKey));
       if (showProjectFilter) {
         removeAttrIfPresent(projectFilterWrap, "hidden");
         const hasProject = !onWatchtower && Boolean(entry.activeProjectKey);
@@ -7531,7 +8320,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
         setAttrIfChanged(
           projectFilterBtn,
           "title",
-          hasProject ? `按项目筛选星台对话（当前：${projText}）` : "按项目筛选星台对话（当前：全部项目）",
+          hasProject ? `按项目筛选（当前：${projText}）` : "按项目筛选（当前：全部项目）",
         );
         setAttrIfChanged(projectFilterBtn, "data-active", hasProject ? "1" : "0");
         if (hasProject) removeAttrIfPresent(projectClearBtn, "hidden");
@@ -7784,7 +8573,7 @@ function getOrCreateSharedManager(): SharedWebTopTabsManager {
     // A retained screen can disappear with its entire header still parented inside it,
     // and mobile FloatingHeaderLayout can swap CompactHeader from inline to [data-testid="floating-header"] after load.
     // Reattach at mutation delivery (before paint), without following timeline or tab label churn.
-    const headerAnchors = '[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="plugin-surface-title"],[data-testid="workspace-header-title"],[data-testid="header-back-button"],[data-testid="menu-button"],[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]';
+    const headerAnchors = `[data-testid="composer-dock-header"],[data-testid="floating-header"],${HEADER_PARTS},[data-testid="desktop-window-controls"],[data-testid="left-sidebar-resize-handle"],[data-testid="workspace-pane-main"],[data-testid="paseo-watch-queue-dock"],[data-testid="paseo-watch-dock-header"]`;
     const chromeAttrTargets = '[data-testid="desktop-window-controls"],[data-testid="workspace-explorer-toggle"],[data-testid="desktop-sidebar"],[data-testid="left-sidebar-resize-handle"],[id^="agent-list-gesture-host-"],[data-testid="composer-dock-header"],[data-testid="floating-header"],[data-testid="workspace-explorer-sidebar"],[id^="file-explorer-gesture-host-"],[data-testid="paseo-watch-dock-header"]';
     const sidebarRows = '[data-testid^="sidebar-project-row-"],[data-testid^="sidebar-workspace-"],[data-testid^="sidebar-project-show-more-"]';
     const anchors = `${headerAnchors},${SIDEBAR_CHROME},${sidebarRows},[data-testid="message-input-root"],[data-testid="agent-chat-scroll"]`;

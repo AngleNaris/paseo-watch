@@ -52,12 +52,14 @@ import {
 } from "./WatchDecisionCard";
 import { WatchMemoryPanel } from "./WatchMemoryPanel";
 import {
+  getActiveProjectFilter,
   getPrimaryLoadingVersion,
   hasOtherPrimaryLoading,
   isActiveDecisionStatus,
   requestLocateBotMessage,
   setPrimaryLoadingActive,
   subscribePrimaryLoading,
+  subscribeProjectFilter,
 } from "./watchCollabBus";
 import { useWatchStore } from "./useWatchStore";
 import {
@@ -118,6 +120,24 @@ function pickSafeDefaultMode(modes: ReadonlyArray<{ id: string }>): string {
     (m) => m.id !== "full-access" && m.id !== "bypassPermissions",
   );
   return nonDangerous?.id ?? modes[0]?.id ?? "";
+}
+
+function matchesWatchProjectFilter(
+  projectKey: string | null,
+  itemServerId: string | null | undefined,
+  itemWorkspaceId: string | null | undefined,
+  localServerId: string,
+  itemProjectKey?: string | null,
+): boolean {
+  if (!projectKey) return true;
+  if (itemProjectKey && itemProjectKey === projectKey) return true;
+  if (!itemWorkspaceId) return false;
+  const normalizedServerId =
+    !itemServerId || itemServerId === localServerId ? null : itemServerId;
+  if (JSON.stringify([normalizedServerId, itemWorkspaceId]) === projectKey) {
+    return true;
+  }
+  return JSON.stringify([itemServerId || null, itemWorkspaceId]) === projectKey;
 }
 
 function AnimatedQueueCardSlot({
@@ -567,6 +587,11 @@ export function WatchQueuePanel({
   const webTopTabsActive = useSyncExternalStore(
     subscribeWebTopTabs, isWebTopTabsMounted, () => false,
   );
+  const activeProjectKey = useSyncExternalStore(
+    subscribeProjectFilter,
+    () => (dockMode ? null : getActiveProjectFilter(host.id)),
+    () => null,
+  );
 
   useEffect(() => {
     if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
@@ -674,10 +699,22 @@ export function WatchQueuePanel({
     () => decisions.filter((item) => isActiveDecisionStatus(item.status)),
     [decisions],
   );
+  const projectScopedDecisions = useMemo(() => {
+    if (!activeProjectKey) return openDecisions;
+    return openDecisions.filter((item) =>
+      matchesWatchProjectFilter(
+        activeProjectKey,
+        item.serverId,
+        item.workspaceId,
+        localServerId,
+        item.projectKey,
+      ),
+    );
+  }, [activeProjectKey, localServerId, openDecisions]);
   const hostScopedDecisions = useMemo(() => {
-    if (hostFilter === "all") return openDecisions;
-    return openDecisions.filter((item) => (item.serverId ?? localServerId) === hostFilter);
-  }, [hostFilter, localServerId, openDecisions]);
+    if (hostFilter === "all") return projectScopedDecisions;
+    return projectScopedDecisions.filter((item) => (item.serverId ?? localServerId) === hostFilter);
+  }, [hostFilter, localServerId, projectScopedDecisions]);
   const visibleDecisions = useMemo(
     () => (filter === "pending" || filter === "all" ? hostScopedDecisions : []),
     [filter, hostScopedDecisions],
@@ -690,33 +727,44 @@ export function WatchQueuePanel({
     }
     return map;
   }, [monitoredHosts]);
-  const hostScopedEvents = useMemo(() => {
+  const allHostScopedEvents = useMemo(() => {
     if (hostFilter === "all") return events;
     return events.filter((item) => {
       const sid = item.serverId ?? localServerId;
       return sid === hostFilter;
     });
   }, [events, hostFilter, localServerId]);
+  const hostScopedEvents = useMemo(() => {
+    if (!activeProjectKey) return allHostScopedEvents;
+    return allHostScopedEvents.filter((item) =>
+      matchesWatchProjectFilter(
+        activeProjectKey,
+        item.serverId,
+        item.workspaceId,
+        localServerId,
+      ),
+    );
+  }, [activeProjectKey, allHostScopedEvents, localServerId]);
   const filteredEvents = useMemo(
     () => filterWatchEvents(hostScopedEvents, filter),
     [filter, hostScopedEvents],
   );
   useEffect(() => {
     setVisibleCount(QUEUE_PAGE_SIZE);
-  }, [filter, host.id, hostFilter]);
+  }, [activeProjectKey, filter, host.id, hostFilter]);
   const visibleEvents = useMemo(
     () => (filteredEvents.length > visibleCount ? filteredEvents.slice(0, visibleCount) : filteredEvents),
     [filteredEvents, visibleCount],
   );
   const remainingCount = Math.max(0, filteredEvents.length - visibleEvents.length);
   const handledCount = useMemo(
-    () => hostScopedEvents.reduce((acc, item) => acc + (item.handled ? 1 : 0), 0),
-    [hostScopedEvents],
+    () => allHostScopedEvents.reduce((acc, item) => acc + (item.handled ? 1 : 0), 0),
+    [allHostScopedEvents],
   );
 
   // One-shot enter (for genuinely newly arriving IDs only) & smooth in-place exit convergence
   // so existing cards stay 100% DOM-stable across polls/refreshes with zero animation replay or flicker.
-  const queueScopeSig = `${host.id}|${filter}|${hostFilter}`;
+  const queueScopeSig = `${host.id}|${filter}|${hostFilter}|${activeProjectKey ?? ""}`;
   const prevDecisionsRef = useRef<{ scope: string; items: WatchDecisionRecord[]; seeded: boolean }>({
     scope: queueScopeSig,
     items: [],
