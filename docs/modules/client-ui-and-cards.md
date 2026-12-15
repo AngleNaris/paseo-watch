@@ -34,7 +34,7 @@
 
 - **跨主机共享**　保持 `SHARED_MANAGER_VERSION = 12` 兼容旧主机，通过递增 `SHARED_MANAGER_REVISION` 升级共享实例。
 - **桌面挂载**　视口宽度达到 640px 时，须在主标题行找到 `workspace-header-title` 或 `plugin-surface-title`。标题暂缺时等待恢复，禁止仅凭 `menu-button` 定位。侧栏和带有 `sidebar-search` 或 `sidebar-global-new-workspace` 的独立操作栏均受保护。
-- **尺寸与可见性**　桌面端仅隐藏由页签条替代的标题与导航部分。保留宿主标题行及外层容器的高度、内外边距与边框。分栏时仅调整观星台自己的 `paseo-watch-dock-header`，使按钮与主标题行居中对齐。
+- **尺寸与可见性**　桌面端仅隐藏由页签条替代的标题、导航以及插件页重复的宿主主机选择器/关闭按钮（`plugin-host-filter-trigger`、`plugin-surface-close`），使「星台对话」与「待关注」双页签共享完全一致的顶栏布局、项目筛选器与主机切换器。保留宿主标题行、窗口拖拽层（`data-window-drag-region`）及外层容器的高度、内外边距与边框。分栏时仅调整观星台自己的 `paseo-watch-dock-header`，使按钮与主标题行居中对齐。
 - **宽屏分栏与移动端适配**：原生工作区路由（`/workspace/<botWorkspaceId>`）下桌面宽屏支持右侧 `watch-queue-dock` 分栏并持久化折叠偏好（`paseo-watch:dock-collapsed`）；独立连续对话插件页（`watchtower`）及启用连续对话时的待关注页保持顶栏双页签（「星台对话」/「待关注」）常显，不误隐页签或将独立待关注页循环重定向，顶栏项目筛选直达独立 `watch-project` 页面；移动端（`layout.compact`）收拢为单栏双行紧凑顶栏。
 
 ## 待关注队列与交互卡片（`WatchQueuePanel.tsx`、`EventCard.tsx`）
@@ -84,7 +84,7 @@
 
 此外，`contributeWatchTimelineCards()` 还注册了 `watch-rich-message` 转换与渲染器，将含 `fanframe-media` / `dsh-media` 块的 `assistant_message` 渲染为 `WatchRichContent` 内联预览与下载块。
 
-原生对话折叠工具调用前，Paseo 会先执行插件转换。转换后的用户消息和 Bot 自发消息丢失原生触发类型。若相邻回合 ID 不全，宿主就可能把上一轮的最终正文折进下一轮的工具列表。`nativeTurnGuard` 按消息 ID 或调用 ID 批量核对最近 160 行投影，只在可确认回合边界时转换。遇到脱离回合的回执、状态卡、历史缺口或读取超时，保留原生消息，可能显示转发原文。流式片段和普通工具输出不参与替换。
+原生对话折叠工具调用前，Paseo 会先执行插件转换。转换后的用户消息和 Bot 自发消息丢失原生触发类型。若相邻回合 ID 不全（例如前一行是通过 `timeline.append` 写入的无 `turnId` 回执卡或派发状态卡），宿主就可能把上一轮的最终正文折进下一轮的工具列表。`nativeTurnGuard` 直接绑定当前主机观星 Bot 时间线（不依赖前台 URL 路由，防止保留后台面板缓存未转换行），按消息 ID 或调用 ID 批量核对投影并按需向前分页（最多 8 页 / 1280 行）：在可确认回合边界时直接走 `addTimelineTransformer` 替换为插件卡片；当紧邻无 `turnId` 插件行而必须保留原生触发行时，Web/Desktop 端由 `boundaryTimelineCards` 在该行 `streamItemWrapper` 内原位挂载同规格 ~32px 默认折叠卡片并隐藏内层原生 `UserMessage` 气泡（保留上一轮 `CompletedTurnFooterRow` 与虚拟列表行高测量；已配对独立 `watch-request:*` 被动提问卡的队列触发行仍由 `pairedQuestionNotices` 隐藏）。流式片段和普通工具输出不参与替换。
 
 ## Android 伴侣壳衔接（`android/CONTRACT.md`）
 

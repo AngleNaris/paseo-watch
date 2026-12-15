@@ -956,7 +956,7 @@ export default function contribute(client: PluginClientContext) {
           navigateIfMissing: false,
         }),
       onSplitModeChange: (ctx) => {
-        if (ctx.mode === "bot" && activeBotAgentId) {
+        if (ctx.mode === "bot" || ctx.mode === "queue") {
           refreshProjectCatalog(false);
         }
         if (ctx.splitActive && ctx.mode === "bot" && ctx.botWorkspaceId) {

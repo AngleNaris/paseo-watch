@@ -1705,20 +1705,26 @@ export function contributeWatchTimelineCards(
       <WatchRichContent content={item.data.text} agentId={agentId} theme={theme} />
     ),
   });
+  const hasTimelineTurnGuard = Boolean(client.paseo?.agents?.ref);
   function transformTimelineItem(raw: string, messageId?: string, itemAgentId?: string): CachedTransformOutput {
     const text = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
     if (!text) return undefined;
     if (text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) {
-      const route = getWebTimelineConversation();
       const hostId = getHostId();
       const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
-      const botWorkspaceId = getBotWorkspaceId?.();
-      const agentId = itemAgentId || route?.agentId;
-      if ((route?.hostId && hostId && route.hostId !== hostId) ||
-          (itemAgentId && route?.agentId && itemAgentId !== route.agentId) ||
-          (agentId && botId && agentId !== botId) ||
-          (!agentId && route?.workspaceId && botWorkspaceId && route.workspaceId !== botWorkspaceId) ||
-          !isVerifiedReply(messageId, raw, agentId, botId)) return undefined;
+      if (hasTimelineTurnGuard) {
+        if ((itemAgentId && botId && itemAgentId !== botId) ||
+            !isVerifiedReply(messageId, raw, itemAgentId, botId)) return undefined;
+      } else {
+        const route = getWebTimelineConversation();
+        const botWorkspaceId = getBotWorkspaceId?.();
+        const agentId = itemAgentId || route?.agentId;
+        if ((route?.hostId && hostId && route.hostId !== hostId) ||
+            (itemAgentId && route?.agentId && itemAgentId !== route.agentId) ||
+            (agentId && botId && agentId !== botId) ||
+            (!agentId && route?.workspaceId && botWorkspaceId && route.workspaceId !== botWorkspaceId) ||
+            !isVerifiedReply(messageId, raw, agentId, botId)) return undefined;
+      }
     }
     if (userCardCache.has(text)) {
       return userCardCache.get(text);
@@ -1835,12 +1841,22 @@ export function contributeWatchTimelineCards(
     }
     return cacheSet(userCardCache, text, undefined);
   }
-  const turns = nativeTurnGuard(client, () => {
+  let authDisposed = false;
+  const refreshTransformers = () => {
+    if (authDisposed) return;
     // Paseo memoizes projections by source row and transformer identity.
     removeTransformer();
     removeAgentTransformer();
     removeTransformer = registerUserTransformer();
     removeAgentTransformer = registerAgentTransformer();
+  };
+  const turns = nativeTurnGuard(client, refreshTransformers, {
+    getHostId,
+    resolveNoticeCard: (raw) => {
+      const trimmed = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
+      if (!trimmed || trimmed.startsWith("[星台引用 ") || trimmed.startsWith("[星台项目 ")) return undefined;
+      return transformTimelineItem(raw)?.items[0];
+    },
   });
   const registerUserTransformer = () => client.addTimelineTransformer({
     id: "paseo-watch-system-messages",
@@ -1852,15 +1868,19 @@ export function contributeWatchTimelineCards(
       const card = transformTimelineItem(item.text, id, agentId);
       if (!card) return;
       const hostId = getHostId();
-      const route = getWebTimelineConversation();
       const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      if (hasTimelineTurnGuard) {
+        if (!botId || (agentId && agentId !== botId)) return;
+        if (turns.canReplace(botId, "user", id, card.items[0])) return card;
+        return;
+      }
+      const route = getWebTimelineConversation();
       const recipient = agentId ?? route?.agentId ?? botId;
       if ((route?.hostId && hostId && route.hostId !== hostId) ||
           (botId && recipient && recipient !== botId)) return;
       if (turns.canReplace(recipient ?? undefined, "user", id, card.items[0])) return card;
     },
   });
-  let authDisposed = false;
   let verifying = false;
   const replyProofs = new Map<string, string | null>();
   const pendingProofs = new Map<string, { messageId: string; text: string }>();
@@ -1936,17 +1956,33 @@ export function contributeWatchTimelineCards(
           item.agentMessage?.event !== "message") return;
       const sender = item.agentMessage.sender;
       const hostId = getHostId();
-      const route = getWebTimelineConversation();
-      const recipient = route?.agentId ?? getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
       const senderId = sender?.id ?? (sender && "agentId" in sender ? sender.agentId : undefined);
-      if (typeof senderId !== "string" || !senderId || (recipient && senderId !== recipient) ||
-          (route?.hostId && hostId && route.hostId !== hostId) ||
+      if (typeof senderId !== "string" || !senderId ||
           (sender.serverId && hostId && sender.serverId !== hostId)) return;
+      if (hasTimelineTurnGuard) {
+        if (!botId || senderId !== botId) return;
+        const card = transformTimelineItem(item.agentMessage.text);
+        if (card && turns.canReplace(botId, "agent", item.callId, card.items[0])) return card;
+        return;
+      }
+      const route = getWebTimelineConversation();
+      const recipient = route?.agentId ?? botId;
+      if ((recipient && senderId !== recipient) ||
+          (route?.hostId && hostId && route.hostId !== hostId)) return;
       const card = transformTimelineItem(item.agentMessage.text);
       if (card && turns.canReplace(senderId, "agent", item.callId, card.items[0])) return card;
     },
   });
   let removeAgentTransformer = registerAgentTransformer();
+  let lastKnownBotId = getBotAgentId?.() ?? getWatchBotAgentId(getHostId()) ?? null;
+  const unsubBotAgentId = subscribeWatchBotAgentId(() => {
+    const nextBotId = getBotAgentId?.() ?? getWatchBotAgentId(getHostId()) ?? null;
+    if (nextBotId && nextBotId !== lastKnownBotId) {
+      lastKnownBotId = nextBotId;
+      refreshTransformers();
+    }
+  });
   const removeTextRenderer = client.addTimelineRenderer({
     kind: "watch-text-notice", version: 1,
     schema: z.object({ label: z.string(), title: z.string(), body: z.string() }),
@@ -2064,6 +2100,8 @@ export function contributeWatchTimelineCards(
   });
 
   return () => {
+    authDisposed = true;
+    unsubBotAgentId();
     turns.dispose();
     removeMediaRenderer();
     removeMediaTransformer();
@@ -2079,7 +2117,6 @@ export function contributeWatchTimelineCards(
     removeReceiptRenderer();
     removeAgentTransformer();
     removeTextRenderer();
-    authDisposed = true;
     pendingProofs.clear();
     replyProofs.clear();
     removeTransformer();
