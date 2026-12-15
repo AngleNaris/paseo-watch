@@ -2548,6 +2548,37 @@ test("dispatch pool locks, disambiguates and enforces complete tuples on the tar
   await created({ provider: "codex", model: "retired" }, "a", undefined);
 });
 
+test("dispatch catalog lists GPT thinking levels and forwards an explicitly requested reasoning effort", async t => {
+  const levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const gpt = { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", thinkingOptions: levels.map(id => ({ id, label: id })) };
+  const f = await permissionDispatchFixture(t, { modes: ["auto"], models: [gpt] });
+  f.store.saveDispatchPool([{ provider: "codex", model: "gpt-6.3-astra" }]);
+  const open = f.hooks.get("agent.open.before").at(-1);
+  const opened = await open({ request: { agentId: "bot", metadata: { [BOT_ROLE]: BOT_TAG }, labels: {}, tools: [], appendSystemPrompt: [] } }, { paseo: f.api });
+  const prompt = opened.appendSystemPrompt.join("\n");
+  assert.match(prompt, /gpt-6\.3-astra\[low\/medium\/high\/xhigh\/max\/ultra\/persistent\]/);
+  assert.match(prompt, /用户指定的思考强度在池条目中省略了 thinkingOptionId/);
+  const tools = new Map(opened.tools.map(tool => [tool.name, tool]));
+  const list = await execute(tools.get("watch_list_attention"), {}, f.ctx(f.api));
+  assert.deepEqual(list.structuredContent.dispatchCatalog, [
+    { provider: "codex", models: [{ id: "gpt-6.3-astra", thinkingOptions: levels }] },
+  ]);
+  assert.match(list.text, /派发目录：codex: gpt-6\.3-astra\[low\/medium\/high\/xhigh\/max\/ultra\/persistent\]/);
+  const result = await execute(tools.get("watch_dispatch_new_agent"), {
+    workspaceId: "ws", provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "high", title: "Worker", prompt: "do it",
+  }, f.ctx(f.api));
+  assert.equal(result.isError, false, result.text);
+  assert.equal(f.created.at(-1).config.provider, "codex/gpt-6.3-astra");
+  assert.equal(f.created.at(-1).config.thinkingOptionId, "high");
+  assert.equal(result.structuredContent.thinkingOptionId, "high");
+  const invalid = await execute(tools.get("watch_dispatch_new_agent"), {
+    workspaceId: "ws", provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "turbo", title: "Bad", prompt: "do it",
+  }, f.ctx(f.api));
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.text, /可选思考等级：low、medium、high、xhigh、max、ultra、persistent/);
+  assert.equal(f.created.length, 1);
+});
+
 test("destination catalog drift and concurrent pool edits cannot escape a dispatch lock", async t => {
   const f = await permissionDispatchFixture(t, { modes: ["default"] });
   // Automatic dispatch can forward provider-specific levels when its catalog omits that metadata.

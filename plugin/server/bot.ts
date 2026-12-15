@@ -7,7 +7,7 @@ import { rm } from "node:fs/promises";
 import { resolvePaseoHome } from "./paseo-home";
 import { join } from "node:path";
 import { z } from "zod";
-import { RequestDecisionSchema, ResolveDecisionSchema, type sendBotReplyRpc, type answerDecisionRpc, type dismissDecisionRpc, WatchMemoryCategorySchema, WatchMemoryExpirySchema, WatchMemoryStatusSchema, WatchMemorySummarySchema, WatchMemoryTopicSchema, type DispatchPool, type WatchMemoryItem, type BotDispatchedAction, type WatchSettings, type sendBotMessageRpc } from "../shared/contracts";
+import { RequestDecisionSchema, ResolveDecisionSchema, type sendBotReplyRpc, type answerDecisionRpc, type dismissDecisionRpc, WatchMemoryCategorySchema, WatchMemoryExpirySchema, WatchMemoryStatusSchema, WatchMemorySummarySchema, WatchMemoryTopicSchema, type DispatchPool, type ProviderOption, type WatchMemoryItem, type BotDispatchedAction, type WatchSettings, type sendBotMessageRpc } from "../shared/contracts";
 import { buildMemoryContext, proposeMemoryConsolidation, type MemoryContext } from "./memory-context";
 import { formatWatchForwardMessage, formatWatchReceiptMessage, formatWatchPatrolMessage, isAgentMessageTool, parseWatchForwardMessage, parseWatchReceiptMessage, watchEventBody,
   WATCH_CONTEXT_RESTORED_KIND, WATCH_CONTEXT_RESTORED_VERSION, WATCH_MEMORY_NOTICE_KIND, WATCH_MEMORY_NOTICE_VERSION,
@@ -19,12 +19,12 @@ import { DISPATCH_CREATE_MS, DISPATCH_MODE_MS, DISPATCH_SEND_MS, guardedRead } f
 import { backoff, deadline } from "../shared/network";
 import { canReplaceNativeTrigger, NATIVE_TURN_WINDOW } from "../shared/native-turn";
 import { prepareDispatchMode, resolveDispatchMode } from "./dispatch-mode";
-import { describePool, selectDispatch } from "./dispatch-pool";
+import { describePool, dispatchCatalog, formatDispatchCatalog, selectDispatch } from "./dispatch-pool";
 import { createTask, delegatedAction, permissionTask, replyTask, type DelegatedAction } from "./delegation";
 import { Actions, prepareAttachments, validateAttachments } from "./actions";
 import type { sendConversationRpc } from "../shared/conversation";
 import type { HistoryRange } from "./store";
-import { BOT_ROLE, BOT_TAG, Monitor, extractTimelineReply, isDutyBot } from "./monitor";
+import { BOT_ROLE, BOT_TAG, Monitor, extractTimelineReply, isDutyBot, providers } from "./monitor";
 import { prepareHistory, historyReady, rebuildRanges, rotationContext, sameTail } from "./bot-history";
 import { DshInstructions } from "./dsh-instructions";
 import { HISTORY_PAGE_SIZE } from "../shared/bot-history";
@@ -165,10 +165,13 @@ async function resolveConfig(
       modes[0];
     modeId = safeDefault?.id ?? "";
   }
-  const supportedThinking = selectedModel?.thinkingOptions?.some(t => t.id === rawThinking);
+  const availableThinking = [...new Set((selectedModel?.thinkingOptions ?? [])
+    .map(t => t.id.trim()).filter(Boolean))];
+  const supportedThinking = availableThinking.includes(rawThinking);
   if (explicitThinking && (restricted || selectedModel?.thinkingOptions !== undefined) &&
     !supportedThinking) {
-    throw new Error(`目标模型 ${providerId}/${model} 不支持思考等级 ${rawThinking}。当前允许范围：${describePool(pool)}`);
+    const optionsText = availableThinking.length ? `可选思考等级：${availableThinking.join("、")}。` : "";
+    throw new Error(`目标模型 ${providerId}/${model} 不支持思考等级 ${rawThinking}。${optionsText}当前允许范围：${describePool(pool)}`);
   }
   const thinkingOptionId = !selectedModel?.thinkingOptions?.length || supportedThinking ? rawThinking : "";
 
@@ -230,6 +233,7 @@ export class DutyBot {
   private historyGeneration = 0;
   private checkedHistory?: { id: string; keep: number; through: number; completed: number[] };
   private readonly dsh = new DshInstructions();
+  private readonly providerCatalogCache = new WeakMap<PaseoApi, { at: number; options: ProviderOption[] }>();
   private readonly verifiedRebuilds = new WeakMap<BotHandoff, BotHandoff["turns"]>();
   private recentConversation?: { id: string; turns: BotHandoff["turns"] };
   private successor?: { id: string; key: string; turns: BotHandoff["turns"] };
@@ -1200,8 +1204,12 @@ export class DutyBot {
       : "";
     const queueNote = queuedDispatches.length ? `（含排队等待 ${queuedDispatches.length}）` : "";
     const end = input.offset + input.limit;
-    return { text: `待处理事件 ${events.length}；主机：${hosts.map(h => `${h.serverId ?? "未识别"} / ${h.label} (${h.status})`).join("、") || "无匹配"}；工作区 ${workspaces.length}；会话 ${agents.length}；进行中派发 ${activeDispatches}${queueNote}${stallSummary}`,
+    const catalogProviders = await this.providerCatalog(ctx.paseo, 1500, input.refresh);
+    const catalog = catalogProviders ? dispatchCatalog(this.store.state.dispatchPool, catalogProviders) : [];
+    const catalogText = catalog.length ? "；派发目录：" + formatDispatchCatalog(catalog) : "";
+    return { text: `待处理事件 ${events.length}；主机：${hosts.map(h => `${h.serverId ?? "未识别"} / ${h.label} (${h.status})`).join("、") || "无匹配"}；工作区 ${workspaces.length}；会话 ${agents.length}；进行中派发 ${activeDispatches}${queueNote}${stallSummary}${catalogText}`,
       structuredContent: { localServerId, localHostLabel, hosts, pendingDecisions, dispatchPool: this.store.state.dispatchPool,
+        ...(catalog.length ? { dispatchCatalog: catalog } : {}),
         nextPatrol: this.store.getNextPatrol(), events: events.slice(input.offset, end),
         workspaces: workspaces.slice(input.offset, end), agents: agents.slice(input.offset, end), dispatches: dispatches.slice(input.offset, end),
         stalledDispatches: stalledDispatches.slice(input.offset, end),
@@ -1221,12 +1229,29 @@ export class DutyBot {
     return { scopes: [this.store.projectKey(serverId, workspaceId), workspaceId, live?.name, live?.directoryBase,
       name, serverId || this.store.localServerId] };
   }
-  private botInstructions(context: MemoryContext, agentId?: string, captured?: BotHandoff["turns"]) {
+  private async providerCatalog(paseo: PaseoApi, maxMs = 1800, force = false): Promise<ProviderOption[] | undefined> {
+    const now = Date.now();
+    const cached = this.providerCatalogCache.get(paseo);
+    if (!force && cached && now - cached.at < 20_000) return cached.options;
+    try {
+      const options = await deadline(providers(paseo), maxMs);
+      this.providerCatalogCache.set(paseo, { at: now, options });
+      return options;
+    } catch {
+      return cached?.options;
+    }
+  }
+  private botInstructions(context: MemoryContext, agentId?: string, captured?: BotHandoff["turns"], catalog?: readonly ProviderOption[]) {
     const persona = this.store.persona(this.settings());
+    const pool = this.store.state.dispatchPool;
+    const localCatalog = catalog?.length ? dispatchCatalog(pool, catalog) : [];
+    const catalogText = localCatalog.length
+      ? "本机可选派发模型与思考档位（provider: model[thinkingOptionId...]，远端主机以目标实际目录为准）：" + formatDispatchCatalog(localCatalog) + "。"
+      : "";
     const ownPrompt = [
       ...(persona ? [persona] : []),
-      "watch_dispatch_new_agent 的派发模型池：" + describePool(this.store.state.dispatchPool) +
-        "。可指定 provider、model、thinkingOptionId。唯一匹配自动补齐，多项匹配请明确选择。watch_list_attention.dispatchPool 可查询最新范围。",
+      "watch_dispatch_new_agent 的派发模型池：" + describePool(pool, catalog) + "。" + catalogText +
+        "可指定 provider、model、thinkingOptionId（思考强度/reasoning effort）。即使用户指定的思考强度在池条目中省略了 thinkingOptionId，也可从该模型支持的档位中明确传入；唯一匹配自动补齐，多项匹配请明确选择。watch_list_attention.dispatchPool 与 structuredContent.dispatchCatalog 可查询最新范围与档位。",
       "你是用户的观星 Bot，负责异步调度，始终保持随时可响应。只使用 watch_* 进行观星操作和异步任务派发。若当前工具清单确实提供仅渲染的只读可视化工具（例如 fanframe_visualize），可用本轮已知数据按需绘图并采用工具返回的定位标记。没有该能力就使用文字。可视化不授权读取文件、访问网络或执行任务，不改变媒体获取和审批边界。严禁自行执行命令、读写代码、打开浏览器、拉日志、轮询、等待派发任务或同步等待。所有耗时工作用 watch_dispatch_new_agent 异步派发，立刻先回复用户「已派发」并结束回合；任务完成后会自动回传，再汇报结果。待回执仅表示受理，勿重发或宣称成功。",
       "本机 serverId 可省略、传空或本机真实 ID；远端传准确 serverId，或传 eventId 继承事件主机。指定项目工作区或通过 eventId 继承时，会在目标项目下创建独立对话，不挂为观星 Bot 的子代理，进度与结果同样自动回传。只有 Bot 自己的内部辅助任务（省略 workspaceId/eventId，落在本机观星台工作区，或显式指定该工作区）才作为 Bot 子代理。delegatedAction 仅限这种本机子代理，用于绑定一次确切的目标操作、消息或审批决定；向项目派活请勿绑定。",
       autoGuidance, permissionGuidance,
@@ -1718,7 +1743,7 @@ export class DutyBot {
             return { text: result.deleted ? "已删除持久化记忆" : "记忆不存在", structuredContent: result };
           } catch (err) { return { isError: true, text: errorText(err) }; }
         } }),
-      defineAgentTool({ name: "watch_list_attention", description: "发现主机、工作区、活跃及最近会话，分页读取事件和派发。首次或 refresh 最多等待两秒同步。",
+      defineAgentTool({ name: "watch_list_attention", description: "发现主机、工作区、活跃及最近会话，分页读取事件和派发。首次或 refresh 最多等待两秒同步。返回 dispatchPool 与当前主机可用模型的 dispatchCatalog（含 thinkingOptionId 档位）。",
         input: attentionInput,
         execute: (input, ctx) => {
           if (ctx.signal.aborted || !isDutyBot(ctx.agent, this.store)) return { isError: true, text: "当前会话无星台权限" };
@@ -1760,7 +1785,7 @@ export class DutyBot {
         input: replyTask, execute: (input, ctx) => this.perform(ctx, { tool: "watch_reply_agent", input }) }),
       defineAgentTool({ name: "watch_resolve_permission", description: permissionGuidance + "可用 eventId 继承目标主机，用 reason 说明建议理由。",
         input: permissionTask, execute: (input, ctx) => this.perform(ctx, { tool: "watch_resolve_permission", input }) }),
-      defineAgentTool({ name: "watch_dispatch_new_agent", description: "异步派发任务。指定项目工作区或通过 eventId 继承时，在该项目下创建独立对话，不挂为观星 Bot 的子代理，进度与结果同样自动回传。只有 Bot 内部辅助任务（省略 workspaceId/eventId，落在本机观星台工作区，或显式指定该工作区）才作为 Bot 子代理；delegatedAction 仅允许绑定到这种本机子代理。",
+      defineAgentTool({ name: "watch_dispatch_new_agent", description: "异步派发任务。可传 provider、model、thinkingOptionId（思考强度/推理强度，取值以派发目录与 watch_list_attention.dispatchCatalog 为准，常见档位如 low/medium/high/xhigh/max/ultra/persistent）；用户指定思考强度时必须传入 thinkingOptionId，即使模型级池条目省略了该字段。指定项目工作区或通过 eventId 继承时，在该项目下创建独立对话，不挂为观星 Bot 的子代理，进度与结果同样自动回传。只有 Bot 内部辅助任务（省略 workspaceId/eventId，落在本机观星台工作区，或显式指定该工作区）才作为 Bot 子代理；delegatedAction 仅允许绑定到这种本机子代理。",
         input: createTask.extend({ delegatedAction: delegatedAction.optional() }),
         execute: ({ delegatedAction: grant, ...input }, ctx) => this.perform(ctx, { tool: "watch_dispatch_new_agent", input }, grant) }),
     ];
@@ -1857,8 +1882,10 @@ export class DutyBot {
         return remainder || remainder === part ? [remainder] : [];
       });
       const visualization = request.tools?.find(tool => tool.name === "fanframe_visualize");
+      const catalog = await this.providerCatalog(paseo, 1500);
+      if (!isCurrent() || this.stopped) return;
       const instructions = this.botInstructions(this.memoryContext(null, request.workspaceId,
-        request.cwd?.split(/[\\/]/u).filter(Boolean).at(-1)), agentId);
+        request.cwd?.split(/[\\/]/u).filter(Boolean).at(-1)), agentId, undefined, catalog);
       // Paseo's ACP adapter omits appendSystemPrompt. DSH reads session MCP
       // instructions into its system prompt on both create and resume.
       const mcpServers = request.provider === "dsh" ? await this.dsh.open(agentId, instructions) : {};

@@ -319,7 +319,10 @@ export function formatRuleLabel(
   if (!rule.model) return `${providerLabel}（全部模型）`;
   const model = provider?.models.find((m) => m.id === rule.model);
   const modelLabel = model?.label || rule.model;
-  if (!rule.thinkingOptionId) return `${providerLabel} / ${modelLabel}（全部等级）`;
+  const options = (model?.thinkingOptions ?? []).map((o) => o.trim()).filter(Boolean);
+  if (!rule.thinkingOptionId) {
+    return `${providerLabel} / ${modelLabel}（全部等级${options.length ? `：${options.join("/")}` : ""}）`;
+  }
   return `${providerLabel} / ${modelLabel} · ${rule.thinkingOptionId}`;
 }
 

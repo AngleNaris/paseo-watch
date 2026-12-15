@@ -43,7 +43,7 @@ type DispatchPool = "all" | {
 
 示例中的模型、等级与 Provider ID 应替换为目录返回值。省略字段表示该层全选；不要发送空字符串、单独的等级或字面量星号。每次保存提交整个数组或 `"all"`，包括清空操作。
 
-工具 `watch_dispatch_new_agent` 新增可选字符串 `thinkingOptionId`。选择越界或受限选项在目标主机已失效时，工具返回错误和允许范围，创建和首条消息都不会执行。慢请求仍可先返回 `accepting`，随后通过原派发回执报告结果。自主模式下，若 Provider 未公布等级目录，显式指定的等级可透传给 Provider；白名单和全选模式会核验目标主机实际公布的选项。Bot 在打开会话时收到模型池说明，可在已打开的会话通过 `watch_list_attention` 的 `structuredContent.dispatchPool` 查询最新范围。
+工具 `watch_dispatch_new_agent` 新增可选字符串 `thinkingOptionId`。选择越界或受限选项在目标主机已失效时，工具返回错误、目标模型可选等级和允许范围，创建和首条消息都不会执行。慢请求仍可先返回 `accepting`，随后通过原派发回执报告结果。自主模式下，若 Provider 未公布等级目录，显式指定的等级可透传给 Provider；白名单和全选模式会核验目标主机实际公布的选项。Bot 在打开会话时收到模型池说明及本机模型/思考档位目录，可在已打开的会话通过 `watch_list_attention` 的 `structuredContent.dispatchPool` 与 `structuredContent.dispatchCatalog` 查询最新范围与档位；设置页模型池摘要也会列出模型全等级时的可选档位。
 
 ## 人格回显
 
