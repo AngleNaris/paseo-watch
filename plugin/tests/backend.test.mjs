@@ -5862,3 +5862,73 @@ test("searchQuoteAttachmentsRpc returns valid Paseo PluginAttachmentItem entries
   assert.equal(filtered.items[0].subtitle, "观星 Bot · paseo-watch-live");
   assert.match(filtered.items[0].url, /^paseo:\/\/watch-quote\/wq-/);
 });
+
+test("in-session Paseo provider switch is preserved on open while explicit settings changes still recreate", async t => {
+  const f = setup(t);
+  const lifecycle = botLifecycle(t, f, { oldAgent: { provider: "codex" } });
+  const initialConfig = f.store.config(f.settings);
+  f.store.botStatus(f.settings, {
+    botAgentId: "bot",
+    botWorkspaceId: "bot-ws",
+    botConfig: initialConfig,
+    sessionConfig: initialConfig,
+  });
+
+  // Simulate Paseo native composer switching the live Bot from codex -> claude in-place.
+  lifecycle.records.set("bot", { ...lifecycle.records.get("bot"), provider: "claude" });
+  const opened = await f.bot.ensureNative(lifecycle.api);
+  assert.deepEqual(opened, { workspaceId: "bot-ws", botAgentId: "bot" });
+  assert.deepEqual(lifecycle.order, [], "opening Watchtower must not archive or recreate after in-session provider switch");
+
+  // Explicit plugin settings provider change must still trigger recreation.
+  f.settings.botProvider = "claude-other";
+  lifecycle.api.providers.waitForReady = async () => ({
+    entries: [{ provider: "claude-other", enabled: true, status: "ready", models: [{ id: "m-other", isDefault: true }] }],
+  });
+  const rebuilt = await f.bot.ensureNative(lifecycle.api);
+  assert.notEqual(rebuilt.botAgentId, "bot");
+  assert.ok(lifecycle.order.includes("archive:bot"));
+});
+
+test("slow Bot creation (>20s) coalesces concurrent opens and retries join the in-flight create without lockout", async t => {
+  const f = setup(t);
+  const lifecycle = botLifecycle(t, f);
+  const pendingCreate = deferred();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.store.botStatus(f.settings, { botAgentId: null, sessionConfig: null });
+  lifecycle.records.delete("bot");
+
+  const base = lifecycle.api.workspaces.ref;
+  let createCalls = 0;
+  lifecycle.api.workspaces.ref = id => ({
+    ...base(id),
+    agents: {
+      create: async input => {
+        createCalls += 1;
+        await pendingCreate.promise;
+        return base(id).agents.create(input);
+      },
+    },
+  });
+
+  // Three concurrent clicks coalesce onto one in-flight ensureNative call and time out cleanly at 20s.
+  const c1 = assert.rejects(f.bot.ensureNative(lifecycle.api), /初始化观星台超时/);
+  const c2 = assert.rejects(f.bot.ensureNative(lifecycle.api), /初始化观星台超时/);
+  const c3 = assert.rejects(f.bot.ensureNative(lifecycle.api), /初始化观星台超时/);
+  await tick();
+  assert.equal(createCalls, 1);
+  const pendingId = JSON.parse(readFileSync(f.path, "utf8")).pendingBot.id;
+  t.mock.timers.tick(20_000);
+  await Promise.all([c1, c2, c3]);
+
+  // Retry while agents.create is still running (agent not yet registered in records) must join, not fail immediately.
+  const retry = f.bot.ensureNative(lifecycle.api);
+  await tick();
+  assert.equal(createCalls, 1);
+  pendingCreate.resolve();
+  const opened = await retry;
+  assert.deepEqual(opened, { workspaceId: "bot-ws", botAgentId: pendingId });
+  assert.equal(f.store.state.pendingBot, null);
+  assert.equal(f.store.state.botAgentId, pendingId);
+  assert.equal(createCalls, 1);
+});

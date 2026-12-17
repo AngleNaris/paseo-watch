@@ -79,7 +79,13 @@ export const RN_SHIM = `
   export const Pressable = makeNode("button");
   export const ScrollView = makeNode("div");
   export const Image = makeNode("img");
-  export const TextInput = makeNode("textarea");
+  const SingleTextInput = makeNode("input");
+  const MultiTextInput = makeNode("textarea");
+  export const TextInput = React.forwardRef((props, ref) =>
+    props.multiline
+      ? React.createElement(MultiTextInput, { ...props, ref })
+      : React.createElement(SingleTextInput, { type: "text", ...props, ref }),
+  );
   export const Modal = () => null;
   export const ActivityIndicator = ({ color }) => React.createElement("span", { role: "progressbar", "data-pw-spinner": "1", style: { display: "inline-block", width: 12, height: 12, border: "2px solid " + (color || "currentColor"), borderTopColor: "transparent", borderRadius: "50%" } });
 `;
@@ -123,6 +129,8 @@ export const PASEO_SHIM = `
     Maximize2: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
     Download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
     RotateCcw: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+    Bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
+    Plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
   };
   export const Icon = ({ name, color, size = 14 }) =>
     React.createElement("svg", {
@@ -146,6 +154,30 @@ export const PASEO_SHIM = `
   };
   export const Loading = () => React.createElement("span", { "data-testid": "paseo-loading" }, "加载中…");
   export const Modal = Object.assign(() => null, { Content: () => null });
+  export const SettingsCard = ({ children, testID }) => React.createElement("div", {
+    "data-testid": testID,
+    "data-paseo-settings-card": "1",
+    style: { display: "flex", flexDirection: "column", backgroundColor: "var(--pw-ui-surface)", border: "1px solid var(--pw-ui-border)", minWidth: 0, width: "100%" },
+  }, children);
+  export const SettingsSelect = p => React.createElement("div", {
+    "data-testid": p.testID,
+    "data-paseo-settings-row": "1",
+    style: { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 12px", minHeight: 44, minWidth: 0 },
+  },
+    React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 3, flex: 1, minWidth: 0 } },
+      React.createElement("span", { style: { fontSize: 13, fontWeight: 500, color: "var(--pw-ui-fg)", lineHeight: "18px" } }, p.label),
+      p.hint && React.createElement("small", { style: { fontSize: 11.5, color: "var(--pw-ui-muted)", lineHeight: "16px" } }, p.hint),
+    ),
+    React.createElement("select", {
+      "aria-label": p.label, value: p.value, disabled: p.disabled,
+      style: {
+        minWidth: 136, maxWidth: "56%", height: 32, padding: "0 8px",
+        backgroundColor: "var(--pw-ui-surface0)", color: "var(--pw-ui-fg)",
+        border: "1px solid var(--pw-ui-border)", borderRadius: 0, fontSize: 12.5,
+      },
+      onChange: e => p.onValueChange(e.target.value),
+    }, p.options.map(x => React.createElement("option", { key: x.value, value: x.value }, x.label))),
+  );
   export const ScrollView = React.forwardRef(({ children, style, contentContainerStyle, ...rest }, ref) =>
     React.createElement("div", { ...rest, ref, style: { display: "flex", flexDirection: "column", overflowY: "auto", flex: 1, minHeight: 0, ...style, ...contentContainerStyle } }, children));
   export const copyText = async () => {};

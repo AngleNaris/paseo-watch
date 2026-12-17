@@ -7,14 +7,16 @@ import { ensureWatchCardStyles } from "./web";
 export function WatchCollapsible({
   open,
   keepMounted = false,
+  animateOnMount = false,
   children,
 }: {
   open: boolean;
   keepMounted?: boolean;
+  animateOnMount?: boolean;
   children: ReactNode;
 }) {
   const outerRef = useRef<unknown>(null);
-  const prevOpenRef = useRef(open);
+  const prevOpenRef = useRef(animateOnMount ? false : open);
   const collapseTokenRef = useRef(0);
   const [rendered, setRendered] = useState(open);
 

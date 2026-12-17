@@ -12,34 +12,98 @@ interface PendingCandidate {
   card?: { kind: string; data: unknown };
 }
 
+interface GuardRowMeta {
+  domIds: string[];
+  timestamp?: string | Date;
+  pairedWithPassive: boolean;
+}
+
 // The host projects and memoizes individual items (including streaming
 // updates) out of order. Never infer adjacency from transformer call order.
 export function nativeTurnGuard(
   client: PluginClientContext,
   refresh: () => void,
   options?: {
-    resolveNoticeCard?: (rawText: string) => { kind: string; data: unknown } | undefined;
+    resolveNoticeCard?: (
+      rawText: string,
+      messageId?: string,
+      botId?: string,
+    ) => { kind: string; data: unknown } | undefined;
     getHostId?: () => string | null;
   },
 ) {
   const controller = new AbortController();
   const pending = new Map<string, PendingCandidate>();
   const knownCards = new Map<string, { kind: string; data: unknown }>();
+  const parsedNoCard = new Set<string>();
+  const rowMeta = new Map<string, GuardRowMeta>();
   const decisions = new Map<string, boolean>();
   const pairedByEvent = new Map<string, { eventId: string; turnId?: string | null; callId: string }>();
   const boundaryEntries = new Map<string, BoundaryTimelineCardEntry>();
   let reading = false;
+  let boundarySyncScheduled = false;
+  let boundarySyncedOnce = false;
   let owner: string | undefined;
   const notices = pairedQuestionNotices();
   const boundaries = boundaryTimelineCards();
 
+  function rememberNoCard(key: string) {
+    if (parsedNoCard.has(key)) return;
+    if (parsedNoCard.size >= 4096) {
+      const first = parsedNoCard.values().next().value;
+      if (first !== undefined) parsedNoCard.delete(first);
+    }
+    parsedNoCard.add(key);
+  }
+
   function rememberCard(key: string, card: { kind: string; data: unknown } | undefined) {
     if (!card) return;
+    parsedNoCard.delete(key);
     if (!knownCards.has(key) && knownCards.size >= 4096) {
       const first = knownCards.keys().next().value;
       if (first !== undefined) knownCards.delete(first);
     }
     knownCards.set(key, card);
+  }
+
+  function rememberRowMeta(key: string, meta: GuardRowMeta) {
+    if (!rowMeta.has(key) && rowMeta.size >= 4096) {
+      const first = rowMeta.keys().next().value;
+      if (first !== undefined) rowMeta.delete(first);
+    }
+    rowMeta.set(key, meta);
+  }
+
+  function sameBoundaryEntry(a: BoundaryTimelineCardEntry | undefined, b: BoundaryTimelineCardEntry): boolean {
+    if (!a) return false;
+    if (a.card.kind !== b.card.kind || a.card.data !== b.card.data) return false;
+    if (a.timestamp !== b.timestamp) return false;
+    if (a.messageIds.length !== b.messageIds.length) return false;
+    for (let i = 0; i < a.messageIds.length; i += 1) {
+      if (a.messageIds[i] !== b.messageIds[i]) return false;
+    }
+    return true;
+  }
+
+  function upsertBoundaryEntry(primaryDomId: string, entry: BoundaryTimelineCardEntry): boolean {
+    const prev = boundaryEntries.get(primaryDomId);
+    if (sameBoundaryEntry(prev, entry)) return false;
+    if (!prev && boundaryEntries.size >= 1024) {
+      const oldest = boundaryEntries.keys().next().value;
+      if (oldest !== undefined) boundaryEntries.delete(oldest);
+    }
+    boundaryEntries.set(primaryDomId, entry);
+    return true;
+  }
+
+  function scheduleBoundarySync() {
+    if (boundarySyncScheduled || controller.signal.aborted) return;
+    boundarySyncScheduled = true;
+    void Promise.resolve().then(() => {
+      boundarySyncScheduled = false;
+      if (controller.signal.aborted) return;
+      boundaries.sync([...boundaryEntries.values()], options?.getHostId?.() ?? null);
+    });
   }
 
   function rowKeys(
@@ -155,6 +219,7 @@ export function nativeTurnGuard(
           }
 
           const posted = new Set<string>();
+          let noticesDirty = false;
           for (const [index, { item: prev }] of entries.entries()) {
             if (prev.type !== "plugin" || prev.pluginId !== WATCH_PLUGIN_ID || prev.kind !== WATCH_FORWARD_KIND) continue;
             posted.add(prev.id);
@@ -169,12 +234,17 @@ export function nativeTurnGuard(
             const notice = parseWatchForwardMessage(item.agentMessage.text);
             if (notice?.category === "question" && notice.eventId === card.eventId &&
                 notice.agentId === card.agentId && notice.serverId === card.serverId) {
-              pairedByEvent.set(card.eventId, { eventId: card.eventId, turnId: next.turnId, callId: item.callId });
+              const prevPaired = pairedByEvent.get(card.eventId);
+              if (!prevPaired || prevPaired.turnId !== next.turnId || prevPaired.callId !== item.callId) {
+                pairedByEvent.set(card.eventId, { eventId: card.eventId, turnId: next.turnId, callId: item.callId });
+                noticesDirty = true;
+              }
             }
           }
-          notices.sync([...pairedByEvent.values()]);
+          if (noticesDirty) notices.sync([...pairedByEvent.values()]);
 
           let changed = false;
+          let boundaryDirty = false;
           const windowPage = { entries, hasOlder };
           entries.forEach((row, index) => {
             const keys = rowKeys(row.item, botId);
@@ -183,16 +253,24 @@ export function nativeTurnGuard(
             if (index === 0 && hasOlder && !inBatch) return;
 
             const meta = keys.map((k) => batch.get(k)).find(Boolean);
-            const rawText =
-              row.item.type === "user_message"
-                ? row.item.text
-                : row.item.type === "tool_call"
-                  ? row.item.agentMessage?.text
+            const knownCard = meta?.card ?? keys.map((k) => knownCards.get(k)).find(Boolean);
+            let card = knownCard;
+            if (!card && (inBatch || !keys.every((k) => parsedNoCard.has(k)))) {
+              const rawText =
+                row.item.type === "user_message"
+                  ? row.item.text
+                  : row.item.type === "tool_call"
+                    ? row.item.agentMessage?.text
+                    : undefined;
+              const rowMessageId =
+                row.item.type === "user_message"
+                  ? row.item.clientMessageId ?? row.item.messageId
                   : undefined;
-            const card =
-              meta?.card ??
-              keys.map((k) => knownCards.get(k)).find(Boolean) ??
-              (rawText ? options?.resolveNoticeCard?.(rawText) : undefined);
+              card = rawText ? options?.resolveNoticeCard?.(rawText, rowMessageId, botId) : undefined;
+              if (!card) {
+                for (const k of keys) rememberNoCard(k);
+              }
+            }
             for (const k of keys) rememberCard(k, card);
 
             const eventId =
@@ -216,24 +294,34 @@ export function nativeTurnGuard(
             }
 
             const domIds = rowDomMessageIds(row);
+            for (const k of keys) {
+              rememberRowMeta(k, {
+                domIds,
+                timestamp: row.timestamp,
+                pairedWithPassive,
+              });
+            }
             const primaryDomId = domIds[0];
             if (!primaryDomId) return;
             if (!safe && !pairedWithPassive && card) {
-              if (!boundaryEntries.has(primaryDomId) && boundaryEntries.size >= 1024) {
-                const oldest = boundaryEntries.keys().next().value;
-                if (oldest !== undefined) boundaryEntries.delete(oldest);
+              if (
+                upsertBoundaryEntry(primaryDomId, {
+                  messageIds: domIds,
+                  timestamp: row.timestamp,
+                  card,
+                })
+              ) {
+                boundaryDirty = true;
               }
-              boundaryEntries.set(primaryDomId, {
-                messageIds: domIds,
-                timestamp: row.timestamp,
-                card,
-              });
-            } else {
-              boundaryEntries.delete(primaryDomId);
+            } else if (boundaryEntries.delete(primaryDomId)) {
+              boundaryDirty = true;
             }
           });
 
-          boundaries.sync([...boundaryEntries.values()], options?.getHostId?.() ?? null);
+          if (boundaryDirty || (!boundarySyncedOnce && boundaryEntries.size > 0)) {
+            boundarySyncedOnce = true;
+            boundaries.sync([...boundaryEntries.values()], options?.getHostId?.() ?? null);
+          }
 
           // Unloaded history beyond the pagination cap stays native. Bound admission rather
           // than evict visible rows and triggering another read on every registration.
@@ -258,13 +346,35 @@ export function nativeTurnGuard(
         pairedByEvent.clear();
         boundaryEntries.clear();
         knownCards.clear();
+        parsedNoCard.clear();
+        rowMeta.clear();
+        boundarySyncScheduled = false;
+        boundarySyncedOnce = false;
         owner = botId;
         pending.clear();
         decisions.clear();
       }
       const key = kind + ":" + id;
       rememberCard(key, card);
-      if (decisions.has(key)) return decisions.get(key);
+      if (decisions.has(key)) {
+        const decision = decisions.get(key)!;
+        if (!decision && card) {
+          const meta = rowMeta.get(key);
+          const primaryDomId = meta?.domIds[0];
+          if (meta && !meta.pairedWithPassive && primaryDomId) {
+            const prev = boundaryEntries.get(primaryDomId);
+            if (!prev || prev.card.kind !== card.kind || prev.card.data !== card.data) {
+              upsertBoundaryEntry(primaryDomId, {
+                messageIds: meta.domIds,
+                timestamp: meta.timestamp,
+                card,
+              });
+              scheduleBoundarySync();
+            }
+          }
+        }
+        return decision;
+      }
       if (pending.has(key) || pending.size + decisions.size >= 4096) return false;
       const data = card?.kind === WATCH_FORWARD_KIND ? card.data : undefined;
       const eventId =
@@ -280,11 +390,15 @@ export function nativeTurnGuard(
     },
     dispose() {
       controller.abort();
+      boundarySyncScheduled = false;
+      boundarySyncedOnce = false;
       notices.clear();
       boundaries.clear();
       pairedByEvent.clear();
       boundaryEntries.clear();
       knownCards.clear();
+      parsedNoCard.clear();
+      rowMeta.clear();
       pending.clear();
       decisions.clear();
     },

@@ -1,6 +1,6 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import {
   Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
   type NativeScrollEvent, type NativeSyntheticEvent, type ViewStyle,
@@ -60,7 +60,7 @@ const Bubble = memo(function Bubble({ row, theme, host, layout }: Surface & { ro
   );
 });
 
-function Composer({ conversationId, theme, blocked, onSent }: Pick<Surface, "theme"> & {
+const Composer = memo(function Composer({ conversationId, theme, blocked, onSent }: Pick<Surface, "theme"> & {
   conversationId: string; blocked: boolean; onSent(): void;
 }) {
   const c = theme.colors;
@@ -143,7 +143,7 @@ function Composer({ conversationId, theme, blocked, onSent }: Pick<Surface, "the
       </View>
     </View>
   </View>;
-}
+});
 
 export function WatchBotConversation(props: Props) {
   const { host, theme, layout, navigation, params } = props;
@@ -172,6 +172,12 @@ export function WatchBotConversation(props: Props) {
     setEndKey(undefined);
     bottom();
   }
+  const latestRef = useRef(latest);
+  latestRef.current = latest;
+  const handleSent = useCallback(() => {
+    latestRef.current();
+    actions.current.refresh();
+  }, [actions]);
   useEffect(() => { if (web) ensureWatchCardStyles(c); }, [c]);
   useLayoutEffect(() => { latest(); }, [conversation]);
   useLayoutEffect(() => {
@@ -236,29 +242,31 @@ export function WatchBotConversation(props: Props) {
       <Text style={[styles.caption, { color: c.foregroundMuted }]}>对话已重置</Text>
       {button("Bot", "开始新对话", actions.current.retry, true)}
     </> : !failure && <Loading />}</View> : <>
-      <ScrollView ref={scroll} testID="pw-chat-scroll" style={[styles.scroller, webScroll, clean]} onScroll={onScroll}
-        scrollEventThrottle={32} maintainVisibleContentPosition={web ? undefined : { minIndexForVisible: 1 }}
-        onContentSizeChange={() => { if (follow.current) bottom(); }}>
-        <View style={styles.notice}>
-          {loadingOlder ? <Loading /> : page.partial ?
-            button("RefreshCw", "部分历史暂不可用，重试", page.older ? older : actions.current.refresh, true) :
-            (start || page.older) ? button("ChevronUp", "加载更早消息", older, true) :
-            page.legacySummaries ? button("Settings", "更早的摘要可在设置的对话档案中查看", props.onSettings, true) : null}
-        </View>
-        {rows.slice(start, end).map(row => <Bubble key={row.id} row={row} theme={theme} host={host} layout={layout} />)}
-        {!rows.length && !page.running && !page.older && !page.partial &&
-          <Text style={[styles.empty, { color: c.foregroundMuted }]}>给观星 Bot 发一条消息，开始对话。</Text>}
-        {page.running && end === rows.length && <Text accessibilityLiveRegion="polite"
-          style={[styles.typing, { color: c.foregroundMuted }]}>观星 Bot 正在处理…</Text>}
-      </ScrollView>
-      {away && <View style={[styles.jump, { backgroundColor: c.surface1, borderColor: c.border }]}>
-        {button("ChevronDown", "回到最新消息", latest, true)}
-      </View>}
+      <View style={styles.stage}>
+        <ScrollView ref={scroll} testID="pw-chat-scroll" style={[styles.scroller, webScroll, clean]} onScroll={onScroll}
+          scrollEventThrottle={32} maintainVisibleContentPosition={web ? undefined : { minIndexForVisible: 1 }}
+          onContentSizeChange={() => { if (follow.current) bottom(); }}>
+          <View style={styles.notice}>
+            {loadingOlder ? <Loading /> : page.partial ?
+              button("RefreshCw", "部分历史暂不可用，重试", page.older ? older : actions.current.refresh, true) :
+              (start || page.older) ? button("ChevronUp", "加载更早消息", older, true) :
+              page.legacySummaries ? button("Settings", "更早的摘要可在设置的对话档案中查看", props.onSettings, true) : null}
+          </View>
+          {rows.slice(start, end).map(row => <Bubble key={row.id} row={row} theme={theme} host={host} layout={layout} />)}
+          {!rows.length && !page.running && !page.older && !page.partial &&
+            <Text style={[styles.empty, { color: c.foregroundMuted }]}>给观星 Bot 发一条消息，开始对话。</Text>}
+          {page.running && end === rows.length && <Text accessibilityLiveRegion="polite"
+            style={[styles.typing, { color: c.foregroundMuted }]}>观星 Bot 正在处理…</Text>}
+        </ScrollView>
+        {away && <View style={[styles.jump, { backgroundColor: c.surface1, borderColor: c.border }]}>
+          {button("ChevronDown", "回到最新消息", latest, true)}
+        </View>}
+      </View>
       {page.pendingPermissions && <View style={styles.notice}>
         {button("Shield", "有待确认的请求，前往处理", navigation?.openAgent ? native : props.onQueue, true)}
       </View>}
       <Composer key={conversation} conversationId={page.conversationId} theme={theme}
-        blocked={page.pendingPermissions || !!failure} onSent={() => { latest(); actions.current.refresh(); }} />
+        blocked={page.pendingPermissions || !!failure} onSent={handleSent} />
     </>}
   </View>;
 }
@@ -270,6 +278,7 @@ const styles = StyleSheet.create({
   header: { ...line, paddingHorizontal: 17, height: 48, borderBottomWidth: StyleSheet.hairlineWidth, flexShrink: 0 },
   title: { fontSize: 14, fontWeight: "600" },
   flex: { flex: 1 },
+  stage: { flex: 1, minHeight: 0, position: "relative" },
   scroller: { flex: 1, minHeight: 0 },
   notice: { ...line, justifyContent: "center", minHeight: 40, flexShrink: 0 },
   button: { ...line, paddingHorizontal: 7, minHeight: 32, justifyContent: "center", borderRadius: 6 },
@@ -284,7 +293,7 @@ const styles = StyleSheet.create({
   quote: { paddingLeft: 10, borderLeftWidth: 2, fontSize: 12, lineHeight: 18 },
   typing: { ...column, fontSize: 12, lineHeight: 20, paddingVertical: 8 },
   empty: { fontSize: 13, textAlign: "center", paddingVertical: 48 },
-  jump: { alignSelf: "center", borderWidth: StyleSheet.hairlineWidth, borderRadius: 16, paddingHorizontal: 5 },
+  jump: { position: "absolute", bottom: 10, alignSelf: "center", zIndex: 2, borderWidth: StyleSheet.hairlineWidth, borderRadius: 16, paddingHorizontal: 5 },
   footer: { ...column, paddingTop: 10, paddingBottom: 16, gap: 4 },
   composer: { borderWidth: 1, borderRadius: 8, padding: 10, gap: 4 },
   input: { fontSize: 14, lineHeight: 21, minHeight: 48, maxHeight: 140, padding: 5, backgroundColor: "transparent", textAlignVertical: "top" },

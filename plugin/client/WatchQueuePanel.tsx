@@ -8,7 +8,6 @@ import { formatWatchHandoffMessage } from "../shared/timelineCards";
 import {
   Icon,
   Loading,
-  Modal,
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -50,7 +49,7 @@ import {
   WatchDecisionCard,
   type WatchDecisionAnswerPayload,
 } from "./WatchDecisionCard";
-import { WatchMemoryPanel } from "./WatchMemoryPanel";
+import { WatchBotSettingsModal } from "./WatchBotSettingsModal";
 import {
   getActiveProjectFilter,
   getPrimaryLoadingVersion,
@@ -487,12 +486,14 @@ export function WatchQueuePanel({
   const [dismissingMap, setDismissingMap] = useState<Record<string, boolean>>({});
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
   const [personaOpen, setPersonaOpen] = useState(false);
+  const [savedModalPersona, setSavedModalPersona] = useState("");
   const [personaDraft, setPersonaDraft] = useState("");
   const [providerOptions, setProviderOptions] = useState<ProviderOption[]>([]);
   const [providerDraft, setProviderDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [modeDraft, setModeDraft] = useState("");
   const [loadingProviders, setLoadingProviders] = useState(false);
+  const [pendingSaveAction, setPendingSaveAction] = useState<"save" | "apply" | null>(null);
   const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
 
   const botAgentId = state?.botStatus.botAgentId ?? null;
@@ -548,10 +549,13 @@ export function WatchQueuePanel({
   useEffect(() => {
     if (!personaOpen) {
       personaModalEditedRef.current = false;
+      setPendingSaveAction(null);
       return;
     }
     personaModalEditedRef.current = false;
-    setPersonaDraft(state?.botStatus.persona ?? "");
+    const initialPersona = state?.botStatus.persona ?? "";
+    setSavedModalPersona(initialPersona);
+    setPersonaDraft(initialPersona);
     setProviderDraft(state?.botStatus.provider ?? "");
     setModelDraft(state?.botStatus.model ?? "");
     setModeDraft(state?.botStatus.modeId ?? "");
@@ -562,8 +566,11 @@ export function WatchQueuePanel({
       .then((full) => {
         if (cancelled) return;
         setProviderOptions(full.providers);
-        if (!personaModalEditedRef.current && typeof full.botStatus?.persona === "string") {
-          setPersonaDraft(full.botStatus.persona);
+        if (typeof full.botStatus?.persona === "string") {
+          setSavedModalPersona(full.botStatus.persona);
+          if (!personaModalEditedRef.current) {
+            setPersonaDraft(full.botStatus.persona);
+          }
         }
       })
       .catch(() => {})
@@ -581,6 +588,22 @@ export function WatchQueuePanel({
     () => providerOptions.find((p) => p.id === providerDraft) ?? null,
     [providerDraft, providerOptions],
   );
+
+  const serviceOptions = useMemo(() => {
+    const options = providerOptions.filter(p => p.available).map(p => ({ value: p.id, label: p.label }));
+    if (!activeProviderOption?.available) {
+      options.unshift({ value: providerDraft, label: providerDraft
+        ? `${activeProviderOption?.label || providerDraft}（不可用）` : "请选择模型服务" });
+    }
+    return options;
+  }, [activeProviderOption, providerDraft, providerOptions]);
+  const modelOptions = useMemo(() => {
+    const options = (activeProviderOption?.models ?? []).map(m => ({ value: m.id, label: m.label }));
+    if (modelDraft && !options.some(m => m.value === modelDraft)) {
+      options.unshift({ value: modelDraft, label: `${modelDraft}（当前未列出）` });
+    }
+    return [{ value: "", label: "默认模型" }, ...options];
+  }, [activeProviderOption, modelDraft]);
 
   const events = state?.events ?? [];
   const unreadCount = state?.unreadCount ?? 0;
@@ -1216,15 +1239,17 @@ export function WatchQueuePanel({
     },
   );
 
+  const providerChanged =
+    Boolean(providerDraft) &&
+    (providerDraft !== (state?.botStatus.provider ?? "") ||
+      modelDraft !== (state?.botStatus.model ?? "") ||
+      modeDraft !== (state?.botStatus.modeId ?? ""));
+  const hasPendingBotChanges = providerChanged || personaDraft !== savedModalPersona;
+
   const handleSavePersona = useCallback(
     async (recreateBot: boolean) => {
+      setPendingSaveAction(recreateBot ? "apply" : "save");
       try {
-        const providerChanged =
-          Boolean(providerDraft) &&
-          (providerDraft !== (state?.botStatus.provider ?? "") ||
-            modelDraft !== (state?.botStatus.model ?? "") ||
-            modeDraft !== (state?.botStatus.modeId ?? ""));
-
         const res = await saveBotPersonaMutation.mutateAsync({
           persona: personaDraft,
           recreateBot: recreateBot || providerChanged,
@@ -1256,6 +1281,8 @@ export function WatchQueuePanel({
         }
       } catch (err) {
         toast.error("设定未能保存，草稿已保留。请重试。");
+      } finally {
+        setPendingSaveAction(null);
       }
     },
     [
@@ -1265,11 +1292,9 @@ export function WatchQueuePanel({
       modelDraft,
       navigation,
       personaDraft,
+      providerChanged,
       providerDraft,
       saveBotPersonaMutation,
-      state?.botStatus.modeId,
-      state?.botStatus.model,
-      state?.botStatus.provider,
       state?.botStatus.thinkingOptionId,
       toast,
     ],
@@ -1439,7 +1464,7 @@ export function WatchQueuePanel({
   const clearLabel = hostFilter === "all" ? "清理全部已处理事件" : "清理当前主机已处理事件";
   const toolbarActionsEl = (
     <View testID="paseo-watch-dock-actions" style={styles.toolbarActions}>
-      <WatchActionMenu theme={theme} size={toolbarIconSize} label="队列更多操作" onDismiss={() => setConfirmClear(null)}>
+      <WatchActionMenu theme={theme} size={toolbarIconSize} label="队列更多操作" hideTooltip={personaOpen} onDismiss={() => setConfirmClear(null)}>
         {(close) => {
           const confirming = confirmClear === hostFilter;
           const row = (label: string, icon: string, run: () => void, danger = false, confirmation = false) => (
@@ -2493,245 +2518,59 @@ export function WatchQueuePanel({
         )}
       </ScrollView>
 
-      <Modal
-        title={`观星台 Bot 设定 · ${host.label}`}
+      <WatchBotSettingsModal
         open={personaOpen}
         onOpenChange={setPersonaOpen}
-      >
-        <Modal.Content>
-          <View testID="pw-queue-persona" style={styles.modalBody}>
-            {monitoredHosts.length > 1 ? (
-              <>
-                <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
-                  观星 Bot 运行主机（点击切换）
-                </Text>
-                <View style={styles.chipWrap}>
-                  {monitoredHosts.map((h) => {
-                    const isCurrent = h.serverId === localServerId || h.serverId === host.id;
-                    return (
-                      <Pressable
-                        key={h.serverId}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          if (isCurrent) return;
-                          void navigateWatchHostSurface(h.serverId, "watchtower").then(
-                            () => setPersonaOpen(false),
-                            () => toast.error("无法切换主机，请检查连接后重试。"),
-                          );
-                        }}
-                        style={[
-                          styles.providerChip,
-                          {
-                            backgroundColor: isCurrent ? theme.colors.surface2 : theme.colors.surface1,
-                            borderColor: isCurrent ? theme.colors.accent : theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.providerChipText,
-                            {
-                              color: isCurrent ? theme.colors.foreground : theme.colors.foregroundMuted,
-                              fontWeight: isCurrent ? "600" : "400",
-                            },
-                          ]}
-                        >
-                          {isCurrent ? `${h.hostLabel} (当前)` : h.hostLabel}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </>
-            ) : null}
-
-            <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
-              模型服务（更改后将开启新的 Bot 会话）
-            </Text>
-            {loadingProviders && providerOptions.length === 0 ? (
-              <ActivityIndicator size="small" color={theme.colors.accent} />
-            ) : (
-              <View style={styles.chipWrap}>
-                {providerOptions.filter((p) => p.available || p.id === providerDraft).map((p) => {
-                  const active = p.id === providerDraft;
-                  return (
-                    <Pressable
-                      key={p.id}
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setProviderDraft(p.id);
-                        setModelDraft("");
-                        setModeDraft(pickSafeDefaultMode(p.modes));
-                      }}
-                      style={[
-                        styles.providerChip,
-                        {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.providerChipText,
-                          {
-                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                            fontWeight: active ? "600" : "400",
-                          },
-                        ]}
-                      >
-                        {p.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            )}
-
-            {activeProviderOption && activeProviderOption.models.length > 0 ? (
-              <>
-                <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
-                  模型
-                </Text>
-                <View style={styles.chipWrap}>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => setModelDraft("")}
-                    style={[
-                      styles.providerChip,
-                      {
-                        backgroundColor: !modelDraft ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: !modelDraft ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.providerChipText,
-                        { color: !modelDraft ? theme.colors.foreground : theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      默认
-                    </Text>
-                  </Pressable>
-                  {activeProviderOption.models.slice(0, 12).map((m) => {
-                    const active = m.id === modelDraft;
-                    return (
-                      <Pressable
-                        key={m.id}
-                        accessibilityRole="button"
-                        onPress={() => setModelDraft(m.id)}
-                        style={[
-                          styles.providerChip,
-                          {
-                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                            borderColor: active ? theme.colors.accent : theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.providerChipText,
-                            {
-                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                              fontWeight: active ? "600" : "400",
-                            },
-                          ]}
-                        >
-                          {m.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </>
-            ) : null}
-
-            <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground }]}>
-              人格与系统提示词
-            </Text>
-            <Text style={[styles.modalHint, { color: theme.colors.foregroundMuted }]}>
-              设定观星台 Bot 的语气、角色定位或调度规则。
-            </Text>
-            <TextInput
-              value={personaDraft}
-              onChangeText={(text) => {
-                personaModalEditedRef.current = true;
-                setPersonaDraft(text);
-              }}
-              multiline
-              numberOfLines={6}
-              placeholder="例如：用简短轻松的口吻汇报进展；遇到高风险命令先提醒我再执行…"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              textAlignVertical="top"
-              style={[
-                styles.personaInput,
-                NO_OUTLINE_WEB,
-                {
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            />
-            <View style={styles.modalActions}>
-              <Pressable
-                accessibilityRole="button"
-                disabled={saveBotPersonaMutation.isPending}
-                onPress={() => {
-                  void handleSavePersona(false);
-                }}
-                style={[
-                  styles.modalBtn,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Text style={[styles.modalBtnText, { color: theme.colors.foreground }]}>
-                  仅保存
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={saveBotPersonaMutation.isPending}
-                onPress={() => {
-                  void handleSavePersona(true);
-                }}
-                style={[
-                  styles.modalBtn,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderColor: theme.colors.accent,
-                  },
-                ]}
-              >
-                {saveBotPersonaMutation.isPending ? (
-                  <ActivityIndicator size="small" color={theme.colors.accentForeground} />
-                ) : (
-                  <Icon name="Check" size={13} color={theme.colors.accentForeground} />
-                )}
-                <Text style={[styles.modalBtnText, { color: theme.colors.accentForeground }]}>
-                  保存并立即应用
-                </Text>
-              </Pressable>
-            </View>
-
-            <Text style={[styles.modalSectionLabel, { color: theme.colors.foreground, marginTop: 6 }]}>
-              长期记忆
-            </Text>
-            <WatchMemoryPanel
-              theme={theme}
-              memories={state?.memories ?? []}
-              saving={upsertMemoryMutation.isPending}
-              deletingId={deletingMemoryId}
-              onSave={handleSaveMemory}
-              onDelete={handleDeleteMemory}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
+        theme={theme}
+        compact={layout.compact}
+        hostId={host.id}
+        hostLabel={host.label}
+        localServerId={localServerId}
+        monitoredHosts={monitoredHosts}
+        onSwitchHost={(serverId) => {
+          if (serverId === localServerId || serverId === host.id) return;
+          void navigateWatchHostSurface(serverId, "watchtower").then(
+            () => setPersonaOpen(false),
+            () => toast.error("无法切换主机，请检查连接后重试。"),
+          );
+        }}
+        loadingProviders={loadingProviders}
+        providerOptions={providerOptions}
+        serviceOptions={serviceOptions}
+        modelOptions={modelOptions}
+        activeProviderAvailable={Boolean(activeProviderOption?.available)}
+        providerDraft={providerDraft}
+        modelDraft={modelDraft}
+        onChangeProvider={(value) => {
+          if (value === providerDraft) return;
+          const provider = providerOptions.find((p) => p.id === value && p.available);
+          if (!provider) return;
+          setProviderDraft(value);
+          setModelDraft("");
+          setModeDraft(pickSafeDefaultMode(provider.modes));
+        }}
+        onChangeModel={setModelDraft}
+        personaDraft={personaDraft}
+        onChangePersona={(text) => {
+          personaModalEditedRef.current = true;
+          setPersonaDraft(text);
+        }}
+        hasPendingChanges={hasPendingBotChanges}
+        providerChanged={providerChanged}
+        savingPersona={saveBotPersonaMutation.isPending}
+        pendingAction={pendingSaveAction}
+        onSaveOnly={() => {
+          void handleSavePersona(false);
+        }}
+        onSaveAndApply={() => {
+          void handleSavePersona(true);
+        }}
+        memories={state?.memories ?? []}
+        savingMemory={upsertMemoryMutation.isPending}
+        deletingMemoryId={deletingMemoryId}
+        onSaveMemory={handleSaveMemory}
+        onDeleteMemory={handleDeleteMemory}
+      />
     </View>
   );
 }
@@ -3007,59 +2846,6 @@ const styles = StyleSheet.create({
   },
   inlineBtnText: {
     fontSize: 12,
-    fontWeight: "600",
-  },
-  modalBody: {
-    gap: 10,
-  },
-  modalSectionLabel: {
-    fontSize: 12.5,
-    fontWeight: "600",
-  },
-  chipWrap: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  providerChip: {
-    borderWidth: 1,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-  },
-  providerChipText: {
-    fontSize: 12,
-  },
-  modalHint: {
-    fontSize: 12.5,
-    lineHeight: 19,
-  },
-  personaInput: {
-    minHeight: 132,
-    borderWidth: 1,
-    padding: 10,
-    fontSize: 13,
-    lineHeight: 20,
-  },
-  modalActions: {
-    flexDirection: "row",
-    width: "100%",
-    gap: 8,
-  },
-  modalBtn: {
-    flex: 1,
-    flexBasis: 0,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    borderWidth: 1,
-    minHeight: 36,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  modalBtnText: {
-    fontSize: 12.5,
     fontWeight: "600",
   },
   dropdownTriggers: {

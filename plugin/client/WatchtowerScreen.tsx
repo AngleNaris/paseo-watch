@@ -55,9 +55,12 @@ export function WatchtowerScreen({
         await current.navigation.openAgent({ agentId: res.botAgentId, serverId: host.id, focusHost: true });
       } catch (err) {
         if (!signal.aborted) {
-          setError(err instanceof Error && err.message === "初始化观星台超时，请重试"
-            ? "初始化观星台超时，请重试"
-            : "无法打开观星台对话，请重试。");
+          const message = err instanceof Error ? err.message : "";
+          setError(
+            message === "初始化观星台超时，请重试" || message === "观星 Bot 创建仍待确认，请稍后重试"
+              ? message
+              : "无法打开观星台对话，请重试。",
+          );
         }
       }
     };

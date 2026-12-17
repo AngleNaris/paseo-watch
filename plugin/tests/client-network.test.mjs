@@ -228,6 +228,23 @@ test("a late project catalog cannot restore the decision badge after another sur
   assert.equal(f.surface.updates.findLast(x => x.openDecisions !== undefined).openDecisions, 0);
 });
 
+test("return from native previews keeps the current Bot even with an empty composer", async t => {
+  const screens = [];
+  const f = globalFixture(t, async () => snapshot(1, 1));
+  f.client.composers = () => [];
+  f.client.openScreen = input => screens.push(input);
+  f.directory.resolve({ self: { serverId: "local" }, hosts: [] });
+  await tick();
+  f.subscriptions[0].onEvent({ type: "bot_status", seq: 2,
+    botStatus: { botAgentId: "current", botWorkspaceId: "ws", running: true } });
+  assert.equal(f.surface.options.getBotAgentId(), "current");
+  f.surface.options.onSelectBot(true);
+  f.surface.options.onSelectBot(false);
+  assert.equal(screens[0].screenId, "watchtower");
+  assert.equal(screens[0].params.keepSession, "1");
+  assert.equal(screens[1].params.keepSession, undefined);
+});
+
 test("auto trim follows the visible Bot only, coalesces notifications and preserves drafts and navigation", async t => {
   const requests = [], screens = [], replies = [deferred(), deferred()];
   const f = globalFixture(t, (contract, input) => {
@@ -755,4 +772,17 @@ for (const preset of [false, true]) test("watchtower surfaces " + (preset ? "pre
   retry(runtime);
   await tick();
   assert.deepEqual(opened, preset ? ["fresh-1", "fresh-2"] : ["fresh-2", "fresh-3"]);
+});
+
+test("watchtower surfaces server-side timeout and pending creation errors without exposing raw errors", async t => {
+  for (const serverError of ["初始化观星台超时，请重试", "观星 Bot 创建仍待确认，请稍后重试"]) {
+    const runtime = createRuntime();
+    t.after(() => runtime.dispose());
+    runtime.rpc.set(ensureNativeBotRpc.name, async () => ({ ok: false, error: serverError }));
+    runtime.render(() => WatchtowerScreen({
+      host: { id: "local", label: "本机" }, theme: { colors: {} }, params: {}, navigation: { openAgent() {} },
+    }));
+    await tick();
+    assert.ok(content(runtime).includes(serverError), `expected "${serverError}" in "${content(runtime)}"`);
+  }
 });

@@ -951,3 +951,89 @@ test("memory & handle hardening: botTargets TTL/cap, archive untrack, guardedRea
   bot.dispose();
   store.dispose();
 });
+
+test("remote timeline reads stay bounded without wholeTurns, isolate slow agents from host client drops, and cap per-sync fan-out", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  t.mock.method(Math, "random", () => 1);
+  const completed = Array.from({ length: 6 }, (_, i) =>
+    agent(`done-${i}`, { status: "idle", requiresAttention: true, attentionReason: "finished", attentionTimestamp: "2026-12-17T08:00:00Z" }),
+  );
+  // Seed prior running observations so all 6 transition from running on the next sync.
+  for (const a of completed) {
+    f.store.saveObservation("work", a.id, { status: "running", updatedAt: "2026-12-17T07:59:00Z" });
+  }
+  const seenOpts = [];
+  const refetchCounts = new Map();
+  let disposed = 0;
+  const peer = api(completed);
+  peer.dispose = async () => { disposed++; };
+  peer.agents.ref = id => ({
+    id,
+    refresh: async () => ({ agent: completed.find(a => a.id === id) }),
+    send: async () => {},
+    timeline: {
+      append: async () => {},
+      refetch: async opts => {
+        seenOpts.push({ id, opts });
+        refetchCounts.set(id, (refetchCounts.get(id) ?? 0) + 1);
+        if (id === "done-0") throw Object.assign(new Error("request timed out"), { code: "DAEMON_REQUEST_TIMEOUT" });
+        return { agentId: id, entries: [{ turnId: `t-${id}`, item: { type: "assistant_message", text: `ok ${id}` } }] };
+      },
+    },
+  });
+  let opens = 0;
+  const local = api([], [{ ...host("work"), label: "WORK" }]);
+  local.hosts.client = async () => { opens++; return peer; };
+
+  await f.remote.syncAll(local);
+  // 1) Bounded projected tail read (no wholeTurns: true).
+  assert.ok(seenOpts.length > 0 && seenOpts.length <= 4, `expected <=4 timeline reads per sync, got ${seenOpts.length}`);
+  for (const { opts } of seenOpts) {
+    assert.equal(opts.wholeTurns, undefined);
+    assert.equal(opts.projection, "projected");
+    assert.equal(opts.direction, "tail");
+    assert.ok(typeof opts.limit === "number" && opts.limit <= 32);
+  }
+  // 2) Single slow agent timeout does not poison host auxiliaryRetries or drop the shared client.
+  assert.equal(f.remote.auxiliaryRetries.has("work"), false);
+  assert.equal(disposed, 0);
+  assert.equal(opens, 1);
+
+  // 3) Repeated syncs within per-agent backoff do not hammer done-0 again, while picking up remaining capped agents.
+  await f.remote.syncAll(local);
+  assert.equal(refetchCounts.get("done-0"), 1, "slow agent stays in per-agent cooldown");
+  assert.equal(refetchCounts.get("done-4"), 1);
+  assert.equal(refetchCounts.get("done-5"), 1);
+  assert.equal(disposed, 0);
+  assert.equal(opens, 1);
+
+  // 4) After 15s backoff expires, done-0 retries smoothly on the same cached client.
+  t.mock.timers.tick(15_000);
+  await f.remote.syncAll(local);
+  assert.equal(refetchCounts.get("done-0"), 2);
+  assert.equal(opens, 1);
+});
+
+test("getProjectThread reuses RemoteHostWatcher cached workspaces without opening extra remote host routes", async t => {
+  const { getProjectThread } = await import("../server/project-thread.ts");
+  const f = fixture(t);
+  const remoteKey = f.store.projectKey("work", "ws-work");
+  f.store.add({ serverId: "work", agentId: "a1", agentTitle: "A1", workspaceId: "ws-work", workspaceName: "OldName", category: "completed", summary: "done" });
+  const peer = api([], []);
+  peer.workspaces.list = async () => ({ entries: [{ id: "ws-work", name: "LiveWorkProj", workspaceDirectory: "C:\\work\\proj", status: "active" }] });
+  let opens = 0;
+  const local = api([], [{ ...host("work"), label: "WORK" }]);
+  local.hosts.client = async () => { opens++; return peer; };
+
+  await f.remote.syncAll(local);
+  assert.equal(opens, 1);
+
+  // Multiple getProjectThread calls with remoteHosts must reuse cached workspaces with zero extra hosts.client opens.
+  for (let i = 0; i < 4; i++) {
+    const res = await getProjectThread(f.store, local, { limit: 1 }, f.remote);
+    const proj = res.projects.find(p => p.projectKey === remoteKey);
+    assert.equal(proj?.workspaceName, "LiveWorkProj");
+  }
+  assert.equal(opens, 1, "getProjectThread must not spawn throwaway hosts.route.open.request calls");
+});

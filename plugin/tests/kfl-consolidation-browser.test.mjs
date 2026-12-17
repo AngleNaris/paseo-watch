@@ -12,6 +12,72 @@ const out = process.env.WATCH_KFL_SHOTS;
 const scope = (key) => `[data-testid="${key}"]`;
 const sameTrack = (a,b) => assert.deepEqual([a.x,a.width],[b.x,b.width]);
 
+test("Bot and dispatch pool dropdowns keep the full Claude catalog and independent rules", { timeout: 45000 }, async t => {
+  const fixture = await startKflFixture();
+  t.after(() => fixture.close());
+  console.log(JSON.stringify({ ownerPid: process.pid, port: fixture.port, startedAt: new Date().toISOString() }));
+  const { browser, ownedPids } = await sharedBrowser.acquire(t);
+  console.log("Isolated Chromium PIDs", [...ownedPids.keys()]);
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(5000);
+  const button = name => page.getByRole("button", { name, exact: true });
+  const select = name => page.getByRole("combobox", { name, exact: true });
+  const checkbox = name => page.getByRole("checkbox", { name, exact: true });
+  const saved = name => page.evaluate(n => window.__harness.calls.find(c => c.name === n)?.input, name);
+
+  await page.goto(fixture.url + "?scene=queue&claude");
+  await button("队列更多操作").click();
+  await button("观星 Bot 设定").click();
+  assert.equal(await select("观星 Bot 运行主机").locator("option").count(), 23);
+  await select("模型服务").selectOption("claude");
+  assert.equal(await select("模型").inputValue(), "");
+  assert.equal(await select("模型").locator("option").count(), 20);
+  assert.equal(await button("anria").count(), 0);
+  await select("模型").selectOption("anria");
+  await select("模型服务").selectOption("codex");
+  assert.equal(await select("模型").inputValue(), "");
+  await select("模型服务").selectOption("claude");
+  await select("模型").selectOption("anria");
+  await button("保存并立即应用").click();
+  await page.waitForFunction(() => window.__harness.toasts.some(text => text.includes("设定未能应用")));
+  assert.equal(await select("模型").inputValue(), "anria");
+  await page.evaluate(() => { window.__harness.personaFails = false; });
+  await button("保存并立即应用").click();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const applied = await saved("watch.save-bot-persona");
+  assert.equal(applied.provider, "claude");
+  assert.equal(applied.model, "anria");
+  assert.equal(applied.modeId, "default");
+  assert.equal(applied.recreateBot, true);
+
+  await page.goto(fixture.url + "?scene=settings&claude");
+  await select("默认模型服务").selectOption("claude");
+  await select("默认模型").selectOption("anria");
+  await page.getByTestId("pw-dispatch-pool-toggle").click();
+  await select("模型池模式").selectOption("single");
+  await select("模型服务").selectOption("claude");
+  await select("模型").selectOption("anria");
+  await select("思考等级").selectOption("high");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await select("模型池模式").selectOption("multi");
+  assert.equal(await select("模型服务").inputValue(), "claude");
+  assert.equal(await select("模型").inputValue(), "anria");
+  assert.equal(await checkbox("high").isChecked(), true);
+  assert.equal(await checkbox("low").isChecked(), false);
+  await select("模型服务").selectOption("codex");
+  await checkbox("low").click();
+  await select("模型服务").selectOption("claude");
+  await select("模型").selectOption("anria");
+  assert.equal(await checkbox("high").isChecked(), true);
+  await button("保存派发模型池").click();
+  await page.waitForFunction(() => window.__harness.calls.some(c => c.name === "watch.save-dispatch-pool"));
+  assert.deepEqual((await saved("watch.save-dispatch-pool")).pool, [
+    { provider: "claude", model: "anria", thinkingOptionId: "high" },
+    { provider: "codex", model: "review-model", thinkingOptionId: "low" },
+  ]);
+});
+
 test("conversation archive is lazy, read-only, paged and discards late replies", { timeout: 45000 }, async t => {
   const fixture = await startKflFixture();
   t.after(() => fixture.close());
@@ -147,7 +213,7 @@ test("KFL 2.2 frontend consolidation on isolated real Chromium", {timeout: 24000
   await page.getByTestId("pw-dispatch-pool-toggle").click();
   const poolSave=page.getByRole("button",{name:"保存派发模型池"});
   const poolTrack=await poolSave.boundingBox();
-  await page.getByRole("button",{name:"模型池模式：自定义范围"}).click();
+  await page.getByRole("combobox",{name:"模型池模式"}).selectOption("multi");
   await page.getByText("尚未选择模型",{exact:true}).first().waitFor();
   sameTrack(poolTrack,await poolSave.boundingBox());
   await shot("settings-pool-incomplete");
@@ -329,7 +395,9 @@ async function runKflEvidence(url,t) {
   add("memory-hover","memory",760,640,"light",scope("pw-mem-card"),
     [click("pw-mem-panel-toggle"),{type:"hover",selector:scope("pw-mem-card")}],[visible("pw-mem-actions")],true);
   add("pool-expanded","settings",390,844,"dark",scope("pw-dispatch-pool"),[click("pw-dispatch-pool-toggle"),
-    {type:"click",selector:'[aria-label="模型池模式：自定义范围"]'},
+    {type:"click",selector:'[aria-label="模型池模式"]'},
+    {type:"key",key:"End"},
+    {type:"key",key:"Enter"},
   ],[{type:"visible",selector:'[aria-label="保存派发模型池"]'}],true);
   add("many-hosts-end","topbar",760,640,"light","#paseo-watch-host-dropdown",[
     {type:"click",selector:'[aria-label="切换 Bot 主机"]'},

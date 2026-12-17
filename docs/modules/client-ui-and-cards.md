@@ -84,7 +84,7 @@
 
 此外，`contributeWatchTimelineCards()` 还注册了 `watch-rich-message` 转换与渲染器，将含 `fanframe-media` / `dsh-media` 块的 `assistant_message` 渲染为 `WatchRichContent` 内联预览与下载块。
 
-原生对话折叠工具调用前，Paseo 会先执行插件转换。转换后的用户消息和 Bot 自发消息丢失原生触发类型。若相邻回合 ID 不全（例如前一行是通过 `timeline.append` 写入的无 `turnId` 回执卡或派发状态卡），宿主就可能把上一轮的最终正文折进下一轮的工具列表。`nativeTurnGuard` 直接绑定当前主机观星 Bot 时间线（不依赖前台 URL 路由，防止保留后台面板缓存未转换行），按消息 ID 或调用 ID 批量核对投影并按需向前分页（最多 8 页 / 1280 行）：在可确认回合边界时直接走 `addTimelineTransformer` 替换为插件卡片；当紧邻无 `turnId` 插件行而必须保留原生触发行时，Web/Desktop 端由 `boundaryTimelineCards` 在该行 `streamItemWrapper` 内原位挂载同规格 ~32px 默认折叠卡片并隐藏内层原生 `UserMessage` 气泡（保留上一轮 `CompletedTurnFooterRow` 与虚拟列表行高测量；已配对独立 `watch-request:*` 被动提问卡的队列触发行仍由 `pairedQuestionNotices` 隐藏）。流式片段和普通工具输出不参与替换。
+原生对话折叠工具调用前，Paseo 会先执行插件转换。转换后的用户消息和 Bot 自发消息丢失原生触发类型。若相邻回合 ID 不全（例如前一行是通过 `timeline.append` 写入的无 `turnId` 决策卡 `watch-decision`、回执卡 `watch-receipt` 或派发状态卡 `watch-dispatch-status`），宿主就可能把上一轮的最终正文折进下一轮的工具列表。`nativeTurnGuard` 直接绑定当前主机观星 Bot 时间线（不依赖前台 URL 路由，防止保留后台面板缓存未转换行），按消息 ID 或调用 ID 批量核对投影并按需向前分页（最多 8 页 / 1280 行）：在可确认回合边界时直接走 `addTimelineTransformer` 替换为插件卡片；当紧邻无 `turnId` 插件行而必须保留原生触发行时，Web/Desktop 端由 `boundaryTimelineCards` 在该行 `streamItemWrapper` 内原位挂载同规格 ~32px 默认折叠卡片或经服务端 HMAC 验签的 `WatchQuotedReplyCard`（`watch-quoted-reply`，隐藏 `[星台引用 ...]` 与 `<watch-external-quote-data>` 裸标签，保留回跳定位、虚拟化摘录展开与「引用整条」能力）/ `WatchProjectReplyCard`（`watch-project-reply`），并隐藏内层原生 `UserMessage` 气泡（保留上一轮 `CompletedTurnFooterRow` 与虚拟列表行高测量；异步 `watch.verify-timeline-replies` 验签晚于首轮 `nativeTurnGuard.read()` 返回时直接复用已缓存 `rowMeta` 升级挂载，无需重复拉取时间线，未验签的伪造 `[星台引用 ...]` 消息则保持原生纯文本；已配对独立 `watch-request:*` 被动提问卡的队列触发行仍由 `pairedQuestionNotices` 隐藏）。流式片段和普通工具输出不参与替换。
 
 ## Android 伴侣壳衔接（`android/CONTRACT.md`）
 

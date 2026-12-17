@@ -148,6 +148,43 @@ function compactOneLine(raw: string | undefined, maxChars = 64): string {
   return `${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+// Fast single-line preview for collapsed strips: avoids splitting & regex-scanning
+// multi-kilobyte forwarded bodies while scrolling virtualized history.
+function compactSanitizedPreview(raw: string | undefined, maxChars = 64): string {
+  if (!raw) return "";
+  if (raw.length <= 512) return compactOneLine(sanitizeTimelineText(raw), maxChars);
+  let out = "";
+  let pos = 0;
+  let inFence = false;
+  let fenceIsMedia = false;
+  let fenceClosed = false;
+  const len = raw.length;
+  while (pos < len && out.length <= maxChars + 8) {
+    let nl = raw.indexOf("\n", pos);
+    if (nl === -1) nl = len;
+    const rawLine = nl > pos && raw.charCodeAt(nl - 1) === 13 ? raw.slice(pos, nl - 1) : raw.slice(pos, nl);
+    pos = nl + 1;
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      if (!inFence) {
+        inFence = true;
+        fenceClosed = false;
+        fenceIsMedia = /^```(?:watch|fanframe|dsh)-media[ \t]*$/i.test(trimmed);
+      } else {
+        inFence = false;
+        fenceClosed = true;
+        out += fenceIsMedia ? " [媒体] " : " [代码] ";
+      }
+      continue;
+    }
+    if (inFence) continue;
+    if (!trimmed || INTERNAL_PROMPT_LINE_RE.test(trimmed)) continue;
+    out += `${rawLine} `;
+  }
+  if (inFence && !fenceClosed) return compactOneLine(sanitizeTimelineText(raw), maxChars);
+  return compactOneLine(out, maxChars);
+}
+
 function formatClock(timestamp: Date | string | undefined): string {
   if (!timestamp) return "";
   const d = timestamp instanceof Date ? timestamp : new Date(timestamp);
@@ -466,11 +503,13 @@ function parseWatchDispatchAlertNotice(raw: string): { label: string; title: str
 interface CardQuoteMeta {
   hostId: string | null;
   role: QuoteRef["role"];
-  snippet: string;
+  snippet: string | (() => string);
   projectKey?: string;
   projectLabel?: string;
   sourceLabel?: string;
 }
+
+const IS_WEB = Platform.OS === "web";
 
 function CollapsibleTimelineStrip({
   testID,
@@ -485,6 +524,7 @@ function CollapsibleTimelineStrip({
   theme,
   compact,
   quoteMeta,
+  renderBody,
   children,
 }: {
   testID: string;
@@ -499,18 +539,21 @@ function CollapsibleTimelineStrip({
   theme: PluginTheme;
   compact: boolean;
   quoteMeta?: CardQuoteMeta;
-  children: ReactNode;
+  renderBody?: () => ReactNode;
+  children?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [everOpened, setEverOpened] = useState(false);
   const [active, setActive] = useState(false);
   const cardRef = useRef<unknown>(null);
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
+    if (IS_WEB) ensureWatchCardStyles(theme.colors);
   }, [theme.colors]);
 
   const handleToggle = useCallback(() => {
     stabilizeCardToggleScroll(cardRef.current, expanded);
+    setEverOpened(true);
     setExpanded((prev) => !prev);
   }, [expanded]);
 
@@ -518,7 +561,8 @@ function CollapsibleTimelineStrip({
     if (!quoteMeta) return;
     const refId = findClosestWatchMessageId(cardRef.current);
     if (!refId) return;
-    const clean = quoteSnippet(quoteMeta.snippet || title);
+    const rawSnippet = typeof quoteMeta.snippet === "function" ? quoteMeta.snippet() : quoteMeta.snippet;
+    const clean = quoteSnippet(rawSnippet || title);
     if (!clean) return;
     setActiveQuoteDraft({
       hostId: quoteMeta.hostId,
@@ -547,15 +591,16 @@ function CollapsibleTimelineStrip({
         {
           backgroundColor: theme.colors.surface1,
           borderColor:
-            expanded || active ? theme.colors.foregroundMuted : theme.colors.border,
+            expanded || (!IS_WEB && active) ? theme.colors.foregroundMuted : theme.colors.border,
         },
       ]}
     >
       <View
+        testID="pw-strip-header-wrap"
         style={[
           styles.stripHeaderWrap,
           {
-            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+            backgroundColor: !IS_WEB && active ? theme.colors.surface2 : theme.colors.surface1,
           },
         ]}
       >
@@ -564,10 +609,10 @@ function CollapsibleTimelineStrip({
           accessibilityRole="button"
           accessibilityLabel={`${expanded ? "收起" : "展开"}${accessibilityLabel}`}
           aria-expanded={expanded}
-          onHoverIn={() => setActive(true)}
-          onHoverOut={() => setActive(false)}
-          onFocus={() => setActive(true)}
-          onBlur={() => setActive(false)}
+          onHoverIn={IS_WEB ? undefined : () => setActive(true)}
+          onHoverOut={IS_WEB ? undefined : () => setActive(false)}
+          onFocus={IS_WEB ? undefined : () => setActive(true)}
+          onBlur={IS_WEB ? undefined : () => setActive(false)}
           onPress={handleToggle}
           style={[
             styles.stripButton,
@@ -617,13 +662,13 @@ function CollapsibleTimelineStrip({
               <Icon
                 name="ChevronDown"
                 size={12}
-                color={active || expanded ? theme.colors.foreground : theme.colors.foregroundMuted}
+                color={(!IS_WEB && active) || expanded ? theme.colors.foreground : theme.colors.foregroundMuted}
               />
             </View>
           </View>
         </Pressable>
 
-        {quoteMeta && Platform.OS === "web" ? (
+        {quoteMeta && IS_WEB ? (
           <View
             testID="pw-card-quote-actions"
             style={styles.cardQuoteSlot}
@@ -642,21 +687,30 @@ function CollapsibleTimelineStrip({
         ) : null}
       </View>
 
-      <WatchCollapsible open={expanded}>
+      {everOpened || expanded ? (
+        <WatchCollapsible open={expanded} animateOnMount>
+          <View
+            style={[
+              styles.expandedBody,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderTopColor: theme.colors.border,
+                paddingHorizontal: compact ? 10 : 12,
+                paddingVertical: compact ? 8 : 10,
+              },
+            ]}
+          >
+            {renderBody ? renderBody() : children}
+          </View>
+        </WatchCollapsible>
+      ) : (
         <View
-          style={[
-            styles.expandedBody,
-            {
-              backgroundColor: theme.colors.surface0,
-              borderTopColor: theme.colors.border,
-              paddingHorizontal: compact ? 10 : 12,
-              paddingVertical: compact ? 8 : 10,
-            },
-          ]}
-        >
-          {children}
-        </View>
-      </WatchCollapsible>
+          testID="pw-collapse-closed"
+          aria-hidden
+          pointerEvents="none"
+          style={styles.closedShell}
+        />
+      )}
     </View>
   );
 }
@@ -673,7 +727,7 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
   const statusInfo = getReceiptStatusPresentation(data.status, theme);
   const clock = formatClock(timestamp);
   const targetDisplay = data.agentTitle || (data.agentId ? "目标对话" : "");
-  const cleanMessage = sanitizeTimelineText(data.message) || data.message;
+  const preview = compactSanitizedPreview(data.message) || compactOneLine(data.message);
   const phaseLabel = getFriendlyPhaseLabel(data.phase);
   const statusText =
     phaseLabel && phaseLabel !== statusInfo.label
@@ -686,8 +740,8 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
       icon={statusInfo.icon}
       iconColor={statusInfo.color}
       tag={`${toolInfo.shortLabel}·${statusInfo.label}`}
-      title={targetDisplay || compactOneLine(cleanMessage) || toolInfo.label}
-      snippet={targetDisplay ? compactOneLine(cleanMessage) : undefined}
+      title={targetDisplay || preview || toolInfo.label}
+      snippet={targetDisplay ? preview : undefined}
       clock={clock}
       accessibilityLabel={`${toolInfo.label}回执：${targetDisplay || statusText}`}
       theme={theme}
@@ -695,37 +749,43 @@ const WatchReceiptCard = memo(function WatchReceiptCard({
       quoteMeta={{
         hostId: host?.id ?? null,
         role: "card",
-        snippet: cleanMessage,
+        snippet: () => sanitizeTimelineText(data.message) || data.message,
         projectKey: data.projectKey,
         projectLabel: data.workspaceName,
         sourceLabel: targetDisplay || toolInfo.label,
       }}
-    >
-      <View style={styles.detailHeaderRow}>
-        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-          {targetDisplay || toolInfo.label}
-        </Text>
-        <Text style={[styles.detailStatusText, { color: statusInfo.color }]}>{statusText}</Text>
-      </View>
-      <OriginMetaRow
-        hostLabel={data.hostLabel}
-        workspaceName={data.workspaceName}
-        agentId={data.agentId}
-        dispatchId={data.dispatchId}
-        theme={theme}
-      />
-      <Text
-        style={[
-          styles.bodyText,
-          {
-            color:
-              data.status === "failed" ? theme.colors.statusDanger : theme.colors.foreground,
-          },
-        ]}
-      >
-        {cleanMessage}
-      </Text>
-    </CollapsibleTimelineStrip>
+      renderBody={() => {
+        const cleanMessage = sanitizeTimelineText(data.message) || data.message;
+        return (
+          <>
+            <View style={styles.detailHeaderRow}>
+              <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+                {targetDisplay || toolInfo.label}
+              </Text>
+              <Text style={[styles.detailStatusText, { color: statusInfo.color }]}>{statusText}</Text>
+            </View>
+            <OriginMetaRow
+              hostLabel={data.hostLabel}
+              workspaceName={data.workspaceName}
+              agentId={data.agentId}
+              dispatchId={data.dispatchId}
+              theme={theme}
+            />
+            <Text
+              style={[
+                styles.bodyText,
+                {
+                  color:
+                    data.status === "failed" ? theme.colors.statusDanger : theme.colors.foreground,
+                },
+              ]}
+            >
+              {cleanMessage}
+            </Text>
+          </>
+        );
+      }}
+    />
   );
 });
 
@@ -798,7 +858,7 @@ const WatchForwardSummary = memo(function WatchForwardSummary({
   const data = item.data;
   const presentation = getCategoryPresentation(data.category, theme);
   const clock = formatClock(timestamp);
-  const cleanBody = sanitizeTimelineText(data.body) || "(无文本输出)";
+  const preview = compactSanitizedPreview(data.body) || "(无文本输出)";
   const sourceShort = data.sourceKind === "auto_forward" ? "转发" : data.rawText === "" && data.eventId ? "请求" : "回传";
   const categoryShort = data.categoryLabel || presentation.shortLabel;
 
@@ -809,7 +869,7 @@ const WatchForwardSummary = memo(function WatchForwardSummary({
       iconColor={presentation.color}
       tag={`${sourceShort}·${categoryShort}`}
       title={data.agentTitle}
-      snippet={compactOneLine(cleanBody)}
+      snippet={preview}
       clock={clock}
       accessibilityLabel={`${sourceShort}${categoryShort}：${data.agentTitle}`}
       theme={theme}
@@ -817,36 +877,42 @@ const WatchForwardSummary = memo(function WatchForwardSummary({
       quoteMeta={{
         hostId: host?.id ?? null,
         role: "card",
-        snippet: cleanBody,
+        snippet: () => sanitizeTimelineText(data.body) || "(无文本输出)",
         projectKey: data.projectKey,
         projectLabel: data.workspaceName,
         sourceLabel: data.agentTitle,
       }}
-    >
-      <View style={styles.detailHeaderRow}>
-        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-          {data.agentTitle}
-        </Text>
-        <Text style={[styles.detailStatusText, { color: presentation.color }]}>
-          {data.categoryLabel || presentation.label}
-        </Text>
-      </View>
-      <OriginMetaRow
-        hostLabel={data.hostLabel}
-        workspaceName={data.workspaceName}
-        agentId={data.agentId}
-        dispatchId={data.dispatchId}
-        theme={theme}
-      />
-      <WatchRichContent
-        content={cleanBody}
-        theme={theme}
-        serverId={data.serverId}
-        agentId={data.agentId}
-        eventId={data.eventId}
-        requireConsent
-      />
-    </CollapsibleTimelineStrip>
+      renderBody={() => {
+        const cleanBody = sanitizeTimelineText(data.body) || "(无文本输出)";
+        return (
+          <>
+            <View style={styles.detailHeaderRow}>
+              <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+                {data.agentTitle}
+              </Text>
+              <Text style={[styles.detailStatusText, { color: presentation.color }]}>
+                {data.categoryLabel || presentation.label}
+              </Text>
+            </View>
+            <OriginMetaRow
+              hostLabel={data.hostLabel}
+              workspaceName={data.workspaceName}
+              agentId={data.agentId}
+              dispatchId={data.dispatchId}
+              theme={theme}
+            />
+            <WatchRichContent
+              content={cleanBody}
+              theme={theme}
+              serverId={data.serverId}
+              agentId={data.agentId}
+              eventId={data.eventId}
+              requireConsent
+            />
+          </>
+        );
+      }}
+    />
   );
 });
 
@@ -861,10 +927,10 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
   const phaseInfo = getDispatchPhasePresentation(data.phase, theme);
   const elapsed = formatElapsed(data.elapsedSec);
   const clock = formatClock(timestamp);
-  const cleanSummary =
-    data.summary && data.summary !== data.phase
-      ? sanitizeTimelineText(data.summary)
-      : getDefaultPhaseSummary(data.phase);
+  const hasCustomSummary = Boolean(data.summary && data.summary !== data.phase);
+  const preview = hasCustomSummary
+    ? compactSanitizedPreview(data.summary)
+    : compactOneLine(getDefaultPhaseSummary(data.phase));
 
   return (
     <CollapsibleTimelineStrip
@@ -873,7 +939,7 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
       iconColor={phaseInfo.color}
       tag={`${getActionKindLabel(data.actionKind)}·${phaseInfo.label}`}
       title={data.agentTitle}
-      snippet={compactOneLine(cleanSummary)}
+      snippet={preview}
       trailingMeta={elapsed}
       clock={clock}
       accessibilityLabel={`${getActionKindLabel(data.actionKind)}状态：${data.agentTitle}`}
@@ -882,32 +948,43 @@ const WatchDispatchStatusBar = memo(function WatchDispatchStatusBar({
       quoteMeta={{
         hostId: host?.id ?? null,
         role: "card",
-        snippet: cleanSummary || data.agentTitle,
+        snippet: () =>
+          (hasCustomSummary
+            ? sanitizeTimelineText(data.summary!)
+            : getDefaultPhaseSummary(data.phase)) || data.agentTitle,
         projectKey: data.projectKey,
         projectLabel: data.workspaceName,
         sourceLabel: data.agentTitle,
       }}
-    >
-      <View style={styles.detailHeaderRow}>
-        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-          {data.agentTitle}
-        </Text>
-        <Text style={[styles.detailStatusText, { color: phaseInfo.color }]}>
-          {phaseInfo.label}
-          {elapsed ? ` · ${elapsed}` : ""}
-        </Text>
-      </View>
-      <OriginMetaRow
-        hostLabel={data.hostLabel}
-        dispatchId={data.dispatchId}
-        theme={theme}
-      />
-      {cleanSummary ? (
-        <Text style={[styles.bodyText, { color: theme.colors.foregroundMuted }]}>
-          {cleanSummary}
-        </Text>
-      ) : null}
-    </CollapsibleTimelineStrip>
+      renderBody={() => {
+        const cleanSummary = hasCustomSummary
+          ? sanitizeTimelineText(data.summary!)
+          : getDefaultPhaseSummary(data.phase);
+        return (
+          <>
+            <View style={styles.detailHeaderRow}>
+              <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+                {data.agentTitle}
+              </Text>
+              <Text style={[styles.detailStatusText, { color: phaseInfo.color }]}>
+                {phaseInfo.label}
+                {elapsed ? ` · ${elapsed}` : ""}
+              </Text>
+            </View>
+            <OriginMetaRow
+              hostLabel={data.hostLabel}
+              dispatchId={data.dispatchId}
+              theme={theme}
+            />
+            {cleanSummary ? (
+              <Text style={[styles.bodyText, { color: theme.colors.foregroundMuted }]}>
+                {cleanSummary}
+              </Text>
+            ) : null}
+          </>
+        );
+      }}
+    />
   );
 });
 
@@ -964,7 +1041,9 @@ const WatchHandoffCard = memo(function WatchHandoffCard({
 }: PluginTimelineItemProps<WatchHandoffTimelineData>) {
   const data = item.data;
   const clock = formatClock(timestamp);
-  const body = data.body ?? sanitizeTimelineText(data.userText);
+  const preview = data.body
+    ? compactOneLine(data.body)
+    : compactSanitizedPreview(data.userText);
 
   return (
     <View>
@@ -975,21 +1054,27 @@ const WatchHandoffCard = memo(function WatchHandoffCard({
         iconColor={theme.colors.accent}
         tag="转交"
         title={data.agentTitle}
-        snippet={compactOneLine(body)}
+        snippet={preview}
         clock={clock}
         accessibilityLabel={`转交事件：${data.agentTitle}`}
         theme={theme}
         compact={layout.compact}
-      >
-        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-          {data.agentTitle}
-        </Text>
-        <OriginMetaRow hostLabel={data.hostLabel} agentId={data.agentId} theme={theme} />
-        {body ? (
-          <WatchRichContent content={body} theme={theme} serverId={data.serverId}
-            agentId={data.agentId} eventId={data.eventId} requireConsent />
-        ) : null}
-      </CollapsibleTimelineStrip>
+        renderBody={() => {
+          const body = data.body ?? sanitizeTimelineText(data.userText);
+          return (
+            <>
+              <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+                {data.agentTitle}
+              </Text>
+              <OriginMetaRow hostLabel={data.hostLabel} agentId={data.agentId} theme={theme} />
+              {body ? (
+                <WatchRichContent content={body} theme={theme} serverId={data.serverId}
+                  agentId={data.agentId} eventId={data.eventId} requireConsent />
+              ) : null}
+            </>
+          );
+        }}
+      />
       {data.body && data.userText ? <Markdown>{data.userText}</Markdown> : null}
     </View>
   );
@@ -1168,7 +1253,6 @@ const WatchMemoryNoticeBar = memo(function WatchMemoryNoticeBar({
         : { label: "记忆写入", icon: "Bookmark", color: theme.colors.statusSuccess };
   const categoryLabel = getMemoryCategoryLabel(data.category);
   const scopeText = data.scope ? `${categoryLabel} · ${data.scope}` : categoryLabel;
-  const cleanContent = sanitizeTimelineText(data.content);
 
   return (
     <CollapsibleTimelineStrip
@@ -1177,30 +1261,36 @@ const WatchMemoryNoticeBar = memo(function WatchMemoryNoticeBar({
       iconColor={opMeta.color}
       tag={opMeta.label}
       title={data.key}
-      snippet={compactOneLine(cleanContent) || scopeText}
+      snippet={compactSanitizedPreview(data.content) || scopeText}
       clock={clock}
       accessibilityLabel={`${opMeta.label}：${data.key}`}
       theme={theme}
       compact={layout.compact}
-    >
-      <View style={styles.detailHeaderRow}>
-        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>{data.key}</Text>
-        <Text
-          style={[
-            styles.detailStatusText,
-            {
-              color:
-                data.category === "goal" ? theme.colors.accent : theme.colors.foregroundMuted,
-            },
-          ]}
-        >
-          {scopeText}
-        </Text>
-      </View>
-      {cleanContent ? (
-        <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>{cleanContent}</Text>
-      ) : null}
-    </CollapsibleTimelineStrip>
+      renderBody={() => {
+        const cleanContent = sanitizeTimelineText(data.content);
+        return (
+          <>
+            <View style={styles.detailHeaderRow}>
+              <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>{data.key}</Text>
+              <Text
+                style={[
+                  styles.detailStatusText,
+                  {
+                    color:
+                      data.category === "goal" ? theme.colors.accent : theme.colors.foregroundMuted,
+                  },
+                ]}
+              >
+                {scopeText}
+              </Text>
+            </View>
+            {cleanContent ? (
+              <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>{cleanContent}</Text>
+            ) : null}
+          </>
+        );
+      }}
+    />
   );
 });
 
@@ -1229,21 +1319,24 @@ const WatchPatrolCard = memo(function WatchPatrolCard({
       accessibilityLabel={`星台巡检：${displayHeadline}`}
       theme={theme}
       compact={layout.compact}
-    >
-      <View style={styles.detailHeaderRow}>
-        <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
-          {displayHeadline}
-        </Text>
-        {dueClock ? (
-          <Text style={[styles.detailStatusText, { color: theme.colors.foregroundMuted }]}>
-            {`预定 ${dueClock}`}
-          </Text>
-        ) : null}
-      </View>
-      {displayBody ? (
-        <Text style={[styles.bodyText, { color: theme.colors.foregroundMuted }]}>{displayBody}</Text>
-      ) : null}
-    </CollapsibleTimelineStrip>
+      renderBody={() => (
+        <>
+          <View style={styles.detailHeaderRow}>
+            <Text style={[styles.detailHeadline, { color: theme.colors.foreground }]}>
+              {displayHeadline}
+            </Text>
+            {dueClock ? (
+              <Text style={[styles.detailStatusText, { color: theme.colors.foregroundMuted }]}>
+                {`预定 ${dueClock}`}
+              </Text>
+            ) : null}
+          </View>
+          {displayBody ? (
+            <Text style={[styles.bodyText, { color: theme.colors.foregroundMuted }]}>{displayBody}</Text>
+          ) : null}
+        </>
+      )}
+    />
   );
 });
 
@@ -1292,12 +1385,12 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
         : "引用原话";
 
   useEffect(() => {
-    if (Platform.OS === "web") ensureWatchCardStyles();
+    if (Platform.OS === "web") ensureWatchCardStyles(theme.colors);
     return () => {
       fallbackCollapseTokenRef.current += 1;
       stopWebHeightAnimation(fallbackRef.current);
     };
-  }, []);
+  }, [theme.colors]);
 
   useLayoutEffect(() => {
     const wasOpen = prevFallbackOpenRef.current;
@@ -1380,7 +1473,7 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
     );
   }
 
-  const quoteActive = quoteHovered || quoteFocused;
+  const quoteActive = !IS_WEB && (quoteHovered || quoteFocused);
 
   return (
     <View
@@ -1412,10 +1505,10 @@ const WatchQuotedReplyCard = memo(function WatchQuotedReplyCard({
               : `回跳定位引用原话：${compactOneLine(quoteRef.snippet, 48)}`
           }
           aria-expanded={expandedFallback}
-          onHoverIn={() => setQuoteHovered(true)}
-          onHoverOut={() => setQuoteHovered(false)}
-          onFocus={() => setQuoteFocused(true)}
-          onBlur={() => setQuoteFocused(false)}
+          onHoverIn={IS_WEB ? undefined : () => setQuoteHovered(true)}
+          onHoverOut={IS_WEB ? undefined : () => setQuoteHovered(false)}
+          onFocus={IS_WEB ? undefined : () => setQuoteFocused(true)}
+          onBlur={IS_WEB ? undefined : () => setQuoteFocused(false)}
           onPress={handleJump}
           style={({ pressed }) => [
             styles.quoteBox,
@@ -1595,7 +1688,7 @@ const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
     );
   }
 
-  const active = hovered || focused;
+  const active = !IS_WEB && (hovered || focused);
 
   return (
     <View testID="paseo-watch-project-reply-card" style={styles.quotedCardWrap}>
@@ -1604,10 +1697,10 @@ const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
           testID="pw-project-reply-tag"
           accessibilityRole="button"
           accessibilityLabel={`切换到项目视图：${projectLabel}`}
-          onHoverIn={() => setHovered(true)}
-          onHoverOut={() => setHovered(false)}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
+          onHoverIn={IS_WEB ? undefined : () => setHovered(true)}
+          onHoverOut={IS_WEB ? undefined : () => setHovered(false)}
+          onFocus={IS_WEB ? undefined : () => setFocused(true)}
+          onBlur={IS_WEB ? undefined : () => setFocused(false)}
           onPress={() => setActiveProjectFilter(hostId, item.data.projectKey)}
           style={[
             styles.projectReplyTag,
@@ -1637,7 +1730,7 @@ const WatchProjectReplyCard = memo(function WatchProjectReplyCard({
   );
 });
 
-const MAX_TRANSFORM_CACHE = 128;
+const MAX_TRANSFORM_CACHE = 512;
 const MAX_REPLY_PROOFS = 8_192;
 const MAX_REPLY_PROOF_CHARS = 8 * 1024 * 1024;
 type CachedTransformOutput = ReturnType<
@@ -1655,12 +1748,32 @@ function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
   return value;
 }
 
+const parsedCardDataCache = new WeakMap<object, Map<string, { ok: boolean; data?: unknown }>>();
+
+function parseCardDataCached<T>(kind: string, schema: z.ZodType<T>, raw: unknown): { ok: true; data: T } | { ok: false } {
+  if (raw && typeof raw === "object") {
+    let byKind = parsedCardDataCache.get(raw);
+    const cached = byKind?.get(kind);
+    if (cached) return cached.ok ? { ok: true, data: cached.data as T } : { ok: false };
+    const parsed = schema.safeParse(raw);
+    const entry = parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+    if (!byKind) {
+      byKind = new Map();
+      parsedCardDataCache.set(raw, byKind);
+    }
+    byKind.set(kind, entry);
+    return entry.ok ? { ok: true, data: entry.data as T } : { ok: false };
+  }
+  const parsed = schema.safeParse(raw);
+  return parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+}
+
 /** The same validated renderers as the native timeline. Never render a
  * restoration prompt or execute a transformer on untrusted historical text. */
-export function WatchConversationCard({ item, ...props }: PluginTimelineItemProps) {
+export const WatchConversationCard = memo(function WatchConversationCard({ item, ...props }: PluginTimelineItemProps) {
   function render<T>(schema: z.ZodType<T>, Component: React.ComponentType<PluginTimelineItemProps<T>>) {
-    const parsed = schema.safeParse(item.data);
-    if (parsed.success) return <Component {...props} item={{ ...item, data: parsed.data }} />;
+    const parsed = parseCardDataCached(item.kind, schema, item.data);
+    if (parsed.ok) return <Component {...props} item={{ ...item, data: parsed.data }} />;
     return <Text style={{ color: props.theme.colors.foregroundMuted }}>此卡片无法显示</Text>;
   }
   switch (item.kind) {
@@ -1672,7 +1785,7 @@ export function WatchConversationCard({ item, ...props }: PluginTimelineItemProp
     case WATCH_PATROL_KIND: return render(WatchPatrolTimelineDataSchema, WatchPatrolCard);
     default: return null;
   }
-}
+});
 
 export function contributeWatchTimelineCards(
   client: PluginClientContext,
@@ -1706,12 +1819,15 @@ export function contributeWatchTimelineCards(
     ),
   });
   const hasTimelineTurnGuard = Boolean(client.paseo?.agents?.ref);
+  let verifiedBotId: string | null = null;
+  const resolveKnownBotId = (hostId: string | null) =>
+    getBotAgentId?.() ?? getWatchBotAgentId(hostId) ?? (hasTimelineTurnGuard ? verifiedBotId : null);
   function transformTimelineItem(raw: string, messageId?: string, itemAgentId?: string): CachedTransformOutput {
     const text = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
     if (!text) return undefined;
     if (text.startsWith("[星台引用 ") || text.startsWith("[星台项目 ")) {
       const hostId = getHostId();
-      const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const botId = resolveKnownBotId(hostId);
       if (hasTimelineTurnGuard) {
         if ((itemAgentId && botId && itemAgentId !== botId) ||
             !isVerifiedReply(messageId, raw, itemAgentId, botId)) return undefined;
@@ -1852,9 +1968,13 @@ export function contributeWatchTimelineCards(
   };
   const turns = nativeTurnGuard(client, refreshTransformers, {
     getHostId,
-    resolveNoticeCard: (raw) => {
+    resolveNoticeCard: (raw, messageId, ownerBotId) => {
       const trimmed = raw.replace(/\s*<paseo-message\b[^<>]*\/\s*>\s*$/u, "").trim();
-      if (!trimmed || trimmed.startsWith("[星台引用 ") || trimmed.startsWith("[星台项目 ")) return undefined;
+      if (!trimmed) return undefined;
+      if (trimmed.startsWith("[星台引用 ") || trimmed.startsWith("[星台项目 ")) {
+        if (!messageId) return undefined;
+        return transformTimelineItem(raw, messageId, ownerBotId)?.items[0];
+      }
       return transformTimelineItem(raw)?.items[0];
     },
   });
@@ -1868,7 +1988,7 @@ export function contributeWatchTimelineCards(
       const card = transformTimelineItem(item.text, id, agentId);
       if (!card) return;
       const hostId = getHostId();
-      const botId = getBotAgentId?.() ?? getWatchBotAgentId(hostId);
+      const botId = resolveKnownBotId(hostId);
       if (hasTimelineTurnGuard) {
         if (!botId || (agentId && agentId !== botId)) return;
         if (turns.canReplace(botId, "user", id, card.items[0])) return card;
@@ -1922,6 +2042,7 @@ export function contributeWatchTimelineCards(
       try {
         const result = await client.rpc(verifyTimelineRepliesRpc, { candidates: batch.map(([, item]) => item) });
         if (authDisposed) return;
+        if (result.botId?.trim()) verifiedBotId = result.botId.trim();
         const verified = new Set(result.verified);
         batch.forEach(([key], index) => {
           const issuer = verified.has(index) ? result.botId ?? null : null;

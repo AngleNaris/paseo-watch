@@ -68,6 +68,104 @@ async function launchTabsBrowser(t, html) {
   return { browser, url: `http://127.0.0.1:${ports[0]}/h/local/workspace/bot` };
 }
 
+test("retained native tabs stay hidden and file or media previews return to the same Bot", {
+  skip: !chrome && "Set CHROME_BIN to Chromium", timeout: 55000,
+}, async t => {
+  const html = fixture.replace("onSelectBot(){}", `getBotAgentId:()=> 'current',
+    onSelectBot(keepSession){ actions.returns.push(keepSession); selectPanel('agent_current') }`)
+    .replace('原生操作', '')
+    .replace('</style>', `aside button,textarea{font:inherit;color:inherit;background:#252b33;border:1px solid #38404b;padding:10px;border-radius:6px}
+      [data-testid=desktop-sidebar] button{display:block;width:100%;text-align:left;margin-bottom:6px}
+      textarea{width:100%;height:90px}figure img{width:100%;max-width:520px}figcaption{margin-top:10px}</style>`)
+    .replace('<main class="messages">', `<div id="retained"><div><div><div><div>
+      <div data-testid="workspace-tabs-row"><div data-testid="workspace-tabs-scroll">
+        <button data-testid="workspace-tab-agent_current" aria-selected="true">观星 Bot</button>
+        <button data-testid="workspace-tab-file_photo" aria-selected="false">星图.png</button>
+        <button data-testid="workspace-tab-file_notes" aria-selected="false">记录.md</button>
+      </div></div></div></div></div></div></div>
+      <main class="messages" data-testid="agent-chat-scroll">`)
+    .replace('<p>浏览器验收夹具：持续消息更新</p>', `<h3>观星 Bot</h3>
+      <p>两份附件都已整理好。</p><textarea aria-label="草稿">继续整理观测记录</textarea>`)
+    .replace('<div id="message"></div></main>', `<div id="message"></div></main>
+      <article hidden style="padding:24px"><h2>记录.md</h2><p>观测记录</p>
+      <textarea aria-label="文件内容">保留未保存的编辑</textarea></article>
+      <figure hidden><img alt="星图.png" width="240" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 148'%3E%3Crect width='240' height='148' fill='%232c405e'/%3E%3Ccircle cx='146' cy='72' r='39' fill='%23e1ddc6'/%3E%3Ccircle cx='165' cy='56' r='32' fill='%232c405e'/%3E%3C/svg%3E"><figcaption>星图.png</figcaption></figure>`)
+    .replace('>Paseo</aside>', ` style="padding:16px">Paseo
+      <p>最近打开</p><button onclick="selectPanel('file_photo')">星图.png</button>
+      <button onclick="selectPanel('file_notes')">记录.md</button></aside>`)
+    .replace('浏览器验收夹具：待关注事件', '暂无待处理事件')
+    .replace('window.tabs=watchApi', `
+      actions.returns=[];
+      function selectPanel(id){
+        document.querySelectorAll('[data-testid^="workspace-tab-"]').forEach(tab=>
+          tab.setAttribute('aria-selected',String(tab.dataset.testid==='workspace-tab-'+id)));
+        document.querySelector('main').hidden=id!=='agent_current';
+        document.querySelector('article').hidden=id!=='file_notes';
+        document.querySelector('figure').hidden=id!=='file_photo';
+      }
+      window.tabs=watchApi`);
+  const { browser, url } = await launchTabsBrowser(t, html);
+  const page = await browser.newPage({ viewport: { width: 1320, height: 600 }, deviceScaleFactor: 1.5 });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  page.setDefaultTimeout(4000);
+  await page.goto(url);
+  const bar = page.locator("#paseo-watch-web-top-tabs");
+  const title = page.getByTestId("paseo-watch-split-title");
+  const rail = page.getByTestId("workspace-tabs-row");
+  const draft = page.getByLabel("草稿");
+  const shot = async name => {
+    if (!process.env.WATCH_RETURN_SHOTS) return;
+    await mkdir(process.env.WATCH_RETURN_SHOTS, { recursive: true });
+    await page.screenshot({ path: join(process.env.WATCH_RETURN_SHOTS, name + ".png") });
+  };
+  await title.waitFor();
+  assert.equal(await rail.isVisible(), false);
+  await page.evaluate(() => {
+    const pane = document.createElement("section");
+    pane.dataset.testid = "workspace-pane-restored";
+    pane.innerHTML = '<div data-testid="workspace-tabs-row">旧标签</div><button data-testid="workspace-tab-switcher-trigger">切换标签</button>';
+    document.body.append(pane);
+  });
+  assert.equal(await rail.count(), 2);
+  assert.equal(await rail.last().isVisible(), false);
+  assert.equal(await page.getByTestId("workspace-tab-switcher-trigger").isVisible(), false);
+  await page.getByRole("button", { name: "星图.png", exact: true }).click();
+  await title.filter({ hasText: "返回星台对话" }).waitFor();
+  assert.equal(await page.getByRole("img").isVisible(), true);
+  await shot("bot-media-preview");
+  await title.click();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), "继续整理观测记录");
+  await shot("bot-conversation-restored");
+  await page.getByRole("button", { name: "记录.md", exact: true }).click();
+  await page.getByLabel("文件内容").fill("正在编辑");
+  await page.setViewportSize({ width: 820, height: 600 });
+  const back = bar.getByRole("tab", { name: "返回星台对话" });
+  await back.waitFor();
+  assert.equal(await back.getAttribute("aria-selected"), "false");
+  await shot("bot-file-preview");
+  await back.press("Enter");
+  await draft.waitFor();
+  assert.equal(await page.locator("article textarea").inputValue(), "正在编辑");
+  await rail.first().evaluate(row => row.remove());
+  await page.evaluate(() => selectPanel("file_photo"));
+  await back.click();
+  await draft.waitFor();
+  await page.evaluate(() => {
+    selectPanel("file_notes");
+    document.querySelector("header").remove();
+  });
+  await page.locator("[data-pw-return-only]").getByRole("button", { name: /返回星台对话/ }).click();
+  await draft.waitFor();
+  assert.deepEqual(await page.evaluate(() => actions.returns), [true, true, true, true]);
+  await page.evaluate(() => history.pushState({}, "", "/h/local/workspace/bot-other"));
+  await rail.first().waitFor();
+  assert.equal(await bar.count(), 0);
+  assert.equal(await page.getByTestId("workspace-tab-switcher-trigger").isVisible(), true);
+  assert.deepEqual(errors, []);
+});
+
 // Paseo 0.20 keeps its actions in SidebarNavRows. 0.21 puts them beside a
 // second menu-button in a drag surface outside the workspace header.
 function desktopHeaderFixture(version) {
@@ -596,7 +694,8 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
   assert.equal(macCollapsed.shadow, "none", JSON.stringify(macCollapsed));
   assert.equal(macCollapsed.overflow, false, JSON.stringify(macCollapsed));
 
-  // 3. macOS non-fullscreen narrow desktop non-split (820px): top tabs bar still clears floating PanelRight toggle.
+  // 3. The native explorer can bypass Watch even in a narrow Bot window.
+  // Hide its floating trigger and leave the Watch tabs usable at 820px.
   await page.setViewportSize({ width: 820, height: 844 });
   await settle();
   const macNarrow = await page.evaluate(() => {
@@ -606,14 +705,16 @@ tabs.update({botWorkspaceId:'bot',unreadCount:5});
     const barRect = bar.getBoundingClientRect();
     return {
       split: watchApi.isWebSplitMode(),
-      barGap: Math.round(toggleRect.left - barRect.right),
+      toggleDisplay: getComputedStyle(toggle).display,
+      barWidth: barRect.width,
       overlaps: barRect.right > toggleRect.left && barRect.left < toggleRect.right && barRect.bottom > toggleRect.top && barRect.top < toggleRect.bottom,
       overflow: document.documentElement.scrollWidth > innerWidth,
     };
   });
   assert.equal(macNarrow.split, false, JSON.stringify(macNarrow));
   assert.equal(macNarrow.overlaps, false, JSON.stringify(macNarrow));
-  assert.ok(macNarrow.barGap >= 8, `macOS narrow top bar overlapped PanelRight: ${JSON.stringify(macNarrow)}`);
+  assert.equal(macNarrow.toggleDisplay, "none", JSON.stringify(macNarrow));
+  assert.ok(macNarrow.barWidth > 0 && macNarrow.barWidth <= 820, JSON.stringify(macNarrow));
   assert.equal(macNarrow.overflow, false, JSON.stringify(macNarrow));
 
   // 4. Restore 1440px, re-expand dock, and verify macOS fullscreen (floating toggle hidden) resets clearance cleanly.

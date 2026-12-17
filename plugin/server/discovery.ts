@@ -67,9 +67,10 @@ export class HostDiscovery {
     if (signal?.aborted) return;
     this.updateActive(active);
     if (this.inFlight) return this.inFlight;
+    const ttlMs = serverId === null ? 20_000 : 45_000;
     const run = Promise.allSettled([
       (async () => {
-        if (!force && Date.now() - this.workspaceAt < 20_000) return;
+        if (!force && Date.now() - this.workspaceAt < ttlMs) return;
         const page = await guardedRead(api, "discovery:workspaces", () => api.workspaces.list({ sort: [{ key: "activity_at", direction: "desc" }], page: { limit: 100 } }), timeoutMs, signal);
         const workspaces = page.entries.map(ws => ({
           id: ws.id, serverId, hostLabel, name: ws.name ?? "", directory: ws.workspaceDirectory ?? "",
@@ -82,7 +83,7 @@ export class HostDiscovery {
         };
       })(),
       (async () => {
-        if (!force && Date.now() - this.recentAt < 20_000) return;
+        if (!force && Date.now() - this.recentAt < ttlMs) return;
         const page = await guardedRead(api, "discovery:recent", () => api.agents.list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 50 } }), timeoutMs, signal);
         return () => {
           this.recent = page.entries.map(e => e.agent);
