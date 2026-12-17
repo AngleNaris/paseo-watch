@@ -203,7 +203,16 @@ function queueNotice(ref: PaseoAgentHandle, text: string, messageId: string) {
 }
 
 export class DutyBot {
-  private creatingBot?: Promise<PaseoAgentHandle>;
+  private creatingBot?: {
+    id: string;
+    workspaceId: string;
+    resolved: BotConfig;
+    requested: BotConfig;
+    reason: string;
+    promise: Promise<PaseoAgentHandle>;
+  };
+  private opGeneration = 0;
+  private inFlightEnsure?: { generation: number; promise: Promise<{ workspaceId: string; botAgentId: string }> };
   private forwardChain: Promise<unknown> = Promise.resolve();
   private openingWorkers = new Map<string, DelegatedAction>();
   private pendingJobs = 0;
@@ -251,6 +260,8 @@ export class DutyBot {
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    this.opGeneration += 1;
+    this.inFlightEnsure = undefined;
     const next = this.opChain.catch(() => {}).then(fn);
     this.opChain = next.catch(() => {});
     return next;
@@ -2054,7 +2065,16 @@ export class DutyBot {
     });
   }
   ensureNative(paseo: PaseoApi, recreate = false): Promise<{ workspaceId: string; botAgentId: string }> {
-    return this.runSerialized(() => this.ensureNativeInternal(paseo, recreate));
+    if (!recreate && this.inFlightEnsure && this.inFlightEnsure.generation === this.opGeneration) {
+      return this.inFlightEnsure.promise;
+    }
+    const promise = this.runSerialized(() => this.ensureNativeInternal(paseo, recreate));
+    if (!recreate) {
+      const slot = { generation: this.opGeneration, promise };
+      this.inFlightEnsure = slot;
+      void promise.finally(() => { if (this.inFlightEnsure === slot) this.inFlightEnsure = undefined; }).catch(() => {});
+    }
+    return promise;
   }
 
   private async collectHistory(paseo: PaseoApi, id: string, manual = false, signal?: AbortSignal): ReturnType<typeof prepareHistory> {
@@ -2233,6 +2253,9 @@ export class DutyBot {
     if (confirmed) return confirmed;
     const pending = this.store.state.pendingBot;
     if (pending) {
+      if (this.creatingBot?.id === pending.id) {
+        return this.awaitCreatingBot(this.creatingBot);
+      }
       if (this.creatingBot) throw new Error("观星 Bot 创建仍待确认，请稍后重试");
       // Replay the original resolved payload as well as its host identity.
       const { provider, model, modeId, thinkingOptionId } = pending.config;
@@ -2264,7 +2287,19 @@ export class DutyBot {
       ? this.store.state.botConfig ?? this.store.state.sessionConfig ?? this.store.config(this.settings())
       : this.store.config(this.settings());
     if ((!recreate || settingsUnavailable) && existingId) {
-      const sameProvider = settingsUnavailable || !snap?.provider || snap.provider === desired.provider;
+      const sessionProvider = this.store.state.sessionConfig?.provider;
+      // Preserve an in-place Paseo composer provider switch when Stargaze settings
+      // themselves did not change provider; only an explicit settings change or
+      // recreate=true should retire and rebuild the live Duty Bot.
+      const switchedInSession = Boolean(
+        !settingsUnavailable &&
+        sessionProvider &&
+        desired.provider === sessionProvider &&
+        snap?.provider &&
+        snap.provider !== sessionProvider,
+      );
+      const sameProvider =
+        settingsUnavailable || !snap?.provider || snap.provider === desired.provider || switchedInSession;
       if (
         snap &&
         !snap.archivedAt &&
@@ -2321,16 +2356,30 @@ export class DutyBot {
     return this.confirmCreatedBot(ref, pending.workspaceId, pending.config, pending.requested, reason);
   }
 
+  private async awaitCreatingBot(
+    entry: NonNullable<DutyBot["creatingBot"]>,
+    waitMs = 20_000,
+  ): Promise<{ workspaceId: string; botAgentId: string }> {
+    const ref = await deadline(entry.promise, waitMs, undefined, undefined, "初始化观星台超时，请重试");
+    if (ref.id !== entry.id) throw new Error("创建返回了不匹配的观星 Bot ID");
+    if (this.store.state.pendingBot?.id === entry.id) {
+      return this.confirmCreatedBot(ref, entry.workspaceId, entry.resolved, entry.requested, entry.reason);
+    }
+    if (this.store.state.botAgentId === entry.id) {
+      return { workspaceId: entry.workspaceId, botAgentId: entry.id };
+    }
+    throw new Error("观星 Bot 创建状态已变更，请重试");
+  }
+
   private async createPendingBot(paseo: PaseoApi, workspaceId: string, agentId: string, config: PaseoAgentConfig, resolved: BotConfig, requested: BotConfig, reason: string) {
     this.store.botStatus(this.settings(), { pendingBot: { id: agentId, workspaceId, config: resolved, requested }, botWorkspaceId: workspaceId });
     const creating = Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).agents.create({
       agentId, idempotencyKey: `paseo-watch:bot:${agentId}`, config, title: "观星 Bot", metadata: { [BOT_ROLE]: BOT_TAG },
     }));
-    this.creatingBot = creating;
-    void creating.finally(() => { if (this.creatingBot === creating) this.creatingBot = undefined; }).catch(() => {});
-    const ref = await deadline(creating, 20_000);
-    if (ref.id !== agentId) throw new Error("创建返回了不匹配的观星 Bot ID");
-    return this.confirmCreatedBot(ref, workspaceId, resolved, requested, reason);
+    const entry = { id: agentId, workspaceId, resolved, requested, reason, promise: creating };
+    this.creatingBot = entry;
+    void creating.finally(() => { if (this.creatingBot === entry) this.creatingBot = undefined; }).catch(() => {});
+    return this.awaitCreatingBot(entry);
   }
 
   private confirmCreatedBot(agentRef: PaseoAgentHandle, workspaceId: string, resolved: BotConfig, requested: BotConfig, reason: string, rotation?: BotHandoff, display?: HistoryRange[]) {

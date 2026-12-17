@@ -914,7 +914,8 @@ export default function contribute(client: PluginClientContext) {
   try {
     webTopTabs = mountWebTopTabs({
       supportsSplit: true,
-      onSelectBot: () => openWatchWorkspace(),
+      onSelectBot: keepSession => openWatchWorkspace(undefined, keepSession),
+      getBotAgentId: () => activeBotAgentId ?? getWatchBotAgentId(selfServerId),
       onSelectQueue: openQueueScreen,
       onOpenSettings: openWatchSettings,
       onSelectProject: (projectKey) => {

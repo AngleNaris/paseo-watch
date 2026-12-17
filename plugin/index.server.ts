@@ -201,10 +201,14 @@ export default function contribute(server: PluginServerContext) {
       if (patrolApi) void bot.tickPatrol(patrolApi).catch(err => console.warn("[paseo-watch] patrol failed:", errorText(err)));
       if (live) {
         void monitor.reconcile(live.paseo).catch(err => console.warn("[paseo-watch] reconcile failed:", errorText(err)));
-        void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+        if (!remoteHosts.isSnapshotFresh(9_500)) {
+          void remoteHosts.syncAll(live.paseo, live.signal).catch(err => console.warn("[paseo-watch] syncAll failed:", errorText(err)));
+        }
       } else if (dutyApi && (store.state.botAgentId || values.autoForwardToBot)) {
         void monitor.reconcile(dutyApi);
-        void remoteHosts.syncAll(dutyApi).catch(err => console.warn("[paseo-watch] duty sync:", errorText(err)));
+        if (!remoteHosts.isSnapshotFresh(9_500)) {
+          void remoteHosts.syncAll(dutyApi).catch(err => console.warn("[paseo-watch] duty sync:", errorText(err)));
+        }
       } else {
         store.expireCompleted(values.completedAutoArchiveMinutes);
       }
@@ -362,7 +366,7 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   server.handle(getProjectThreadRpc, async (input, { paseo }) => {
-    try { await ready(); return await getProjectThread(store, paseo, input); }
+    try { await ready(); return await getProjectThread(store, paseo, input, remoteHosts); }
     catch (err) { return { ok: false, error: errorText(err), snapshotSeq: store.state.seq, projects: [], decisions: [], items: [], totalCount: 0, hiddenSystemCardCount: 0, hasMore: false }; }
   });
 

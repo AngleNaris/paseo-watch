@@ -35,6 +35,8 @@ const ICON_PATHS={
 export const Icon=({name,color,size=14})=>React.createElement('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:color||'currentColor',strokeWidth:2,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true,'data-icon':name,dangerouslySetInnerHTML:{__html:ICON_PATHS[name]||'<circle cx="12" cy="12" r="8"/>'}});
 export const Loading=()=>React.createElement('span',null,'加载中');
 export const Modal=()=>null;Modal.Content=()=>null;
+export const SettingsCard=({children})=>children;
+export const SettingsSelect=()=>null;
 const toast={show(){},error(message){window.queueFixtureError=message}};export const useToast=()=>toast;
 const rpc=async()=>({providers:[]});export const useRpc=()=>window.ensureFixture||rpc;
 export const useQueryClient=()=>({setQueryData(){}});

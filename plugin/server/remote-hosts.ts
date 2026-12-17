@@ -35,6 +35,10 @@ interface CachedRemoteClient {
 // and admission lane, so it cannot reopen the host breaker or starve explicit writes.
 const REMOTE_READ_MS = 30_000;
 const DISCOVERY_READ_MS = 25_000;
+// Bounded projected tail reads avoid wholeTurns: true blowing up single WS tunnels on huge (25k+) timelines.
+const REMOTE_TIMELINE_TAIL_LIMIT = 32;
+const REMOTE_TIMELINE_READ_MS = 8_000;
+const MAX_REMOTE_TIMELINE_READS_PER_SYNC = 4;
 
 export class RemoteHostWatcher {
   private lifetime = new AbortController();
@@ -47,6 +51,7 @@ export class RemoteHostWatcher {
   private samples = new Map<string, { agents: ActiveAgentSummary[]; snapshot: HostLiveSnapshot }>();
   private retries = new Map<string, { failures: number; nextRetryAtMs: number }>();
   private auxiliaryRetries = new Map<string, { failures: number; nextRetryAtMs: number }>();
+  private agentTimelineBackoff = new Map<string, { failures: number; nextRetryAtMs: number }>();
   private operationGenerations = new Map<string, symbol>();
   private listBackoff = { failures: 0, nextRetryAtMs: 0 };
 
@@ -199,6 +204,36 @@ export class RemoteHostWatcher {
     for (const key of Array.from(this.workspaceNames.keys())) {
       if (key.startsWith(prefix)) this.workspaceNames.delete(key);
     }
+    for (const key of Array.from(this.agentTimelineBackoff.keys())) {
+      if (key.startsWith(prefix)) this.agentTimelineBackoff.delete(key);
+    }
+  }
+
+  private timelineBackoffKey(serverId: string, agentId: string) {
+    return `${serverId}:${agentId}`;
+  }
+
+  private isAgentTimelineCooling(serverId: string, agentId: string): boolean {
+    const entry = this.agentTimelineBackoff.get(this.timelineBackoffKey(serverId, agentId));
+    return Boolean(entry && Date.now() < entry.nextRetryAtMs);
+  }
+
+  private noteAgentTimelineFailure(serverId: string, agentId: string): void {
+    const key = this.timelineBackoffKey(serverId, agentId);
+    const failures = (this.agentTimelineBackoff.get(key)?.failures ?? 0) + 1;
+    const delay = backoff(failures, 15_000, 120_000);
+    this.agentTimelineBackoff.set(key, { failures, nextRetryAtMs: Date.now() + delay });
+    if (this.agentTimelineBackoff.size > 512) {
+      const now = Date.now();
+      for (const [k, v] of this.agentTimelineBackoff.entries()) {
+        if (v.nextRetryAtMs <= now || this.agentTimelineBackoff.size > 512) this.agentTimelineBackoff.delete(k);
+        if (this.agentTimelineBackoff.size <= 512) break;
+      }
+    }
+  }
+
+  private clearAgentTimelineFailure(serverId: string, agentId: string): void {
+    this.agentTimelineBackoff.delete(this.timelineBackoffKey(serverId, agentId));
   }
 
   // Registration owns membership; a successful business read only owns freshness/counts.
@@ -548,9 +583,17 @@ export class RemoteHostWatcher {
     if (!target?.dispatchId || target.queuedBehindTurn || target.phase === "completed" || target.phase === "failed" ||
         agent.activeTurn || agent.status === "running" || agent.archivedAt || agent.status === "closed" ||
         agent.pendingPermissions.length || !(target.messageId || target.activeTurnId || target.approvalTurnId)) return;
-    const page = await guardedRead(remote, `timeline:${agent.id}`, () => remote.agents.ref(agent.id).timeline.refetch({
-      direction: "tail", limit: 1, wholeTurns: true,
-    }), TARGET_RECOVERY_READ_MS, signal);
+    if (this.isAgentTimelineCooling(sid, agent.id)) return;
+    let page;
+    try {
+      page = await guardedRead(remote, `timeline:${agent.id}`, () => remote.agents.ref(agent.id).timeline.refetch({
+        direction: "tail", projection: "projected", limit: REMOTE_TIMELINE_TAIL_LIMIT,
+      }), Math.max(TARGET_RECOVERY_READ_MS, REMOTE_TIMELINE_READ_MS), signal);
+      this.clearAgentTimelineFailure(sid, agent.id);
+    } catch (error) {
+      this.noteAgentTimelineFailure(sid, agent.id);
+      throw error;
+    }
     if (!current() || this.store.getBotTarget(sid, agent.id) !== target || page.error || page.staleCursor || page.gap ||
         (page.agentId && page.agentId !== agent.id)) return;
     const turnId = page.entries.at(-1)?.turnId;
@@ -715,6 +758,7 @@ export class RemoteHostWatcher {
     let runningCount = 0;
     let livePermission = 0;
     let liveFailed = 0;
+    let remoteTimelineReads = 0;
 
     for (const agent of entries) {
       if (isStale()) return null;
@@ -758,8 +802,24 @@ export class RemoteHostWatcher {
       const trackedCompletion = Boolean(target && !running && target.initialAttention !== undefined &&
         attnTs && attnTs !== target.initialAttention && (attnReason === "finished" || (!attnReason && reqAttn) || isFailed));
       const readTurn = async () => {
-        const timeline = await guardedRead(remoteApi, `timeline:${agent.id}`, () => remoteApi.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }), 2500, signal)
-          .catch(error => { auxiliaryError = error; return null; });
+        if (this.isAgentTimelineCooling(serverId, agent.id) || remoteTimelineReads >= MAX_REMOTE_TIMELINE_READS_PER_SYNC) {
+          return { available: false, lastTurnId: null, rows: [] };
+        }
+        remoteTimelineReads++;
+        let timeline = null;
+        try {
+          timeline = await guardedRead(remoteApi, `timeline:${agent.id}`,
+            () => remoteApi.agents.ref(agent.id).timeline.refetch({
+              direction: "tail", projection: "projected", limit: REMOTE_TIMELINE_TAIL_LIMIT,
+            }), REMOTE_TIMELINE_READ_MS, signal);
+          this.clearAgentTimelineFailure(serverId, agent.id);
+        } catch (error) {
+          this.noteAgentTimelineFailure(serverId, agent.id);
+          // Only propagate confirmed transport loss to host-level auxiliary backoff;
+          // a single slow/huge agent timeline must not poison or drop the shared host client.
+          if (new HostReadError(error).kind === "closed") auxiliaryError = error;
+          timeline = null;
+        }
         const rows = timeline?.entries ?? [];
         const lastTurnId = rows.at(-1)?.turnId ?? null;
         return { available: rows.length > 0, lastTurnId, rows: lastTurnId ? rows.filter(row => row.turnId === lastTurnId) : rows };
@@ -879,6 +939,7 @@ export class RemoteHostWatcher {
     this.samples.clear();
     this.retries.clear();
     this.auxiliaryRetries.clear();
+    this.agentTimelineBackoff.clear();
     this.operationGenerations.clear();
     this.missingCursors.clear();
     this.listBackoff = { failures: 0, nextRetryAtMs: 0 };

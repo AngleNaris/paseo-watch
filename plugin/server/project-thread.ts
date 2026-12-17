@@ -66,6 +66,14 @@ type Cursor = { epoch: string; seq: number };
 // the page containing the anchor so attribution still sees the complete turn.
 type Anchor = { cursor: Cursor; continuation?: boolean };
 const anchors = new WeakMap<Store, Map<string, Anchor>>();
+const REMOTE_NAME_REFRESH_TTL_MS = 60_000;
+const REMOTE_NAME_FAILURE_BACKOFF_MS = 30_000;
+const remoteNameRefreshAt = new WeakMap<Store, Map<string, number>>();
+
+export interface ProjectNameSource {
+  getWorkspaces(): ReadonlyArray<{ id: string; serverId: string | null; name: string; directory: string }>;
+  getHosts(): ReadonlyArray<{ serverId: string | null; isLocal: boolean; enabled: boolean; status: string; businessHealth?: string }>;
+}
 type ThreadWindow = {
   start?: Cursor;
   sufficient: (rows: TimelineRows, before: Cursor | null, count: number, hasOlder: boolean) => boolean;
@@ -355,9 +363,12 @@ function projectWorkspace(project: Project) {
   return { serverId: project.serverId, workspaceId: project.workspaceId };
 }
 
-async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Project[]) {
+async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Project[], remoteHosts?: ProjectNameSource) {
   const identities = projects.map(project => ({ project, ...projectWorkspace(project) })).filter(p => p.workspaceId);
-  const directory = identities.some(p => store.hostId(p.serverId))
+  const needsRemote = identities.some(p => store.hostId(p.serverId));
+  const cachedHostList = remoteHosts ? remoteHosts.getHosts() : undefined;
+  const hasCachedDirectory = Boolean(cachedHostList && cachedHostList.length > 0);
+  const directory = needsRemote && !hasCachedDirectory
     ? await guardedRead(paseo, "hosts", () => paseo.hosts.list(), 2000).catch(() => undefined) : undefined;
   store.rememberSelf(directory?.self.serverId);
   const byHost = new Map<string | null, typeof identities>();
@@ -367,8 +378,85 @@ async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Proj
     if (entries) entries.push(identity);
     else byHost.set(sid, [identity]);
   }
+  const applyNames = (
+    sid: string | null,
+    entries: typeof identities,
+    live: Map<string, { name: string; directoryBase: string }> | undefined,
+    clearMissing = true,
+  ) => {
+    for (const { project, workspaceId } of entries) {
+      const current = live?.get(workspaceId!);
+      if (current || clearMissing) store.setLiveWorkspaceName(sid, workspaceId!, current);
+      if (!current) continue;
+      project.workspaceId = workspaceId;
+      project.workspaceName = current.name;
+    }
+  };
   await Promise.all([...byHost].map(async ([sid, entries]) => {
     const ids = new Set(entries.map(p => p.workspaceId!));
+    if (sid && remoteHosts) {
+      const hostInfo = cachedHostList?.find(host => !host.isLocal && store.hostId(host.serverId) === sid);
+      const offline = hostInfo
+        ? (!hostInfo.enabled || hostInfo.status !== "online")
+        : Boolean(directory && !directory.hosts.some(host => host.serverId === sid && host.enabled && host.status === "online"));
+      if (offline) {
+        applyNames(sid, entries, new Map(), true);
+        return;
+      }
+      const cachedWorkspaces = remoteHosts.getWorkspaces().filter(ws => store.hostId(ws.serverId) === sid);
+      if (cachedWorkspaces.length > 0) {
+        const found = new Map<string, { name: string; directoryBase: string }>();
+        for (const ws of cachedWorkspaces) {
+          if (!ids.has(ws.id) || !ws.name?.trim()) continue;
+          found.set(ws.id, { name: ws.name, directoryBase: win32.basename(ws.directory ?? "") });
+        }
+        applyNames(sid, entries, found, true);
+        return;
+      }
+      // Avoid spawning throwaway hosts.route.open.request loops on every RPC when host is degraded or recently probed.
+      const degraded = hostInfo?.businessHealth === "degraded" || hostInfo?.businessHealth === "unreachable";
+      let refreshMap = remoteNameRefreshAt.get(store);
+      if (!refreshMap) { refreshMap = new Map(); remoteNameRefreshAt.set(store, refreshMap); }
+      const nextAllowedAt = refreshMap.get(sid) ?? 0;
+      if (degraded || Date.now() < nextAllowedAt) {
+        for (const { project, workspaceId } of entries) {
+          const existing = store.getLiveWorkspaceName(sid, workspaceId!);
+          if (!existing) continue;
+          project.workspaceId = workspaceId;
+          project.workspaceName = existing.name;
+        }
+        return;
+      }
+      refreshMap.set(sid, Date.now() + REMOTE_NAME_FAILURE_BACKOFF_MS);
+      const live = await guardedRead(store, `project-workspaces:${sid}`, async signal => {
+        const found = new Map<string, { name: string; directoryBase: string }>();
+        const dir = directory ?? await guardedRead(store, "project-hosts-list", () => paseo.hosts.list(), 2000, signal).catch(() => undefined);
+        if (dir && !dir.hosts.some(host => host.serverId === sid && host.enabled && host.status === "online")) return found;
+        const api = await paseo.hosts.client(sid);
+        try {
+          let cursor: string | undefined;
+          const seen = new Set<string>();
+          do {
+            signal.throwIfAborted();
+            const page = await guardedRead(api, `project-workspace-page:${cursor ?? ""}`,
+              () => api.workspaces.list({ page: { limit: 100, cursor } }), 3500, signal);
+            for (const ws of page.entries) {
+              if (!ids.has(ws.id) || !ws.name?.trim()) continue;
+              found.set(ws.id, { name: ws.name, directoryBase: win32.basename(ws.workspaceDirectory ?? "") });
+            }
+            cursor = page.pageInfo?.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
+            if (!cursor || seen.has(cursor)) break;
+            seen.add(cursor);
+          } while (found.size < ids.size);
+          refreshMap!.set(sid, Date.now() + REMOTE_NAME_REFRESH_TTL_MS);
+          return found;
+        } finally {
+          await guardedRead(api, "project-workspace-release", () => api.dispose(), 1000).catch(() => {});
+        }
+      }, 5000).catch(() => undefined);
+      applyNames(sid, entries, live, Boolean(live));
+      return;
+    }
     // Deduplicate simultaneous directory reads for the same caller/host.
     const live = await guardedRead(paseo, JSON.stringify(["project-workspaces", sid, [...ids].sort()]), async signal => {
       const found = new Map<string, { name: string; directoryBase: string }>();
@@ -394,17 +482,11 @@ async function refreshProjectNames(store: Store, paseo: PaseoApi, projects: Proj
         if (sid) await guardedRead(api, "project-workspace-release", () => api.dispose(), 1000).catch(() => {});
       }
     }, 5000).catch(() => undefined);
-    for (const { project, workspaceId } of entries) {
-      const current = live?.get(workspaceId!);
-      store.setLiveWorkspaceName(sid, workspaceId!, current);
-      if (!current) continue;
-      project.workspaceId = workspaceId;
-      project.workspaceName = current.name;
-    }
+    applyNames(sid, entries, live, true);
   }));
 }
 
-export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean; includeClosedDecisions?: boolean }) {
+export async function getProjectThread(store: Store, paseo: PaseoApi, input: { projectKey?: string; offset?: number; limit: number; beforeMessageId?: string; includeSystemCards?: boolean; includeClosedDecisions?: boolean }, remoteHosts?: ProjectNameSource) {
   const botId = store.state.botAgentId;
   const listOnly = !input.projectKey && !input.beforeMessageId && !input.offset && input.limit <= 1;
   const key = (id: string) => JSON.stringify([botId, input.projectKey, !!input.includeSystemCards, id]);
@@ -443,7 +525,7 @@ export async function getProjectThread(store: Store, paseo: PaseoApi, input: { p
   if (botId) bindDecisionSources(store, botId, result.rows);
   const { timeline, index, projects } = projectTimeline(store, botId ?? "", result.rows);
   store.indexBotMessages(index, false, false);
-  await refreshProjectNames(store, paseo, projects);
+  await refreshProjectNames(store, paseo, projects, remoteHosts);
   if (store.state.botAgentId !== botId) throw new Error("观星 Bot 已变更，请刷新");
   const scoped = input.projectKey ? timeline.filter(item => item.projectKeys.includes(input.projectKey!)) : timeline;
   const visible = scoped.filter(item => !item.card || !systemCards.has(item.card.kind));

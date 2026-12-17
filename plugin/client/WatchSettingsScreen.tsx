@@ -855,7 +855,6 @@ export function WatchSettingsScreen({ theme, layout, host, onTrimmed }: PluginSu
       <SettingsSection title="Bot 派发可选模型池">
         <DispatchPoolEditor
           theme={theme}
-          compact={layout.compact}
           defaultExpanded={false}
           pool={poolDraft}
           savedPool={savedPool}

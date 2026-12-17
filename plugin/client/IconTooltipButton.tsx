@@ -26,8 +26,10 @@ type TooltipGlobal = {
   innerWidth: number;
   innerHeight: number;
   document?: { body: { appendChild(node: TooltipNode): void }; createElement(tag: string): TooltipNode };
-  addEventListener(type: string, listener: () => void, capture?: boolean): void;
+  addEventListener(type: string, listener: () => void, options?: boolean | { capture?: boolean; passive?: boolean }): void;
   removeEventListener(type: string, listener: () => void, capture?: boolean): void;
+  requestAnimationFrame?(cb: () => void): number;
+  cancelAnimationFrame?(id: number): void;
 };
 
 const WEB_BUTTON_STYLE =
@@ -142,12 +144,28 @@ export function IconTooltipButton({
       box.style.top = `${Math.max(edge, Math.min(y, g.innerHeight - edge - b.height))}px`;
       box.style.visibility = a.bottom <= 0 || a.top >= g.innerHeight ? "hidden" : "visible";
     };
+    let scrollRaf = 0;
+    const schedulePlace = () => {
+      if (typeof g.requestAnimationFrame !== "function") {
+        place();
+        return;
+      }
+      if (scrollRaf) return;
+      scrollRaf = g.requestAnimationFrame(() => {
+        scrollRaf = 0;
+        place();
+      });
+    };
     place();
     g.addEventListener("resize", place);
-    g.addEventListener("scroll", place, true);
+    g.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
     return () => {
+      if (scrollRaf && typeof g.cancelAnimationFrame === "function") {
+        g.cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
       g.removeEventListener("resize", place);
-      g.removeEventListener("scroll", place, true);
+      g.removeEventListener("scroll", schedulePlace, true);
       box.remove();
     };
   }, [useBodyTooltip, showTip, tooltip, placement, align, theme.colors]);
@@ -244,7 +262,6 @@ export function IconTooltipButton({
 const styles = StyleSheet.create({
   anchor: {
     position: "relative",
-    zIndex: 1,
   },
   anchorRaised: {
     zIndex: 999,

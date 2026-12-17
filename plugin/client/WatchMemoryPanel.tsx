@@ -27,6 +27,9 @@ const NO_OUTLINE_WEB =
     ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as unknown as ViewStyle)
     : undefined;
 
+const WEB_CURSOR_POINTER =
+  Platform.OS === "web" ? ({ cursor: "pointer" } as unknown as ViewStyle) : undefined;
+
 const WEB_PRE_WRAP =
   Platform.OS === "web"
     ? ({ whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-word" } as unknown as TextStyle)
@@ -50,6 +53,7 @@ export interface WatchMemoryPanelProps {
   deletingId?: string | null;
   collapsible?: boolean;
   defaultExpanded?: boolean;
+  surfaceTone?: "embedded" | "modal";
   onSave: (input: {
     key: string;
     content: string;
@@ -66,9 +70,13 @@ export function WatchMemoryPanel({
   deletingId = null,
   collapsible = false,
   defaultExpanded = true,
+  surfaceTone,
   onSave,
   onDelete,
 }: WatchMemoryPanelProps) {
+  const isModalSurface = surfaceTone ? surfaceTone === "modal" : !collapsible;
+  const cardBg = isModalSurface ? theme.colors.surface1 : theme.colors.surface0;
+  const inputBg = isModalSurface ? theme.colors.surface0 : theme.colors.surface1;
   const [panelOpen, setPanelOpen] = useState(!collapsible || defaultExpanded);
   const [toggleHover, setToggleHover] = useState(false);
   const [activeTab, setActiveTab] = useState<MemoryTabKey>("all");
@@ -124,7 +132,7 @@ export function WatchMemoryPanel({
   }, [activeTab, memories]);
 
   const collapsedBreakdown = useMemo(() => {
-    if (memories.length === 0) return "暂无持久化记忆";
+    if (memories.length === 0) return "暂无长期记忆";
     const parts: string[] = [];
     for (const cat of TAB_CATEGORY_ORDER) {
       const c = categoryCounts.get(cat) ?? 0;
@@ -132,6 +140,13 @@ export function WatchMemoryPanel({
     }
     return parts.join(" · ");
   }, [categoryCounts, memories.length]);
+
+  const activeTabLabel =
+    activeTab === "all" ? "全部" : getMemoryCategoryLabel(activeTab);
+  const headerSummaryText =
+    activeTab === "all"
+      ? `共 ${memories.length} 条记忆`
+      : `${activeTabLabel} · ${filteredMemories.length} / ${memories.length} 条`;
 
   const resetForm = (closeEditor = true) => {
     setKeyDraft("");
@@ -198,9 +213,66 @@ export function WatchMemoryPanel({
 
   const panelBody = (
     <View style={styles.expandedInner}>
-      {/* Category Tabs + Single Tier-1 Create trigger */}
-      <View style={styles.toolbarRow}>
-        <View style={styles.tabStrip} accessibilityRole="tablist">
+      {/* Dedicated Header Row (Summary + Single Tier-1 Create Trigger) */}
+      <View style={styles.headerRow}>
+        <Text
+          testID="pw-mem-summary"
+          style={[styles.headerSummary, { color: theme.colors.foregroundMuted }]}
+          numberOfLines={1}
+        >
+          {headerSummaryText}
+        </Text>
+
+        <Pressable
+          testID="pw-mem-add-btn"
+          accessibilityRole="button"
+          accessibilityLabel={editorOpen && !editingKey ? "收起新增记忆表单" : "新增记忆"}
+          onPress={() => {
+            if (editorOpen && !editingKey) {
+              resetForm(true);
+            } else {
+              openCreateForm();
+            }
+          }}
+          style={({ hovered, focused, pressed }: {
+            hovered?: boolean;
+            focused?: boolean;
+            pressed: boolean;
+          }) => [
+            styles.addBtn,
+            NO_OUTLINE_WEB,
+            WEB_CURSOR_POINTER,
+            {
+              backgroundColor:
+                editorOpen && !editingKey
+                  ? theme.colors.surface2
+                  : hovered || focused
+                    ? theme.colors.surface2
+                    : cardBg,
+              borderColor:
+                (editorOpen && !editingKey) || focused
+                  ? theme.colors.accent
+                  : hovered
+                    ? theme.colors.foregroundMuted
+                    : theme.colors.border,
+              opacity: pressed ? 0.84 : 1,
+            },
+          ]}
+        >
+          <Icon
+            name={editorOpen && !editingKey ? "X" : "Plus"}
+            size={12}
+            color={editorOpen && !editingKey ? theme.colors.foreground : theme.colors.accent}
+          />
+          <Text style={[styles.addBtnText, { color: theme.colors.foreground }]} numberOfLines={1}>
+            {editorOpen && !editingKey ? "收起" : "新增记忆"}
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* Full-width Category Filter Strip (never collides with Add button) */}
+      {visibleTabs.length > 1 ? (
+        <View style={styles.tabStrip} accessibilityRole="tablist" accessibilityLabel="记忆分类筛选">
           {visibleTabs.map((tab) => {
             const active = activeTab === tab.key;
             return (
@@ -209,13 +281,28 @@ export function WatchMemoryPanel({
                 testID={`pw-mem-tab-${tab.key}`}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
+                aria-selected={active}
                 onPress={() => setActiveTab(tab.key)}
-                style={[
+                style={({ hovered, focused, pressed }: {
+                  hovered?: boolean;
+                  focused?: boolean;
+                  pressed: boolean;
+                }) => [
                   styles.tabBtn,
                   NO_OUTLINE_WEB,
+                  WEB_CURSOR_POINTER,
                   {
-                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : hovered || focused
+                        ? theme.colors.surface2
+                        : cardBg,
+                    borderColor: active || focused
+                      ? theme.colors.accent
+                      : hovered
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
+                    opacity: pressed ? 0.84 : 1,
                   },
                 ]}
               >
@@ -245,46 +332,7 @@ export function WatchMemoryPanel({
             );
           })}
         </View>
-
-        <Pressable
-          testID="pw-mem-add-btn"
-          accessibilityRole="button"
-          accessibilityLabel={editorOpen && !editingKey ? "收起新增记忆表单" : "新增记忆"}
-          onPress={() => {
-            if (editorOpen && !editingKey) {
-              resetForm(true);
-            } else {
-              openCreateForm();
-            }
-          }}
-          style={[
-            styles.addBtn,
-            NO_OUTLINE_WEB,
-            {
-              backgroundColor:
-                editorOpen && !editingKey ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor:
-                editorOpen && !editingKey ? theme.colors.accent : theme.colors.border,
-            },
-          ]}
-        >
-          <Icon
-            name={editorOpen && !editingKey ? "X" : "Bookmark"}
-            size={12}
-            color={editorOpen && !editingKey ? theme.colors.foreground : theme.colors.accent}
-          />
-          <Text
-            style={[
-              styles.addBtnText,
-              {
-                color: editorOpen && !editingKey ? theme.colors.foreground : theme.colors.foreground,
-              },
-            ]}
-          >
-            {editorOpen && !editingKey ? "收起" : "新增记忆"}
-          </Text>
-        </Pressable>
-      </View>
+      ) : null}
 
       {/* On-demand multi-line editor */}
       <WatchCollapsible open={editorOpen}>
@@ -294,7 +342,7 @@ export function WatchMemoryPanel({
           style={[
             styles.formBox,
             {
-              backgroundColor: theme.colors.surface0,
+              backgroundColor: cardBg,
               borderColor: editingKey ? theme.colors.accent : theme.colors.border,
             },
           ]}
@@ -327,7 +375,7 @@ export function WatchMemoryPanel({
                     styles.chip,
                     NO_OUTLINE_WEB,
                     {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      backgroundColor: active ? theme.colors.surface2 : inputBg,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
                     },
                   ]}
@@ -371,7 +419,7 @@ export function WatchMemoryPanel({
                 NO_OUTLINE_WEB,
                 {
                   color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface1,
+                  backgroundColor: inputBg,
                   borderColor:
                     focusedField === "key" ? theme.colors.accent : theme.colors.border,
                 },
@@ -397,7 +445,7 @@ export function WatchMemoryPanel({
                 NO_OUTLINE_WEB,
                 {
                   color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface1,
+                  backgroundColor: inputBg,
                   borderColor:
                     focusedField === "scope" ? theme.colors.accent : theme.colors.border,
                 },
@@ -432,7 +480,7 @@ export function WatchMemoryPanel({
               NO_OUTLINE_WEB,
               {
                 color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface1,
+                backgroundColor: inputBg,
                 borderColor:
                   focusedField === "content" ? theme.colors.accent : theme.colors.border,
               },
@@ -449,12 +497,22 @@ export function WatchMemoryPanel({
             <Pressable
               accessibilityRole="button"
               onPress={() => resetForm(true)}
-              style={[
+              style={({ hovered, focused, pressed }: {
+                hovered?: boolean;
+                focused?: boolean;
+                pressed: boolean;
+              }) => [
                 styles.actionBtn,
                 NO_OUTLINE_WEB,
+                WEB_CURSOR_POINTER,
                 {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
+                  backgroundColor: hovered || focused ? theme.colors.surface2 : inputBg,
+                  borderColor: focused
+                    ? theme.colors.accent
+                    : hovered
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.border,
+                  opacity: pressed ? 0.84 : 1,
                 },
               ]}
             >
@@ -469,20 +527,21 @@ export function WatchMemoryPanel({
               onPress={() => {
                 void handleSubmit();
               }}
-              style={[
+              style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => [
                 styles.actionBtn,
                 NO_OUTLINE_WEB,
+                WEB_CURSOR_POINTER,
                 {
                   backgroundColor: theme.colors.accent,
                   borderColor: theme.colors.accent,
-                  opacity: saving ? 0.6 : 1,
+                  opacity: saving ? 0.6 : pressed ? 0.82 : hovered ? 0.92 : 1,
                 },
               ]}
             >
               {saving ? (
                 <ActivityIndicator size="small" color={theme.colors.accentForeground} />
               ) : (
-                <Icon name="Bookmark" size={12} color={theme.colors.accentForeground} />
+                <Icon name="Check" size={12} color={theme.colors.accentForeground} />
               )}
               <Text style={[styles.actionBtnText, { color: theme.colors.accentForeground }]} numberOfLines={1}>
                 {editingKey ? "更新记忆" : "写入记忆"}
@@ -498,14 +557,14 @@ export function WatchMemoryPanel({
           style={[
             styles.emptyBox,
             {
-              backgroundColor: theme.colors.surface0,
+              backgroundColor: cardBg,
               borderColor: theme.colors.border,
             },
           ]}
         >
           <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
             {memories.length === 0
-              ? "暂无持久化记忆。点右上角「新增记忆」添加，或直接让观星 Bot 帮你记住偏好与约定。"
+              ? "暂无长期记忆。点击右上角「新增记忆」添加，或在对话中让观星 Bot 记住偏好与约定。"
               : "当前分类下暂无记忆。"}
           </Text>
         </View>
@@ -522,7 +581,7 @@ export function WatchMemoryPanel({
                 style={[
                   styles.itemCard,
                   {
-                    backgroundColor: theme.colors.surface0,
+                    backgroundColor: cardBg,
                     borderColor: isEditing ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
@@ -547,7 +606,7 @@ export function WatchMemoryPanel({
                               color:
                                 item.category === "goal"
                                   ? theme.colors.accent
-                                  : theme.colors.foreground,
+                                  : theme.colors.foregroundMuted,
                             },
                           ]}
                         >
@@ -568,7 +627,7 @@ export function WatchMemoryPanel({
                           {
                             color: theme.colors.foregroundMuted,
                             borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface1,
+                            backgroundColor: inputBg,
                           },
                         ]}
                         numberOfLines={1}
@@ -600,6 +659,7 @@ export function WatchMemoryPanel({
                         size={26}
                         disabled={busy}
                         loading={busy}
+                        hideTooltip={confirmDeleteId === item.id}
                         onPress={() => setConfirmDeleteId((id) => id === item.id ? null : item.id)}
                       />
                     </View>
@@ -607,17 +667,53 @@ export function WatchMemoryPanel({
                 </View>
 
                 {confirmDeleteId === item.id ? (
-                  <View testID="pw-memory-delete-confirm" style={{ gap: 6 }}>
-                    <Text accessibilityRole="alert" style={{ color: theme.colors.foreground }}>
+                  <View
+                    testID="pw-memory-delete-confirm"
+                    style={[
+                      styles.confirmBox,
+                      {
+                        backgroundColor: inputBg,
+                        borderColor: theme.colors.statusDanger,
+                      },
+                    ]}
+                  >
+                    <Text
+                      accessibilityRole="alert"
+                      style={[styles.confirmText, { color: theme.colors.foreground }]}
+                    >
                       删除这条记忆？删除后无法恢复。
                     </Text>
-                    <View style={{ flexDirection: "row", gap: 6 }}>
-                      <Pressable accessibilityRole="button" onPress={() => setConfirmDeleteId(null)}
+                    <View style={styles.confirmActions}>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setConfirmDeleteId(null)}
                         ref={((node: unknown) => (node as { focus?(): void } | null)?.focus?.()) as never}
-                        style={[styles.confirmButton, { borderColor: theme.colors.border }]}>
-                        <Text style={{ color: theme.colors.foreground }}>取消</Text>
+                        style={({ hovered, focused, pressed }: {
+                          hovered?: boolean;
+                          focused?: boolean;
+                          pressed: boolean;
+                        }) => [
+                          styles.confirmButton,
+                          NO_OUTLINE_WEB,
+                          WEB_CURSOR_POINTER,
+                          {
+                            backgroundColor: hovered || focused ? theme.colors.surface2 : cardBg,
+                            borderColor: focused
+                              ? theme.colors.accent
+                              : hovered
+                                ? theme.colors.foregroundMuted
+                                : theme.colors.border,
+                            opacity: pressed ? 0.84 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.confirmBtnText, { color: theme.colors.foreground }]}>
+                          取消
+                        </Text>
                       </Pressable>
-                      <Pressable accessibilityRole="button" disabled={busy}
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={busy}
                         onPress={async () => {
                           if (deleteLock.current) return;
                           deleteLock.current = true;
@@ -627,8 +723,24 @@ export function WatchMemoryPanel({
                             setConfirmDeleteId((id) => id === item.id ? null : id);
                           }
                         }}
-                        style={[styles.confirmButton, { borderColor: theme.colors.statusDanger }]}>
-                        <Text style={{ color: theme.colors.statusDanger }}>确认删除</Text>
+                        style={({ hovered, focused, pressed }: {
+                          hovered?: boolean;
+                          focused?: boolean;
+                          pressed: boolean;
+                        }) => [
+                          styles.confirmButton,
+                          NO_OUTLINE_WEB,
+                          WEB_CURSOR_POINTER,
+                          {
+                            backgroundColor: hovered || focused ? theme.colors.surface2 : cardBg,
+                            borderColor: theme.colors.statusDanger,
+                            opacity: busy ? 0.55 : pressed ? 0.84 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.confirmBtnText, { color: theme.colors.statusDanger }]}>
+                          确认删除
+                        </Text>
                       </Pressable>
                     </View>
                   </View>
@@ -791,19 +903,27 @@ const styles = StyleSheet.create({
     width: "100%",
     minWidth: 0,
   },
-  toolbarRow: {
+  headerRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: 10,
+    width: "100%",
+    minWidth: 0,
+  },
+  headerSummary: {
+    fontSize: 12,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+    flex: 1,
+    minWidth: 0,
   },
   tabStrip: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
-    flex: 1,
+    width: "100%",
     minWidth: 0,
   },
   tabBtn: {
@@ -828,7 +948,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 5,
     borderWidth: 1,
-    minHeight: 28,
+    minHeight: 30,
     paddingHorizontal: 10,
     paddingVertical: 4,
     flexShrink: 0,
@@ -865,8 +985,9 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   chip: {
-    flex: 1,
-    minWidth: 72,
+    flexGrow: 1,
+    flexBasis: "30%",
+    minWidth: 84,
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1,
@@ -876,18 +997,51 @@ const styles = StyleSheet.create({
   chipText: {
     fontSize: 11.5,
   },
-  field: { flex: 1, minWidth: 0, gap: 4 },
+  field: { flex: 1, minWidth: 140, gap: 4 },
   fieldLabel: { fontSize: 12, lineHeight: 17, fontWeight: "500" },
-  confirmButton: { flex: 1, minWidth: 0, borderWidth: 1, padding: 6, alignItems: "center" },
+  confirmBox: {
+    borderWidth: 1,
+    padding: 9,
+    gap: 8,
+    width: "100%",
+    minWidth: 0,
+  },
+  confirmText: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  confirmActions: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    width: "100%",
+    minWidth: 0,
+    gap: 8,
+  },
+  confirmButton: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
+    minHeight: 30,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
   rowInputs: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 6,
+    gap: 8,
   },
   input: {
     borderWidth: 1,
+    minHeight: 34,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 6,
     fontSize: 13,
   },
   keyInput: {
@@ -940,17 +1094,17 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   list: {
-    gap: 6,
+    gap: 8,
   },
   itemCard: {
     borderWidth: 1,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
   },
   itemHeader: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     justifyContent: "space-between",
     gap: 8,
   },
@@ -997,6 +1151,7 @@ const styles = StyleSheet.create({
   },
   timeText: {
     fontSize: 11,
+    fontVariant: ["tabular-nums"],
   },
   iconBtn: {
     display: "flex",
@@ -1007,6 +1162,6 @@ const styles = StyleSheet.create({
   },
   itemContent: {
     fontSize: 12.5,
-    lineHeight: 19,
+    lineHeight: 19.5,
   },
 });
