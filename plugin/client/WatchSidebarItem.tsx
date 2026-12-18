@@ -7,7 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { getWatchStateRpc } from "../shared/contracts";
-import { STARGAZE_SVG_ICON } from "./stargazeIcon";
+import { STARGAZE_SIDEBAR_ICON } from "./stargazeIcon";
 import { useWatchStreamBusSync, watchStateQueryKey, watchSnapshotSharing, loadWatchSnapshot } from "./useWatchStore";
 
 export interface WatchSidebarItemProps extends PluginSidebarItemProps {
@@ -38,7 +38,7 @@ export function WatchSidebarItem({
 
   return (
     <SidebarRow
-      icon={STARGAZE_SVG_ICON}
+      icon={STARGAZE_SIDEBAR_ICON}
       active={currentScreen?.screenId === "watchtower"}
       onPress={() => {
         if (onOpenWatch) {

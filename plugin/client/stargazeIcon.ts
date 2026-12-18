@@ -1,5 +1,15 @@
 import type { PluginSvgIcon } from "@getpaseo/plugin/client";
 
+// Match Moonphase's sidebar frame while keeping the full crest in other surfaces.
+export const STARGAZE_SIDEBAR_ICON: PluginSvgIcon = {
+  svg: [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">',
+    '<rect x="2.25" y="2.25" width="19.5" height="19.5" stroke="currentColor" stroke-width="1.5"/>',
+    '<path d="M12 5.25Q13.4 10.6 18.75 12Q13.4 13.4 12 18.75Q10.6 13.4 5.25 12Q10.6 10.6 12 5.25Z" fill="currentColor"/>',
+    "</svg>",
+  ].join(""),
+};
+
 /**
  * Full-bleed sharp arcane-border Observatory Crest ("观星台 · Stargaze") inline SVG icon.
  */
